@@ -12623,8 +12623,11 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (only when DRED or diagnostics are enabled).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !cfg!(feature = "diagnostics") && !dred_on() {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -13320,6 +13323,21 @@ impl HostList {
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
+    /// Keeps two objects alive until the list is reset under a single lock.
+    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(a.as_raw() as usize)
+            && let Ok(obj) = a.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
+        }
+        if deferred.kept_ids.insert(b.as_raw() as usize)
+            && let Ok(obj) = b.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
+        }
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
