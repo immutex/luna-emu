@@ -4714,6 +4714,133 @@ mod fold_tests {
         }
     }
 
+    /// `build`'s program cleaned up with every pass (not run: what it
+    /// does is not defined for every input).
+    fn cleaned(build: impl Fn(&mut Kit)) -> Module {
+        let mut k = kit();
+        build(&mut k);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        k.m
+    }
+
+    #[test]
+    fn division_by_zero_is_left_as_it_is() {
+        let m = cleaned(|k| {
+            let x = k.input(0);
+            let (z, eight) = (k.m.i32(0), k.m.i32(8));
+            for op in [Bin::UDiv, Bin::URem] {
+                for a in [x, eight] {
+                    let r = k.m.bin(k.b, op, a, z);
+                    k.store(r);
+                }
+            }
+        });
+        let div = |n: Bin| count(&m, |op| matches!(op, Op::Bin(b, ..) if *b == n));
+        assert_eq!((div(Bin::UDiv), div(Bin::URem)), (2, 2));
+        assert_eq!(div(Bin::LShr) + div(Bin::And), 0);
+    }
+
+    #[test]
+    fn shifts_by_the_width_or_more_are_left_as_they_are() {
+        let m = cleaned(|k| {
+            let x = k.input(0);
+            let (one, k32, k33, ffff) = (k.m.i32(1), k.m.i32(32), k.m.i32(33), k.m.i32(0xffff));
+            // Of constants: not folded.
+            let a = k.m.bin(k.b, Bin::Shl, one, k32);
+            k.store(a);
+            let b = k.m.bin(k.b, Bin::LShr, ffff, k33);
+            k.store(b);
+            // No bound from a shift by 32: the mask and the compare stay.
+            let top = k.m.bin(k.b, Bin::LShr, x, k32);
+            let c = k.m.bin(k.b, Bin::And, top, one);
+            k.store(c);
+            let d = k.m.cmp(k.b, pred::IULT, top, one);
+            k.store(d);
+            // Not a shift pair that drops nothing.
+            let up = k.m.bin(k.b, Bin::Shl, x, k32);
+            let back = k.m.bin(k.b, Bin::LShr, up, k32);
+            let e = k.m.bin(k.b, Bin::And, back, ffff);
+            k.store(e);
+        });
+        let by_32_or_more = |n: Bin| {
+            count(&m, |op| matches!(op, Op::Bin(b, _, s) if *b == n
+                && m.int_k(*s).is_some_and(|(_, s)| s >= 32)))
+        };
+        assert_eq!((by_32_or_more(Bin::Shl), by_32_or_more(Bin::LShr)), (2, 3));
+        assert!(stored(&m).iter().all(|&v| m.int_k(v).is_none()));
+        assert_eq!(count(&m, |op| matches!(op, Op::Bin(Bin::And, ..))), 2);
+        assert_eq!(count(&m, |op| matches!(op, Op::Cmp(..))), 1);
+    }
+
+    #[test]
+    fn masks_of_no_bits_and_of_every_bit() {
+        let (m, x) = same(ALL, |k| {
+            let x = k.input(0);
+            let (z, all, ff) = (k.m.i32(0), k.m.i32(u32::MAX), k.m.i32(0xff));
+            let low = k.m.bin(k.b, Bin::And, x, ff);
+            for v in [x, low] {
+                for (op, mask) in [(Bin::And, z), (Bin::And, all), (Bin::Or, z), (Bin::Or, all)] {
+                    let r = k.m.bin(k.b, op, v, mask);
+                    k.store(r);
+                    let r = k.m.bin(k.b, op, mask, v);
+                    k.store(r);
+                }
+            }
+            x
+        });
+        let s = stored(&m);
+        for (n, &v) in s.iter().enumerate() {
+            let k = match n % 8 {
+                0 | 1 => Some(0),
+                6 | 7 => Some(u64::from(u32::MAX)),
+                _ => None,
+            };
+            assert_eq!(m.int_k(v).map(|k| k.1), k, "store {n}");
+        }
+        // Of every bit, and with no bits, the value itself.
+        assert!(s[2..6].iter().all(|&v| v == x));
+        assert!(s[10..14].iter().all(|&v| v == s[10]));
+    }
+
+    #[test]
+    fn a_host_of_32_lanes_bounds_the_lane_at_31() {
+        // On a host of 32 lanes, compares of the lane with 32 are constants;
+        // with 31, the lane's own top value, they are not.
+        for (lanes, known) in [(Some(32), 3), (Some(64), 0), (None, 0)] {
+            let before = lower::TEST_HOST_WAVE.replace(lanes);
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let lane = k.op("waveGetLaneIndex", i32t, 111, &[]);
+            for (p, n) in [
+                (pred::IULT, 32),
+                (pred::IUGE, 32),
+                (pred::EQ, 32),
+                (pred::IULT, 31),
+                (pred::IUGE, 31),
+                (pred::EQ, 31),
+                (pred::IULE, 31),
+            ] {
+                let n = k.m.i32(n);
+                let c = k.m.cmp(k.b, p, lane, n);
+                k.store(c);
+            }
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            lower::TEST_HOST_WAVE.set(before);
+            let s = stored(&k.m);
+            let constants: Vec<_> = s.iter().map(|&v| k.m.int_k(v).map(|k| k.1)).collect();
+            let expect: &[Option<u64>] = if known > 0 {
+                &[Some(1), Some(0), Some(0), None, None, None, None]
+            } else {
+                &[None; 7]
+            };
+            assert_eq!(constants, expect, "{lanes:?} lanes");
+            k.m.write();
+        }
+    }
+
     impl V {
         fn inst(self) -> usize {
             match self {
