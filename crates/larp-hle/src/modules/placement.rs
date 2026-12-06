@@ -684,6 +684,13 @@ mod hybrid_cutoff_tests {
         assert!(!should_bind_better(mask_4p, mask_16, false));
         assert!(should_bind_better(mask_4p, mask_16, true));
 
+        // Exact cutoff boundary at AUTO_BIND_MIN_LOGICAL_CPUS = 10: 9 auto-frees, 10 binds.
+        let mask_9: u64 = (1u64 << 9) - 1;
+        let mask_10: u64 = (1u64 << 10) - 1;
+        assert!(!should_bind_better(mask_9, mask_16, false));
+        assert!(should_bind_better(mask_9, mask_16, true));
+        assert!(should_bind_better(mask_10, mask_16, false));
+
         // 6P+4E desktop hybrid (12 logical P-threads, 16 total): stays pinned to P-cores.
         let mask_6p: u64 = 0x0FFF;
         assert!(should_bind_better(mask_6p, mask_16, false));
