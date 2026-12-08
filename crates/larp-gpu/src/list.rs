@@ -1851,7 +1851,7 @@ extern "system" fn clear_dsv(
 
 fn resource_allows_uav(resource: This) -> bool {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let Some(made) = crate::resource::host_side(resource) else {
+    let Some(made) = crate::resource::host_side(resource, false) else {
         return false;
     };
     made.copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) != 0 || made.has_twin()
@@ -1905,7 +1905,7 @@ fn note_uav_clear_use(
 ) {
     const UNORDERED_ACCESS: u32 = 0x8;
     if !track.is_null()
-        && let Some(made) = crate::resource::host_side(track)
+        && let Some(made) = crate::resource::host_side(track, true)
     {
         list.uses(track, &made.copy, UNORDERED_ACCESS);
         if let Some(twin) = made.twin {
