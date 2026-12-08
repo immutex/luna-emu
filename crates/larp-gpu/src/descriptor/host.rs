@@ -88,10 +88,11 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
-    /// Last non-null view's null-descriptor kind (`null_kind_for(&view)`), so
-    /// [`HostHeap::sweep_stale_kept`] preserves CBV / buffer SRV / buffer UAV
-    /// descriptor types when replacing a stale static slot with a null view.
-    view_null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// The signature of the null descriptor of the slot's last view
+    /// ([`null_sig`]), so [`HostHeap::sweep_stale_kept`] writes the null
+    /// [`null_for`] would (texture dimension and channel class, buffer view
+    /// class, constant view) when it replaces a stale static slot.
+    view_null_sig: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -564,7 +565,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            view_null_kind: (0..count as usize)
+            view_null_sig: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
@@ -1523,13 +1524,16 @@ impl HostHeap {
             if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
                 continue;
             }
-            let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
-            let written_kind = write_null_kind(kind, self.cpu(index));
+            // The null of the slot's own view's kind: a texture UAV's
+            // dimension and channel class, a texture SRV's dimension, a
+            // buffer view's raw or typed class, not always a 2D SRV.
+            let sig = self.view_null_sig[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            write_null(null_desc_of_sig(sig), self.cpu(index));
             self.set_shift(index, 0);
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, 0);
             self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-            self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(null_kind_of_sig(sig), std::sync::atomic::Ordering::Relaxed);
             self.keep(index, None);
             self.note_buffer(index, None);
             crate::texevents::not_shown(heap_start + u64::from(index) * step);
@@ -2040,10 +2044,7 @@ impl HostHeap {
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
-                self.view_null_kind[index as usize].store(
-                    normalized_null_kind(wanted),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                self.view_null_sig[index as usize].store(null_sig(&view), std::sync::atomic::Ordering::Relaxed);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
@@ -2056,10 +2057,7 @@ impl HostHeap {
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
-                self.view_null_kind[index as usize].store(
-                    normalized_null_kind(null_kind_for(&view)),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                self.view_null_sig[index as usize].store(null_sig(&view), std::sync::atomic::Ordering::Relaxed);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -4165,84 +4163,133 @@ pub(crate) mod texture_check {
     }
 }
 
-/// The null kind a stale static slot keeps when it is swept
-/// (`sweep_stale_kept`): a constant or buffer view's own ([`null_kind_for`]),
-/// else the default null 2D SRV.
-fn normalized_null_kind(kind: u8) -> u8 {
-    match kind {
-        NULL_KIND_CBV
-        | NULL_KIND_BUF_SRV
-        | NULL_KIND_BUF_UAV
-        | NULL_KIND_BUF_UAV_RAW
-        | NULL_KIND_BUF_UAV_FLOAT => kind,
+/// A null descriptor, as [`null_for`] writes it for a view or the sweep
+/// (`sweep_stale_kept`) for a slot's signature ([`null_sig`]).
+#[derive(Clone, Copy)]
+enum NullDesc {
+    Constant,
+    Shader(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Unordered(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+}
+
+/// First signature of a null texture shader view: one per title view
+/// dimension 2..=10 ([`null_like_desc`]), so 7..=15.
+const NULL_SIG_TEX_SRV: u8 = 7;
+/// First signature of a null texture unordered view: two (unsigned, float
+/// channels) per dimension of [`NULL_UAV_DIMENSIONS`], so 16..=25.
+const NULL_SIG_TEX_UAV: u8 = 16;
+/// The texture unordered view dimensions [`null_uav_texture_desc`] keeps;
+/// any other is 2D.
+const NULL_UAV_DIMENSIONS: [D3D12_UAV_DIMENSION; 5] = [
+    D3D12_UAV_DIMENSION_TEXTURE2D,
+    D3D12_UAV_DIMENSION_TEXTURE1D,
+    D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE3D,
+];
+
+/// One byte naming the null descriptor [`null_for`] writes for `view`, so a
+/// slot can keep it and have it written later without the view
+/// ([`null_desc_of_sig`]): the `NULL_KIND_*` of a constant, buffer or default
+/// view, then the texture views' dimensions and channel classes. A texture
+/// unordered view of the wrong dimension or class, or a buffer view where
+/// the shader reads a texture, is a mismatch GPU-based validation reports.
+fn null_sig(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
+        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
+        View::Unordered(_, _, desc) => null_sig_tex_uav(desc.map(|d| d[1]), unordered_format(view)),
+        View::Placed(true, _, desc) => null_sig_tex_uav(Some(desc[1]), unordered_format(view)),
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Shader(_, Some(desc)) => null_sig_tex_srv(desc[1]),
+        View::Placed(false, _, desc) => null_sig_tex_srv(desc[1]),
+        View::Constant(..) => NULL_KIND_CBV,
         _ => NULL_KIND_DEFAULT_SRV,
     }
 }
 
-/// The null unordered buffer view of `kind`, as [`null_uav_buffer_desc`]
-/// makes it for a view of that kind: typed of unsigned channels, typed of
-/// float channels, or raw. `None` for the other kinds.
-fn null_uav_buffer_desc_of_kind(kind: u8) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    let typed = |format| D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-        ..Default::default()
-    };
-    match kind {
-        NULL_KIND_BUF_UAV => Some(typed(DXGI_FORMAT_R32_UINT)),
-        NULL_KIND_BUF_UAV_FLOAT => Some(typed(DXGI_FORMAT_R32_FLOAT)),
-        NULL_KIND_BUF_UAV_RAW => Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        }),
-        _ => None,
+/// [`null_sig`] of a texture shader view of the title's `dimension`.
+fn null_sig_tex_srv(dimension: u32) -> u8 {
+    match dimension {
+        2..=10 => NULL_SIG_TEX_SRV + (dimension - 2) as u8,
+        _ => NULL_KIND_DEFAULT_SRV,
     }
 }
 
-/// Writes a null descriptor matching `kind` (CBV, buffer SRV, unordered
-/// buffer view of unsigned or float channels or raw, or default 2D SRV) at
-/// `at` and returns the normalized `NULL_KIND_*` written.
-fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
-    let kind = normalized_null_kind(kind);
-    let Some(host) = host() else { return kind };
-    if let Some(desc) = null_uav_buffer_desc_of_kind(kind) {
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
+/// [`null_sig`] of a texture unordered view of the title's `dimension` and
+/// `format`.
+fn null_sig_tex_uav(dimension: Option<u32>, format: Option<u32>) -> u8 {
+    let at = dimension
+        .and_then(|d| NULL_UAV_DIMENSIONS.iter().position(|n| n.0 as u32 == d))
+        .unwrap_or(0) as u8;
+    NULL_SIG_TEX_UAV + 2 * at + u8::from(null_uav_format(format) == DXGI_FORMAT_R32_FLOAT)
+}
+
+/// The null descriptor of signature `sig` ([`null_sig`]); the default null
+/// 2D view for one no view has.
+fn null_desc_of_sig(sig: u8) -> NullDesc {
+    const TEX_SRV_END: u8 = NULL_SIG_TEX_SRV + 9;
+    const TEX_UAV_END: u8 = NULL_SIG_TEX_UAV + 2 * NULL_UAV_DIMENSIONS.len() as u8;
+    match sig {
+        NULL_KIND_CBV => NullDesc::Constant,
+        NULL_KIND_BUF_SRV => NullDesc::Shader(null_buffer_view_desc()),
+        NULL_KIND_BUF_UAV => NullDesc::Unordered(null_uav_typed_buffer_desc(DXGI_FORMAT_R32_UINT)),
+        NULL_KIND_BUF_UAV_FLOAT => NullDesc::Unordered(null_uav_typed_buffer_desc(DXGI_FORMAT_R32_FLOAT)),
+        NULL_KIND_BUF_UAV_RAW => NullDesc::Unordered(null_uav_raw_buffer_desc()),
+        NULL_SIG_TEX_SRV..TEX_SRV_END => {
+            let mut words = [0; 10];
+            words[1] = u32::from(sig - NULL_SIG_TEX_SRV) + 2;
+            NullDesc::Shader(null_like_desc(&words).unwrap_or_else(null_view_desc))
+        }
+        NULL_SIG_TEX_UAV..TEX_UAV_END => {
+            let at = sig - NULL_SIG_TEX_UAV;
+            let format = if at & 1 == 1 { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R32_UINT };
+            NullDesc::Unordered(null_uav_texture_desc(NULL_UAV_DIMENSIONS[usize::from(at / 2)], format))
+        }
+        _ => NullDesc::Shader(null_view_desc()),
+    }
+}
+
+/// The `NULL_KIND_*` a slot holding the null of signature `sig` has
+/// (`HostHeap::null_kind`): texture nulls are [`NULL_KIND_OTHER`], as
+/// [`null_kind_for`] has them.
+fn null_kind_of_sig(sig: u8) -> u8 {
+    if sig <= NULL_KIND_BUF_UAV_FLOAT { sig } else { NULL_KIND_OTHER }
+}
+
+/// Writes the null descriptor `desc` at `at`.
+fn write_null(desc: NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc,
+    // and a zero location makes a null constant view.
+    unsafe {
+        match desc {
+            NullDesc::Constant => {
+                host.device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC::default()), at);
+            }
+            NullDesc::Shader(desc) => host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at),
+            NullDesc::Unordered(desc) => host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&desc),
                 at,
-            )
-        };
-        crate::shows::wrote(at, None, "null");
-        return kind;
-    }
-    match kind {
-        NULL_KIND_CBV => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
-            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
-            crate::shows::wrote(at, None, "null");
+            ),
         }
-        NULL_KIND_BUF_SRV => null_buffer_view(at),
-        _ => null_view(at),
-    }
-    kind
+    };
+    crate::shows::wrote(at, None, "null");
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+    write_null(null_desc(view), at);
+}
+
+/// [`null_for`]'s descriptor for `view`.
+fn null_desc(view: &View) -> NullDesc {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
@@ -4256,38 +4303,24 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return NullDesc::Shader(null_buffer_view_desc());
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return NullDesc::Shader(null_buffer_view_desc()),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(_, Some(desc)) => return NullDesc::Shader(null_like_desc(desc).unwrap_or_else(null_view_desc)),
         View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+            let words = desc[..10].try_into().unwrap_or(&[0; 10]);
+            return NullDesc::Shader(null_like_desc(words).unwrap_or_else(null_view_desc));
         }
-        View::Constant(..) => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
-            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
-            return crate::shows::wrote(at, None, "null");
-        }
-        _ => return null_view(at),
+        View::Constant(..) => return NullDesc::Constant,
+        _ => return NullDesc::Shader(null_view_desc()),
     };
-    let desc = if buffer {
+    NullDesc::Unordered(if buffer {
         null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension, unordered_format(view))
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
-    crate::shows::wrote(at, None, "null");
+    })
 }
 
 /// How a shader takes the channels of a view's format.
@@ -4366,23 +4399,33 @@ fn null_uav_buffer_raw(view: &View) -> bool {
 /// class of the view's format ([`null_uav_format`]).
 fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     if null_uav_buffer_raw(view) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        }
+        null_uav_raw_buffer_desc()
     } else {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: null_uav_format(unordered_format(view)),
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_typed_buffer_desc(null_uav_format(unordered_format(view)))
+    }
+}
+
+/// A null raw unordered buffer view.
+fn null_uav_raw_buffer_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// A null typed unordered buffer view in `format`.
+fn null_uav_typed_buffer_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
     }
 }
 
@@ -4393,31 +4436,35 @@ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// class of the title's view `format` ([`null_uav_format`]), unsigned if it
 /// names none.
 fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let dimension = dimension
+        .map(|d| D3D12_UAV_DIMENSION(d as i32))
+        .filter(|d| NULL_UAV_DIMENSIONS.contains(d))
+        .unwrap_or(D3D12_UAV_DIMENSION_TEXTURE2D);
+    null_uav_texture_desc(dimension, null_uav_format(format))
+}
+
+/// A null texture UAV of `dimension` (one of [`NULL_UAV_DIMENSIONS`]) in
+/// `format`.
+fn null_uav_texture_desc(dimension: D3D12_UAV_DIMENSION, format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: null_uav_format(format),
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Format: format,
+        ViewDimension: dimension,
         ..Default::default()
     };
-    match dimension.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
-        Some(D3D12_UAV_DIMENSION_TEXTURE1D) => {
-            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
-        }
-        Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
-            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+    match dimension {
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
             desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
                 ArraySize: 1,
                 ..Default::default()
             };
         }
-        Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
-            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
             desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
                 ArraySize: 1,
                 ..Default::default()
             };
         }
-        Some(D3D12_UAV_DIMENSION_TEXTURE3D) => {
-            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        D3D12_UAV_DIMENSION_TEXTURE3D => {
             desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
                 WSize: u32::MAX,
                 ..Default::default()
@@ -4458,21 +4505,7 @@ fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 }
 
 /// A texture view that reads zeros with the dimension (and mip and array
-/// counts) of the title's description `words`; 2D if it names none.
-fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(desc) = null_like_desc(words) else {
-        return null_view(at);
-    };
-    let Some(host) = host() else { return };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
-}
-
-/// [`null_like`]'s description; `None` if `words` names no texture
+/// counts) of the title's description `words`; `None` if `words` names no texture
 /// dimension. Its channels are normalized whatever the title's format:
 /// translated shaders read every texture through a float handle.
 fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
@@ -4599,43 +4632,188 @@ mod tests {
         assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
     }
 
-    #[test]
-    fn normalized_null_kind_preserves_cbv_and_buffer_view_types() {
-        assert_eq!(normalized_null_kind(NULL_KIND_CBV), NULL_KIND_CBV);
-        assert_eq!(normalized_null_kind(NULL_KIND_BUF_SRV), NULL_KIND_BUF_SRV);
-        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV), NULL_KIND_BUF_UAV);
-        assert_eq!(normalized_null_kind(NULL_KIND_DEFAULT_SRV), NULL_KIND_DEFAULT_SRV);
-        assert_eq!(normalized_null_kind(NULL_KIND_OTHER), NULL_KIND_DEFAULT_SRV);
-        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_RAW), NULL_KIND_BUF_UAV_RAW);
-        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_FLOAT), NULL_KIND_BUF_UAV_FLOAT);
-    }
-
-    /// A swept slot's null unordered buffer view is the one `null_for` makes
-    /// for a view of its kind: raw, typed of float channels or typed of
-    /// unsigned channels (dfd23d1).
-    #[test]
-    fn swept_null_uav_is_null_for_of_every_buffer_view_kind() {
-        for format in 0..=300 {
-            for (stride, flags) in [(0, 0), (0, 1), (16, 0)] {
-                let view = View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
-                let at = format!("format {format}, stride {stride}, flags {flags}");
-                let want = null_uav_buffer_desc(&view);
-                let got = null_uav_buffer_desc_of_kind(normalized_null_kind(null_kind_for(&view)))
-                    .unwrap_or_else(|| panic!("no unordered buffer null kept: {at}"));
-                assert_eq!(got.Format, want.Format, "{at}");
-                assert_eq!(got.ViewDimension, want.ViewDimension, "{at}");
-                // SAFETY: both are buffer views (`D3D12_UAV_DIMENSION_BUFFER`).
-                let (g, w) = unsafe { (got.Anonymous.Buffer, want.Anonymous.Buffer) };
-                assert_eq!(
-                    (g.FirstElement, g.NumElements, g.StructureByteStride, g.CounterOffsetInBytes, g.Flags),
-                    (w.FirstElement, w.NumElements, w.StructureByteStride, w.CounterOffsetInBytes, w.Flags),
-                    "{at}"
-                );
+    /// The fields a null descriptor sets, by its kind and dimension (not
+    /// its bytes: a union's unused bytes and padding are not compared).
+    fn null_fields(desc: &NullDesc) -> Vec<u64> {
+        let f = |x: f32| u64::from(x.to_bits());
+        match desc {
+            NullDesc::Constant => vec![0],
+            NullDesc::Shader(d) => {
+                let mut v = vec![1, d.Format.0 as u64, d.ViewDimension.0 as u64, u64::from(d.Shader4ComponentMapping)];
+                // SAFETY: the member of the view's dimension.
+                unsafe {
+                    let a = &d.Anonymous;
+                    v.extend(match d.ViewDimension {
+                        D3D12_SRV_DIMENSION_BUFFER => {
+                            let b = a.Buffer;
+                            vec![b.FirstElement, b.NumElements.into(), b.StructureByteStride.into(), b.Flags.0 as u64]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE1D => {
+                            let t = a.Texture1D;
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), f(t.ResourceMinLODClamp)]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                            let t = a.Texture1DArray;
+                            let l = f(t.ResourceMinLODClamp);
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), t.FirstArraySlice.into(), t.ArraySize.into(), l]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2D => {
+                            let t = a.Texture2D;
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), t.PlaneSlice.into(), f(t.ResourceMinLODClamp)]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                            let t = a.Texture2DArray;
+                            vec![
+                                t.MostDetailedMip.into(),
+                                t.MipLevels.into(),
+                                t.FirstArraySlice.into(),
+                                t.ArraySize.into(),
+                                t.PlaneSlice.into(),
+                                f(t.ResourceMinLODClamp),
+                            ]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE2DMS => vec![],
+                        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                            let t = a.Texture2DMSArray;
+                            vec![t.FirstArraySlice.into(), t.ArraySize.into()]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURE3D => {
+                            let t = a.Texture3D;
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), f(t.ResourceMinLODClamp)]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                            let t = a.TextureCube;
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), f(t.ResourceMinLODClamp)]
+                        }
+                        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                            let t = a.TextureCubeArray;
+                            let l = f(t.ResourceMinLODClamp);
+                            vec![t.MostDetailedMip.into(), t.MipLevels.into(), t.First2DArrayFace.into(), t.NumCubes.into(), l]
+                        }
+                        other => panic!("null shader view of dimension {}", other.0),
+                    });
+                }
+                v
+            }
+            NullDesc::Unordered(d) => {
+                let mut v = vec![2, d.Format.0 as u64, d.ViewDimension.0 as u64];
+                // SAFETY: the member of the view's dimension.
+                unsafe {
+                    let a = &d.Anonymous;
+                    v.extend(match d.ViewDimension {
+                        D3D12_UAV_DIMENSION_BUFFER => {
+                            let b = a.Buffer;
+                            vec![
+                                b.FirstElement,
+                                b.NumElements.into(),
+                                b.StructureByteStride.into(),
+                                b.CounterOffsetInBytes,
+                                b.Flags.0 as u64,
+                            ]
+                        }
+                        D3D12_UAV_DIMENSION_TEXTURE1D => vec![a.Texture1D.MipSlice.into()],
+                        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                            let t = a.Texture1DArray;
+                            vec![t.MipSlice.into(), t.FirstArraySlice.into(), t.ArraySize.into()]
+                        }
+                        D3D12_UAV_DIMENSION_TEXTURE2D => vec![a.Texture2D.MipSlice.into(), a.Texture2D.PlaneSlice.into()],
+                        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                            let t = a.Texture2DArray;
+                            vec![t.MipSlice.into(), t.FirstArraySlice.into(), t.ArraySize.into(), t.PlaneSlice.into()]
+                        }
+                        D3D12_UAV_DIMENSION_TEXTURE3D => {
+                            let t = a.Texture3D;
+                            vec![t.MipSlice.into(), t.FirstWSlice.into(), t.WSize.into()]
+                        }
+                        other => panic!("null unordered view of dimension {}", other.0),
+                    });
+                }
+                v
             }
         }
-        for kind in [NULL_KIND_OTHER, NULL_KIND_CBV, NULL_KIND_BUF_SRV, NULL_KIND_DEFAULT_SRV] {
-            assert!(null_uav_buffer_desc_of_kind(kind).is_none(), "kind {kind}");
+    }
+
+    /// Views of every kind `null_for` tells apart: constant, shader and
+    /// unordered views of resources and of placed memory, of buffers
+    /// (raw, structured, typed) and textures of every dimension, in every
+    /// format class, with and without descriptions.
+    fn null_test_views() -> Vec<View> {
+        let mut views = vec![View::Constant(0, 0), View::Shader(0, None), View::Unordered(0, 0, None), View::Sampler([0; 13])];
+        for format in (0..=130).chain([300]) {
+            for dimension in 0..=12 {
+                for (stride, flags) in [(0, 0), (0, 1), (16, 0)] {
+                    let desc = [format, dimension, 0, 0, 64, stride, 0, 0, flags, 0];
+                    views.push(View::Unordered(0, 0, Some(desc)));
+                    views.push(View::Shader(0, Some(desc)));
+                    for kind in [1, 3] {
+                        let mut resource = [0; 14];
+                        (resource[0], resource[8]) = (kind, format);
+                        let mut placed = [0; 16];
+                        placed[..10].copy_from_slice(&desc);
+                        views.push(View::Placed(true, resource, placed));
+                        views.push(View::Placed(false, resource, placed));
+                        // A placed unordered view naming no format takes the
+                        // resource's.
+                        placed[0] = 0;
+                        views.push(View::Placed(true, resource, placed));
+                    }
+                }
+            }
         }
+        views
+    }
+
+    /// The null a swept slot gets from its kept signature is the null
+    /// `null_for` writes for the slot's view, for every view kind: a
+    /// texture unordered view keeps its dimension and channel class and a
+    /// texture shader view its dimension, where a kind of five (#905's
+    /// first revision) gave both a null 2D shader view.
+    #[test]
+    fn null_sig_gives_null_for_of_every_view_kind() {
+        let views = null_test_views();
+        let mut sigs = std::collections::BTreeSet::new();
+        for view in &views {
+            let sig = null_sig(view);
+            assert!(sig < 32, "{view:?}: signature {sig}");
+            assert_eq!(null_fields(&null_desc_of_sig(sig)), null_fields(&null_desc(view)), "{view:?}: signature {sig}");
+            sigs.insert(sig);
+        }
+        // Every signature but the unknown kind's is reached.
+        let all: std::collections::BTreeSet<u8> =
+            (1..NULL_SIG_TEX_UAV + 2 * NULL_UAV_DIMENSIONS.len() as u8).collect();
+        assert_eq!(sigs, all);
+    }
+
+    /// The null kind a swept slot is left with is the one `null_kind_for`
+    /// gives its view, so the next write of a view of that kind may skip
+    /// its null (`perf_flags::opt_view_mirror`) only where it is the same
+    /// null.
+    #[test]
+    fn null_kind_of_sig_matches_null_kind_for() {
+        for view in &null_test_views() {
+            let (kind, of_sig) = (null_kind_for(view), null_kind_of_sig(null_sig(view)));
+            if kind == NULL_KIND_OTHER {
+                assert!(matches!(of_sig, NULL_KIND_OTHER | NULL_KIND_DEFAULT_SRV), "{view:?}: {of_sig}");
+            } else {
+                assert_eq!(of_sig, kind, "{view:?}");
+            }
+        }
+    }
+
+    /// #905's blocker: a stale slot of a 3D texture UAV of float channels
+    /// is swept to a null 3D UAV of float channels, not a null 2D SRV.
+    #[test]
+    fn a_swept_3d_float_texture_uav_stays_a_3d_float_uav() {
+        let float = (0..=300).find(|&f| null_uav_format(Some(f)) == DXGI_FORMAT_R32_FLOAT).expect("a float format");
+        let dimension = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
+        let view = View::Unordered(0, 0, Some([float, dimension, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let NullDesc::Unordered(desc) = null_desc_of_sig(null_sig(&view)) else {
+            panic!("a 3D UAV swept to a shader or constant view");
+        };
+        assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        assert_eq!(desc.Format, DXGI_FORMAT_R32_FLOAT);
+        // SAFETY: a 3D texture view's member.
+        assert_eq!(unsafe { desc.Anonymous.Texture3D.WSize }, u32::MAX);
     }
 
     #[test]
