@@ -271,7 +271,7 @@ fn helper_lanes_take_their_own_value_only_inside_a_loop() {
 #[test]
 fn on_waves_of_32_the_translation_is_the_one_before() {
     // (`lower.rs` `host_waves_of_64`: measured on waves of 64 only.)
-    let prev = super::lower::TEST_HOST_WAVE32.replace(Some(true));
+    let prev = super::lower::TEST_HOST_WAVE.replace(Some(32));
     let mut body = smem(0x0A, 16, 12, 0).to_vec();
     body.push(vop1(V_MOV, 0, 16));
     for k in 17..20u16 {
@@ -279,7 +279,7 @@ fn on_waves_of_32_the_translation_is_the_one_before() {
     }
     let masks = heap_load_masks(&lower_program(HwStage::Cs, &body));
     let outside = helper_asks(&lower_program(HwStage::Ps, &first_lane_body(false)));
-    super::lower::TEST_HOST_WAVE32.set(prev);
+    super::lower::TEST_HOST_WAVE.set(prev);
     assert_eq!(masks, vec![0x1; 4], "one load per dword");
     assert!(outside > 0, "a helper lane takes its own value outside a loop too");
 }

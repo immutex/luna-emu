@@ -1296,7 +1296,7 @@ mod gpu {
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
-            let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
+            let prev_wave = crate::emit::lower::TEST_HOST_WAVE.replace(Some(32));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
                 crate::emit::lower::resolve_host_float_bits(0b111, false),
@@ -1306,7 +1306,7 @@ mod gpu {
                 crate::emit::lower::resolve_host_float_bits(0b111, true),
                 || build_valu_cs(&max_body).dxil,
             );
-            crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
+            crate::emit::lower::TEST_HOST_WAVE.set(prev_wave);
 
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
@@ -2130,11 +2130,6 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
-    }
-
-    /// VOP2 `op vdst, src0, vsrc1`.
-    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
     /// `v_cvt_f16_f32 v0, v1`, rounding to nearest even.

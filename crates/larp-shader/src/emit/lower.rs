@@ -2777,8 +2777,8 @@ pub fn host_uses_wave32() -> bool {
 /// translation they had until those are measured there.
 pub fn host_waves_of_64() -> bool {
     #[cfg(test)]
-    if let Some(wave32) = TEST_HOST_WAVE32.get() {
-        return !wave32;
+    if let Some(lanes) = TEST_HOST_WAVE.get() {
+        return lanes != 32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) != 32
 }
