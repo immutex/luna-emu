@@ -1704,6 +1704,18 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Spatial bucket index (1 MiB buckets) of active keys in `by_watch` with
+    /// `end - start <= WATCH_LARGE`, so per-frame `heap_buffers` change checks
+    /// visit only buckets overlapping `changes` instead of scanning all tens of
+    /// thousands of watched ranges.
+    by_bucket: std::collections::BTreeMap<u64, crate::host::FastSet<(u64, u64)>>,
+    /// Active keys in `by_watch` with `end - start > WATCH_LARGE` (typically a
+    /// tiny handful such as the graphics heap).
+    large_watches: crate::host::FastSet<(u64, u64)>,
+    /// Reusable scratch set for deduplicating watched ranges visited across
+    /// multiple buckets or disjoint `changes` intervals in [`Picks::slots_meeting`],
+    /// avoiding fresh per-pass heap allocations.
+    seen_watches: crate::host::FastSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1750,7 +1762,128 @@ fn forget_heap_at(host_ptr: usize) {
     drop(gone);
 }
 
+/// Bucket granularity (1 MiB) and large-range threshold (4 MiB) for `Picks::by_bucket`.
+const WATCH_BUCKET_SHIFT: u32 = 20;
+const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
+
 impl Picks {
+    fn index_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.insert(watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                self.by_bucket.entry(b).or_default().insert(watch);
+            }
+        }
+    }
+
+    fn unindex_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.remove(&watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                let empty = if let Some(set) = self.by_bucket.get_mut(&b) {
+                    set.remove(&watch);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_bucket.remove(&b);
+                }
+            }
+        }
+    }
+
+    /// Appends every slot whose watched range meets any range in `changes`
+    /// (which must be sorted and disjoint, as returned by [`joined`]),
+    /// visiting each matching watched range at most once (matching the prior
+    /// linear scan so `out` and `why[2]` are never inflated by multi-bucket or
+    /// multi-change duplicates).
+    fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        if changes.is_empty() || self.by_watch.is_empty() {
+            return;
+        }
+        for &watch in &self.large_watches {
+            if meets(changes, watch)
+                && let Some(at) = self.by_watch.get(&watch)
+            {
+                out.extend(at.iter().copied());
+            }
+        }
+        if self.by_bucket.is_empty() {
+            return;
+        }
+        // Single-range, single-bucket fast path: `by_bucket[b0]` is a set and
+        // is disjoint from `large_watches`, so every matching watch is already
+        // visited at most once without touching `seen_watches`.
+        if let &[(c_start, c_end)] = changes {
+            if c_end <= c_start {
+                return;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.seen_watches.clear();
+        for &(c_start, c_end) in changes {
+            if c_end <= c_start {
+                continue;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            } else {
+                for (_, set) in self.by_bucket.range(b0..=b1) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1773,11 +1906,19 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        let emptied = if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if emptied {
+            self.unindex_watch(was.watch);
         }
         Some(was)
     }
@@ -1796,7 +1937,22 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch = picked.watch;
+        let is_new = match self.by_watch.entry(watch) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(slot);
+                v.insert(set);
+                true
+            }
+        };
+        if is_new {
+            self.index_watch(watch);
+        }
         self.slots.insert(slot, picked);
     }
 
@@ -3835,11 +3991,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.slots_meeting(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -7998,5 +8150,89 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod watch_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn picks_slots_meeting_matches_linear_reference() {
+        let mut picks = Picks::default();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Insert 600 slots across small, cross-bucket, and >4 MiB large watched ranges.
+        for slot in 0..600u32 {
+            let base = (next() % 64) << 19; // spans 0..32 MiB
+            let len = match slot % 10 {
+                0 => (5 + (next() % 8)) << 20, // large > 4 MiB
+                1 => (1 + (next() % 4)) << 20, // multi-bucket <= 4 MiB
+                _ => 64 + (next() % (1 << 19)), // small
+            };
+            picks.put(slot, Picked { copy: None, watch: (base, base + len), entry: None });
+        }
+        // Remove 150 slots to test unindexing.
+        for slot in (0..600u32).step_by(4) {
+            picks.take(slot);
+        }
+        // 200 randomized multi-range change queries compared against linear reference.
+        for _ in 0..200 {
+            let n_changes = 1 + (next() % 8) as usize;
+            let mut raw = Vec::with_capacity(n_changes);
+            for _ in 0..n_changes {
+                let s = (next() % 64) << 19;
+                let l = 1 + (next() % (6 << 20));
+                raw.push((s, s + l));
+            }
+            let changes = joined(raw);
+            let mut got = Vec::new();
+            picks.slots_meeting(&changes, &mut got);
+            got.sort_unstable();
+            let mut expected = Vec::new();
+            for (watch, at) in &picks.by_watch {
+                if meets(&changes, *watch) {
+                    expected.extend(at.iter().copied());
+                }
+            }
+            expected.sort_unstable();
+            // Assert exact multiplicity (no dedup) so every matching watch is
+            // proven to be emitted once, matching the linear scan and `why[2]`.
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn slots_meeting_dedups_multi_bucket_watch_across_multiple_changes() {
+        let mut picks = Picks::default();
+        // A 4 MiB watched range starting halfway into bucket 0 spans 5 buckets
+        // (buckets 0..=4) while staying <= WATCH_LARGE.
+        let watch = (512 << 10, (512 << 10) + WATCH_LARGE);
+        for slot in 0..64u32 {
+            picks.put(slot, Picked { copy: None, watch, entry: None });
+        }
+        // Five disjoint change intervals, one inside each spanned bucket.
+        let changes = joined(vec![
+            (600 << 10, 700 << 10),
+            ((1 << 20) + 100, (1 << 20) + 200),
+            ((2 << 20) + 100, (2 << 20) + 200),
+            ((3 << 20) + 100, (3 << 20) + 200),
+            ((4 << 20) + 100, (4 << 20) + 200),
+        ]);
+        let mut got = Vec::new();
+        picks.slots_meeting(&changes, &mut got);
+        assert_eq!(got.len(), 64, "multi-bucket watch must be emitted once, not once per hit bucket/change");
+        let cap_after_first = picks.seen_watches.capacity();
+        assert!(cap_after_first > 0);
+        // Subsequent pass reuses `seen_watches` without growing/allocating anew.
+        got.clear();
+        picks.slots_meeting(&changes, &mut got);
+        assert_eq!(got.len(), 64);
+        assert_eq!(picks.seen_watches.capacity(), cap_after_first);
     }
 }
