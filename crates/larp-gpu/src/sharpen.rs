@@ -213,10 +213,19 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+/// Drops the cached NIS copy texture so its VRAM is returned immediately on a
+/// frame reset or upscaler change (recreated lazily on the next DLSS pass).
+pub(crate) fn clear_copy() {
+    if let Some(Some(pass)) = PASS.get() {
+        *pass.copy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl Pass {

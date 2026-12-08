@@ -1823,6 +1823,45 @@ fn bury(finished: u64) {
     drop(release_done);
 }
 
+/// Synchronously drops all settled objects in BOTH `RETIRED` and
+/// `RETIRED_RELEASE` inline (bypassing the async `larp-reaper` worker), used
+/// during frame resets / upscaler switches so VRAM is returned to WDDM before
+/// new render targets are allocated.
+fn bury_inline(finished: u64) {
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, _)| *at <= finished);
+            *retired = keep;
+            if !done.is_empty() {
+                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+            done
+        }
+    };
+    drop(done);
+    let release_done: Vec<ReleaseEntry> = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, ..)| *at <= finished);
+            *retired = keep;
+            if !done.is_empty() {
+                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+            done
+        }
+    };
+    drop(release_done);
+}
+
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
@@ -7302,6 +7341,57 @@ pub(crate) fn settle_for_fence() {
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
+}
+
+/// Drains in-flight GPU work and synchronously reclaims transient/idle VRAM
+/// before a title frame reset or upscaler toggle (`crate::dlss::resetting` /
+/// `destroy_context`). Prevents transient double-allocation of old + new render
+/// targets from crossing WDDM's VRAM budget and triggering permanent PCIe
+/// demotion (3 FPS collapse).
+pub(crate) fn reclaim_for_frame_reset() {
+    crate::sharpen::clear_copy();
+    if HOST.get().is_none() {
+        bury_inline(finished());
+        return;
+    }
+    settle_for_suspend();
+    // Recycle any landed host lists inline so their kept COM/DLSS Feature refs
+    // drop immediately instead of waiting on the async `larp-land` thread.
+    let landed = {
+        let mut l = line();
+        std::mem::take(&mut l.landed)
+    };
+    for (_, lists, order) in landed {
+        crate::list::recycle(lists, &order);
+    }
+    let fin = finished();
+    bury_inline(fin);
+    let dropped_mips = crate::mips::drop_kept_for_reset();
+    crate::descriptor::stage::sweep();
+    crate::descriptor::sweep_stale_kept();
+    crate::shadow::let_go_idle();
+    let now = now_ms();
+    // Mark newly-reusable upload arenas with the real timestamp first, then
+    // expire them past `staging::IDLE_MS` (5 s) without storing a future clock.
+    let expire_now = now.saturating_add(60_000);
+    for t in [now, expire_now] {
+        crate::shadow::trim_uploads(fin, t);
+        crate::heapfeed::trim_uploads(fin, t);
+        crate::texevents::trim_uploads(fin, t);
+        crate::pieces::trim_uploads(fin, t);
+    }
+    trim_host_list_spares(u64::MAX);
+    crate::allocators::trim_idle(u64::MAX);
+    // Drop everything retired by the sweeps above synchronously before the
+    // title allocates its new render targets.
+    bury_inline(finished());
+    let mem = crate::cardmem::figures();
+    tracing::info!(
+        dropped_mips_mb = dropped_mips >> 20,
+        used_mb = mem.map_or(0, |f| f.used >> 20),
+        budget_mb = mem.map_or(0, |f| f.budget >> 20),
+        "frame reset: drained GPU and reclaimed transient VRAM"
+    );
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or
@@ -20280,5 +20370,39 @@ mod present_pacer_tests {
         let mut flights = VecDeque::from([10, 20]);
         assert_eq!(pop_excess_present_flight(&mut flights, 12, 2), None);
         assert_eq!(flights.len(), 1);
+    }
+
+    #[test]
+    fn frame_reset_reclaim_synchronously_drops_retired_release_entries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped_now = Arc::new(AtomicBool::new(false));
+        let kept_future = Arc::new(AtomicBool::new(false));
+        let fin = super::finished();
+        {
+            let mut rel = super::RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            rel.push((fin, 1024, Box::new(Flag(Arc::clone(&dropped_now)))));
+            rel.push((u64::MAX, 1024, Box::new(Flag(Arc::clone(&kept_future)))));
+            super::RETIRED_QUEUED.fetch_add(2, Ordering::SeqCst);
+        }
+
+        // Synchronous inline reclaim must drop settled entries immediately
+        // (never deferring to `larp-reaper`), while keeping future entries.
+        super::reclaim_for_frame_reset();
+        assert!(dropped_now.load(Ordering::SeqCst), "settled release entry must drop inline");
+        assert!(!kept_future.load(Ordering::SeqCst), "unsettled entry must stay queued");
+        assert_eq!(crate::mips::drop_kept_for_reset(), 0);
+
+        // Clean up the future sentinel entry so no other test sees it.
+        super::bury_inline(u64::MAX);
+        assert!(kept_future.load(Ordering::SeqCst));
     }
 }

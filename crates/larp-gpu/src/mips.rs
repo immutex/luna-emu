@@ -1821,6 +1821,20 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+/// Drops every unused kept mip texture before a frame reset so VRAM returns
+/// to `texheap` (and empty heaps to WDDM) before the title allocates new
+/// render targets. Live textures shown by any handle are untouched.
+pub(crate) fn drop_kept_for_reset() -> u64 {
+    let frame = crate::frame::current();
+    with_mips(|m| {
+        let mut dropped = 0u64;
+        while let Some(bytes) = m.store.drop_oldest(frame) {
+            dropped = dropped.saturating_add(bytes);
+        }
+        dropped
+    })
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

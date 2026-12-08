@@ -297,6 +297,12 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
+    if was != NOT_TAKEN {
+        // Drain GPU and free transient/kept VRAM before the title reallocates
+        // its render targets (prevents WDDM budget overshoot & 3 FPS collapse
+        // when toggling DLSS off/on or changing render scale).
+        crate::host::reclaim_for_frame_reset();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1294,8 +1300,13 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
+    // Drain in-flight lists before dropping Context so no HostList still holds
+    // an `Arc<Feature>` and NGX/FSR frees its internal VRAM immediately.
+    crate::host::reclaim_for_frame_reset();
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    // Flush anything retired by Context::drop synchronously.
+    crate::host::reclaim_for_frame_reset();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
