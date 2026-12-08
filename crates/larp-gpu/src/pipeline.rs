@@ -54,6 +54,14 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+pub(crate) const TRANSLATION_UNTRANSLATED: u8 = 0;
+pub(crate) const TRANSLATION_TRANSLATING: u8 = 1;
+pub(crate) const TRANSLATION_DONE: u8 = 2;
+
+/// Incremented whenever any shader finishes translating ([`TRANSLATION_DONE`]).
+pub(crate) static TRANSLATION_DONE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -64,6 +72,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Translation lifecycle (`TRANSLATION_UNTRANSLATED` / `TRANSLATING` / `DONE`).
+    translation_state: std::sync::atomic::AtomicU8,
+    /// Whether this shader was already claimed for the CPU pre-translation pool.
+    prequeued: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +124,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
+                prequeued: std::sync::atomic::AtomicBool::new(false),
             })
         })
         .clone()
@@ -138,11 +152,30 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    pub(crate) fn translation_state(&self) -> u8 {
+        self.translation_state.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn claim_prequeue(&self) -> bool {
+        !self.prequeued.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && self.translation_state() == TRANSLATION_UNTRANSLATED
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_translation_state_for_test(&self, state: u8) {
+        self.translation_state.store(state, std::sync::atomic::Ordering::Release);
+        if state == TRANSLATION_DONE {
+            TRANSLATION_DONE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
+        timed_state(
             &self.translated,
+            &self.translation_state,
+            &TRANSLATION_DONE_SEQ,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
@@ -332,6 +365,42 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     t.as_ref()
 }
 
+fn timed_state<'a>(
+    cell: &'a OnceLock<Option<Translated>>,
+    state: &std::sync::atomic::AtomicU8,
+    done_seq: &std::sync::atomic::AtomicU64,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&'a Translated> {
+    if let Some(t) = cell.get() {
+        return t.as_ref();
+    }
+    struct ResetOnUnwind<'a>(&'a std::sync::atomic::AtomicU8, bool);
+    impl Drop for ResetOnUnwind<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(TRANSLATION_UNTRANSLATED, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+    let began = std::time::Instant::now();
+    let mut made_here = false;
+    let t = cell.get_or_init(|| {
+        made_here = true;
+        state.store(TRANSLATION_TRANSLATING, std::sync::atomic::Ordering::Release);
+        let mut reset = ResetOnUnwind(state, false);
+        let result = init();
+        reset.1 = true;
+        result
+    });
+    if made_here {
+        state.store(TRANSLATION_DONE, std::sync::atomic::Ordering::Release);
+        done_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    t.as_ref()
+}
+
 /// Whether the console depth-tests the pixel program of `container` before it
 /// runs (its depth control's test-before-the-program bit, 12, with no depth,
 /// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
@@ -380,6 +449,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_DONE),
+        prequeued: std::sync::atomic::AtomicBool::new(true),
     }))
 }
 

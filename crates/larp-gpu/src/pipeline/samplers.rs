@@ -73,6 +73,9 @@ unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+/// Set once [`prime`] created every entry in [`TITLE`] in order, enabling
+/// lock-free [`TITLE`] lookups in [`places`] and [`identity`].
+static PRIMED_TITLE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -94,27 +97,45 @@ pub(crate) fn prime(device: &ID3D12Device) {
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    if MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots })).is_ok() {
+        PRIMED_TITLE_OK.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
-/// What the name of a blob takes besides its root signature: the places of
-/// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
-pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
-    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+fn places_from_title_fast(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    let mut name = Vec::with_capacity(14 + samplers.len() * 4);
+    name.extend_from_slice(b"sampler places");
+    for s in samplers {
+        let w = words(s);
+        let place = TITLE.iter().position(|m| *m == w)?;
+        name.extend_from_slice(&(place as u32).to_le_bytes());
+    }
+    Some(name)
+}
+
+fn places_in(
+    title_ok: &std::sync::atomic::AtomicBool,
+    made_lock: &Mutex<Made>,
+    samplers: &[StaticSampler],
+    mut make_root: impl FnMut(&Words) -> Option<ID3D12RootSignature>,
+) -> Vec<u8> {
+    if samplers.is_empty() {
         return Vec::new();
-    };
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut name = b"sampler places".to_vec();
+    }
+    if title_ok.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(name) = places_from_title_fast(samplers)
+    {
+        return name;
+    }
+    let mut made = made_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut name = Vec::with_capacity(14 + samplers.len() * 4);
+    name.extend_from_slice(b"sampler places");
     for s in samplers {
         let w = words(s);
         let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
             tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
-            match root_with(device, &w) {
-                Ok(root) => made._roots.push(root),
-                Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
+            if let Some(root) = make_root(&w) {
+                made._roots.push(root);
             }
             made.samplers.push(w);
             made.samplers.len() - 1
@@ -126,6 +147,24 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         }
     }
     name
+}
+
+/// What the name of a blob takes besides its root signature: the places of
+/// its samplers. Empty without samplers and where the order does not matter.
+/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
+/// name: a later run never reads the blob. Call before the root signature is
+/// made.
+pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+        return Vec::new();
+    };
+    places_in(&PRIMED_TITLE_OK, made, samplers, |w| match root_with(device, w) {
+        Ok(root) => Some(root),
+        Err(e) => {
+            tracing::warn!(error = %e, "static samplers: refused");
+            None
+        }
+    })
 }
 
 thread_local! {
@@ -149,6 +188,9 @@ pub(crate) fn identity() -> &'static [u8] {
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
+    if PRIMED_TITLE_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return b"title places";
+    }
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
     if made.samplers.starts_with(&TITLE) {
         b"title places"
@@ -272,5 +314,44 @@ mod tests {
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
         assert_eq!(identity(), b"title places");
+    }
+
+    #[test]
+    fn title_sampler_fast_path_skips_lock_and_matches_slow_path() {
+        use std::sync::atomic::AtomicBool;
+        let _ = take_run_own();
+
+        let title_ok = AtomicBool::new(true);
+        let made_fast = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let slow_flag = AtomicBool::new(false);
+        let made_slow = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+
+        let batch = [sampler(&TITLE[0]), sampler(&TITLE[12]), sampler(&TITLE[24])];
+        let expected = places_in(&slow_flag, &made_slow, &batch, |_| None);
+        assert!(!take_run_own());
+
+        // Hold `made_fast` across the call to prove TITLE lookups never touch the mutex.
+        let held = made_fast.lock().unwrap();
+        let actual = places_in(&title_ok, &made_fast, &batch, |_| panic!("TITLE lookup should not make root"));
+        assert_eq!(actual, expected);
+        assert!(!take_run_own());
+        assert!(places_in(&title_ok, &made_fast, &[], |_| panic!("empty should not make root")).is_empty());
+        drop(held);
+
+        // Non-TITLE sampler falls back to the slow path and marks RUN_OWN.
+        let mut custom = TITLE[0];
+        custom[4] = 0.25f32.to_bits();
+        let mixed = [sampler(&TITLE[3]), sampler(&custom)];
+        let mixed_fast = places_in(&title_ok, &made_fast, &mixed, |_| None);
+        assert!(take_run_own());
+        let mixed_slow = places_in(&slow_flag, &made_slow, &mixed, |_| None);
+        assert!(take_run_own());
+        assert_eq!(mixed_fast, mixed_slow);
+
+        // When prime failed (`title_ok == false`), TITLE samplers still use the locked path.
+        let failed_made = Mutex::new(Made { samplers: Vec::new(), _roots: Vec::new() });
+        let failed_name = places_in(&slow_flag, &failed_made, &[sampler(&TITLE[1])], |_| None);
+        assert_eq!(failed_name.len(), 14 + 4 + 16);
+        assert!(take_run_own());
     }
 }

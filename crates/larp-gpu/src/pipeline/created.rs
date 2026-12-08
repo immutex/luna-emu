@@ -676,18 +676,29 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     Ok((shaders, whole))
 }
 
-/// Visit only complete records, hashing each container once from its actual bytes.
-fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+/// Collects complete container record slices without hashing yet, returning the append boundary.
+fn collect_shader_slices<'a>(bytes: &'a [u8]) -> (Vec<&'a [u8]>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
-        return 0;
+        return (Vec::new(), 0);
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
+    let mut records = Vec::new();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
+        records.push(container);
+    }
+    (records, whole as u64)
+}
+
+/// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
+fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+    let (records, whole) = collect_shader_slices(bytes);
+    for container in records {
         visit(blake3::hash(container), container);
     }
-    whole as u64
+    whole
 }
 
 /// The file's bytes; none for a missing file, any other error returned.
@@ -738,10 +749,51 @@ impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
-        let mut entries = HashMap::new();
-        let whole = visit_shaders(bytes, |full, container| {
-            entries.insert(short_hash(full), (full, container, None));
+        Self::new_with_threads(
+            bytes,
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
+        )
+    }
+
+    fn new_with_threads(bytes: &'a [u8], max_threads: usize) -> (Self, u64) {
+        let (records, whole) = collect_shader_slices(bytes);
+        if records.is_empty() {
+            return (Self(HashMap::new()), whole);
+        }
+        let threads = max_threads.min(records.len() / 64).max(1);
+        let mut entries = HashMap::with_capacity(records.len());
+        if threads <= 1 || bytes.len() < 256 * 1024 {
+            for container in records {
+                let full = blake3::hash(container);
+                entries.insert(short_hash(full), (full, container, None));
+            }
+            return (Self(entries), whole);
+        }
+        let chunk_size = (records.len() / (threads * 4)).clamp(16, 256);
+        let chunks: Vec<&[&'a [u8]]> = records.chunks(chunk_size).collect();
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Vec<(u64, blake3::Hash)>>>> =
+            (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&chunk) = chunks.get(idx) else { break };
+                    let mut hashed = Vec::with_capacity(chunk.len());
+                    for &container in chunk {
+                        let full = blake3::hash(container);
+                        hashed.push((short_hash(full), full));
+                    }
+                    *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(hashed);
+                });
+            }
         });
+        for (chunk, slot) in chunks.into_iter().zip(results) {
+            let hashed = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
+            for (&container, (short, full)) in chunk.iter().zip(hashed) {
+                entries.insert(short, (full, container, None));
+            }
+        }
         (Self(entries), whole)
     }
 
@@ -1053,15 +1105,32 @@ pub(crate) struct ListedRead {
 /// Reads the stored containers and the list in `dir`, hands each record whose
 /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
 /// first save. An error other than a missing file is returned.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_listed(
     dir: &Path,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
+) -> io::Result<ListedRead> {
+    read_listed_batched(dir, 512, |batch| {
+        for p in batch {
+            let _ = hand(p);
+        }
+    })
+}
+
+/// Reads the stored containers and the list in `dir`, handing resolved
+/// `Pending` pipelines in chunks of up to `batch_size` to `hand_batch`.
+pub(crate) fn read_listed_batched(
+    dir: &Path,
+    batch_size: usize,
+    mut hand_batch: impl FnMut(Vec<super::make::Pending>),
 ) -> io::Result<ListedRead> {
     let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
     let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
     let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
+    let batch_size = batch_size.max(1);
+    let mut batch = Vec::with_capacity(batch_size);
     let whole = visit_listed(&list, |listed| {
         let shaders: Option<Vec<Arc<Shader>>> =
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
@@ -1073,9 +1142,16 @@ pub(crate) fn read_listed(
         };
         // A container first resolved under another stage keeps that stage.
         let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
-        let p = hand(super::make::Pending::new_described(shaders, graphics, described));
+        let p = super::make::Pending::new_described(shaders, graphics, described);
         keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        batch.push(p);
+        if batch.len() >= batch_size {
+            hand_batch(std::mem::replace(&mut batch, Vec::with_capacity(batch_size)));
+        }
     });
+    if !batch.is_empty() {
+        hand_batch(batch);
+    }
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
@@ -1184,6 +1260,37 @@ mod tests {
         assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
+    }
+
+    #[test]
+    fn parallel_listed_shaders_matches_single_threaded_indexing() {
+        let mut file = SHADERS_TAG.to_vec();
+        let mut expected_hashes = Vec::new();
+        for i in 0..300u32 {
+            let mut container = vec![(i & 0xff) as u8; 1024];
+            container[..4].copy_from_slice(&i.to_le_bytes());
+            file.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            file.extend_from_slice(&container);
+            expected_hashes.push(short_hash(blake3::hash(&container)));
+        }
+        let whole = file.len() as u64;
+        // Trailing torn record must be ignored identically.
+        file.extend_from_slice(&128u32.to_le_bytes());
+        file.extend_from_slice(&[1, 2, 3]);
+
+        let (seq, seq_whole) = ListedShaders::new_with_threads(&file, 1);
+        let (par, par_whole) = ListedShaders::new_with_threads(&file, 4);
+        assert_eq!(seq_whole, whole);
+        assert_eq!(par_whole, whole);
+        assert_eq!(seq.hashes(), par.hashes());
+        assert_eq!(par.0.len(), 300);
+        for h in expected_hashes {
+            let (sf, sb, _) = seq.0.get(&h).unwrap();
+            let (pf, pb, _) = par.0.get(&h).unwrap();
+            assert_eq!(sf, pf);
+            assert_eq!(sb.len(), pb.len());
+            assert_eq!(*sb, *pb);
+        }
     }
 
     #[test]

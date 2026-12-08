@@ -197,6 +197,31 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     Some(to_hex(&name))
 }
 
+fn contains_batch_in(mode: Mode, entries: &Entries, keys: &[&str], out: &mut [bool]) {
+    debug_assert_eq!(keys.len(), out.len());
+    out.fill(false);
+    if mode != Mode::On || keys.is_empty() {
+        return;
+    }
+    for (key, slot) in keys.iter().zip(out.iter_mut()) {
+        *slot = hex16(key).is_some_and(|k| entries.contains_key(&k));
+    }
+}
+
+/// For each `key` in `keys`, sets `out[i]` to `true` when the manifest is
+/// active in [`Mode::On`] and contains an entry for `key`. Takes the
+/// manifest lock at most once for the whole batch.
+pub(crate) fn contains_batch(keys: &[&str], out: &mut [bool]) {
+    debug_assert_eq!(keys.len(), out.len());
+    out.fill(false);
+    let Some(loaded) = MANIFEST.get() else { return };
+    if loaded.mode != Mode::On || keys.is_empty() {
+        return;
+    }
+    let state = state(loaded);
+    contains_batch_in(loaded.mode, &state.entries, keys, out);
+}
+
 /// The title pipeline with `key` was made, loaded or passed over under the
 /// blob's name `name` (`blobs::take_last_name`). A key or name that is not
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
@@ -765,5 +790,21 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn contains_batch_respects_mode_and_entries() {
+        let mut entries = Entries::new();
+        let k1 = to_hex(&name(1));
+        let k2 = to_hex(&name(2));
+        assert!(note_into(&mut entries, &k1, &to_hex(&name(0xaa))));
+        let keys = [k1.as_str(), k2.as_str(), "bad-key"];
+        let mut out = [true; 3];
+        contains_batch_in(Mode::On, &entries, &keys, &mut out);
+        assert_eq!(out, [true, false, false]);
+        contains_batch_in(Mode::Verify, &entries, &keys, &mut out);
+        assert_eq!(out, [false, false, false]);
+        contains_batch_in(Mode::Off, &entries, &keys, &mut out);
+        assert_eq!(out, [false, false, false]);
     }
 }
