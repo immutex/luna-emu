@@ -2015,17 +2015,10 @@ impl Module {
                                 {
                                     Some(v)
                                 }
-                                Op::Bin(Bin::Or, a, b) => {
-                                    let high_only = |v: V| -> bool {
-                                        let V::Inst(si) = v else { return false };
-                                        let Op::Bin(Bin::Shl, _, s) = self.insts[si as usize].op else {
-                                            return false;
-                                        };
-                                        self.int_k(s).is_some_and(|(_, k)| k >= u64::from(to))
-                                    };
-                                    if high_only(b) {
+                                Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                                    if self.low_zero_bits(b) >= to {
                                         Some(a)
-                                    } else if high_only(a) {
+                                    } else if self.low_zero_bits(a) >= to {
                                         Some(b)
                                     } else {
                                         None
@@ -2076,7 +2069,7 @@ impl Module {
                     self.int_k(a1).map(|k| k.1 as u32),
                     self.int_k(a2).map(|k| k.1 as u32),
                 );
-                if a1 == a2 && matches!(code, 39 | 40) {
+                if a1 == a2 && matches!(code, 37 | 38 | 39 | 40) {
                     return Some(a1);
                 }
                 let (dyn_v, k) = match (ka, kb) {
@@ -2085,8 +2078,13 @@ impl Module {
                     _ => return None,
                 };
                 match (code, k) {
+                    (37, k) if k == i32::MIN as u32 => Some(dyn_v),
+                    (37, k) if k == i32::MAX as u32 => Some(self.i32(i32::MAX as u32)),
+                    (38, k) if k == i32::MAX as u32 => Some(dyn_v),
+                    (38, k) if k == i32::MIN as u32 => Some(self.i32(i32::MIN as u32)),
                     (39, 0) => Some(dyn_v),
                     (39, u32::MAX) => Some(self.i32(u32::MAX)),
+                    (39, k) if self.max_u32_bound(dyn_v, 4) <= k => Some(self.i32(k)),
                     (40, 0) => Some(self.i32(0)),
                     (40, u32::MAX) => Some(dyn_v),
                     (40, k) if self.max_u32_bound(dyn_v, 4) <= k => Some(dyn_v),
@@ -2234,11 +2232,17 @@ impl Module {
             Op::Call(f, args)
                 if args.len() == 3
                     && self.funcs[*f as usize].name == "dx.op.binary.i32"
-                    && self.int_k(args[0]) == Some((32, 40)) =>
+                    && matches!(self.int_k(args[0]), Some((32, 39 | 40))) =>
             {
-                self.max_u32_bound(args[1], depth - 1)
-                    .min(self.max_u32_bound(args[2], depth - 1))
+                let a = self.max_u32_bound(args[1], depth - 1);
+                let b = self.max_u32_bound(args[2], depth - 1);
+                if self.int_k(args[0]) == Some((32, 40)) {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                }
             }
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" => 0xFFFF,
             _ => u32::MAX,
         }
     }
@@ -2287,10 +2291,14 @@ impl Module {
                 _ => of(*t).max(of(*f)),
             },
             Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), &args[..]) {
-                // UMin
+                // UMax / UMin
+                ("dx.op.binary.i32", [op, a, b]) if self.int_k(*op) == Some((32, 39)) => {
+                    of(*a).max(of(*b))
+                }
                 ("dx.op.binary.i32", [op, a, b]) if self.int_k(*op) == Some((32, 40)) => {
                     of(*a).min(of(*b))
                 }
+                ("dx.op.legacyF32ToF16", _) => 0xFFFF,
                 // (The cache keys on a host of 32 lanes, not on other widths.)
                 ("dx.op.waveGetLaneIndex", _) if host_max_wave() == 32 => 31,
                 _ => u32::MAX,
@@ -2458,23 +2466,36 @@ impl Module {
                 let (x, m_v) = if kb.is_some() { (a, b) } else { (b, a) };
                 self.fold_and_mask(i, x, m_v, m as u32, changed)
             }
-            // A shift back that drops no bit the shift there kept.
-            (Bin::LShr, _, Some(s)) if bits == 32 && s < 32 => {
+            // A shift right over a packed pair drops the low-only half, and a shift
+            // back that drops no bit the shift there kept cancels cleanly.
+            (Bin::LShr, _, Some(s)) if bits == 32 && s > 0 && s < 32 => {
                 let V::Inst(l) = a else { return None };
-                let Op::Bin(Bin::Shl, x, s1) = self.insts[l as usize].op else {
-                    return None;
-                };
-                let Some((32, s1)) = self.int_k(s1) else {
-                    return None;
-                };
-                if s1 == 0 || s1 > s || self.u32_upper_bound(x, 4) > u32::MAX >> s1 {
-                    return None;
+                match self.insts[l as usize].op {
+                    Op::Bin(Bin::Or | Bin::Xor, x, y) => {
+                        let lo_cap = (1u32 << s) - 1;
+                        if self.u32_upper_bound(x, 4) <= lo_cap {
+                            return self.rewrite(i, Op::Bin(Bin::LShr, y, b), changed);
+                        }
+                        if self.u32_upper_bound(y, 4) <= lo_cap {
+                            return self.rewrite(i, Op::Bin(Bin::LShr, x, b), changed);
+                        }
+                        None
+                    }
+                    Op::Bin(Bin::Shl, x, s1) => {
+                        let Some((32, s1)) = self.int_k(s1) else {
+                            return None;
+                        };
+                        if s1 == 0 || s1 > s || self.u32_upper_bound(x, 4) > u32::MAX >> s1 {
+                            return None;
+                        }
+                        if s1 == s {
+                            return Some(x);
+                        }
+                        let s = self.k(ty, 32, s - s1);
+                        self.rewrite(i, Op::Bin(Bin::LShr, x, s), changed)
+                    }
+                    _ => None,
                 }
-                if s1 == s {
-                    return Some(x);
-                }
-                let s = self.k(ty, 32, s - s1);
-                self.rewrite(i, Op::Bin(Bin::LShr, x, s), changed)
             }
             (Bin::Add, None, None) => {
                 // The counts of a `v_mbcnt` over both halves: the lane.
@@ -2546,9 +2567,9 @@ impl Module {
         if self.u32_upper_bound(x, 4) <= m {
             return Some(x);
         }
-        // Of a sum with a term whose low bits are zero: the other term's.
+        // Of a sum / bitwise-or / bitwise-xor with a term whose low bits are zero: the other term's.
         let V::Inst(s) = x else { return None };
-        let Op::Bin(Bin::Add, y, z) = self.insts[s as usize].op else {
+        let Op::Bin(Bin::Add | Bin::Or | Bin::Xor, y, z) = self.insts[s as usize].op else {
             return None;
         };
         let low = (m + 1).trailing_zeros();
@@ -5111,6 +5132,102 @@ mod tests {
             _ => None,
         }).expect("store present");
         assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
+    }
+
+    #[test]
+    fn write_half_preserve_chains_and_legacy_f32_to_f16_masks_collapse() {
+        let mut m = Module::default();
+        m.native_low_precision = true;
+        let i8t = m.int(8);
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let f16t = m.half();
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_load_ty = m.func_ty(r_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_leg_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        m.ptr(f_leg_ty);
+        let f_legacy = m.function("dx.op.legacyF32ToF16", f_leg_ty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+
+        let undef_h = m.undef(h_ty);
+        let undef32 = m.undef(i32t);
+        let c0 = m.i32(0);
+        let c16 = m.i32(16);
+        let mask_lo = m.i32(0xFFFF);
+        let mask_hi = m.i32(0xFFFF_0000);
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+        let op_legacy = m.i32(130);
+        let mask15 = m.i8(15);
+        let four = m.i32(4);
+        let h_one = m.f16(0x3C00);
+
+        let loaded = m.call(b, f_load, vec![op_load, undef_h, c0, undef32, mask15, four]);
+        let old = m.extract(b, loaded, 0);
+        let raw_lo = m.extract(b, loaded, 1);
+        let raw_hi = m.extract(b, loaded, 2);
+        let raw_f = m.extract(b, loaded, 3);
+
+        // Low-half write_half pattern: (old & 0xFFFF_0000) | (zext(h) & 0xFFFF), then read low half back.
+        let lo_tr = m.cast(b, Cast::Trunc, raw_lo, i16t);
+        let h0 = m.cast(b, Cast::Bitcast, lo_tr, f16t);
+        let h0_add = m.bin(b, Bin::Add, h0, h_one);
+        let h0_bits = m.cast(b, Cast::Bitcast, h0_add, i16t);
+        let h0_z = m.cast(b, Cast::ZExt, h0_bits, i32t);
+        let lo_masked = m.bin(b, Bin::And, h0_z, mask_lo);
+        let keep_hi = m.bin(b, Bin::And, old, mask_hi);
+        let packed_lo = m.bin(b, Bin::Or, keep_hi, lo_masked);
+        let masked_lo = m.bin(b, Bin::And, packed_lo, mask_lo);
+        let trunc_lo = m.cast(b, Cast::Trunc, masked_lo, i16t);
+        let read_lo = m.cast(b, Cast::Bitcast, trunc_lo, f16t);
+        let lo2 = m.bin(b, Bin::Add, read_lo, h_one);
+        let lo2_bits = m.cast(b, Cast::Bitcast, lo2, i16t);
+        let out_lo = m.cast(b, Cast::ZExt, lo2_bits, i32t);
+
+        // High-half write_half pattern: (old & 0xFFFF) | ((zext(h) & 0xFFFF) << 16), then read high half back.
+        let hi_tr = m.cast(b, Cast::Trunc, raw_hi, i16t);
+        let h1 = m.cast(b, Cast::Bitcast, hi_tr, f16t);
+        let h1_add = m.bin(b, Bin::Add, h1, h_one);
+        let h1_bits = m.cast(b, Cast::Bitcast, h1_add, i16t);
+        let h1_z = m.cast(b, Cast::ZExt, h1_bits, i32t);
+        let hi_masked = m.bin(b, Bin::And, h1_z, mask_lo);
+        let hi_sh = m.bin(b, Bin::Shl, hi_masked, c16);
+        let keep_lo = m.bin(b, Bin::And, old, mask_lo);
+        let packed_hi = m.bin(b, Bin::Or, keep_lo, hi_sh);
+        let shr_hi = m.bin(b, Bin::LShr, packed_hi, c16);
+        let trunc_hi = m.cast(b, Cast::Trunc, shr_hi, i16t);
+        let read_hi = m.cast(b, Cast::Bitcast, trunc_hi, f16t);
+        let hi2 = m.bin(b, Bin::Add, read_hi, h_one);
+        let hi2_bits = m.cast(b, Cast::Bitcast, hi2, i16t);
+        let out_hi = m.cast(b, Cast::ZExt, hi2_bits, i32t);
+
+        // legacyF32ToF16 masked with 0xFFFF should drop the redundant And.
+        let f_in = m.cast(b, Cast::Bitcast, raw_f, f32t);
+        let leg = m.call(b, f_legacy, vec![op_legacy, f_in]);
+        let leg_masked = m.bin(b, Bin::And, leg, mask_lo);
+
+        m.call(b, f_store, vec![op_store, undef_h, c0, undef32, out_lo, out_hi, leg_masked, c0, mask15, four]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let ops: Vec<&Op> = m.blocks[b].body.iter().map(|&idx| &m.insts[idx as usize].op).collect();
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Bin(Bin::And | Bin::Or | Bin::Shl | Bin::LShr, _, _))),
+            "write_half preserve chains or legacyF32ToF16 mask not eliminated: {ops:?}"
+        );
     }
 
     #[test]

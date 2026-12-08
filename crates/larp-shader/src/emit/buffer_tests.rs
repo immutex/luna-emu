@@ -1401,6 +1401,117 @@ mod gpu {
         }
 
         #[test]
+        fn phase7_mad_f32_u24_int_min_max_med3_and_f16_unary_match_gpu() {
+            // VOP3 `v_mad_f32 v0, v1, v2, v3` (opcode 0x141) emits `dx.op.tertiary.f32` (FMad) under bit 3.
+            let vop3_3 = |op: u32, dst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+                [
+                    0xD400_0000 | (op << 16) | dst as u32,
+                    s0 as u32 | ((s1 as u32) << 9) | ((s2 as u32) << 18),
+                ]
+            };
+            let mad_body = vop3_3(0x141, 0, vgpr(1), vgpr(2), vgpr(3));
+            let (_, ops_base) = crate::emit::shader::recording(|| {
+                with_float_bits(0, || build_valu_cs(&mad_body))
+            });
+            let (_, ops_bit3) = crate::emit::shader::recording(|| {
+                with_float_bits(8, || build_valu_cs(&mad_body))
+            });
+            assert!(!ops_base.iter().any(|o| o == "tertiary.f32"), "baseline v_mad_f32 should stay mul+add: {ops_base:?}");
+            assert!(ops_bit3.iter().any(|o| o == "tertiary.f32"), "bit 3 v_mad_f32 should emit FMad: {ops_bit3:?}");
+
+            // Exact-representable f32 triples match bit-for-bit across RTX 5060 and WARP.
+            let mad_cases: Vec<[u32; 4]> = [
+                (1.5f32, 2.0f32, 3.25f32),
+                (-4.0, 0.5, 1.0),
+                (0.0, 123.0, -0.0),
+                (7.0, 11.0, -77.0),
+                (1024.0, 0.125, 0.5),
+            ]
+            .into_iter()
+            .map(|(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
+            .collect();
+            let mb = eval_shader(0, &mad_body, &mad_cases);
+            let mf = eval_shader(8, &mad_body, &mad_cases);
+            for ((_, b_res), (backend, f_res)) in mb.iter().zip(mf.iter()) {
+                for (&[a, b, c, ..], (&g0, &g1)) in mad_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    assert_eq!(g1, g0, "{backend} v_mad_f32 bit3 mismatch ({a:#x},{b:#x},{c:#x}): {g1:#x} vs {g0:#x}");
+                }
+            }
+
+            // VOP2 `v_mul_u32_u24` (0x00b), `v_max_i32` (0x012), VOP3 `v_med3_u32` (0x159).
+            let u24_body = [vop2(0x00b, 0, 2, vgpr(1))];
+            let u24_cases: Vec<[u32; 4]> = [
+                (0xFF00_0003u32, 0xAA00_0007u32),
+                (0xFFFF_FFFF, 0x0000_0002),
+                (0x00FF_FFFF, 0x0000_0010),
+                (0x1234_5678, 0x9ABC_DEF0),
+                (0, 0xFFFF_FFFF),
+            ]
+            .into_iter()
+            .map(|(a, b)| [a, b, 0, 0])
+            .collect();
+            let (u24_shader, u24_ops) = crate::emit::shader::recording(|| build_valu_cs(&u24_body));
+            let base_bin_i32 = u24_ops.iter().filter(|o| *o == "binary.i32").count();
+            run_cases(&u24_shader, &u24_cases, |backend, case, got| {
+                let want = (case[0] & 0x00FF_FFFF).wrapping_mul(case[1] & 0x00FF_FFFF);
+                assert_eq!(got, want, "{backend} v_mul_u32_u24({:#x}, {:#x})", case[0], case[1]);
+            });
+
+            let (max_shader, max_ops) = crate::emit::shader::recording(|| build_valu_cs(&[vop2(0x012, 0, 2, vgpr(1))]));
+            assert_eq!(
+                max_ops.iter().filter(|o| *o == "binary.i32").count() - base_bin_i32,
+                1,
+                "v_max_i32 should add 1 native binary.i32 op: {max_ops:?}"
+            );
+            let max_cases: Vec<[u32; 4]> = [
+                (i32::MIN as u32, i32::MAX as u32),
+                ((-5i32) as u32, (-10i32) as u32),
+                (0, (-1i32) as u32),
+                (42, 42),
+            ]
+            .into_iter()
+            .map(|(a, b)| [a, b, 0, 0])
+            .collect();
+            run_cases(&max_shader, &max_cases, |backend, case, got| {
+                let want = (case[0] as i32).max(case[1] as i32) as u32;
+                assert_eq!(got, want, "{backend} v_max_i32({:#x}, {:#x})", case[0], case[1]);
+            });
+
+            let med3_u32 = vop3_3(0x159, 0, vgpr(1), vgpr(2), vgpr(3));
+            let (med_shader, med_ops) = crate::emit::shader::recording(|| build_valu_cs(&med3_u32));
+            assert_eq!(
+                med_ops.iter().filter(|o| *o == "binary.i32").count() - base_bin_i32,
+                4,
+                "v_med3_u32 should add 4 native binary.i32 ops: {med_ops:?}"
+            );
+            let med_cases: Vec<[u32; 4]> = [
+                (0u32, 10, 5),
+                (u32::MAX, 1, 0x8000_0000),
+                (7, 7, 2),
+                (100, 50, 200),
+            ]
+            .into_iter()
+            .map(|(a, b, c)| [a, b, c, 0])
+            .collect();
+            run_cases(&med_shader, &med_cases, |backend, case, got| {
+                let mut v = [case[0], case[1], case[2]];
+                v.sort();
+                assert_eq!(got, v[1], "{backend} v_med3_u32({:#x},{:#x},{:#x})", case[0], case[1], case[2]);
+            });
+
+            // Native SM 6.2 `v_floor_f16` (VOP1 0x5b) + `v_sqrt_f16` (VOP1 0x55) validate and run cleanly.
+            let f16_body = [vop1(0x05b, 0, vgpr(1)), vop1(0x055, 0, vgpr(0))];
+            let f16_shader = with_float_bits(8, || build_valu_cs(&f16_body));
+            // Half-precision encodings: 4.75 -> floor=4.0 -> sqrt=2.0 (0x4000); 9.5 -> floor=9.0 -> sqrt=3.0 (0x4200); 1.25 -> floor=1.0 -> sqrt=1.0 (0x3c00).
+            let f16_cases = [[0x44c0u32, 0, 0, 0], [0x48c0, 0, 0, 0], [0x3d00, 0, 0, 0]];
+            let f16_want = [0x4000u32, 0x4200, 0x3c00];
+            run_cases(&f16_shader, &f16_cases, |backend, case, got| {
+                let idx = f16_cases.iter().position(|c| *c == case).unwrap();
+                assert_eq!(got & 0xFFFF, f16_want[idx], "{backend} floor+sqrt f16({:#06x})", case[0]);
+            });
+        }
+
+        #[test]
         fn constant_bfe_specialization_is_bit_exact_exhaustively() {
             fn ref_bfe(a: u32, off: u32, width: u32, signed: bool) -> u32 {
                 let o = off & 31;
