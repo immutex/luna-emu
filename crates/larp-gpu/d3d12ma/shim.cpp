@@ -132,9 +132,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 #ifdef __ID3D12Device1_INTERFACE_DEFINED__
             ID3D12Device1* device1 = nullptr;
             if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
-                ID3D12Pageable* pageable = piece->GetHeap();
-                const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
-                device1->SetResidencyPriority(1, &pageable, &priority);
+                if (ID3D12Pageable* pageable = piece->GetHeap()) {
+                    const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
+                    device1->SetResidencyPriority(1, &pageable, &priority);
+                }
                 device1->Release();
             }
 #endif

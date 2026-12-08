@@ -56,10 +56,33 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// A heap's default size, low-VRAM card-heap size, and the largest buffer cut
+/// from one (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
+const LOW_VRAM_CARD_HEAP: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
+
+#[inline]
+const fn heap_size_for(kind: Kind, physical: u64) -> u64 {
+    if matches!(kind, Kind::Card) && physical > 0 && physical < (10 << 30) {
+        LOW_VRAM_CARD_HEAP
+    } else {
+        HEAP
+    }
+}
+
+fn card_physical_vram() -> u64 {
+    static PHYSICAL: AtomicU64 = AtomicU64::new(0);
+    let known = PHYSICAL.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let bytes = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    if bytes != 0 {
+        PHYSICAL.store(bytes, Ordering::Relaxed);
+    }
+    bytes
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,15 +110,21 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
 }
 
+#[inline]
+const fn heap_is_empty(free_bytes: u64, size: u64) -> bool {
+    free_bytes == size
+}
+
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        heap_is_empty(self.free_bytes, self.size)
     }
 }
 
@@ -166,8 +195,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let physical = if kind == Kind::Card { card_physical_vram() } else { 0 };
+    let heap_bytes = heap_size_for(kind, physical);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +225,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +234,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +290,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -463,4 +494,35 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, heap_is_empty, heap_size_for};
+
+    #[test]
+    fn card_heaps_shrink_on_low_vram_cards_while_other_kinds_stay_unchanged() {
+        assert_eq!(heap_size_for(Kind::Card, 0), HEAP);
+        assert_eq!(heap_size_for(Kind::Card, 12 << 30), HEAP);
+        assert_eq!(heap_size_for(Kind::Card, 10 << 30), HEAP);
+        assert_eq!(heap_size_for(Kind::Card, 8 << 30), LOW_VRAM_CARD_HEAP);
+        assert_eq!(heap_size_for(Kind::Card, 6 << 30), LOW_VRAM_CARD_HEAP);
+        assert!(LOW_VRAM_CARD_HEAP >= MOST * 2);
+        assert_eq!(heap_size_for(Kind::Upload, 6 << 30), HEAP);
+        assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), HEAP);
+        assert_eq!(heap_size_for(Kind::Shared, 6 << 30), HEAP);
+    }
+
+    #[test]
+    fn mixed_64_and_128_mib_heap_accounting_uses_each_heaps_own_size() {
+        let small = heap_size_for(Kind::Card, 8 << 30);
+        let large = heap_size_for(Kind::Upload, 8 << 30);
+        assert_eq!(small, LOW_VRAM_CARD_HEAP);
+        assert_eq!(large, HEAP);
+        // A 64 MiB heap becomes empty at 64 MiB free; a 128 MiB heap does not.
+        assert!(heap_is_empty(small, small));
+        assert!(!heap_is_empty(small - 65536, small));
+        assert!(!heap_is_empty(small, large));
+        assert!(heap_is_empty(large, large));
+    }
 }
