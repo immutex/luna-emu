@@ -615,8 +615,121 @@ impl Feed {
                 self.staging.taken(q.arena, number);
             }
         }
-        kept
+        elide_overwritten_copies(
+            kept,
+            |q| (q.at, q.len, q.arena, q.pieces),
+            |q, new_at, new_len, pieces| Queued {
+                buffer: q.buffer.clone(),
+                offset: q.offset + (new_at - q.at),
+                arena: q.arena,
+                at: new_at,
+                len: new_len,
+                pieces,
+            },
+            |arena, pieces| {
+                for _ in 0..pieces {
+                    self.staging.taken(arena, number);
+                }
+            },
+        )
     }
+}
+
+/// Inserts `[start, end)` into `covered` (a sorted, disjoint, coalesced list of
+/// destination byte intervals), merging any overlapped or directly adjacent
+/// intervals so `covered.len()` stays minimal (typically ~100 blocks).
+fn cover_insert(covered: &mut Vec<(u64, u64)>, start: u64, end: u64, first_idx: usize) {
+    let mut lo = start;
+    let mut hi = end;
+    let mut merge_from = first_idx;
+    if merge_from > 0 && covered[merge_from - 1].1 >= lo {
+        merge_from -= 1;
+        lo = lo.min(covered[merge_from].0);
+        hi = hi.max(covered[merge_from].1);
+    }
+    let mut merge_to = first_idx;
+    while merge_to < covered.len() && covered[merge_to].0 <= hi {
+        lo = lo.min(covered[merge_to].0);
+        hi = hi.max(covered[merge_to].1);
+        merge_to += 1;
+    }
+    if merge_from == merge_to {
+        covered.insert(merge_from, (lo, hi));
+    } else {
+        covered[merge_from] = (lo, hi);
+        if merge_to > merge_from + 1 {
+            covered.drain(merge_from + 1..merge_to);
+        }
+    }
+}
+
+/// Drops or trims earlier copies in `queued` (ordered oldest-to-newest) whose
+/// destination bytes `[at, at + len)` are overwritten by a later copy in the
+/// same send. Every surviving copy is mutually disjoint in destination space,
+/// writing the exact same final bytes with fewer `CopyBufferRegion` commands,
+/// less PCIe bandwidth, and zero intra-batch overlap barriers.
+///
+/// `on_dropped` receives `(arena, pieces)` for any staging cuts whose entire
+/// copy was elided so arena refcounts stay exact.
+fn elide_overwritten_copies<T>(
+    queued: Vec<T>,
+    info: impl Fn(&T) -> (u64, u64, Option<usize>, u32),
+    mut slice: impl FnMut(&T, u64, u64, u32) -> T,
+    mut on_dropped: impl FnMut(Option<usize>, u32),
+) -> Vec<T> {
+    if queued.len() <= 1 {
+        return queued;
+    }
+    let mut covered: Vec<(u64, u64)> = Vec::with_capacity(queued.len().min(256));
+    let mut out: Vec<T> = Vec::with_capacity(queued.len());
+    for q in queued.into_iter().rev() {
+        let (start, len, arena, mut pieces) = info(&q);
+        if len == 0 {
+            if pieces != 0 {
+                on_dropped(arena, pieces);
+            }
+            continue;
+        }
+        let end = start + len;
+        let i = covered.partition_point(|&(_, b)| b <= start);
+        if covered.get(i).is_none_or(|&(a, _)| a >= end) {
+            out.push(q);
+            cover_insert(&mut covered, start, end, i);
+            continue;
+        }
+        if covered[i].0 <= start && covered[i].1 >= end {
+            if pieces != 0 {
+                on_dropped(arena, pieces);
+            }
+            continue;
+        }
+        // Partially overlapped: emit only the uncovered sub-spans (in reverse
+        // so the final `out.reverse()` restores ascending order) and transfer
+        // `pieces` to the first emitted sub-span.
+        let mut cursor = start;
+        let mut j = i;
+        let out_before = out.len();
+        while j < covered.len() && covered[j].0 < end {
+            let (ca, cb) = covered[j];
+            if cursor < ca {
+                out.push(slice(&q, cursor, ca - cursor, std::mem::take(&mut pieces)));
+            }
+            cursor = cursor.max(cb);
+            j += 1;
+        }
+        if cursor < end {
+            out.push(slice(&q, cursor, end - cursor, std::mem::take(&mut pieces)));
+        }
+        if out.len() > out_before + 1 {
+            out[out_before..].reverse();
+        }
+        if pieces != 0 {
+            on_dropped(arena, pieces);
+        }
+        cover_insert(&mut covered, start, end, i);
+    }
+    out.reverse();
+    out
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -2629,5 +2742,124 @@ mod tests {
         // Clear of it: one part, the whole copy.
         let parts: Vec<_> = copy_parts(0x100, 0x40, start, &own).into_iter().collect();
         assert_eq!(parts, vec![(0x100, 0x140)]);
+    }
+
+    #[test]
+    fn elide_overwritten_copies_is_bit_exact_and_preserves_staging_refcounts() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct FakeCopy {
+            at: u64,
+            offset: u64,
+            len: u64,
+            arena: Option<usize>,
+            pieces: u32,
+            data: Vec<u8>,
+        }
+
+        let apply = |copies: &[FakeCopy], size: usize| -> Vec<u8> {
+            let mut dst = vec![0u8; size];
+            for c in copies {
+                let a = c.at as usize;
+                let n = c.len as usize;
+                let off = c.offset as usize;
+                dst[a..a + n].copy_from_slice(&c.data[off..off + n]);
+            }
+            dst
+        };
+
+        // 1. Deterministic edge cases: full overwrite, left trim, right trim,
+        //    middle split, and disjoint pass-through.
+        let src = (0u8..=255).collect::<Vec<_>>();
+        let batch = vec![
+            // Fully overwritten by copy #3 [0..64)
+            FakeCopy { at: 16, offset: 0, len: 16, arena: Some(0), pieces: 2, data: src.clone() },
+            // Split in middle by copy #3 [0..64) -> survives [64..96)
+            FakeCopy { at: 32, offset: 32, len: 64, arena: Some(1), pieces: 1, data: src.clone() },
+            // Split into two pieces by copy #4 [110..120) -> [100..110) and [120..140)
+            FakeCopy { at: 100, offset: 10, len: 40, arena: Some(2), pieces: 3, data: src.clone() },
+            // Overwrites [0..64)
+            FakeCopy { at: 0, offset: 128, len: 64, arena: Some(0), pieces: 1, data: src.clone() },
+            // Overwrites [110..120)
+            FakeCopy { at: 110, offset: 200, len: 10, arena: Some(3), pieces: 1, data: src.clone() },
+        ];
+        let expected_bytes = apply(&batch, 160);
+        let expected_pieces: u32 = batch.iter().map(|c| c.pieces).sum();
+        let mut dropped_pieces = 0u32;
+        let elided = elide_overwritten_copies(
+            batch,
+            |c| (c.at, c.len, c.arena, c.pieces),
+            |c, new_at, new_len, pieces| FakeCopy {
+                at: new_at,
+                offset: c.offset + (new_at - c.at),
+                len: new_len,
+                arena: c.arena,
+                pieces,
+                data: c.data.clone(),
+            },
+            |_, pieces| dropped_pieces += pieces,
+        );
+        assert_eq!(apply(&elided, 160), expected_bytes);
+        let kept_pieces: u32 = elided.iter().map(|c| c.pieces).sum();
+        assert_eq!(kept_pieces + dropped_pieces, expected_pieces);
+        assert_eq!(dropped_pieces, 2, "fully covered copy's 2 pieces must be accounted for");
+        // Verify surviving copies are mutually disjoint.
+        let mut ranges: Vec<(u64, u64)> = elided.iter().map(|c| (c.at, c.at + c.len)).collect();
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "surviving copies must be disjoint: {ranges:?}");
+        }
+
+        // 2. Randomized fuzz (200 batches of overlapping writes).
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let count = 2 + (next() % 40) as usize;
+            let mut copies = Vec::with_capacity(count);
+            let mut total_pieces = 0u32;
+            for k in 0..count {
+                let at = next() % 220;
+                let len = 1 + (next() % (256 - at));
+                let pieces = 1 + (next() % 3) as u32;
+                total_pieces += pieces;
+                let fill = ((k as u8).wrapping_mul(37)).wrapping_add(case as u8);
+                let data: Vec<u8> = (0..256).map(|i| fill.wrapping_add(i as u8)).collect();
+                copies.push(FakeCopy {
+                    at,
+                    offset: next() % (256 - len + 1),
+                    len,
+                    arena: Some((next() % 4) as usize),
+                    pieces,
+                    data,
+                });
+            }
+            let before = apply(&copies, 256);
+            let mut dropped = 0u32;
+            let after_copies = elide_overwritten_copies(
+                copies,
+                |c| (c.at, c.len, c.arena, c.pieces),
+                |c, new_at, new_len, pieces| FakeCopy {
+                    at: new_at,
+                    offset: c.offset + (new_at - c.at),
+                    len: new_len,
+                    arena: c.arena,
+                    pieces,
+                    data: c.data.clone(),
+                },
+                |_, p| dropped += p,
+            );
+            assert_eq!(apply(&after_copies, 256), before, "case {case} byte mismatch");
+            let kept: u32 = after_copies.iter().map(|c| c.pieces).sum();
+            assert_eq!(kept + dropped, total_pieces, "case {case} staging piece leak/double-free");
+            let mut ranges: Vec<(u64, u64)> = after_copies.iter().map(|c| (c.at, c.at + c.len)).collect();
+            ranges.sort_unstable();
+            for w in ranges.windows(2) {
+                assert!(w[0].1 <= w[1].0, "case {case} overlapping survivors: {ranges:?}");
+            }
+        }
     }
 }

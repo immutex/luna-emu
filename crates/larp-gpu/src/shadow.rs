@@ -4225,7 +4225,9 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 bufobj_dirty_spans(prev, cur, spans);
                 if spans.is_empty() {
                     crate::bufobj::sent_partial(object, cur, 0);
-                    if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
+                    if cur.capacity() > (4 << 20)
+                        || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
+                    {
                         cur.clear();
                         cur.shrink_to_fit();
                     }
@@ -4284,7 +4286,9 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 arena,
             });
             OWNED_WAITING.store(true, Ordering::Release);
-            if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
+            if cur.capacity() > (4 << 20)
+                || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
+            {
                 cur.clear();
                 cur.shrink_to_fit();
             }
