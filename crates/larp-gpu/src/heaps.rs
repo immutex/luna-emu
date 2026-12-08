@@ -64,10 +64,10 @@ const MOST: u64 = 32 << 20;
 
 #[inline]
 const fn heap_size_for(kind: Kind, physical: u64) -> u64 {
-    if matches!(kind, Kind::Card) && physical > 0 && physical < (10 << 30) {
-        LOW_VRAM_CARD_HEAP
-    } else {
-        HEAP
+    match kind {
+        Kind::Card if physical > 0 && physical < (10 << 30) => LOW_VRAM_CARD_HEAP,
+        Kind::ReadBack | Kind::Shared => MOST,
+        _ => HEAP,
     }
 }
 
@@ -509,8 +509,8 @@ mod tests {
         assert_eq!(heap_size_for(Kind::Card, 6 << 30), LOW_VRAM_CARD_HEAP);
         assert!(LOW_VRAM_CARD_HEAP >= MOST * 2);
         assert_eq!(heap_size_for(Kind::Upload, 6 << 30), HEAP);
-        assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), HEAP);
-        assert_eq!(heap_size_for(Kind::Shared, 6 << 30), HEAP);
+        assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), MOST);
+        assert_eq!(heap_size_for(Kind::Shared, 6 << 30), MOST);
     }
 
     #[test]

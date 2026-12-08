@@ -327,14 +327,18 @@ impl AutoDrop {
 
         let cooldown_ok = self.last_change.is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
         if self.level < MOST_TEXTURE_DROP && cooldown_ok {
-            if refusals >= AUTO_REFUSAL_THRESHOLD {
+            // Level 1 (1 level down) reacts to stream refusals or sustained over-target use,
+            // while Level 2 (visibly coarser textures) is reserved for actual WDDM budget
+            // overrun (`f.used > f.system`) so loading bursts do not pin textures blurry.
+            let allow_level_2 = self.level == 0 || f.used > f.system;
+            if allow_level_2 && refusals >= AUTO_REFUSAL_THRESHOLD {
                 self.level += 1;
                 self.over_streak = 0;
                 self.calm_streak = 0;
                 self.last_change = Some(now);
                 return Some((self.level, "stream pool budget refusals"));
             }
-            if self.over_streak >= AUTO_OVER_WINDOWS {
+            if allow_level_2 && self.over_streak >= AUTO_OVER_WINDOWS {
                 self.level += 1;
                 self.over_streak = 0;
                 self.calm_streak = 0;
@@ -675,18 +679,23 @@ mod tests {
         // Immediate next window within cooldown does not jump straight to 2.
         assert_eq!(s.step(t1 + AUTO_CHECK_EVERY, f, 8 << 30, 100), None);
         assert_eq!(s.level, 1);
-        // After cooldown expires, 31 refusals still does not escalate; 32 escalates 1 -> 2.
+        // After cooldown expires, refusals alone while well under WDDM budget do not
+        // degrade textures to blurry level 2; escalation 1 -> 2 requires real VRAM pressure.
         let t2 = t1 + AUTO_ESCALATE_COOLDOWN;
-        assert_eq!(s.step(t2, f, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(s.step(t2, f, 8 << 30, AUTO_REFUSAL_THRESHOLD), None);
         assert_eq!(s.level, 1);
-        let t3 = t2 + AUTO_CHECK_EVERY;
+        let over_budget = figs(7, 7_300);
+        let t2b = t2 + AUTO_CHECK_EVERY;
+        assert_eq!(s.step(t2b, over_budget, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(s.level, 1);
+        let t3 = t2b + AUTO_CHECK_EVERY;
         assert_eq!(
-            s.step(t3, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            s.step(t3, over_budget, 8 << 30, AUTO_REFUSAL_THRESHOLD),
             Some((2, "stream pool budget refusals"))
         );
         // Capped at 2.
         assert_eq!(
-            s.step(t3 + AUTO_ESCALATE_COOLDOWN, f, 8 << 30, 100),
+            s.step(t3 + AUTO_ESCALATE_COOLDOWN, over_budget, 8 << 30, 100),
             None
         );
         assert_eq!(s.level, 2);
