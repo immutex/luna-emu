@@ -12993,8 +12993,10 @@ impl<'a> Lower<'a> {
                     if shift == 0 {
                         b
                     } else {
-                        let lo = self.s.m.bin(c, Bin::LShr, b, k(self, shift));
-                        let hi = self.s.m.bin(c, Bin::Shl, a, k(self, 32 - shift));
+                        let sr = k(self, shift);
+                        let sl = k(self, 32 - shift);
+                        let lo = self.s.m.bin(c, Bin::LShr, b, sr);
+                        let hi = self.s.m.bin(c, Bin::Shl, a, sl);
                         self.s.m.bin(c, Bin::Or, lo, hi)
                     }
                 } else {
