@@ -3390,6 +3390,7 @@ mod tests {
             quad: OnceLock::new(),
             translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
             prequeued: AtomicBool::new(false),
+            lists: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
