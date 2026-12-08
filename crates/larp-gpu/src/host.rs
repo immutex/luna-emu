@@ -8402,7 +8402,8 @@ impl Host {
             None
         };
         let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
-        let total = zero_count + pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let total = zero_count + pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8432,13 +8433,16 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset,
+                        at,
+                        len,
+                    });
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
@@ -8476,7 +8480,7 @@ impl Host {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -8509,7 +8513,8 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
         if zero_count > 0 || !up.is_empty() {
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(zero_count + up.len());
+            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(zero_count + up_copies);
             if let Some((zero_src, ref zero_items)) = zeros {
                 for (dst, at, len) in zero_items {
                     copies.push(CopyUp {
@@ -8524,14 +8529,17 @@ impl Host {
                 }
             }
             for send in &up {
-                copies.push(CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                    arena: None,
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset,
+                        at,
+                        len,
+                        arena: None,
+                    });
                 });
             }
             self.copy_send(number, &copies);
@@ -8582,7 +8590,9 @@ impl Host {
                 }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
+                    });
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8602,7 +8612,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
