@@ -107,6 +107,19 @@ impl Staging {
         Staging { arenas: Vec::new(), current: None, align, name, made }
     }
 
+    /// The bytes a cut for `len` bytes holds: pieces lie on 16-byte bounds
+    /// ([`Staging::cut_current`]), so a copy of `len` bytes has a pad of
+    /// [`Staging::piece`]`(len) - len` bytes in its piece.
+    pub(crate) fn piece(len: u64) -> u64 {
+        len.max(1).next_multiple_of(16)
+    }
+
+    /// Whether a cut of `len` bytes comes from an arena: a piece of more than
+    /// [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own.
+    pub(crate) fn from_arena(len: u64) -> bool {
+        len <= ARENA_PIECE_MOST
+    }
+
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
     /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
