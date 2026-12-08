@@ -272,6 +272,70 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
     }
 }
 
+/// Bounded check that `v` cannot evaluate to LLVM poison (used when rewriting
+/// `select i1 c, t, false -> and c, t` or `select i1 c, true, f -> or c, f`).
+pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
+    match v {
+        V::Global(_) | V::Func(_) => true,
+        V::Const(c) => {
+            !matches!(m.consts.get(c as usize), Some((_, super::super::Const::Undef)) | None)
+        }
+        V::Inst(id) => {
+            if depth == 0 {
+                return false;
+            }
+            let inst = &m.insts[id as usize];
+            match &inst.op {
+                Op::Load(_) => true,
+                Op::Call(f, args) => {
+                    let eff = super::effect(&m.funcs[*f as usize]);
+                    if eff == Effect::Reads {
+                        return true;
+                    }
+                    if eff != Effect::Pure {
+                        return false;
+                    }
+                    let name = m.funcs[*f as usize].name.as_str();
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if !m.is_speculatable_pure_call(name, args) {
+                        return false;
+                    }
+                    args.iter().all(|&a| is_poison_free_value(m, a, depth - 1))
+                }
+                Op::Bin(op, a, b) => {
+                    let pure = match m.types[inst.ty.0 as usize] {
+                        TypeDef::Float | TypeDef::Double => {
+                            matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
+                        }
+                        TypeDef::Int(_) => {
+                            matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                        }
+                        _ => false,
+                    };
+                    pure && is_poison_free_value(m, *a, depth - 1)
+                        && is_poison_free_value(m, *b, depth - 1)
+                }
+                Op::Cast(cast, x) => {
+                    matches!(
+                        cast,
+                        Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::UiToFp | Cast::SiToFp | Cast::Bitcast
+                    ) && is_poison_free_value(m, *x, depth - 1)
+                }
+                Op::Cmp(_, a, b) => {
+                    is_poison_free_value(m, *a, depth - 1) && is_poison_free_value(m, *b, depth - 1)
+                }
+                Op::Extract(a, _) => is_poison_free_value(m, *a, depth - 1),
+                Op::Select(c, t, f) => {
+                    is_poison_free_value(m, *c, depth - 1)
+                        && is_poison_free_value(m, *t, depth - 1)
+                        && is_poison_free_value(m, *f, depth - 1)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
 fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
     match v {
         V::Global(_) | V::Func(_) => true,

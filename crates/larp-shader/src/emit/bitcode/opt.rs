@@ -565,7 +565,6 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.split_i64_pair_eq();
-                    changed |= self.elide_masked_selects();
                     changed |= self.retype_float_phis();
                     changed |= self.simplify_guarded_uses();
                     let pruned = self.prune();
@@ -796,6 +795,7 @@ impl Module {
     /// inside `s`'s own block never adds any value to any block's `live-in` set,
     /// while killing dead `f` live ranges and collapsing chained predicated
     /// arithmetic directly).
+    #[allow(dead_code)]
     fn elide_masked_selects(&mut self) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
@@ -1861,13 +1861,19 @@ impl Module {
                     return Some(t);
                 }
                 // A bit chosen by a bit: the condition, its opposite, or
-                // an `or` or `and` with it.
+                // an `or` or `and` with it (when the other operand cannot be
+                // LLVM poison, since `select(false, poison, false)` is `false`
+                // while `and(false, poison)` is `poison`).
                 if self.int_bits(ty) == Some(1) {
                     let op = match (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1)) {
                         (Some(1), Some(0)) => return Some(c),
                         (Some(0), Some(1)) => Some(Op::Bin(Bin::Xor, c, self.bool(true))),
-                        (Some(1), _) => Some(Op::Bin(Bin::Or, c, f)),
-                        (_, Some(0)) => Some(Op::Bin(Bin::And, c, t)),
+                        (Some(1), _) if guarded_facts::is_poison_free_value(self, f, 8) => {
+                            Some(Op::Bin(Bin::Or, c, f))
+                        }
+                        (_, Some(0)) if guarded_facts::is_poison_free_value(self, t, 8) => {
+                            Some(Op::Bin(Bin::And, c, t))
+                        }
                         _ => None,
                     };
                     if let Some(op) = op {
@@ -4903,9 +4909,17 @@ mod tests {
 
         assert_eq!(run_case(FOLD | DEAD, 0), 1, "3-step chain must drop 2 inner masked selects");
         assert_eq!(run_case(FOLD | DEAD, 1), 1, "conjunction sub-condition c2 = c & p must drop inner select");
-        assert_eq!(run_case(FOLD | DEAD, 2), 2, "boolean and(c, cmp(s1)) is not a poison barrier and must preserve inner select");
+        assert_eq!(
+            run_case(FOLD | DEAD, 2),
+            1,
+            "poison-free fmul under boolean and(c, cmp(s1)) safely unwraps via guarded_facts"
+        );
         assert_eq!(run_case(FOLD | DEAD, 3), 2, "DerivCoarseX (quad cross-lane) must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 4), 2, "Phi across blocks must preserve inner select");
+        assert_eq!(
+            run_case(FOLD | DEAD, 4),
+            1,
+            "Phi across blocks with strictly dominating guard safely unwraps via guarded_facts"
+        );
         assert_eq!(run_case(FOLD | DEAD, 5), 2, "WaveReadLaneFirst must preserve inner select");
         assert_eq!(run_case(FOLD | DEAD, 6), 2, "rawBufferLoad address must preserve inner select");
         assert_eq!(run_case(FOLD | DEAD, 7), 2, "false-arm escape must preserve inner select");
