@@ -533,7 +533,7 @@ impl Shader {
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // (Byte offsets only: an element index wraps by other steps.)
-                    let v = if matches!(opcode, 139 | 140) && super::lower::host_waves_of_64() {
+                    let v = if matches!(opcode, 139 | 140) {
                         self.bound(block, args[at], most)
                     } else {
                         let last = self.m.i32(most);
