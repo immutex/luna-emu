@@ -63,6 +63,11 @@ pub use windows::{
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
+///
+/// ```
+/// assert_eq!(larp_loader::DLL_PROCESS_ATTACH, 1);
+/// assert_eq!(larp_loader::DLL_PROCESS_DETACH, 0);
+/// ```
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
