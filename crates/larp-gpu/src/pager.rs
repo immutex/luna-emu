@@ -333,7 +333,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let reserve_ceiling = small_reserve_native_ceiling(from, own, process);
+    let reserve_ceiling = small_reserve_native_ceiling(from, own, process.unwrap_or(0));
     NATIVE_BUDGET.store(reserve_ceiling, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");

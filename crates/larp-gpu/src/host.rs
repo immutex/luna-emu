@@ -1768,6 +1768,9 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
     let done = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1786,7 +1789,7 @@ fn bury(finished: u64) {
             done
         }
     };
-    drop(done.into_values().flatten());
+    drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1838,33 +1841,42 @@ fn bury(finished: u64) {
 /// during frame resets / upscaler switches so VRAM is returned to WDDM before
 /// new render targets are allocated.
 fn bury_inline(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let done = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            Vec::new()
+            std::collections::BTreeMap::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            if !done.is_empty() {
-                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            let done = if finished == u64::MAX {
+                std::mem::take(&mut *retired)
+            } else {
+                let keep = retired.split_off(&(finished + 1));
+                std::mem::replace(&mut *retired, keep)
+            };
+            let count = done.values().map(Vec::len).sum::<usize>();
+            if count != 0 {
+                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
             }
             done
         }
     };
     drop(done);
-    let release_done: Vec<ReleaseEntry> = {
+    let release_done = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            Vec::new()
+            std::collections::BTreeMap::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, ..)| *at <= finished);
-            *retired = keep;
-            if !done.is_empty() {
-                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            let done = if finished == u64::MAX {
+                std::mem::take(&mut *retired)
+            } else {
+                let keep = retired.split_off(&(finished + 1));
+                std::mem::replace(&mut *retired, keep)
+            };
+            let count = done.values().map(Vec::len).sum::<usize>();
+            if count != 0 {
+                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
             }
             done
         }
@@ -20580,8 +20592,8 @@ mod present_pacer_tests {
         let fin = super::finished();
         {
             let mut rel = super::RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-            rel.push((fin, 1024, Box::new(Flag(Arc::clone(&dropped_now)))));
-            rel.push((u64::MAX, 1024, Box::new(Flag(Arc::clone(&kept_future)))));
+            rel.entry(fin).or_default().push((fin, 1024, Box::new(Flag(Arc::clone(&dropped_now)))));
+            rel.entry(u64::MAX).or_default().push((u64::MAX, 1024, Box::new(Flag(Arc::clone(&kept_future)))));
             super::RETIRED_QUEUED.fetch_add(2, Ordering::SeqCst);
         }
 
