@@ -16266,11 +16266,19 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // It takes the same masked lane (`lane & 31`, upper bound 31 < 32), so the
+        // DXIL integer folder proves the high half is always 0 and eliminates the
+        // whole `waveGetLaneIndex` + mask + compare chain (whereas wave64 keeps it).
+        let hi_wave32 = emit_lane_number_ps(false, false, true);
+        let hi_wave64 = emit_lane_number_ps(true, false, true);
+        assert!(
+            !dxil_names(&hi_wave32).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave32 high half should fold away waveGetLaneIndex completely"
+        );
+        assert!(
+            dxil_names(&hi_wave64).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave64 high half must still read waveGetLaneIndex"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
