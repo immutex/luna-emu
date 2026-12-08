@@ -15628,6 +15628,7 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::draw::report_guard_drops();
             crate::shadow::memory_line();
