@@ -5964,82 +5964,28 @@ impl<'a> Lower<'a> {
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: thread 0 of
-    /// the group zeroes it before the barrier, then only lane 0 of each wave executes
-    /// `atomicrmw add 32` inside a `lane == 0` branch and merges via `phi` in the reconverged
-    /// join block for `waveReadLaneFirst`.
+    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
+    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
+    /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
-        let (entry, i32t) = (self.s.entry, self.s.t.i32);
-        let store_bb = self.s.m.new_block();
-        let sync_bb = self.s.m.new_block();
-        let atomic_bb = self.s.m.new_block();
-        let join_bb = self.s.m.new_block();
-        let (old_body, old_term) = self.s.m.take_entry(join_bb);
-
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
+        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-
-        // Guard the LDS counter zeroing store to tid == 0 so all threads do not contend on it.
-        let tid = self.s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-        let is_tid0 = self.s.m.cmp(entry, pred::EQ, tid, zero);
-        self.s.m.terminate(entry, Term::CondBr(is_tid0, store_bb, sync_bb));
-
-        let ptr = self.s.m.element(store_bb, lds, k);
-        self.s.m.store(store_bb, ptr, zero);
-        self.s.m.terminate(store_bb, Term::Br(sync_bb));
-
-        // Barrier in the uniform entry prologue (IR block 0), then branch on lane == 0 so only
-        // one lane per warp executes the LDS atomicrmw instead of 32-way warp serialization.
-        self.meets.push(0);
-        let mode = self.s.m.i32(MEETING_MODE);
-        let void = self.s.t.void;
-        self.s.op(sync_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        let lane = self.s.op(sync_bb, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let first = self.s.m.cmp(sync_bb, pred::EQ, lane, zero);
-        self.s.m.terminate(sync_bb, Term::CondBr(first, atomic_bb, join_bb));
-
+        self.s.m.store(e, ptr, zero);
+        self.group_sync(e);
+        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
-        let ptr = self.s.m.element(atomic_bb, lds, k);
-        let old = self.s.m.atomic(atomic_bb, Rmw::Add, ptr, k32);
-        self.s.m.terminate(atomic_bb, Term::Br(join_bb));
-
-        let phi = self.s.m.phi(join_bb, i32t);
-        self.s.m.set_phi(phi, vec![(old, atomic_bb), (zero, sync_bb)]);
-        let base = self.s.op(join_bb, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi]);
-        self.s.m.append_block(join_bb, old_body, old_term);
-
-        self.s.entry = join_bb;
-        if self.cur == entry {
-            self.cur = join_bb;
-        }
-        for b in self.block.iter_mut().flatten() {
-            if *b == entry {
-                *b = join_bb;
-            }
-        }
-        for t in self.tail.iter_mut().flatten() {
-            if *t == entry {
-                *t = join_bb;
-            }
-        }
-        if let Some(span) = &mut self.span
-            && span.head == entry
-        {
-            span.head = join_bb;
-        }
-        for (_, inc) in self.counters.values_mut() {
-            for (_, blk) in inc {
-                if *blk == entry {
-                    *blk = join_bb;
-                }
-            }
-        }
-
+        let add = self.s.m.select(e, first, k32, zero);
+        let ptr = self.s.m.element(e, lds, k);
+        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -6048,14 +5994,11 @@ impl<'a> Lower<'a> {
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
     /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
-        let i32t = self.s.t.i32;
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
-            let e = self.s.entry;
-            let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
-        let e = self.s.entry;
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
@@ -6073,8 +6016,9 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.clane {
             return v;
         }
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
         let f = self.console_thread();
-        let e = self.s.entry;
+        let _ = i32t;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
         self.s.flags |= flags::WAVE_OPS;
@@ -6148,8 +6092,8 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.pair {
             return v;
         }
-        let thread = self.console_thread();
         let e = self.s.entry;
+        let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let one = self.s.m.i32(1);
@@ -6392,8 +6336,8 @@ impl<'a> Lower<'a> {
                 Some(v) => v,
                 None => {
                     // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
-                    let thread = self.console_thread();
                     let e = self.s.entry;
+                    let thread = self.console_thread();
                     let five = self.s.m.i32(5);
                     let wave = self.s.m.bin(e, Bin::LShr, thread, five);
                     let base = self.s.m.i32(slot);
@@ -6897,7 +6841,6 @@ impl<'a> Lower<'a> {
         }
         if self.halves.is_some() {
             let f = self.console_thread();
-            let e = self.s.entry;
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
             return Val::I32(match c {
@@ -7377,8 +7320,8 @@ impl<'a> Lower<'a> {
         }
         self.src0 = src0;
         // this console wave's dwords
-        let thread = self.console_thread();
         let e = self.s.entry;
+        let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let n = self.s.m.i32(per);
@@ -16700,7 +16643,7 @@ mod int_image_load_tests {
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
-    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -17436,359 +17379,5 @@ mod walked_tests {
             1,
             "all three bad phis should be batched into a single retry round"
         );
-    }
-}
-
-#[cfg(test)]
-mod wave_base_tests {
-    use crate::native::{
-        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
-    };
-    use crate::{io, ir, resource, structure};
-
-    const S_ENDPGM: u32 = 0xBF81_0000;
-
-    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
-        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
-    }
-
-    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
-        [
-            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-            125 << 25,
-        ]
-    }
-
-    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
-        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
-    }
-
-    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
-        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
-    }
-
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
-        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
-    }
-
-    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
-        [
-            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
-            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
-        ]
-    }
-
-    const fn ds_swizzle_b32(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
-        [
-            0x36 << 26 | 0x35 << 18 | offset as u32,
-            (vdst as u32) << 24 | vaddr as u32,
-        ]
-    }
-
-    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
-        [
-            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
-            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
-        ]
-    }
-
-    fn lower_wave64_cs_with_rsrc2(
-        body: &[u32],
-        threads: [u32; 3],
-        rsrc2: u32,
-        host_wave32: bool,
-    ) -> Vec<u8> {
-        let mut words = vec![s_mov_b32(5, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.extend_from_slice(body);
-        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
-        words.push(S_ENDPGM);
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64: true,
-            vgprs: 8,
-            layout: vec![
-                RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 4,
-                    slot: 1,
-                },
-            ],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 1,
-            }],
-            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        let was = super::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
-        let lowered = super::lower(&super::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &stage_io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-        })
-        .expect("lower");
-        super::TEST_HOST_WAVE.set(was);
-        let dxil = lowered.dxil;
-        if let Ok(mut v) = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        ) {
-            let mut copy = dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
-        dxil
-    }
-
-    fn lower_wave64_cs(body: &[u32], threads: [u32; 3], host_wave32: bool) -> Vec<u8> {
-        lower_wave64_cs_with_rsrc2(body, threads, 5 << 1, host_wave32)
-    }
-
-    #[derive(Default, Debug)]
-    struct BitcodeStats {
-        blocks: usize,
-        total_insts: usize,
-        atomics: Vec<usize>,
-        stores: Vec<usize>,
-        selects: Vec<usize>,
-        phis: Vec<(usize, Vec<usize>)>,
-        cond_brs: Vec<(usize, usize, usize)>,
-        brs: Vec<(usize, usize)>,
-        wave_read_first: Vec<usize>,
-        barriers: Vec<usize>,
-        flat_tids: Vec<usize>,
-    }
-
-    fn inspect_bitcode(dxil: &[u8]) -> BitcodeStats {
-        let mut stats = BitcodeStats::default();
-        let mut globals = 0usize;
-        let mut types_ret_void: Vec<bool> = Vec::new();
-        let mut func_ret_void: Vec<bool> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut consts = 0usize;
-        let mut cur_bb = 0usize;
-        let mut inst_id = 0usize;
-        let mut base_initialized = false;
-
-        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
-            Some(8) => match code {
-                7 => globals += 1,
-                8 => {
-                    let fty = ops[0] as usize;
-                    func_ret_void.push(types_ret_void.get(fty).copied().unwrap_or(false));
-                }
-                _ => {}
-            },
-            Some(17) => match code {
-                2 => types_ret_void.push(true),
-                3 | 4 | 7 | 8 | 11 | 18 | 20 => types_ret_void.push(false),
-                21 => {
-                    let ret_ty = ops.get(1).copied().unwrap_or(0) as usize;
-                    types_ret_void.push(types_ret_void.get(ret_ty).copied().unwrap_or(false));
-                }
-                _ => {}
-            },
-            Some(11) => {
-                if matches!(code, 3 | 4 | 6 | 7) {
-                    consts += 1;
-                }
-            }
-            Some(14) => {
-                if code == 1 && ops.len() > 1 {
-                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                    names.push(s);
-                }
-            }
-            Some(12) => {
-                if !base_initialized {
-                    inst_id = globals + func_ret_void.len() + consts;
-                    base_initialized = true;
-                }
-                match code {
-                    1 => stats.blocks = ops[0] as usize,
-                    10 => {
-                        stats.total_insts += 1;
-                        cur_bb += 1;
-                    }
-                    11 => {
-                        stats.total_insts += 1;
-                        if ops.len() == 1 {
-                            stats.brs.push((cur_bb, ops[0] as usize));
-                        } else if ops.len() >= 3 {
-                            stats.cond_brs.push((cur_bb, ops[0] as usize, ops[1] as usize));
-                        }
-                        cur_bb += 1;
-                    }
-                    16 => {
-                        stats.total_insts += 1;
-                        let incoming: Vec<usize> =
-                            ops[1..].chunks_exact(2).map(|pair| pair[1] as usize).collect();
-                        stats.phis.push((cur_bb, incoming));
-                        inst_id += 1;
-                    }
-                    29 => {
-                        stats.total_insts += 1;
-                        stats.selects.push(cur_bb);
-                        inst_id += 1;
-                    }
-                    34 => {
-                        stats.total_insts += 1;
-                        let rel = ops[3] as usize;
-                        let abs_fn = inst_id - rel;
-                        let fn_idx = abs_fn - globals;
-                        let name = names.get(abs_fn).map(String::as_str).unwrap_or("");
-                        match name {
-                            "dx.op.waveReadLaneFirst.i32" => stats.wave_read_first.push(cur_bb),
-                            "dx.op.barrier" => stats.barriers.push(cur_bb),
-                            "dx.op.flattenedThreadIdInGroup.i32" => stats.flat_tids.push(cur_bb),
-                            _ => {}
-                        }
-                        if !func_ret_void.get(fn_idx).copied().unwrap_or(false) {
-                            inst_id += 1;
-                        }
-                    }
-                    38 => {
-                        stats.total_insts += 1;
-                        stats.atomics.push(cur_bb);
-                        inst_id += 1;
-                    }
-                    44 => {
-                        stats.total_insts += 1;
-                        stats.stores.push(cur_bb);
-                    }
-                    _ => {
-                        stats.total_insts += 1;
-                        inst_id += 1;
-                    }
-                }
-            }
-            _ => {}
-        });
-        stats
-    }
-
-    fn assert_wave_base_prologue(stats: &BitcodeStats) {
-        // Entry block (0) checks tid == 0 -> store_bb (1) else sync_bb (2).
-        assert_eq!(stats.flat_tids, vec![0], "{stats:?}");
-        assert_eq!(stats.cond_brs[0], (0, 1, 2), "{stats:?}");
-        // store_bb (1) holds the only LDS zero store and jumps to sync_bb (2).
-        assert_eq!(stats.stores, vec![1], "{stats:?}");
-        assert_eq!(stats.brs[0], (1, 2), "{stats:?}");
-        // sync_bb (2) holds the barrier and branches on lane == 0 -> atomic_bb (3) else join_bb (4).
-        assert_eq!(stats.barriers, vec![2], "{stats:?}");
-        assert_eq!(stats.cond_brs[1], (2, 3, 4), "{stats:?}");
-        // atomic_bb (3) holds the single-lane atomicrmw and jumps to join_bb (4).
-        assert_eq!(stats.atomics, vec![3], "{stats:?}");
-        assert_eq!(stats.brs[1], (3, 4), "{stats:?}");
-        // join_bb (4) merges via phi from atomic_bb (3) and sync_bb (2) before waveReadLaneFirst.
-        assert!(
-            stats.phis.iter().any(|(bb, inc)| *bb == 4 && inc == &[3, 2]),
-            "{stats:?}"
-        );
-        assert_eq!(stats.wave_read_first, vec![4], "{stats:?}");
-        assert!(
-            !stats.selects.iter().any(|&bb| bb < 4),
-            "wave_base must not emit select: {stats:?}"
-        );
-    }
-
-    #[test]
-    fn wave32_wave_base_guards_zero_store_and_atomicrmw_to_single_lane() {
-        let swizzle_body = ds_swizzle_b32(0, 0, 0x041F);
-        // 1D thread group (128, 1, 1) reading v0 (ThreadIdInGroup.x) in inputs.
-        let dxil_1d = lower_wave64_cs(&swizzle_body, [128, 1, 1], true);
-        let stats_1d = inspect_bitcode(&dxil_1d);
-        assert_eq!(stats_1d.blocks, 5, "{stats_1d:?}");
-        assert_wave_base_prologue(&stats_1d);
-
-        // 2D thread group (8, 8, 1) with v0, v1 enabled in rsrc2 (bits 12:11 = 1).
-        let dxil_2d = lower_wave64_cs_with_rsrc2(&swizzle_body, [8, 8, 1], 5 << 1 | 1 << 11, true);
-        let stats_2d = inspect_bitcode(&dxil_2d);
-        assert_eq!(stats_2d.blocks, 5, "{stats_2d:?}");
-        assert_wave_base_prologue(&stats_2d);
-    }
-
-    #[test]
-    fn wave32_wave_base_late_trigger_and_guarded_entry_phi_retarget_cleanly() {
-        // Case A: wave_base triggered late in block 1 after a scalar branch from block 0.
-        let mut late_body = vec![s_cmp_eq_u32(0, 128), s_cbranch_scc0(2)];
-        late_body.extend_from_slice(&vop3(0x365, 0, 193, 128, 128));
-        let dxil_late = lower_wave64_cs(&late_body, [128, 1, 1], true);
-        let stats_late = inspect_bitcode(&dxil_late);
-        assert_eq!(stats_late.blocks, 8, "{stats_late:?}");
-        assert_wave_base_prologue(&stats_late);
-        assert!(
-            !stats_late.selects.contains(&4),
-            "join_bb must not keep wave_base select: {stats_late:?}"
-        );
-
-        // Case B: block 0 performs a guarded buffer atomic (creating an Op::Phi referencing entry
-        // block 0) and exits via scalar branch before block 1 triggers wave_base late.
-        const VCC_LO: u32 = 106;
-        const EXEC_LO: u32 = 126;
-        let mut guarded_late_body = vec![
-            vop1(0x001, 0, 1), // v_mov_b32 v0, s1
-            vop1(0x001, 1, 2), // v_mov_b32 v1, s2
-            // v_cmp_eq_u32 vcc, 0, v1
-            0x7C00_0000 | 0xC2 << 17 | 1 << 9 | 128,
-            // s_and_saveexec_b64 s[12:13], vcc
-            0xBE80_0000 | 12 << 16 | 0x24 << 8 | VCC_LO,
-            // buffer_atomic_add v0, off, s[8:11], 0 glc
-            0x38 << 26 | 0x32 << 18 | 1 << 14,
-            0x80 << 24 | (8 >> 2) << 16,
-            // s_or_b64 exec, exec, s[12:13]
-            0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | 12 << 8 | EXEC_LO,
-            s_cmp_eq_u32(0, 128),
-            s_cbranch_scc0(2),
-        ];
-        guarded_late_body.extend_from_slice(&vop3(0x365, 0, 193, 128, 128));
-        let dxil_guarded = lower_wave64_cs(&guarded_late_body, [128, 1, 1], true);
-        let stats_guarded = inspect_bitcode(&dxil_guarded);
-        assert_wave_base_prologue(&stats_guarded);
-    }
-
-    #[test]
-    fn wave64_host_dxil_is_byte_exact_unchanged_by_wave_base_change() {
-        let swizzle_body = ds_swizzle_b32(0, 0, 0x041F);
-        let w64_entry = lower_wave64_cs(&swizzle_body, [128, 1, 1], false);
-        assert!(!w64_entry.is_empty());
-        assert_eq!(w64_entry, lower_wave64_cs(&swizzle_body, [128, 1, 1], false));
-        let stats_entry = inspect_bitcode(&w64_entry);
-        assert!(stats_entry.atomics.is_empty() && stats_entry.stores.is_empty());
-
-        let mut late_body = vec![s_cmp_eq_u32(0, 128), s_cbranch_scc0(2)];
-        late_body.extend_from_slice(&vop3(0x365, 0, 193, 128, 128));
-        let w64_late = lower_wave64_cs(&late_body, [128, 1, 1], false);
-        assert!(!w64_late.is_empty());
-        assert_eq!(w64_late, lower_wave64_cs(&late_body, [128, 1, 1], false));
-        let stats_late = inspect_bitcode(&w64_late);
-        assert!(stats_late.atomics.is_empty() && stats_late.stores.is_empty());
     }
 }
