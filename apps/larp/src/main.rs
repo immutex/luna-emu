@@ -149,7 +149,10 @@ enum Command {
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
+        /// sees: for a card with less memory than that console. Small
+        /// allocations (<= 256 KiB, e.g. UI/map/gallery thumbnails) keep a
+        /// protected 128 MiB reserve above this cap (never exceeding the
+        /// native pool) when adapter budget telemetry is available. Lower
         /// only; the title drops levels to fit.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
