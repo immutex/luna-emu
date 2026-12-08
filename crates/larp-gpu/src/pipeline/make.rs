@@ -539,19 +539,65 @@ fn refresh_drawn_commit_guard() {
     );
 }
 
-fn drawn_before(key: &str) -> bool {
+fn drawn_set() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
+}
+
+/// Parses `LARP_PRELOAD_DRAWN_ONLY`: `1`/`on`/`true`/`yes` enables fast startup
+/// preloading (pre-compiling only compute, lasting, and previously drawn
+/// graphics pipelines instead of ~87,000 never-drawn graphics pipelines).
+fn parse_preload_drawn_only(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether `LARP_PRELOAD_DRAWN_ONLY` is active for this run: disabled during
+/// explicit `LARP_PRELOAD=1` full cache-warming runs and automatically falls
+/// back to full preload when `drawn.bin` is empty (first-ever launch).
+fn preload_drawn_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+            return false;
+        }
+        if !parse_preload_drawn_only(std::env::var("LARP_PRELOAD_DRAWN_ONLY").ok().as_deref()) {
+            return false;
+        }
+        let drawn_count = drawn_set().len();
+        if drawn_count == 0 {
             tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                "pipelines: LARP_PRELOAD_DRAWN_ONLY=1 requested, but drawn history is empty; falling back to full preload"
             );
-            drawn
-        })
-        .contains(key)
+            return false;
+        }
+        tracing::info!(
+            drawn_graphics = drawn_count,
+            "pipelines: fast startup preload active (LARP_PRELOAD_DRAWN_ONLY=1); pre-compiling compute, lasting, and previously drawn graphics pipelines only"
+        );
+        true
+    })
+}
+
+/// Whether a pipeline should be eagerly queued at startup / creation time.
+/// Under `LARP_PRELOAD_DRAWN_ONLY=1`, compute, lasting (skin-bake), and
+/// resident-candidate (previously drawn / quad-mask / world-load) pipelines
+/// are prewarmed up front while never-drawn graphics pipelines defer until
+/// first draw (at which point `ready()` compiles and records them for future runs).
+#[inline]
+fn should_preload_pipeline(drawn_only: bool, computes: bool, lasting: bool, resident: bool) -> bool {
+    !drawn_only || computes || lasting || resident
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1582,7 +1628,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    let resident = p.is_resident_candidate();
+    if should_preload_pipeline(preload_drawn_only(), p.computes(), p.lasting(), resident) {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1805,7 +1854,8 @@ fn listed() {
         let prewarm_quads = quad_prewarm();
         let manifest_on = super::manifest::mode() == super::manifest::Mode::On;
         let keep_all_gfx = keep_graphics_pipelines();
-        let [mut queued, mut variants] = [0u64; 2];
+        let drawn_only = preload_drawn_only();
+        let [mut queued, mut variants, mut deferred_unused] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -1823,11 +1873,17 @@ fn listed() {
                         continue;
                     }
                     let resident = p.is_resident_candidate();
+                    if !should_preload_pipeline(drawn_only, p.computes(), p.lasting(), resident) {
+                        deferred_unused += 1;
+                        continue;
+                    }
                     to_queue.push((p, resident));
                 }
-                let shaders = collect_pretranslate_shaders(&to_queue, manifest_on, keep_all_gfx);
-                enqueue_shader_translations(shaders);
-                queue_batch(to_queue);
+                if !to_queue.is_empty() {
+                    let shaders = collect_pretranslate_shaders(&to_queue, manifest_on, keep_all_gfx);
+                    enqueue_shader_translations(shaders);
+                    queue_batch(to_queue);
+                }
             })
         });
         let without_shader = match read {
@@ -1844,7 +1900,8 @@ fn listed() {
         };
         tracing::info!(
             listed = queued + without_shader,
-            queued,
+            queued = queued.saturating_sub(deferred_unused),
+            deferred_unused,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2333,7 +2390,12 @@ impl Queue {
         self.pop_with_cap(worker, cap).map(|j| j.pending)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pop_with_cap(&mut self, worker: usize, heavy_cap: usize) -> Option<Popped> {
+        self.pop_with_cap_mode(worker, heavy_cap, true)
+    }
+
+    fn pop_with_cap_mode(&mut self, worker: usize, heavy_cap: usize, allow_background: bool) -> Option<Popped> {
         self.promote_ready_deferred();
         // A requested entry can have been claimed by a title thread ([`claim`]).
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
@@ -2347,6 +2409,9 @@ impl Queue {
             p.queue_state.store(MAKING, Ordering::Relaxed);
             p.maker.store(worker_id(worker), Ordering::Release);
             return Some(Popped { pending: p, requested: true, heavy_compute: heavy, resident });
+        }
+        if !allow_background {
+            return None;
         }
         if self.heavy_in_flight < heavy_cap {
             while let Some(item) = self.heavy_compute.pop() {
@@ -2494,17 +2559,43 @@ impl TranslationQueue {
 
 static TRANSLATION_QUEUE: Mutex<TranslationQueue> = Mutex::new(TranslationQueue::new());
 static TRANSLATION_AVAILABLE: Condvar = Condvar::new();
+/// Number of `larp-shader-translate` workers currently inside `shader.translated()`.
+/// Used during the startup hold to share the CPU budget cleanly with PSO workers
+/// (`active_translators + active_pso <= while_held`) instead of running 2x logical threads.
+static TRANSLATORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of dedicated background shader translation threads: half of logical
+/// threads (capped at 1..=8), so shader translation and D3D12 PSO compilation
+/// share the CPU without double-subscribing logical cores or thrashing L3 cache.
+fn translation_worker_count(logical: usize) -> usize {
+    (logical / 2).clamp(1, 8)
+}
+
+/// Whether PSO worker `worker` may claim background (`QUEUED`) work while
+/// `active_translators` translation threads are busy during startup hold.
+/// Always leaves at least `2.min(while_held)` PSO workers active so translation
+/// and PSO compilation overlap without ever starving or deadlocking, and once
+/// translators drain, all `while_held` PSO workers run at full concurrency.
+#[inline]
+fn pso_background_allowed(worker: usize, while_held: usize, active_translators: usize, holding: bool) -> bool {
+    if !holding {
+        return true;
+    }
+    let budget = while_held.saturating_sub(active_translators).max(while_held.min(2));
+    worker < budget
+}
 
 fn translation_workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get()).max(1);
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get()).max(1);
+        let count = translation_worker_count(logical);
         let mut started = 0usize;
         for i in 0..count {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-shader-translate-{i}"))
                 .spawn(|| {
-                    set_own_thread_priority(false);
+                    let mut raised: Option<bool> = None;
                     loop {
                         let shader = {
                             let mut q = TRANSLATION_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2516,6 +2607,21 @@ fn translation_workers() -> bool {
                             }
                         };
                         if shader.translation_state() == super::TRANSLATION_UNTRANSLATED {
+                            let want = raised_now(holding_input(), raise_in_hold());
+                            if raised != Some(want) {
+                                set_own_thread_priority(want);
+                                raised = Some(want);
+                            }
+                            struct ActiveTranslatorGuard;
+                            impl Drop for ActiveTranslatorGuard {
+                                fn drop(&mut self) {
+                                    let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                    TRANSLATORS_ACTIVE.fetch_sub(1, Ordering::Release);
+                                    AVAILABLE.notify_all();
+                                }
+                            }
+                            TRANSLATORS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                            let _active = ActiveTranslatorGuard;
                             let _ = shader.translated();
                         }
                     }
@@ -2525,7 +2631,7 @@ fn translation_workers() -> bool {
             }
         }
         if started > 0 {
-            tracing::info!(workers = started, "shader translation workers: started");
+            tracing::info!(workers = started, logical, "shader translation workers: started");
         }
         started > 0
     })
@@ -2636,14 +2742,20 @@ fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBoo
     available.notify_all();
 }
 
-fn next(worker: usize, steady: usize, in_play: usize) -> Option<Popped> {
+fn next(worker: usize, steady: usize, in_play: usize, while_held: usize) -> Option<Popped> {
     wait_or_retire(
         &QUEUE,
         &AVAILABLE,
         || leaves_for_phase(worker, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Acquire)),
         |queue| {
+            let allow_bg = pso_background_allowed(
+                worker,
+                while_held,
+                TRANSLATORS_ACTIVE.load(Ordering::Acquire),
+                holding_input(),
+            );
             let cap = heavy_compute_cap(WORKERS.load(Ordering::Relaxed).max(1) as usize);
-            queue.pop_with_cap(worker, cap)
+            queue.pop_with_cap_mode(worker, cap, allow_bg)
         },
     )
 }
@@ -2810,7 +2922,7 @@ fn workers() -> bool {
                     let mut raised: Option<bool> = None;
                     loop {
                         let asked = Instant::now();
-                        let Some(mut popped) = next(i, steady, in_play) else {
+                        let Some(mut popped) = next(i, steady, in_play, while_held) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
@@ -4725,5 +4837,87 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod fast_preload_tests {
+    use super::*;
+
+    #[test]
+    fn drawn_only_preload_switch_and_filter_behave_as_expected() {
+        assert!(!parse_preload_drawn_only(None));
+        assert!(!parse_preload_drawn_only(Some("")));
+        assert!(!parse_preload_drawn_only(Some("0")));
+        assert!(!parse_preload_drawn_only(Some("off")));
+        assert!(parse_preload_drawn_only(Some("1")));
+        assert!(parse_preload_drawn_only(Some(" true ")));
+        assert!(parse_preload_drawn_only(Some("ON")));
+        assert!(parse_preload_drawn_only(Some("yes")));
+
+        // Full preload (drawn_only = false) always queues every pipeline.
+        assert!(should_preload_pipeline(false, false, false, false));
+
+        // Drawn-only preload keeps compute, lasting (skin-bake), and resident/drawn graphics,
+        // while deferring never-drawn non-lasting graphics pipelines until first draw.
+        assert!(should_preload_pipeline(true, true, false, false));
+        assert!(should_preload_pipeline(true, false, true, false));
+        assert!(should_preload_pipeline(true, false, false, true));
+        assert!(!should_preload_pipeline(true, false, false, false));
+    }
+
+    #[test]
+    fn translator_and_pso_concurrency_balance_avoids_oversubscription() {
+        assert_eq!(translation_worker_count(1), 1);
+        assert_eq!(translation_worker_count(4), 2);
+        assert_eq!(translation_worker_count(8), 4);
+        assert_eq!(translation_worker_count(12), 6);
+        assert_eq!(translation_worker_count(16), 8);
+        assert_eq!(translation_worker_count(32), 8);
+
+        // On a 12-thread CPU (`while_held = 12`):
+        // - With 6 active translators during hold, PSO workers 0..6 run and 6..12 sleep
+        //   (6 + 6 = 12 total active compiler threads).
+        for w in 0..6 {
+            assert!(pso_background_allowed(w, 12, 6, true));
+        }
+        for w in 6..12 {
+            assert!(!pso_background_allowed(w, 12, 6, true));
+        }
+        // - Once translators finish (0 active), all 12 PSO workers run.
+        for w in 0..12 {
+            assert!(pso_background_allowed(w, 12, 0, true));
+        }
+        // - Even if active_translators >= while_held, at least 2 PSO workers stay enabled
+        //   so background progress never stalls.
+        assert!(pso_background_allowed(0, 12, 12, true));
+        assert!(pso_background_allowed(1, 12, 12, true));
+        assert!(!pso_background_allowed(2, 12, 12, true));
+        // - After hold ends, PSO workers are never throttled by translators.
+        for w in 0..12 {
+            assert!(pso_background_allowed(w, 12, 6, false));
+        }
+    }
+
+    #[test]
+    fn pop_with_cap_mode_always_serves_requested_draws_even_when_background_throttled() {
+        let bg = Arc::new(Pending::new(vec![], None));
+        let req = Arc::new(Pending::new(vec![], None));
+        let mut q = Queue::new();
+        assert_eq!(q.push_classified(&bg, QUEUED, false), Some(true));
+        assert_eq!(q.push_classified(&req, REQUESTED, false), Some(true));
+
+        // When background work is throttled, requested draws still pop immediately.
+        let got_req = q.pop_with_cap_mode(7, 2, false).expect("requested draw must pop");
+        assert!(got_req.requested);
+        assert!(Arc::ptr_eq(&got_req.pending, &req));
+
+        // Background work waits while `allow_background == false`.
+        assert!(q.pop_with_cap_mode(7, 2, false).is_none());
+
+        // Once `allow_background == true`, background work pops cleanly.
+        let got_bg = q.pop_with_cap_mode(7, 2, true).expect("background work must pop once unthrottled");
+        assert!(!got_bg.requested);
+        assert!(Arc::ptr_eq(&got_bg.pending, &bg));
     }
 }
