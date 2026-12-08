@@ -32,7 +32,7 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+pub(crate) const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -243,21 +243,27 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
-/// Allocates CPU-written, GPU-read staging memory: prefers a card-mapped
-/// buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR, matching `host::scratch_buffer`
-/// and `descriptor::host`) and falls back to a standard `UPLOAD` buffer when
-/// unavailable or out of VRAM.
+/// Allocates CPU-written, GPU-read staging memory.
 ///
-/// Under vkd3d-proton, once any buffer is allocated on `GPU_UPLOAD_HEAP` (such
-/// as scratch or descriptor tables), automatic `UPLOAD -> ReBAR` promotion is
-/// disabled for all subsequent `UPLOAD` buffers; requesting `card_mapped_buffer`
-/// directly keeps write-only staging arenas in ReBAR VRAM instead of demoting
-/// ~56 MB/frame of upload reads back across PCIe.
+/// Under vkd3d-proton (`prefer_card == true`), once any buffer is allocated on
+/// `GPU_UPLOAD_HEAP` (such as scratch or descriptor tables), automatic
+/// `UPLOAD -> ReBAR` promotion is disabled for all subsequent `UPLOAD` buffers;
+/// requesting `card_mapped_buffer` directly keeps write-only staging arenas in
+/// ReBAR VRAM instead of demoting ~56 MB/frame of upload reads back across PCIe.
+///
+/// On native Windows (`prefer_card == false`), standard `UPLOAD` memory stays in
+/// host RAM for asynchronous Copy-Engine DMA without stalling CPU threads on
+/// write-combined PCIe writes or taking 16 MiB arenas from an 8 GiB VRAM budget.
 fn allocate_staging<T>(
+    prefer_card: bool,
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    try_card().or_else(try_upload)
+    if prefer_card {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
 }
 
 impl Want {
@@ -267,6 +273,7 @@ impl Want {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = allocate_staging(
+            crate::host::on_wine(),
             || {
                 crate::cardmem::may_place(bytes)
                     .then(|| host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes))
@@ -320,9 +327,10 @@ mod tests {
     }
 
     #[test]
-    fn allocate_staging_prefers_card_mapped_and_falls_back_to_upload() {
+    fn allocate_staging_gates_card_mapped_and_falls_back_to_upload() {
         let mut fallback_called = false;
         let got = allocate_staging(
+            true,
             || Some("card_mapped"),
             || {
                 fallback_called = true;
@@ -332,10 +340,22 @@ mod tests {
         assert_eq!(got, Some("card_mapped"));
         assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
 
-        let got = allocate_staging(|| None, || Some("upload"));
+        let mut card_called = false;
+        let got = allocate_staging(
+            false,
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!card_called, "native Windows must stay on system UPLOAD staging");
+
+        let got = allocate_staging(true, || None, || Some("upload"));
         assert_eq!(got, Some("upload"));
 
-        let got: Option<&str> = allocate_staging(|| None, || None);
+        let got: Option<&str> = allocate_staging(true, || None, || None);
         assert_eq!(got, None);
     }
 
