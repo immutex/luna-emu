@@ -3527,6 +3527,19 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Bitmask flags for [`HostList::sparse_flags`]: set when the corresponding
+/// rarely-populated mutex field is written, so `clear()`, `run_deferred()`,
+/// and submission scans skip locking untouched mutexes.
+const LIST_SPARSE_TWINS: u16 = 1 << 0;
+const LIST_SPARSE_PIPELINES: u16 = 1 << 1;
+const LIST_SPARSE_CARD_READS: u16 = 1 << 2;
+const LIST_SPARSE_BUDGET: u16 = 1 << 3;
+const LIST_SPARSE_CARD_CONSTANTS: u16 = 1 << 4;
+const LIST_SPARSE_INDIRECT_ARGS: u16 = 1 << 5;
+const LIST_SPARSE_NOTES: u16 = 1 << 6;
+const LIST_SPARSE_CARD_DECLARED: u16 = 1 << 7;
+const LIST_SPARSE_CARD_CLOSED: u16 = 1 << 8;
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3658,6 +3671,9 @@ pub(crate) struct HostList {
     notes: Mutex<Vec<Note>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
+    /// Bitmask of sparse mutex-guarded collections touched since the last clear,
+    /// allowing `clear()`, `run_deferred()`, and submission scans to skip empty locks.
+    sparse_flags: std::sync::atomic::AtomicU16,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -5922,15 +5938,22 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+            let sparse = list.sparse_flags.load(Ordering::Relaxed);
+            if sparse & LIST_SPARSE_CARD_DECLARED != 0 {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+            if sparse & LIST_SPARSE_CARD_CLOSED != 0 {
+                for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                }
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if sparse & LIST_SPARSE_CARD_READS != 0 {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -8002,8 +8025,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+        if list.sparse_flags.load(Ordering::Relaxed) & LIST_SPARSE_CARD_DECLARED != 0 {
+            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(shadow, *address, *len);
+            }
         }
     }
     back
@@ -8294,6 +8319,7 @@ impl Host {
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
+                sparse_flags: std::sync::atomic::AtomicU16::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9502,6 +9528,15 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Fast path: when no card-memory shadow has declared writes, queued
+        // card-to-card copies, or dirty CPU ranges, skip `flights(COMPUTE)`
+        // (`LINE` lock + flight set scan), `QUEUE_ORDER`, and `CARDED`.
+        if declared.is_empty()
+            && !crate::shadow::has_card_dirty()
+            && CARD_COPIES.with(|c| c.borrow().is_empty())
+        {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -11757,18 +11792,20 @@ impl Host {
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
             for (&list, &group) in runs.iter().zip(&groups_of) {
-                for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    let range = (*address, *address + *len);
-                    match closed
-                        .iter_mut()
-                        .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
-                    {
-                        Some((_, ranges, _)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
+                if list.sparse_flags.load(Ordering::Relaxed) & LIST_SPARSE_CARD_CLOSED != 0 {
+                    for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                        let range = (*address, *address + *len);
+                        match closed
+                            .iter_mut()
+                            .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
+                        {
+                            Some((_, ranges, _)) => {
+                                if !ranges.contains(&range) {
+                                    ranges.push(range);
+                                }
                             }
+                            None => closed.push((copy.clone(), vec![range], from.clone())),
                         }
-                        None => closed.push((copy.clone(), vec![range], from.clone())),
                     }
                 }
                 // Each write counts from the signal behind its list's group.
@@ -12536,45 +12573,63 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.has_away.store(false, Ordering::Relaxed);
+        if self.has_away.swap(false, Ordering::Relaxed) {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        }
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        let sparse = self.sparse_flags.swap(0, Ordering::Relaxed);
+        if sparse & LIST_SPARSE_TWINS != 0 {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        if sparse & LIST_SPARSE_PIPELINES != 0 {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        }
+        if sparse & LIST_SPARSE_CARD_READS != 0 {
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        let now = now_ms();
-        if let Some(pair) = self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            // SAFETY: every submission of the list has finished; `mapped.1`
-            // points to a 256-byte mapped shared buffer.
-            unsafe { harvest_and_zero_budget(pair.mapped.1) };
-            let bytes = budget_pair_bytes(&pair);
-            let excess = SPARE_BUDGET
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give(pair, bytes, SPARE_BUDGET_MOST, now);
-            drop(excess);
+        if sparse & (LIST_SPARSE_BUDGET | LIST_SPARSE_CARD_CONSTANTS | LIST_SPARSE_INDIRECT_ARGS) != 0 {
+            let now = now_ms();
+            if sparse & LIST_SPARSE_BUDGET != 0
+                && let Some(pair) = self.budget.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                // SAFETY: every submission of the list has finished; `mapped.1`
+                // points to a 256-byte mapped shared buffer.
+                unsafe { harvest_and_zero_budget(pair.mapped.1) };
+                let bytes = budget_pair_bytes(&pair);
+                let excess = SPARE_BUDGET
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(pair, bytes, SPARE_BUDGET_MOST, now);
+                drop(excess);
+            }
+            if sparse & LIST_SPARSE_CARD_CONSTANTS != 0
+                && let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                // Every submission of the list has run: the buffer is free and
+                // back in COMMON.
+                let excess = SPARE_CARD_CONSTANTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(buffer, 1 << 20, SPARE_CARD_CONSTANTS_MOST, now);
+                drop(excess);
+            }
+            if sparse & LIST_SPARSE_INDIRECT_ARGS != 0
+                && let Some((buffer, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let excess = SPARE_INDIRECT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(buffer, cap, SPARE_INDIRECT_MOST, now);
+                drop(excess);
+            }
         }
-        if let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            // Every submission of the list has run: the buffer is free and
-            // back in COMMON.
-            let excess = SPARE_CARD_CONSTANTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give(buffer, 1 << 20, SPARE_CARD_CONSTANTS_MOST, now);
-            drop(excess);
+        if sparse & LIST_SPARSE_NOTES != 0 {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
-        if let Some((buffer, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let excess = SPARE_INDIRECT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give(buffer, cap, SPARE_INDIRECT_MOST, now);
-            drop(excess);
-        }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12783,6 +12838,7 @@ impl HostList {
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        self.sparse_flags.fetch_or(LIST_SPARSE_TWINS, Ordering::Relaxed);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -13008,6 +13064,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((what, range));
+        self.sparse_flags.fetch_or(LIST_SPARSE_NOTES, Ordering::Relaxed);
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
@@ -13040,6 +13097,7 @@ impl HostList {
         });
         if let Some(mut notes) = notes {
             notes.push((text.into_owned(), None));
+            self.sparse_flags.fetch_or(LIST_SPARSE_NOTES, Ordering::Relaxed);
         }
     }
 
@@ -13161,6 +13219,7 @@ impl HostList {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
+            self.sparse_flags.fetch_or(LIST_SPARSE_PIPELINES, Ordering::Relaxed);
         }
     }
 
@@ -13231,6 +13290,7 @@ impl HostList {
                     Some(buffer)
                 })?;
             *c = Some((buffer, 0, false));
+            self.sparse_flags.fetch_or(LIST_SPARSE_CARD_CONSTANTS, Ordering::Relaxed);
         }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
@@ -13270,6 +13330,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
+            self.sparse_flags.fetch_or(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
             Some((buffer.clone(), at))
         }
     }
@@ -13302,6 +13363,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.sparse_flags.fetch_or(LIST_SPARSE_CARD_DECLARED, Ordering::Relaxed);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -13618,6 +13680,7 @@ impl HostList {
                 slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.is_none() {
                     *slot = Some(pair);
+                    self.sparse_flags.fetch_or(LIST_SPARSE_BUDGET, Ordering::Relaxed);
                 } else {
                     let bytes = budget_pair_bytes(&pair);
                     let excess = SPARE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).give(
@@ -13762,6 +13825,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replace((buffer.clone(), cap));
+        self.sparse_flags.fetch_or(LIST_SPARSE_INDIRECT_ARGS, Ordering::Relaxed);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -13999,11 +14063,19 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let prev_card = self
+            .sparse_flags
+            .fetch_and(!(LIST_SPARSE_CARD_DECLARED | LIST_SPARSE_CARD_CLOSED), Ordering::Relaxed);
+        if prev_card & LIST_SPARSE_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if prev_card & LIST_SPARSE_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if !had_deferred {
             return false;
         }
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -14037,10 +14109,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -14074,10 +14148,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -14110,38 +14186,41 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        self.sparse_flags.fetch_or(LIST_SPARSE_CARD_CLOSED, Ordering::Relaxed);
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -14322,12 +14401,19 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        let started = std::time::Instant::now();
+        let copied = Self::update(gathered);
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(copied, Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    /// Brings what was gathered for a copy up to date and returns bytes copied.
+    /// Timing and `PREPARING` counters are aggregated once per chunk / batch
+    /// rather than per copy to avoid thousands of QPC reads and contended
+    /// cross-core atomic updates on 4,000-copy submissions.
+    fn update(gathered: Gathered) -> u64 {
         let Gathered { shadow, from, to, .. } = &gathered;
+        let mut total_copied = 0u64;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -14337,35 +14423,38 @@ impl Batch {
             if why {
                 crate::askwhy::begin();
             }
+            #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
-            if why {
-                crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
+            {
+                let us = started.elapsed().as_micros() as u64;
+                if why {
+                    crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
+                }
+                crate::copystat::range(*from, to - from, us, 0);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            total_copied += copied as u64;
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
-            let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
-            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
+            {
+                let us = started.elapsed().as_micros() as u64;
+                crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
+                if !gathered.exact_members.is_empty() {
+                    let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
+                    let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+                    crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
+                }
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
-            #[cfg(feature = "diagnostics")]
-            if !gathered.exact_members.is_empty() {
-                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
-                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
-                crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
-            }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            total_copied += copied as u64;
         }
+        total_copied
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14377,6 +14466,9 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -14397,33 +14489,38 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
-            // Each copy on its own, several at a time: a copy's refresh
-            // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
+            // Chunk refreshes into at most 32 coarse jobs so a 4,100-copy
+            // submission spawns ~32 boxed jobs and ~32 timer/atomic updates
+            // instead of 4,100 heap Boxes, 4,100 Arc clones, and 16,400 QPCs.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
             let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
+            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 4]);
+            let total = self.refreshes.len();
+            let n = total as u64;
+            let chunk_len = total.div_ceil(32).max(4);
+            let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(total.div_ceil(chunk_len));
+            let mut all = std::mem::take(&mut self.refreshes);
+            while !all.is_empty() {
+                let split = all.len().saturating_sub(chunk_len);
+                let chunk = all.split_off(split);
+                let times = times.clone();
+                jobs.push(Box::new(move || {
+                    let at = std::time::Instant::now();
+                    let mut copied = 0u64;
+                    for gathered in chunk {
+                        copied += Self::update(gathered);
+                    }
+                    let us = at.elapsed().as_micros() as u64;
+                    times[0].fetch_add(us, Ordering::Relaxed);
+                    times[1].fetch_max(us, Ordering::Relaxed);
+                    if std::thread::current().id() == me {
+                        times[2].fetch_add(us, Ordering::Relaxed);
+                    }
+                    if copied != 0 {
+                        times[3].fetch_add(copied, Ordering::Relaxed);
+                    }
+                }));
+            }
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
@@ -14432,11 +14529,20 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            PREPARING[0].fetch_add(wall, Ordering::Relaxed);
+            let copied = times[3].load(Ordering::Relaxed);
+            if copied != 0 {
+                PREPARING[1].fetch_add(copied, Ordering::Relaxed);
+            }
         } else {
+            let started = std::time::Instant::now();
+            let mut copied = 0u64;
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                copied += Self::update(gathered);
+            }
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if copied != 0 {
+                PREPARING[1].fetch_add(copied, Ordering::Relaxed);
             }
         }
         if ahead {
@@ -20244,6 +20350,7 @@ pub(crate) mod pix_test_support {
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
+            sparse_flags: std::sync::atomic::AtomicU16::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
@@ -20375,6 +20482,10 @@ pub(crate) mod pix_test_support {
             away.capacity()
         };
         host_list.pipelines.lock().unwrap().insert("pso_a".into());
+        host_list.sparse_flags.fetch_or(
+            LIST_SPARSE_CARD_READS | LIST_SPARSE_NOTES | LIST_SPARSE_PIPELINES,
+            Ordering::Relaxed,
+        );
 
         host_list.clear();
 
@@ -20386,8 +20497,10 @@ pub(crate) mod pix_test_support {
         host_list.card_reads.lock().unwrap().reserve(16);
         let retained_cap = host_list.card_reads.lock().unwrap().capacity();
         host_list.card_reads.lock().unwrap().push((1, 2, 3));
+        host_list.sparse_flags.fetch_or(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
         host_list.clear();
         assert_eq!(host_list.card_reads.lock().unwrap().capacity(), retained_cap);
+        assert!(host_list.card_reads.lock().unwrap().is_empty());
 
         // Verify FastMap/BTreeSet `Reuse` threshold behavior directly as well.
         let mut small_map: FastMap<usize, u64> = FastMap::default();

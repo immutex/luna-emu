@@ -417,8 +417,18 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
+/// Like [`asked`], but scans the covered journal range in place with zero heap
+/// allocation and short-circuits on the first matching page.
+pub(crate) fn asked_any(start: usize, end: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
+#[cfg(test)]
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
@@ -432,35 +442,34 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    let now = writes_into(start, end, &mut out)?;
+    Some((now, out))
+}
+
+/// Like [`writes`], reusing `out` to avoid per-refresh heap allocations across
+/// parallel refresh workers.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +532,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -2493,5 +2497,52 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn asked_any_and_writes_into_match_reference_journal() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = {
+            let mut j = journal_write();
+            let prev = (
+                std::mem::take(&mut j.ahead),
+                j.ahead_asked,
+                std::mem::take(&mut j.written),
+            );
+            j.ahead = vec![(10, 20)];
+            j.ahead_asked = 42;
+            j.written.insert(11, 5);
+            j.written.insert(15, 30);
+            j.written.insert(18, 42);
+            prev
+        };
+
+        // Uncovered range returns None.
+        assert_eq!(asked_any(0, 5 * PAGE, |_, _| true), None);
+
+        // Covered range matches `asked` and short-circuits on first match.
+        let mut visits = 0usize;
+        assert_eq!(
+            asked_any(10 * PAGE, 20 * PAGE, |p, w| {
+                visits += 1;
+                p == 15 && w > 10
+            }),
+            Some(true)
+        );
+        assert_eq!(visits, 2, "must stop as soon as page 15 matches");
+        assert_eq!(asked_any(10 * PAGE, 20 * PAGE, |_, w| w > 100), Some(false));
+
+        // `writes_into` reuses buffer capacity and returns exact journal entries.
+        let mut buf = vec![(999, 999); 4];
+        let now = writes_into(10 * PAGE, 20 * PAGE, &mut buf);
+        assert_eq!(now, Some(42));
+        assert_eq!(buf, vec![(11, 5), (15, 30), (18, 42)]);
+        assert_eq!(asked(10 * PAGE, 20 * PAGE), Some((42, buf.clone())));
+
+        let mut j = journal_write();
+        j.ahead = saved.0;
+        j.ahead_asked = saved.1;
+        j.written = saved.2;
     }
 }

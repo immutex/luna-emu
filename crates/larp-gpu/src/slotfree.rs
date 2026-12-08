@@ -119,6 +119,9 @@ impl Queue {
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
+            if ready.is_empty() {
+                ready.reserve(self.entries.len().min(64));
+            }
             let was_stamped = w.stamp != 0;
             early += u64::from(over && (!was_stamped || finished < w.stamp));
             waited_frames += frame.saturating_sub(w.frame);

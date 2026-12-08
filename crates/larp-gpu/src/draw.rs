@@ -429,6 +429,11 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// `(pso_raw, root_raw)` pairs already kept on `kept_list_id`, avoiding
+    /// repeated `HostList::keep_pair` mutex locks & COM AddRefs when a list
+    /// alternates between the same pipelines across draws.
+    kept_list_id: u64,
+    kept_psos: crate::host::FastSet<(usize, usize)>,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -571,8 +576,8 @@ impl Asker {
     }
 }
 
-/// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+/// Slots of a [`Memo`] (power of two).
+const MEMO_SLOTS: usize = 256;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -645,7 +650,7 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = ((h >> 56) as usize) & (MEMO_SLOTS - 1);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -2744,6 +2749,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            kept_list_id,
+            kept_psos,
             host_roots,
             sent: _,
             host_heaps,
@@ -2807,6 +2814,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *kept_list_id = 0;
+        kept_psos.reuse();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3807,13 +3816,22 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+            // The title may release the pipeline before it submits the list;
+            // keep each (pso, root) pair at most once per host list id.
+            let lid = list.id();
+            if self.kept_list_id != lid {
+                self.kept_psos.clear();
+                self.kept_list_id = lid;
+            }
+            if self.kept_psos.insert((pso_raw, root)) {
+                list.keep_pair(&p.pso, &p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3907,9 +3925,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),

@@ -261,6 +261,20 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Fast check set whenever any card-memory shadow records dirty CPU ranges
+/// ([`Shadow::card_changed`]) and cleared when [`card_dirty`] drains them.
+static CARD_DIRTY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Reusable buffer for [`crate::watch::writes_into`] across parallel refresh workers.
+    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether any card-memory shadow may have un-sent dirty CPU ranges.
+#[inline]
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_DIRTY_ANY.load(Ordering::Acquire)
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -448,6 +462,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_DIRTY_ANY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -2804,12 +2821,14 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
-            None => Some(1),
+        busy.into_iter().find_map(|(a, e)| {
+            match crate::watch::asked_any(a, e, |page, write| {
+                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+            }) {
+                Some(true) => Some(2),
+                Some(false) => None,
+                None => Some(1),
+            }
         })
     }
 
@@ -3078,7 +3097,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+                let found = crate::watch::writes_into(first, last, &mut written);
+                if let Some(now) = found {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3088,6 +3109,7 @@ impl Shadow {
                         crate::askwhy::asked(first, last, us);
                     }
                     let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3098,6 +3120,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3166,7 +3189,9 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+            let found = crate::watch::writes_into(from, to, &mut written);
+            if let Some(now) = found {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3176,6 +3201,7 @@ impl Shadow {
                     crate::askwhy::asked(from, to, us);
                 }
                 let copied = self.copy_stale(from, to, now, &written);
+                WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3184,6 +3210,7 @@ impl Shadow {
                 }
                 return copied;
             }
+            WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
@@ -3341,6 +3368,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        CARD_DIRTY_ANY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
