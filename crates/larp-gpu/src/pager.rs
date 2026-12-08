@@ -200,6 +200,16 @@ const SMALL_RESERVE_BYTES: u64 = 128 << 20;
 /// lowered it (`0` if never lowered).
 static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
+/// Computes the native ceiling stored for the small-allocation reserve:
+/// enabled only for an explicit `--stream-budget` (`BUDGET_ASKED`) when DXGI
+/// adapter budget telemetry (`process_budget > 0`) is available; automatic
+/// low-VRAM budgets (`BUDGET_AUTO`) and unknown process budgets fail closed
+/// (`0`, no reserve).
+#[inline]
+fn small_reserve_native_ceiling(from: u8, own: u64, process_budget: u64) -> u64 {
+    if from == BUDGET_ASKED && process_budget > 0 { own } else { 0 }
+}
+
 /// Returns the effective pool budget ceiling for a hand-out of `bytes`:
 /// large allocations always respect `budget`, while small allocations
 /// (`<= SMALL_RESERVE_MAX_ALLOC`) may draw from up to [`SMALL_RESERVE_BYTES`]
@@ -289,17 +299,32 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    NATIVE_BUDGET.store(own, Relaxed);
+    let reserve_ceiling = small_reserve_native_ceiling(from, own, process);
+    NATIVE_BUDGET.store(reserve_ceiling, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if reserve_ceiling > asked {
+        let reserve_mb = budget_limit_for(SMALL_RESERVE_MAX_ALLOC, asked, reserve_ceiling).saturating_sub(asked) >> 20;
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB (+{} MB reserve for <=256 KiB \
+             allocations, {}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            reserve_mb,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1336,6 +1361,12 @@ mod tests {
 
         // Near-native lowered budget is clamped to the native ceiling.
         assert_eq!(budget_limit_for(64 * KIB, (6236 - 32) * MIB, native), native);
+
+        // Reserve activates only for explicit `--stream-budget` with known adapter budget;
+        // `BUDGET_AUTO` and unknown `process_budget == 0` fail closed.
+        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB), native);
+        assert_eq!(small_reserve_native_ceiling(BUDGET_AUTO, native, 7131 * MIB), 0);
+        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 0), 0);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
