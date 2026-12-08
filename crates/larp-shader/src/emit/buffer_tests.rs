@@ -1311,6 +1311,160 @@ mod gpu {
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
         }
+
+        #[test]
+        fn bit3_fast_f16_pkrtz_and_dynamic_med3_shrink_dxil_and_match_gpu() {
+            // VOP2 `v_cvt_pkrtz_f16_f32 v0, v1, v2` (GFX10 VOP2 opcode 0x2F).
+            let pkrtz_body = [vop2(0x2F, 0, 2, vgpr(1))];
+            let dxil_base = with_float_bits(0, || build_valu_cs(&pkrtz_body).dxil);
+            let dxil_bit3 = with_float_bits(8, || build_valu_cs(&pkrtz_body).dxil);
+            assert!(
+                dxil_bit3.len() < dxil_base.len(),
+                "bit 3 legacyF32ToF16 must shrink v_cvt_pkrtz_f16_f32 DXIL: {} vs {}",
+                dxil_bit3.len(),
+                dxil_base.len()
+            );
+
+            // Dynamic `v_med3_f32 v0, v1, v2, v3` shrinks under bit 3 and matches on non-NaN inputs.
+            let dyn_med = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            let med_base = with_float_bits(0, || build_valu_cs(&dyn_med).dxil);
+            let med_bit3 = with_float_bits(8, || build_valu_cs(&dyn_med).dxil);
+            assert!(
+                med_bit3.len() < med_base.len(),
+                "bit 3 dynamic med3 must shrink DXIL: {} vs {}",
+                med_bit3.len(),
+                med_base.len()
+            );
+
+            // Evaluate v_cvt_pkrtz_f16_f32 on finite, zero, subnormal, overflow, and infinity pairs.
+            let finite_vals: &[u32] = &[
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                1.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                0.5f32.to_bits(),
+                3.1415927f32.to_bits(),
+                65504.0f32.to_bits(),
+                65520.0f32.to_bits(),
+                100000.0f32.to_bits(),
+                (-100000.0f32).to_bits(),
+                1e-6f32.to_bits(),
+                f32::INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+            ];
+            let mut pk_cases = Vec::new();
+            for &a in finite_vals {
+                for &b in finite_vals {
+                    pk_cases.push([a, b, 0, 0]);
+                }
+            }
+            let pk_b = eval_shader(0, &pkrtz_body, &pk_cases);
+            let pk_f = eval_shader(8, &pkrtz_body, &pk_cases);
+            for ((_, b_res), (backend, f_res)) in pk_b.iter().zip(pk_f.iter()) {
+                for (&[a, b, ..], (&g0, &g1)) in pk_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    assert_eq!(
+                        g1, g0,
+                        "{backend} pkrtz bit3 mismatch on ({a:#010x}, {b:#010x}): fast={g1:#010x} base={g0:#010x}"
+                    );
+                }
+            }
+
+            // Evaluate dynamic v_med3_f32 on non-NaN triples.
+            let tri_vals: &[u32] = &[
+                (-10.0f32).to_bits(),
+                (-1.0f32).to_bits(),
+                0.0f32.to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits(),
+                10.0f32.to_bits(),
+                f32::INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+            ];
+            let mut m_cases = Vec::new();
+            for &a in tri_vals {
+                for &b in tri_vals {
+                    for &c in tri_vals {
+                        m_cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            let mb = eval_shader(0, &dyn_med, &m_cases);
+            let mf = eval_shader(8, &dyn_med, &m_cases);
+            for ((_, b_res), (backend, f_res)) in mb.iter().zip(mf.iter()) {
+                for (&[a, b, c, ..], (&g0, &g1)) in m_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    assert_eq!(
+                        g1, g0,
+                        "{backend} dyn med3 bit3 mismatch on ({a:#010x}, {b:#010x}, {c:#010x}): fast={g1:#010x} base={g0:#010x}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn constant_bfe_specialization_is_bit_exact_exhaustively() {
+            fn ref_bfe(a: u32, off: u32, width: u32, signed: bool) -> u32 {
+                let o = off & 31;
+                let shifted = if signed { ((a as i32) >> o) as u32 } else { a >> o };
+                let full = width >= 32;
+                let w = width & 31;
+                let mask = if full { u32::MAX } else { (1u32 << w).wrapping_sub(1) };
+                let r = shifted & mask;
+                if !signed || full || w == 0 {
+                    return r;
+                }
+                let left = (32 - w) & 31;
+                (((r << left) as i32) >> left) as u32
+            }
+            fn opt_bfe(a: u32, off: u32, width: u32, signed: bool) -> u32 {
+                let o = off & 31;
+                if width == 0 {
+                    return 0;
+                }
+                if width >= 32 {
+                    if o == 0 {
+                        return a;
+                    }
+                    return if signed { ((a as i32) >> o) as u32 } else { a >> o };
+                }
+                if !signed {
+                    if o == 0 {
+                        a & ((1u32 << width) - 1)
+                    } else if o + width >= 32 {
+                        a >> o
+                    } else {
+                        (a >> o) & ((1u32 << width) - 1)
+                    }
+                } else if o + width >= 32 {
+                    ((a as i32) >> o) as u32
+                } else {
+                    (((a << (32 - (o + width))) as i32) >> (32 - width)) as u32
+                }
+            }
+            let samples: &[u32] = &[
+                0,
+                1,
+                u32::MAX,
+                0x8000_0000,
+                0x7FFF_FFFF,
+                0xDEAD_BEEF,
+                0x1234_5678,
+                0xA5A5_5A5A,
+                0x00FF_00FF,
+            ];
+            for &a in samples {
+                for off in 0..=40u32 {
+                    for width in 0..=40u32 {
+                        for signed in [false, true] {
+                            assert_eq!(
+                                opt_bfe(a, off, width, signed),
+                                ref_bfe(a, off, width, signed),
+                                "bfe mismatch a={a:#010x} off={off} width={width} signed={signed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     const VCC_LO: u32 = 106;

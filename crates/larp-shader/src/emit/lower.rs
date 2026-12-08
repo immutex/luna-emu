@@ -2481,16 +2481,17 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia { raw_bits & 0b1111 } else { 0 }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// bit 2: two-constant med3 clamp, bit 3: hardware f32->f16 RTZ/RNE, native f16
+/// min/max/med3, and dynamic med3 without NaN-payload checks). Opt-in on NVIDIA via
+/// `LARP_HOST_FLOAT=1` (or bitmask `1..15`); defaults to `0` (off).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -2499,9 +2500,9 @@ pub fn host_float_bits() -> u32 {
             if s == "0" || s.eq_ignore_ascii_case("off") {
                 Some(0)
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                Some(0b111)
+                Some(0b1111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                s.parse::<u32>().ok().map(|b| b & 0b1111)
             }
         }).unwrap_or(0)
     });
@@ -5552,6 +5553,11 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
     }
 
+    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
+    }
+
     fn fmad_f16(&mut self, a: V, b: V, c: V) -> V {
         let f16t = self.s.m.half();
         self.s
@@ -5566,10 +5572,24 @@ impl<'a> Lower<'a> {
     /// zero either way); an overflow is the largest half; a NaN keeps the top of its
     /// payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        // NVIDIA host float fast-path (`LARP_HOST_FLOAT=1`, bit 3):
+        // - RTZ (`v_cvt_pkrtz_f16_f32`): hardware `dx.op.legacyF32ToF16` (1 op vs 30).
+        // - RNE with native f16: hardware `fptrunc` directly without 11-op NaN payload copy.
+        if rtz && host_float_bits() & 8 != 0 {
+            return self
+                .s
+                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
+        if !rtz && host_uses_native_f16() && host_float_bits() & 8 != 0 {
+            self.s.flags |= flags::NATIVE_LOW_PRECISION;
+            let f16t = self.s.m.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            return self.half_to_i32(h);
+        }
         if !rtz && !host_uses_native_f16() {
             return self.f16_bits_nearest(f);
         }
-        let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5681,6 +5701,45 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        // Bit-exact constant (off, width) specialization: replaces 14-20 ops with 0-2 ops.
+        if let (Some((_, raw_off)), Some((_, raw_w))) =
+            (self.s.m.int_k(off), self.s.m.int_k(width))
+        {
+            let o = (raw_off as u32) & 31;
+            let w = raw_w as u32;
+            if w == 0 {
+                return self.s.m.i32(0);
+            }
+            if w >= 32 {
+                if o == 0 {
+                    return a;
+                }
+                let sh = self.s.m.i32(o);
+                return self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh);
+            }
+            if !signed {
+                if o == 0 {
+                    let mask = self.s.m.i32((1u32 << w) - 1);
+                    return self.s.m.bin(c, Bin::And, a, mask);
+                }
+                let sh = self.s.m.i32(o);
+                let shifted = self.s.m.bin(c, Bin::LShr, a, sh);
+                if o + w >= 32 {
+                    return shifted;
+                }
+                let mask = self.s.m.i32((1u32 << w) - 1);
+                return self.s.m.bin(c, Bin::And, shifted, mask);
+            } else {
+                if o + w >= 32 {
+                    let sh = self.s.m.i32(o);
+                    return self.s.m.bin(c, Bin::AShr, a, sh);
+                }
+                let shl = self.s.m.i32(32 - (o + w));
+                let ashr = self.s.m.i32(32 - w);
+                let up = self.s.m.bin(c, Bin::Shl, a, shl);
+                return self.s.m.bin(c, Bin::AShr, up, ashr);
+            }
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -5748,6 +5807,13 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if host_float_bits() & 8 != 0
+            && !self.s.m.float_k(a).is_some_and(f32::is_nan)
+            && !self.s.m.float_k(b).is_some_and(f32::is_nan)
+            && !self.s.m.float_k(third).is_some_and(f32::is_nan)
+        {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -11600,9 +11666,13 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
+                let r = if host_uses_native_f16() {
+                    let h = self.i32_to_half(a);
+                    self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
+                } else {
+                    self.s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a])
+                };
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -12307,17 +12377,19 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         if native_f16
-            && matches!(
+            && (matches!(
                 name,
                 "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
-            )
+            ) || (host_float_bits() & 8 != 0 && matches!(name, "v_max_f16" | "v_min_f16")))
         {
             let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                 "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
                 "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
-                _ => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_max_f16" => self.binary_f16(35, a, b),
+                _ => self.binary_f16(36, a, b),
             };
             return half_result(self, r);
         }
@@ -12334,10 +12406,11 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if native_f16
-            && matches!(
+            && (matches!(
                 name,
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16"
-            )
+            ) || (host_float_bits() & 8 != 0
+                && matches!(name, "v_max3_f16" | "v_min3_f16" | "v_med3_f16")))
         {
             let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -12355,7 +12428,23 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_f16_src(inst, 2)?
             };
-            let r = self.fmad_f16(a, b, acc);
+            let r = match name {
+                "v_max3_f16" => {
+                    let t = self.binary_f16(35, a, b);
+                    self.binary_f16(35, t, acc)
+                }
+                "v_min3_f16" => {
+                    let t = self.binary_f16(36, a, b);
+                    self.binary_f16(36, t, acc)
+                }
+                "v_med3_f16" => {
+                    let lo = self.binary_f16(36, a, b);
+                    let hi = self.binary_f16(35, a, b);
+                    let t = self.binary_f16(36, hi, acc);
+                    self.binary_f16(35, lo, t)
+                }
+                _ => self.fmad_f16(a, b, acc),
+            };
             return half_result(self, r);
         }
         if float3.contains(&name) {
@@ -12640,7 +12729,8 @@ impl<'a> Lower<'a> {
         let native_f16 = float
             && host_uses_native_f16()
             && self.mode16 != Some(3)
-            && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
+            && (matches!(op, "add_f16" | "mul_f16" | "fma_f16")
+                || (host_float_bits() & 8 != 0 && matches!(op, "min_f16" | "max_f16")));
         if native_f16 {
             let mut halves = Vec::new();
             for high in [false, true] {
@@ -12658,6 +12748,8 @@ impl<'a> Lower<'a> {
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.binary_f16(36, xs[0], xs[1]),
+                    "max_f16" => self.binary_f16(35, xs[0], xs[1]),
                     _ => self.fmad_f16(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
@@ -12860,7 +12952,10 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
+                let w = match self.s.m.int_k(w) {
+                    Some((_, kw)) => self.s.m.i32((kw as u32) & 31),
+                    None => m31(self, w),
+                };
                 self.bfe(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
@@ -12889,23 +12984,38 @@ impl<'a> Lower<'a> {
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if name == "v_alignbyte_b32" {
-                    let three = k(self, 3);
-                    let t = self.s.m.bin(c, Bin::And, sh, three);
-                    let k3 = k(self, 3);
-                    self.s.m.bin(c, Bin::Shl, t, k3)
+                if let Some((_, raw_sh)) = self.s.m.int_k(sh) {
+                    let shift = if name == "v_alignbyte_b32" {
+                        ((raw_sh as u32) & 3) << 3
+                    } else {
+                        (raw_sh as u32) & 31
+                    };
+                    if shift == 0 {
+                        b
+                    } else {
+                        let lo = self.s.m.bin(c, Bin::LShr, b, k(self, shift));
+                        let hi = self.s.m.bin(c, Bin::Shl, a, k(self, 32 - shift));
+                        self.s.m.bin(c, Bin::Or, lo, hi)
+                    }
                 } else {
-                    m31(self, sh)
-                };
-                let k32 = k(self, 32);
-                let lo = self.s.m.bin(c, Bin::LShr, b, sh);
-                let left = self.s.m.bin(c, Bin::Sub, k32, sh);
-                let left = m31(self, left);
-                let hi = self.s.m.bin(c, Bin::Shl, a, left);
-                let zero = k(self, 0);
-                let none = self.s.m.cmp(c, pred::EQ, sh, zero);
-                let hi = self.s.m.select(c, none, zero, hi);
-                self.s.m.bin(c, Bin::Or, lo, hi)
+                    let sh = if name == "v_alignbyte_b32" {
+                        let three = k(self, 3);
+                        let t = self.s.m.bin(c, Bin::And, sh, three);
+                        let k3 = k(self, 3);
+                        self.s.m.bin(c, Bin::Shl, t, k3)
+                    } else {
+                        m31(self, sh)
+                    };
+                    let k32 = k(self, 32);
+                    let lo = self.s.m.bin(c, Bin::LShr, b, sh);
+                    let left = self.s.m.bin(c, Bin::Sub, k32, sh);
+                    let left = m31(self, left);
+                    let hi = self.s.m.bin(c, Bin::Shl, a, left);
+                    let zero = k(self, 0);
+                    let none = self.s.m.cmp(c, pred::EQ, sh, zero);
+                    let hi = self.s.m.select(c, none, zero, hi);
+                    self.s.m.bin(c, Bin::Or, lo, hi)
+                }
             }
             "v_bfrev_b32" => {
                 let a = s(self, 0)?;
