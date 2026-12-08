@@ -1986,9 +1986,9 @@ mod tests {
         let queue_value_wait = |q: This, word: &'static AtomicU64| {
             let wait = crate::list::ValueWait::for_test(word.as_ptr() as u64, EQUAL, 1, Some(u32::MAX));
             lock(&queue(q).held).push(Held::Value(wait));
-            let mut waiting = lock(&WAITING);
+            let mut waiting = lock(waiting_queues());
             if !waiting.contains(&(q as usize)) {
-                waiting.push(q as usize);
+                std::sync::Arc::make_mut(&mut *waiting).push(q as usize);
             }
         };
 
@@ -2017,8 +2017,8 @@ mod tests {
             }
             assert_eq!(crate::fence::value(presenting_done), 5);
             assert_eq!(crate::fence::value(other_done), 0);
-            assert!(!lock(&WAITING).contains(&(presenting as usize)));
-            assert!(lock(&WAITING).contains(&(other as usize)));
+            assert!(!lock(waiting_queues()).contains(&(presenting as usize)));
+            assert!(lock(waiting_queues()).contains(&(other as usize)));
             assert!(*lock(&STANDS_AT_VALUE.0));
 
             // Satisfy `other`'s value wait through the seam: normal pass drains it and clears STANDS_AT_VALUE.
@@ -2030,7 +2030,7 @@ mod tests {
                 });
             }
             assert_eq!(crate::fence::value(other_done), 7);
-            assert!(!lock(&WAITING).contains(&(other as usize)));
+            assert!(!lock(waiting_queues()).contains(&(other as usize)));
             assert!(!*lock(&STANDS_AT_VALUE.0));
 
             assert_eq!(release_com(presenting), 0);
