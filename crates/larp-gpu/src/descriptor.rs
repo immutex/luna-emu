@@ -1434,7 +1434,31 @@ pub(crate) fn sweep_stale_kept() -> usize {
         cleared += host.sweep_stale_kept(start, u64::from(step), &generations);
     }
     if cleared > 0 {
-        tracing::debug!(cleared, "descriptor sweep: unpinned stale static kept slots");
+        static CLEARED_WINDOW: AtomicU64 = AtomicU64::new(0);
+        static CLEARED_TOTAL: AtomicU64 = AtomicU64::new(0);
+        static LAST_INFO: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        CLEARED_WINDOW.fetch_add(cleared as u64, Ordering::Relaxed);
+        let total = CLEARED_TOTAL.fetch_add(cleared as u64, Ordering::Relaxed) + cleared as u64;
+        let now = std::time::Instant::now();
+        let should_log = {
+            let mut last = LAST_INFO.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(60)) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_log {
+            let window = CLEARED_WINDOW.swap(0, Ordering::Relaxed);
+            tracing::info!(
+                unpinned_window = window,
+                unpinned_total = total,
+                "descriptor sweep: unpinned {window} stale static kept slots ({total} total)"
+            );
+        } else {
+            tracing::debug!(cleared, "descriptor sweep: unpinned stale static kept slots");
+        }
     }
     cleared
 }
