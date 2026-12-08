@@ -3525,7 +3525,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if let Some(post) = &post {
+            l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            l.keep(&post.resource);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3568,16 +3576,7 @@ fn give_sizes(
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
-    if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
-        l.keep(&post.resource);
-    }
+    let mut copied_uav: Vec<ID3D12Resource> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3617,11 +3616,19 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            if copy.host_shape().1.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && !copied_uav.iter().any(|r| r.as_raw() == copy.buffer.as_raw())
+            {
+                copied_uav.push(copy.buffer.clone());
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !copied_uav.is_empty() {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied_uav.iter().map(uav_barrier_for).collect();
+        // SAFETY: an open list; every resource in `copied_uav` is alive and allows UAV access.
+        unsafe { l.list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
