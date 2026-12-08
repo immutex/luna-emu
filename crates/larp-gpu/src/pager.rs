@@ -224,6 +224,16 @@ fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
     }
 }
 
+/// Returns whether a hand-out of `alloc_bytes` (charging `charge_bytes` against
+/// `used`) fits under the effective pool ceiling (`budget_limit_for`). Used by
+/// both `State::slots` (passing `asked` as `alloc_bytes` and `PAGE` as
+/// `charge_bytes`) and `map` (passing `total` for both).
+#[inline]
+fn allows_handout(used: u64, alloc_bytes: u64, charge_bytes: u64, budget: u64, native_budget: u64) -> bool {
+    let limit = budget_limit_for(alloc_bytes, budget, native_budget);
+    used.saturating_add(charge_bytes) <= limit
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -768,8 +778,7 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        let limit = budget_limit_for(PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed));
-        if t.used().saturating_add(PAGE as u64) > limit {
+        if !allows_handout(t.used(), asked, PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed)) {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -892,8 +901,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    let limit = budget_limit_for(total, t.budget(), NATIVE_BUDGET.load(Relaxed));
-    if t.used().saturating_add(total) > limit {
+    if !allows_handout(t.used(), total, total, t.budget(), NATIVE_BUDGET.load(Relaxed)) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1367,6 +1375,16 @@ mod tests {
         assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB), native);
         assert_eq!(small_reserve_native_ceiling(BUDGET_AUTO, native, 7131 * MIB), 0);
         assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 0), 0);
+
+        // Call-site seam (`allows_handout` used by both `slots()` and `map()`):
+        // - Crossing `used == lowered` with a 64 KiB small page or exact 256 KiB map succeeds.
+        assert!(allows_handout(lowered, 64 * KIB, PAGE as u64, lowered, native));
+        assert!(allows_handout(lowered, 256 * KIB, 256 * KIB, lowered, native));
+        // - Just above 256 KiB (e.g. multi-slot `asked > 256 KiB` or 260 KiB map) is refused at `lowered`.
+        assert!(!allows_handout(lowered, 256 * KIB + SLOT as u64, PAGE as u64, lowered, native));
+        assert!(!allows_handout(lowered, 256 * KIB + PAGE as u64, 256 * KIB + PAGE as u64, lowered, native));
+        // - Once the 128 MiB reserve is full, even a 64 KiB small page is refused cleanly.
+        assert!(!allows_handout((2800 + 128) * MIB, 64 * KIB, PAGE as u64, lowered, native));
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
