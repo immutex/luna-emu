@@ -2031,6 +2031,104 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum GuardDrop {
+    IndexLenZero = 0,
+    NoZerosBuffer = 1,
+}
+
+static GUARD_DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GUARD_DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GuardDropReport {
+    None,
+    Warn,
+    Debug,
+}
+
+fn record_guard_drop_in(counters: &[AtomicU64; 2], reason: GuardDrop, message: &str) -> bool {
+    if counters[reason as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!("{message}");
+    }
+    false
+}
+
+/// Records a guard-triggered draw/dispatch drop and logs `message` once on the first occurrence.
+fn record_guard_drop(reason: GuardDrop, message: &str) -> bool {
+    record_guard_drop_in(&GUARD_DROPPED, reason, message)
+}
+
+fn guard_drop_totals(counters: &[AtomicU64; 2]) -> [u64; 2] {
+    std::array::from_fn(|i| counters[i].load(Ordering::Relaxed))
+}
+
+fn next_guard_drop_report(logged: &AtomicU64, total: u64) -> GuardDropReport {
+    if total == 0 {
+        return GuardDropReport::None;
+    }
+    let prev = logged.fetch_max(total, Ordering::Relaxed);
+    if total <= prev {
+        GuardDropReport::None
+    } else if prev == 0 {
+        GuardDropReport::Warn
+    } else {
+        GuardDropReport::Debug
+    }
+}
+
+/// Logs updated cumulative counts of guard-triggered draw drops when non-zero
+/// (`warn!` once on first occurrence, `debug!` thereafter).
+pub(crate) fn report_guard_drops() {
+    let counts = guard_drop_totals(&GUARD_DROPPED);
+    let total: u64 = counts.iter().sum();
+    match next_guard_drop_report(&GUARD_DROPPED_LOGGED, total) {
+        GuardDropReport::None => {}
+        GuardDropReport::Warn => {
+            tracing::warn!(
+                total,
+                index_len_zero = counts[0],
+                no_zeros_buffer = counts[1],
+                "draw: cumulative draws/dispatches dropped by binding guards"
+            );
+        }
+        GuardDropReport::Debug => {
+            tracing::debug!(
+                total,
+                index_len_zero = counts[0],
+                no_zeros_buffer = counts[1],
+                "draw: cumulative draws/dispatches dropped by binding guards"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod guard_drop_tests {
+    use super::*;
+
+    #[test]
+    fn guard_drop_logs_once_per_reason_and_tracks_cumulative_counts() {
+        let counters: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let drop = |reason, message| record_guard_drop_in(&counters, reason, message);
+        assert!(!drop(GuardDrop::IndexLenZero, "index len zero"));
+        assert!(!drop(GuardDrop::IndexLenZero, "index len zero"));
+        assert!(!drop(GuardDrop::NoZerosBuffer, "no zeros"));
+        assert_eq!(guard_drop_totals(&counters), [2, 1]);
+    }
+
+    #[test]
+    fn guard_drop_report_warns_once_then_debugs_on_subsequent_updates() {
+        let logged = AtomicU64::new(0);
+        assert_eq!(next_guard_drop_report(&logged, 0), GuardDropReport::None);
+        assert_eq!(next_guard_drop_report(&logged, 2), GuardDropReport::Warn);
+        assert_eq!(next_guard_drop_report(&logged, 2), GuardDropReport::None);
+        assert_eq!(next_guard_drop_report(&logged, 5), GuardDropReport::Debug);
+        assert_eq!(next_guard_drop_report(&logged, 5), GuardDropReport::None);
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -2131,17 +2229,39 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+/// Binds host address `gpu` as the root view (`Arg::Srv` or `Arg::Cbv`) at `param`,
+/// or falls back to `crate::shadow::zeros` when `gpu` is `None`. False if unavailable.
+fn root_at(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
-        return false;
+        return record_guard_drop(
+            GuardDrop::NoZerosBuffer,
+            "draw: dropped, root view zeros fallback buffer unavailable",
+        );
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// Binds host address `gpu` as the root SRV at `param`, or with none the
+/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
+/// if there is nothing to bind.
+fn root_srv_at(
+    sent: &mut Sent,
+    list: &HostList,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
+    root_at(sent, list, Arg::Srv, gpu, param, compute)
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -3293,13 +3413,18 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let len = u64::from(v.size).min(shadow.left(v.address));
+                if len == 0 {
+                    whole = false;
+                    continue;
+                }
+                shadow.refresh(list, v.address, len, Ask::sized(Who::Vertex, len));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: len as u32,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, len));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -3318,15 +3443,22 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            let len = u64::from(v.size).min(shadow.left(v.address));
+            if len == 0 {
+                return record_guard_drop(
+                    GuardDrop::IndexLenZero,
+                    "draw: dropped, clamped index buffer length is 0",
+                );
+            }
+            shadow.refresh(list, v.address, len, Ask::sized(Who::Index, len));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: len as u32,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, len));
             self.input_index = Some(index_key);
         }
         true
@@ -3614,7 +3746,12 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3625,7 +3762,14 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!(
+                                    "view heap: a shader reads buffers through one that is not set"
+                                );
+                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3633,7 +3777,8 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -3656,11 +3801,10 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {

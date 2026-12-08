@@ -1523,9 +1523,26 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
+    ///
+    /// Yields a null view for `len < 4` (previously at least 1 element) or when
+    /// no 4-byte element fits before the addressable limit; all callers pass
+    /// multiples of 16.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: `buffer` is a live D3D12 resource.
+        let width = unsafe { buffer.GetDesc().Width };
+        let elements = raw_buffer_elements(
+            width,
+            offset,
+            len,
+            false,
+            crate::byteviews::supported(&host.device),
+            crate::host::on_wine(),
+        );
+        if elements == 0 {
+            self.null_raw_at(index);
+            return;
+        }
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1556,9 +1573,18 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
+    ///
+    /// Yields a null view for `len < 4` (previously at least 1 element) or when
+    /// no 4-byte element fits in `buffer`; all callers pass multiples of 16.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: `buffer` is a live D3D12 resource.
+        let width = unsafe { buffer.GetDesc().Width };
+        let elements = raw_buffer_elements(width, offset, len, true, false, crate::host::on_wine());
+        if elements == 0 {
+            self.null_raw_uav_at(index);
+            return;
+        }
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -2450,6 +2476,36 @@ pub(super) fn shifts_line(frames: f64) {
     );
 }
 
+/// Maximum end byte offset for element-placed buffer SRVs on Microsoft's
+/// D3D12 runtime (`crate::byteviews`: measured on D3D12Core 10.0.26100.9278
+/// and Agility SDK 1.620.2, where views ending at `0xFFFFFFC0` succeed and
+/// `0xFFFFFFF0` remove the device; UAVs and vkd3d-proton under Wine are not
+/// held to it).
+const LEGACY_SRV_END: u64 = 0xFFFF_FFC0;
+
+/// Computes clamped `NumElements` for a raw buffer SRV (`unordered = false`)
+/// or UAV (`unordered = true`).
+///
+/// Yields `0` (so `raw_at`/`raw_uav_at` yields a null view) when `len < 4`
+/// (previously clamped to at least 1 element) or no 4-byte element fits
+/// before the addressable end; all callers pass multiples of 16. Non-Wine
+/// non-byte-offset SRVs cap addressable width at [`LEGACY_SRV_END`], while
+/// UAVs, byte-offset SRVs, and Wine (`vkd3d-proton`) use full buffer width.
+fn raw_buffer_elements(
+    width: u64,
+    offset: u64,
+    len: u64,
+    unordered: bool,
+    byteviews_supported: bool,
+    on_wine: bool,
+) -> u32 {
+    let legacy = !unordered && !byteviews_supported && !on_wine;
+    let end_limit = if legacy { LEGACY_SRV_END } else { u64::MAX };
+    let capped_width = width.min(end_limit);
+    let avail = capped_width.saturating_sub(offset) / 4;
+    (len / 4).min(avail).min(u64::from(u32::MAX)) as u32
+}
+
 /// Whether the host accepts a buffer view with these fields of a buffer of
 /// `width` bytes. It removes the device for one it does not (view creation
 /// returns nothing), and the console is laxer: the title's heap holds
@@ -2457,7 +2513,41 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+fn buffer_view_ok(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    unordered: bool,
+) -> bool {
+    let byteviews_supported = host().is_some_and(|h| crate::byteviews::supported(&h.device));
+    buffer_view_ok_with_limit(
+        format,
+        first,
+        count,
+        stride,
+        raw,
+        width,
+        unordered,
+        byteviews_supported,
+        crate::host::on_wine(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn buffer_view_ok_with_limit(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    unordered: bool,
+    byteviews_supported: bool,
+    on_wine: bool,
+) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2480,11 +2570,13 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             _ => return false,
         }
     };
+    let legacy = !unordered && !byteviews_supported && !on_wine;
+    let end_limit = if legacy { LEGACY_SRV_END } else { u64::MAX };
     count > 0
         && first
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
-            .is_some_and(|end| end <= width)
+            .is_some_and(|end| end <= width && end <= end_limit)
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -3033,7 +3125,7 @@ fn buffer_srv_on(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3165,7 +3257,7 @@ fn buffer_uav(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -4744,6 +4836,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn buffer_view_ok_enforces_4gib_limit_for_legacy_srv_only_and_allows_uav_and_byteviews() {
+        const WIDE: u64 = 0x1_0000_2000;
+        // 16-byte aligned raw start 16 bytes before LEGACY_SRV_END; counts 3/4/5 end at -4, +0, +4.
+        const FIRST: u64 = (LEGACY_SRV_END - 16) / 4;
+        const ABOVE_FIRST: u64 = LEGACY_SRV_END / 4;
+        let raw_ok = |first, count, unordered, byteviews, on_wine| {
+            buffer_view_ok_with_limit(
+                DXGI_FORMAT_R32_TYPELESS,
+                first,
+                count,
+                0,
+                true,
+                WIDE,
+                unordered,
+                byteviews,
+                on_wine,
+            )
+        };
+
+        // Legacy SRV (unordered=false, byteviews_supported=false, on_wine=false): capped at LEGACY_SRV_END.
+        assert!(raw_ok(FIRST, 3, false, false, false));
+        assert!(raw_ok(FIRST, 4, false, false, false));
+        assert!(!raw_ok(FIRST, 5, false, false, false));
+        assert!(!raw_ok(ABOVE_FIRST, 4, false, false, false));
+
+        // Wine SRV (on_wine=true): vkd3d-proton allows SRVs ending past LEGACY_SRV_END within buffer width.
+        assert!(raw_ok(FIRST, 5, false, false, true));
+        assert!(raw_ok(ABOVE_FIRST, 4, false, false, true));
+        assert!(!raw_ok(WIDE / 4, 1, false, false, true));
+
+        // Byte-offset SRV (byteviews_supported=true): allowed above LEGACY_SRV_END within buffer width.
+        assert!(raw_ok(FIRST, 5, false, true, false));
+        assert!(raw_ok(ABOVE_FIRST, 4, false, true, false));
+
+        // UAV (unordered=true): bypasses LEGACY_SRV_END even when byteviews_supported=false and on_wine=false.
+        assert!(raw_ok(FIRST, 3, true, false, false));
+        assert!(raw_ok(FIRST, 4, true, false, false));
+        assert!(raw_ok(FIRST, 5, true, false, false));
+        assert!(raw_ok(ABOVE_FIRST, 4, true, false, false));
+        assert!(!raw_ok(WIDE / 4, 1, true, false, false));
+
+        // raw_at / raw_uav_at element calculation respects the same SRV/Wine/UAV boundary and yields 0 for len < 4.
+        let raw_elems = |offset, len, unordered, byteviews, on_wine| {
+            raw_buffer_elements(WIDE, offset, len, unordered, byteviews, on_wine)
+        };
+        assert_eq!(raw_elems(LEGACY_SRV_END - 16, 16, false, false, false), 4);
+        assert_eq!(raw_elems(LEGACY_SRV_END - 16, 32, false, false, false), 4);
+        assert_eq!(raw_elems(LEGACY_SRV_END, 16, false, false, false), 0);
+        assert_eq!(raw_elems(LEGACY_SRV_END + 16, 16, false, false, false), 0);
+        assert_eq!(raw_elems(LEGACY_SRV_END - 16, 32, false, false, true), 8);
+        assert_eq!(raw_elems(LEGACY_SRV_END, 16, false, false, true), 4);
+        assert_eq!(raw_elems(WIDE, 16, false, false, true), 0);
+        assert_eq!(raw_elems(LEGACY_SRV_END, 16, false, true, false), 4);
+        assert_eq!(raw_elems(LEGACY_SRV_END, 16, true, false, false), 4);
+        assert_eq!(raw_elems(WIDE, 16, true, false, false), 0);
+        assert_eq!(raw_elems(0, 3, false, false, false), 0);
+        assert_eq!(raw_elems(0, 0, true, false, false), 0);
     }
 
     #[test]
