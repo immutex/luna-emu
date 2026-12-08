@@ -17543,7 +17543,7 @@ mod wave_base_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was = super::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
         let lowered = super::lower(&super::Parts {
             native: &native,
             p: &p,
@@ -17556,7 +17556,7 @@ mod wave_base_tests {
             mesh_stride: 0,
         })
         .expect("lower");
-        super::TEST_HOST_WAVE32.set(was);
+        super::TEST_HOST_WAVE.set(was);
         let dxil = lowered.dxil;
         if let Ok(mut v) = super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
