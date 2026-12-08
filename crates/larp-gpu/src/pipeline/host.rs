@@ -2115,7 +2115,7 @@ mod direct_tests {
                 container: Vec::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),
-                translation_state: std::sync::atomic::AtomicU8::new(super::TRANSLATION_DONE),
+                translation_state: std::sync::atomic::AtomicU8::new(crate::pipeline::TRANSLATION_DONE),
                 prequeued: std::sync::atomic::AtomicBool::new(true),
                 lists: translated(lists),
             })

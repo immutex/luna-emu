@@ -4283,6 +4283,7 @@ mod tests {
                 quad: OnceLock::new(),
                 translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
                 prequeued: AtomicBool::new(false),
+                lists: OnceLock::new(),
             })
         };
         let s_small = make_shader("small", 2048);
@@ -4320,6 +4321,7 @@ mod tests {
             quad: OnceLock::new(),
             translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
             prequeued: AtomicBool::new(false),
+            lists: OnceLock::new(),
         });
         let cold_sharing = Arc::new(Pending::new(vec![Arc::clone(&shared_shader)], None));
         let resident_sharing = Arc::new(Pending::new(vec![Arc::clone(&shared_shader)], None));
