@@ -15,7 +15,7 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Releaser, release_held};
+use crate::queue::{Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
@@ -30,6 +30,10 @@ impl GuestObject {
         // All object pointers are live, and the test names slots in the
         // applicable guest interface table.
         unsafe { *(*self.0).table().add(index) }
+    }
+
+    fn queue_slot(&self, legacy: usize) -> *const () {
+        self.slot(legacy + if crate::device::newer() { 2 } else { 0 })
     }
 }
 
@@ -60,6 +64,43 @@ fn queue(kind: u32) -> GuestObject {
         S_OK
     );
     GuestObject(result)
+}
+
+fn fence() -> GuestObject {
+    let mut result = null();
+    assert_eq!(
+        crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut result),
+        S_OK
+    );
+    GuestObject(result)
+}
+
+fn completed(fence: &GuestObject) -> u64 {
+    let get_completed_value: extern "system" fn(This) -> u64 = unsafe { transmute(fence.slot(8)) };
+    get_completed_value(fence.0)
+}
+
+fn queue_wait(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    let wait: extern "system" fn(This, This, u64) -> i32 =
+        unsafe { transmute(queue.queue_slot(15)) };
+    assert_eq!(wait(queue.0, fence.0, value), S_OK);
+}
+
+fn queue_signal(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    let signal: extern "system" fn(This, This, u64) -> i32 =
+        unsafe { transmute(queue.queue_slot(14)) };
+    assert_eq!(signal(queue.0, fence.0, value), S_OK);
+}
+
+fn fence_signal(fence: &GuestObject, value: u64) {
+    let signal: extern "system" fn(This, u64) -> i32 = unsafe { transmute(fence.slot(10)) };
+    assert_eq!(signal(fence.0, value), S_OK);
+}
+
+fn present_x(queue: &GuestObject) {
+    let present: extern "system" fn(This, u32, *const Plane, *const u8) -> i32 =
+        unsafe { transmute(queue.queue_slot(30)) };
+    assert_eq!(present(queue.0, 0, null(), null()), S_OK);
 }
 
 fn list(kind: u32, newer: bool) -> GuestObject {
@@ -126,8 +167,14 @@ impl GuestWords {
     }
 }
 
-fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, mask: u32) {
-    let list = list(DIRECT, newer);
+fn submit_wait32(
+    queue: &GuestObject,
+    kind: u32,
+    newer: bool,
+    words: &'static GuestWords,
+    mask: u32,
+) {
+    let list = list(kind, newer);
     let wait: extern "system" fn(This, u64, u32, u32, u32, u32) =
         unsafe { transmute(list.slot(if newer { 73 } else { 71 })) };
     wait(list.0, words.address(), EQUAL, 1, mask, 0);
@@ -136,7 +183,7 @@ fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, m
 }
 
 fn pump() {
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 fn check_runs_once(host: &Host, words: &GuestWords, case: &str) {
@@ -176,7 +223,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
     let producer = queue(COMPUTE_KIND);
     let producer_list = list(COMPUTE_KIND, false);
     let graphics_before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(consumer, false, &WORDS, 0xffff);
+    submit_wait32(consumer, DIRECT, false, &WORDS, 0xffff);
     check_held(
         host,
         &WORDS,
@@ -231,6 +278,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
@@ -243,14 +291,14 @@ fn wait32_mask_on_guest_queues() {
 
     static LEGACY: GuestWords = GuestWords::new(0xabcd_0001);
     static NEWER: GuestWords = GuestWords::new(0xabcd_0001);
-    submit_wait32(&consumer, false, &LEGACY, 0xffff);
+    submit_wait32(&consumer, DIRECT, false, &LEGACY, 0xffff);
     check_runs_once(host, &LEGACY, "legacy table masked EQUAL");
-    submit_wait32(&consumer, true, &NEWER, 0xffff);
+    submit_wait32(&consumer, DIRECT, true, &NEWER, 0xffff);
     check_runs_once(host, &NEWER, "newer table masked EQUAL");
 
     static CPU_PUBLISHED: GuestWords = GuestWords::new(0x0001_0000);
     let before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(&consumer, false, &CPU_PUBLISHED, 0xffff);
+    submit_wait32(&consumer, DIRECT, false, &CPU_PUBLISHED, 0xffff);
     check_held(
         host,
         &CPU_PUBLISHED,
@@ -277,12 +325,172 @@ fn wait32_mask_on_guest_queues() {
 
     static ZERO_MASK: GuestWords = GuestWords::new(0xffff_ffff);
     let before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(&consumer, false, &ZERO_MASK, 0);
+    submit_wait32(&consumer, DIRECT, false, &ZERO_MASK, 0);
     check_held(
         host,
         &ZERO_MASK,
         before,
         "zero mask with a nonzero reference",
+    );
+}
+
+#[test]
+fn present_x_keeps_other_fence_waits() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let observed = [(COMPUTE_KIND, "different kinds"), (DIRECT, "same kind")].map(|(consumer_kind, case)| {
+        let producer = fence();
+        let done = fence();
+        let progress = fence();
+        let presenting = queue(DIRECT);
+        let consumer = queue(consumer_kind);
+        let independent = queue(DIRECT);
+        assert_eq!((completed(&producer), completed(&done)), (0, 0));
+
+        queue_wait(&consumer, &producer, 1);
+        queue_signal(&consumer, &done, 7);
+        present_x(&presenting);
+        let first = completed(&done);
+
+        queue_signal(&independent, &progress, 3);
+        let between = (completed(&progress), completed(&done));
+        present_x(&presenting);
+        let second = completed(&done);
+
+        let deliveries_before_producer = crate::fence::deliveries(done.0);
+        fence_signal(&producer, 1);
+        let after_producer = completed(&done);
+        pump();
+        let deliveries = crate::fence::deliveries(done.0);
+        println!(
+            "{case}: done {first} after the first PresentX, {between:?} (progress, done) between presents, done {second} after the second PresentX, done {after_producer} after Signal(F, 1), {deliveries_before_producer} -> {deliveries} deliveries"
+        );
+        (first, between, second, after_producer, deliveries_before_producer, deliveries)
+    });
+    assert_eq!(observed, [(0, (3, 0), 0, 7, 0, 1); 2]);
+}
+
+#[test]
+fn present_x_overrides_only_its_own_wait() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let producer = fence();
+    let presenting_done = fence();
+    let consumer_done = fence();
+    let progress = fence();
+    let presenting = queue(DIRECT);
+    let consumer = queue(COMPUTE_KIND);
+    let following = queue(DIRECT);
+
+    // Visit this queue before the presenter releases its signal. It can
+    // make progress once the pass revisits its now-satisfied wait.
+    queue_wait(&following, &presenting_done, 5);
+    queue_signal(&following, &progress, 3);
+    queue_wait(&presenting, &producer, 1);
+    queue_wait(&consumer, &producer, 1);
+    queue_signal(&presenting, &presenting_done, 5);
+    queue_signal(&consumer, &consumer_done, 7);
+    assert_eq!(
+        (completed(&presenting_done), completed(&consumer_done)),
+        (0, 0)
+    );
+
+    present_x(&presenting);
+    let after_present = (completed(&presenting_done), completed(&consumer_done));
+    let progress_at_present = completed(&progress);
+    assert_eq!(completed(&producer), 0);
+    fence_signal(&producer, 1);
+    let after_producer = (completed(&presenting_done), completed(&consumer_done));
+    println!(
+        "(presenting, consumer): {after_present:?} after PresentX with progress {progress_at_present}, {after_producer:?} after Signal(F, 1)"
+    );
+    assert_eq!(after_present, (5, 0));
+    assert_eq!(progress_at_present, 3);
+    assert_eq!(after_producer, (5, 7));
+}
+
+#[test]
+fn present_x_late_pass_runs_ready_producer_first() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = fence();
+    let ready = fence();
+    let consumer = queue(DIRECT);
+    let producer = queue(COMPUTE_KIND);
+
+    // Visit the consumer first. Its signal overwrites the producer's
+    // signal only if the producer was released before the consumer.
+    queue_wait(&consumer, &ready, 1);
+    queue_signal(&consumer, &ready, 2);
+    queue_wait(&producer, &gate, 1);
+    queue_signal(&producer, &ready, 1);
+    assert_eq!(completed(&ready), 0);
+
+    release_held_at_present(consumer.0, true, || crate::fence::set(gate.0, 1));
+
+    // Normally both signals complete inline. If a hardware test left
+    // flights to settle, wait for their deferred signals before reading.
+    if crate::fence::deliveries(ready.0) < 2 {
+        crate::host::settle_for_fence();
+    }
+    let observed = completed(&ready);
+    let deliveries = crate::fence::deliveries(ready.0);
+    println!("late=true: guest fence {observed} after {deliveries} deliveries");
+    assert_eq!((observed, deliveries), (2, 2));
+}
+
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn present_x_keeps_other_address_wait() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    static WORDS: GuestWords = GuestWords::new(0);
+    let progress = fence();
+    let presenting = queue(DIRECT);
+    let consumer = queue(COMPUTE_KIND);
+    let independent = queue(DIRECT);
+    submit_wait32(&consumer, COMPUTE_KIND, false, &WORDS, u32::MAX);
+
+    // Complete work actually submitted so an early release cannot be hidden
+    // by the time the GPU and host relay take to run it.
+    let read_count = || {
+        crate::host::settle_for_fence();
+        WORDS.count()
+    };
+    let host_queue = if late() {
+        for_kind(COMPUTE_KIND)
+    } else {
+        GRAPHICS
+    };
+    let submissions = || queue_state(host, host_queue).signalled;
+    let before = read_count();
+    let before_submissions = submissions();
+    present_x(&presenting);
+    let first = read_count();
+    let first_submissions = submissions();
+    queue_signal(&independent, &progress, 3);
+    let between = (read_count(), completed(&progress));
+    present_x(&presenting);
+    let second = read_count();
+    let second_submissions = submissions();
+
+    WORDS.word.store(1, Ordering::Release);
+    let deadline = Instant::now() + TIMEOUT;
+    while WORDS.count() == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(1));
+    }
+    let after_write = WORDS.count();
+    pump();
+    let after_recheck = read_count();
+    println!(
+        "guest counter: {before} before PresentX, {first} after the first PresentX, {} at independent progress {}, {second} after the second PresentX, {after_write} after publication, {after_recheck} after a repeat poll",
+        between.0, between.1
+    );
+    assert_eq!(
+        (before, first, between, second, after_write, after_recheck),
+        (0, 0, (0, 3), 0, 1, 1)
+    );
+    assert_eq!(
+        (first_submissions, second_submissions),
+        (before_submissions, before_submissions)
     );
 }
 
