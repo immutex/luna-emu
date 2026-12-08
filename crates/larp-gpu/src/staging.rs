@@ -243,13 +243,37 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+/// Allocates CPU-written, GPU-read staging memory: prefers a card-mapped
+/// buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR, matching `host::scratch_buffer`
+/// and `descriptor::host`) and falls back to a standard `UPLOAD` buffer when
+/// unavailable or out of VRAM.
+///
+/// Under vkd3d-proton, once any buffer is allocated on `GPU_UPLOAD_HEAP` (such
+/// as scratch or descriptor tables), automatic `UPLOAD -> ReBAR` promotion is
+/// disabled for all subsequent `UPLOAD` buffers; requesting `card_mapped_buffer`
+/// directly keeps write-only staging arenas in ReBAR VRAM instead of demoting
+/// ~56 MB/frame of upload reads back across PCIe.
+fn allocate_staging<T>(
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    try_card().or_else(try_upload)
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = allocate_staging(
+            || {
+                crate::cardmem::may_place(bytes)
+                    .then(|| host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes))
+                    .flatten()
+            },
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -293,6 +317,26 @@ mod tests {
         assert_eq!(aligned.align, 512);
         assert_eq!(1u64.max(1).next_multiple_of(aligned.align), 512);
         assert_eq!(513u64.max(1).next_multiple_of(aligned.align), 1024);
+    }
+
+    #[test]
+    fn allocate_staging_prefers_card_mapped_and_falls_back_to_upload() {
+        let mut fallback_called = false;
+        let got = allocate_staging(
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("card_mapped"));
+        assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
+
+        let got = allocate_staging(|| None, || Some("upload"));
+        assert_eq!(got, Some("upload"));
+
+        let got: Option<&str> = allocate_staging(|| None, || None);
+        assert_eq!(got, None);
     }
 
     #[test]
