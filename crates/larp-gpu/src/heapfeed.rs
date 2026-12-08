@@ -206,6 +206,31 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
+/// A runtime announcement snapshotted into [`Feed::slab`] (L3-cached host RAM)
+/// so [`written`] avoids write-combined staging writes, COM refcount traffic,
+/// and out-of-order fragmentation. At submission time ([`drain_and_pack`]),
+/// surviving spans are deduplicated, sorted by destination offset, and packed
+/// into contiguous blocks (typically ~158/frame instead of ~5,200).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending {
+    at: u64,
+    len: u64,
+    slab_off: usize,
+}
+
+/// A coalesced contiguous destination block formed from one or more sorted,
+/// mutually disjoint [`Pending`] spans (`spans[span_start..span_end]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Block {
+    at: u64,
+    len: u64,
+    span_start: usize,
+    span_end: usize,
+}
+
+/// Maximum byte capacity kept in the recycled host-RAM snapshot slab across sends.
+const SLAB_KEEP_CAP: usize = 16 << 20;
+
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
 /// bytes were taken, whatever threads announce.
@@ -214,14 +239,23 @@ struct Heap {
 /// (upload memory, `crate::staging`) are made with no lock held, since every
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
-/// lock again and goes on from that range ([`written`], [`fill`]).
+/// lock again and goes on from that range ([`fill`], [`drain_and_pack`]).
 struct Feed {
     heap: Option<Heap>,
+    /// Direct staging copies (`fill()` initial whole-heap upload).
     queued: Vec<Queued>,
+    /// Deferred runtime announcements snapshotted in chronological order into `slab`.
+    pending: Vec<Pending>,
+    slab: Vec<u8>,
+    /// Recycled buffers swapped with `pending`/`slab` on each send (zero steady-state allocs).
+    spare_pending: Vec<Pending>,
+    spare_slab: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Monotonic generation bumped on every [`cards_own`] update.
+    cards_own_gen: u64,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -238,8 +272,13 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    pending: Vec::new(),
+    slab: Vec::new(),
+    spare_pending: Vec::new(),
+    spare_slab: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    cards_own_gen: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -478,8 +517,32 @@ impl Feed {
             prev.pieces += 1;
             return;
         }
-        let was_empty = self.queued.is_empty();
+        let was_empty = self.queued.is_empty() && self.pending.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        if was_empty {
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+
+    /// Snapshots title bytes `[from, to)` into the cached host-RAM `slab` and
+    /// records a lightweight [`Pending`] span for deferred coalescing at send time.
+    fn stage_pending(&mut self, start: usize, from: usize, to: usize) {
+        let len = to - from;
+        let slab_off = self.slab.len();
+        self.slab.reserve(len);
+        // SAFETY: `reserve(len)` ensures `len` writable bytes at `slab_off`;
+        // `take` initializes every byte in `[0..len)` (via `copy_known`, `read_title`, or zero-fill).
+        unsafe {
+            let dst = self.slab.as_mut_ptr().add(slab_off);
+            take(from, dst, len);
+            self.slab.set_len(slab_off + len);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            model[from - start..to - start].copy_from_slice(&self.slab[slab_off..slab_off + len]);
+        }
+        let was_empty = self.pending.is_empty() && self.queued.is_empty();
+        self.pending.push(Pending { at: (from - start) as u64, len: len as u64, slab_off });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -979,71 +1042,38 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
-    // Where the bytes not yet queued begin, and upload memory made for the
-    // range there.
-    let mut at = address;
-    let mut made: Option<Made> = None;
-    // Whether this announcement is counted among those refused in part.
-    let mut refused = false;
-    loop {
-        let mut feed = feed();
-        let held = std::time::Instant::now();
-        let Some(heap) = &feed.heap else {
-            drop(feed);
-            drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
-            return;
-        };
-        let heap_end = heap.end;
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap_end));
-        // The range that wants upload memory, and where it begins.
-        let mut wanted: Option<(Want, usize)> = None;
-        if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, heap_end, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                }
-            }
-            // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
-                }
-                count(REFUSED + 1, (passed - kept) as u64);
-            }
-        }
+    let mut feed = feed();
+    let held = std::time::Instant::now();
+    let Some(heap) = &feed.heap else {
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
-        let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
+        count(DROPPED, 1);
+        count(DROPPED + 1, len as u64);
+        return;
+    };
+    let heap_end = heap.end;
+    let (start, from, to) = (heap.start, address.max(heap.start), end.min(heap_end));
+    if from < to {
+        let pieces = outside(from, to, &feed.cards_own);
+        let mut kept = 0;
+        for (a, b) in pieces {
+            feed.stage_pending(start, a, b);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+            // With the check: the differing runs this covers are stated.
+            #[cfg(feature = "diagnostics")]
+            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                follow.stated(a, b, event, model, start);
             }
         }
-        at = a;
+        let passed = to - from;
+        if kept < passed {
+            count(REFUSED, 1);
+            count(REFUSED + 1, (passed - kept) as u64);
+        }
     }
+    drop(feed);
+    count(HELD_US, held.elapsed().as_micros() as u64);
 }
 
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
@@ -1072,7 +1102,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    feed.cards_own = joined;
+    feed.cards_own_gen = feed.cards_own_gen.wrapping_add(1);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2106,30 +2138,255 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Trims `pending` spans against `cards_own`, elides overwritten earlier bytes
+/// so every surviving span is strictly disjoint, sorts them by destination
+/// offset `at`, and groups adjacent spans (gap == 0, or gap <= `GAP_MOST`
+/// outside `cards_own`, within `max_block` bytes) into contiguous [`Block`]s.
+fn coalesce_pending_blocks(
+    pending: Vec<Pending>,
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_block: u64,
+) -> (Vec<Pending>, Vec<Block>) {
+    let mut trimmed = Vec::with_capacity(pending.len());
+    for p in pending {
+        if p.len == 0 {
+            continue;
+        }
+        let from = heap_start + p.at as usize;
+        let to = from + p.len as usize;
+        if disjoint(from, to, cards_own) {
+            trimmed.push(p);
+            continue;
+        }
+        for (a, b) in copy_parts(p.at, p.len, heap_start, cards_own) {
+            let delta = a - p.at as usize;
+            trimmed.push(Pending {
+                at: a as u64,
+                len: (b - a) as u64,
+                slab_off: p.slab_off + delta,
+            });
+        }
+    }
+    let mut spans = elide_overwritten_copies(
+        trimmed,
+        |p| (p.at, p.len, None, 0),
+        |p, new_at, new_len, _| Pending {
+            at: new_at,
+            len: new_len,
+            slab_off: p.slab_off + (new_at - p.at) as usize,
+        },
+        |_, _| {},
+    );
+    spans.sort_unstable_by_key(|p| p.at);
+    let blocks = group_sorted_spans(&spans, heap_start, cards_own, max_block);
+    (spans, blocks)
+}
+
+/// Groups strictly disjoint, ascending-sorted [`Pending`] spans into contiguous
+/// [`Block`]s, merging touching spans (`gap == 0`) and small gaps (`<= GAP_MOST`
+/// outside `cards_own`) up to `max_block` bytes per block.
+fn group_sorted_spans(
+    spans: &[Pending],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_block: u64,
+) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::with_capacity(spans.len().min(256));
+    for (idx, &s) in spans.iter().enumerate() {
+        if let Some(cur) = blocks.last_mut() {
+            let cur_end = cur.at + cur.len;
+            let gap = s.at - cur_end;
+            let merged_len = (s.at + s.len) - cur.at;
+            let can_merge = merged_len <= max_block
+                && (gap == 0
+                    || (gap <= GAP_MOST as u64
+                        && disjoint(heap_start + cur_end as usize, heap_start + s.at as usize, cards_own)));
+            if can_merge {
+                cur.len = merged_len;
+                cur.span_end = idx + 1;
+                continue;
+            }
+        }
+        blocks.push(Block { at: s.at, len: s.len, span_start: idx, span_end: idx + 1 });
+    }
+    blocks
+}
+
+/// Drains direct (`fill`) and deferred (`written`) copies, coalesces deferred
+/// spans into contiguous staging blocks unlocked, allocates one contiguous
+/// staging cut per block, and packs all bytes sequentially into upload memory.
+fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (mut direct, pending, slab, buffer, heap_start, mut cards_own, mut own_gen) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        if feed.queued.is_empty() && feed.pending.is_empty() {
+            return None;
+        }
+        let direct = if feed.queued.is_empty() {
+            Vec::new()
+        } else {
+            let q = feed.trim_queued(number);
+            take_queued_pieces(&q, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+            q
+        };
+        let mut pending = std::mem::take(&mut feed.spare_pending);
+        pending.clear();
+        std::mem::swap(&mut feed.pending, &mut pending);
+        let mut slab = std::mem::take(&mut feed.spare_slab);
+        slab.clear();
+        std::mem::swap(&mut feed.slab, &mut slab);
+        let Some(heap) = &feed.heap else {
+            return None;
+        };
+        (direct, pending, slab, heap.shadow.buffer.clone(), heap.start, feed.cards_own.clone(), feed.cards_own_gen)
+    };
+
+    if !pending.is_empty() {
+        let (mut spans, mut blocks) =
+            coalesce_pending_blocks(pending, heap_start, &cards_own, crate::staging::ARENA_PIECE_MOST);
+
+        // Allocate one contiguous staging cut per block and immediately mark it
+        // taken by `number` under `FEED` so the slice is exclusively ours while
+        // we copy bytes unlocked below.
+        let mut allocated: Vec<(Block, Piece)> = Vec::with_capacity(blocks.len());
+        let mut next_block = 0usize;
+        let mut made: Option<Made> = None;
+        while next_block < blocks.len() {
+            let mut wanted: Option<Want> = None;
+            {
+                let mut feed = feed();
+                if feed.cards_own_gen != own_gen {
+                    cards_own.clear();
+                    cards_own.extend_from_slice(&feed.cards_own);
+                    own_gen = feed.cards_own_gen;
+                    if next_block == 0 {
+                        let rebuilt = std::mem::take(&mut spans);
+                        (spans, blocks) = coalesce_pending_blocks(
+                            rebuilt,
+                            heap_start,
+                            &cards_own,
+                            crate::staging::ARENA_PIECE_MOST,
+                        );
+                    } else {
+                        let rem_start = blocks[next_block].span_start;
+                        let tail = spans.split_off(rem_start);
+                        let (tail_spans, mut tail_blocks) = coalesce_pending_blocks(
+                            tail,
+                            heap_start,
+                            &cards_own,
+                            crate::staging::ARENA_PIECE_MOST,
+                        );
+                        let base = spans.len();
+                        spans.extend(tail_spans);
+                        for tb in &mut tail_blocks {
+                            tb.span_start += base;
+                            tb.span_end += base;
+                        }
+                        blocks.truncate(next_block);
+                        blocks.extend(tail_blocks);
+                    }
+                }
+                while next_block < blocks.len() {
+                    let b = blocks[next_block];
+                    match feed.staging.cut_from(b.len, &mut made) {
+                        Ok(piece) => {
+                            feed.staging.taken(piece.arena, number);
+                            allocated.push((b, piece));
+                            next_block += 1;
+                        }
+                        Err(want) => {
+                            wanted = Some(want);
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(made.take());
+            if let Some(want) = wanted {
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        break;
+                    }
+                }
+            }
+        }
+        drop(made);
+
+        // Unlocked sequential write into the exclusively owned staging slices.
+        direct.reserve(allocated.len());
+        for (block, piece) in allocated {
+            let mut cursor = block.at;
+            for s in &spans[block.span_start..block.span_end] {
+                if s.at > cursor {
+                    let gap = (s.at - cursor) as usize;
+                    // SAFETY: `cursor - block.at + gap <= block.len`, inside this staging slice.
+                    let dst = unsafe { piece.data.add((cursor - block.at) as usize) };
+                    take(heap_start + cursor as usize, dst, gap);
+                }
+                let len = s.len as usize;
+                // SAFETY: `s.at - block.at + len <= block.len` and `s.slab_off + len <= slab.len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        slab.as_ptr().add(s.slab_off),
+                        piece.data.add((s.at - block.at) as usize),
+                        len,
+                    );
+                }
+                cursor = s.at + s.len;
+            }
+            direct.push(Queued {
+                buffer: piece.buffer,
+                offset: piece.offset,
+                arena: piece.arena,
+                at: block.at,
+                len: block.len,
+                pieces: 0,
+            });
+        }
+
+        // Recycle slab and span storage for zero steady-state allocations.
+        let mut recycle_pending = spans;
+        recycle_pending.clear();
+        let mut recycle_slab = slab;
+        recycle_slab.clear();
+        if recycle_slab.capacity() > SLAB_KEEP_CAP {
+            recycle_slab.shrink_to(SLAB_KEEP_CAP);
+        }
+        let mut feed = feed();
+        if recycle_pending.capacity() > feed.spare_pending.capacity() {
+            feed.spare_pending = recycle_pending;
+        }
+        if recycle_slab.capacity() > feed.spare_slab.capacity() {
+            feed.spare_slab = recycle_slab;
+        }
+    } else if slab.capacity() > 0 {
+        let mut recycle_slab = slab;
+        recycle_slab.clear();
+        if recycle_slab.capacity() > SLAB_KEEP_CAP {
+            recycle_slab.shrink_to(SLAB_KEEP_CAP);
+        }
+        let mut feed = feed();
+        if recycle_slab.capacity() > feed.spare_slab.capacity() {
+            feed.spare_slab = recycle_slab;
+        }
+    }
+
+    if direct.is_empty() {
+        return None;
+    }
+    if crate::cardzones::times() {
+        lie(&direct);
+    }
+    Some((direct, buffer))
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return None;
-        }
-        // Against the card's own ranges as they are now: a flip since these
-        // copies were queued may have given the card ranges they cross.
-        let queued = feed.trim_queued(number);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        if queued.is_empty() {
-            // Every copy was in the card's own ranges now: nothing is sent.
-            return None;
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    Some((queued, buffer))
+    drain_and_pack(number)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2137,26 +2394,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        // Against the card's own ranges as they are now: a flip since these
-        // copies were queued may have given the card ranges they cross.
-        let queued = feed.trim_queued(number);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        if queued.is_empty() {
-            // Every copy was in the card's own ranges now: nothing is sent.
-            return;
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some((queued, buffer)) = drain_and_pack(number) else {
+        return;
     };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -2859,6 +3099,121 @@ mod tests {
             ranges.sort_unstable();
             for w in ranges.windows(2) {
                 assert!(w[0].1 <= w[1].0, "case {case} overlapping survivors: {ranges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_pending_blocks_merges_out_of_order_and_gaps_exact() {
+        const BASE: usize = 0x10_0000;
+
+        // 1. Out-of-order adjacent pieces + small gap outside cards_own coalesce into 1 block,
+        //    while a gap intersecting cards_own splits cleanly into 2 blocks.
+        let mut slab = Vec::new();
+        let mut add = |pending: &mut Vec<Pending>, at: u64, bytes: &[u8]| {
+            let slab_off = slab.len();
+            slab.extend_from_slice(bytes);
+            pending.push(Pending { at, len: bytes.len() as u64, slab_off });
+        };
+        let mut pending = Vec::new();
+        add(&mut pending, 64, &[2u8; 32]); // arrived before [0..64]
+        add(&mut pending, 0, &[1u8; 64]); // touches [64..96] -> gap == 0!
+        add(&mut pending, 128, &[3u8; 32]); // gap [96..128] = 32 B <= GAP_MOST
+        add(&mut pending, 256, &[4u8; 32]); // gap [160..256] crosses cards_own [200..220] -> must split!
+
+        let cards_own = vec![(BASE + 200, BASE + 220)];
+        let (spans, blocks) = coalesce_pending_blocks(pending, BASE, &cards_own, 1 << 20);
+        assert_eq!(blocks.len(), 2, "expected 2 blocks split by cards_own");
+        assert_eq!((blocks[0].at, blocks[0].len), (0, 160));
+        assert_eq!((blocks[1].at, blocks[1].len), (256, 32));
+        assert_eq!(spans.len(), 4);
+
+        // 2. Respects `max_block` cap.
+        let (spans_cap, blocks_cap) = coalesce_pending_blocks(
+            vec![
+                Pending { at: 0, len: 100, slab_off: 0 },
+                Pending { at: 100, len: 100, slab_off: 100 },
+            ],
+            BASE,
+            &[],
+            150,
+        );
+        assert_eq!(spans_cap.len(), 2);
+        assert_eq!(blocks_cap.len(), 2);
+
+        // 3. 200-case randomized byte-for-byte equivalence against sequential copies,
+        //    including overlapping writes, out-of-order arrivals, small gaps, and cards_own.
+        let mut seed = 0xA1B2_C3D4_E5F6_7891u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const HEAP_LEN: usize = 8192;
+        for case in 0..200 {
+            // Backing title memory (used when bridging gaps outside cards_own) and card memory.
+            let title_mem: Vec<u8> = (0..HEAP_LEN).map(|i| ((i * 7 + case * 13) & 0xFF) as u8).collect();
+            let mut card_ref = title_mem.clone();
+            let mut card_got = title_mem.clone();
+
+            // Build 0..3 sorted disjoint cards_own ranges with sentinel bytes the GPU wrote.
+            let mut own = Vec::new();
+            let mut cur = (next() % 1000) as usize;
+            for _ in 0..(next() % 3) {
+                let len = 64 + (next() % 400) as usize;
+                if cur + len < HEAP_LEN {
+                    own.push((BASE + cur, BASE + cur + len));
+                    for b in &mut card_ref[cur..cur + len] {
+                        *b = 0xCC;
+                    }
+                    for b in &mut card_got[cur..cur + len] {
+                        *b = 0xCC;
+                    }
+                    cur += len + 256 + (next() % 1000) as usize;
+                }
+            }
+
+            let count = 3 + (next() % 50) as usize;
+            let mut slab_r = Vec::new();
+            let mut pending_r = Vec::with_capacity(count);
+            for k in 0..count {
+                let at = (next() as usize) % (HEAP_LEN - 64);
+                let len = (1 + ((next() as usize) % 512)).min(HEAP_LEN - at);
+                let fill = ((k as u8).wrapping_mul(29)).wrapping_add(case as u8);
+                let slab_off = slab_r.len();
+                for i in 0..len {
+                    slab_r.push(fill.wrapping_add(i as u8));
+                }
+                pending_r.push(Pending { at: at as u64, len: len as u64, slab_off });
+                // Reference: apply outside cards_own in exact arrival order.
+                for (a, b) in outside(BASE + at, BASE + at + len, &own) {
+                    let off = a - (BASE + at);
+                    card_ref[a - BASE..b - BASE].copy_from_slice(&slab_r[slab_off + off..slab_off + off + (b - a)]);
+                }
+            }
+
+            let (spans, blocks) = coalesce_pending_blocks(pending_r, BASE, &own, 4096);
+            // Apply coalesced blocks to `card_got` (filling gaps from `title_mem`).
+            for b in &blocks {
+                let mut cursor = b.at as usize;
+                for s in &spans[b.span_start..b.span_end] {
+                    let sat = s.at as usize;
+                    let slen = s.len as usize;
+                    assert!(sat >= cursor, "case {case} unsorted/overlapping spans in block");
+                    if sat > cursor {
+                        assert!(disjoint(BASE + cursor, BASE + sat, &own), "case {case} gap crossed cards_own");
+                        card_got[cursor..sat].copy_from_slice(&title_mem[cursor..sat]);
+                    }
+                    card_got[sat..sat + slen].copy_from_slice(&slab_r[s.slab_off..s.slab_off + slen]);
+                    cursor = sat + slen;
+                }
+                assert_eq!(cursor as u64, b.at + b.len);
+            }
+            assert_eq!(card_got, card_ref, "case {case} coalesced blocks differed from sequential reference");
+            // Verify cards_own bytes were NEVER touched.
+            for &(a, b) in &own {
+                assert!(card_got[a - BASE..b - BASE].iter().all(|&x| x == 0xCC), "case {case} overwrote cards_own");
             }
         }
     }
