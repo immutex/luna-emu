@@ -1342,15 +1342,28 @@ properties instead of equality.
 `C:\GTAVI\Larp-Runtime\bin\`. `TRANSLATOR_DIGEST` rotated again (lower.rs
 paths/contents) — one-time retranslation next run.
 
+**Pass 2 (same day, completed before the remaining list below):**
+`device/resource.rs` 5094 → ~170 (`resource/{desc,twins,placed,memory,census,
+hosted,committed,placed2}.rs` + extracted tests); `textures/events.rs`
+5569 → 150 (`events/{shapes,hosted,registry,queue,drawn,lookup,held,linger,
+objects,uploads,check,reporting,at,mips,tests}.rs`); `list.rs` 4430 → ~170
+(`list/{access,detach,create,barriers,copies,rects,tables,counts,vtable,
+state}.rs` + extracted tests); `host/list.rs` 4280 → 240
+(`host/list/{plane,chunks,cardwork,deferred,batch,life,uses,notes,card,
+budget,holds}.rs`). Each verified lib+test+diagnostics green before commit.
+Also fixed in passing: a working-set flake in
+`a_resident_run_takes_no_region_slot` (re-asked resident run may legitimately
+return a shorter end under load).
+
 **Remaining >2500-line files (next sequence, seams recorded):**
-`device/resource.rs` (5094), `textures/events.rs` (5569), `list.rs` (4430),
-`host/list.rs` (4280), `emit/bitcode/opt.rs` (4088), `upload/heapfeed.rs`
-(3993), `pipeline/make.rs` (3942), `emit/sites.rs` (3824), `apps hooks.rs`
-(3800), `textures/mips.rs` (3719), `descriptors/host.rs` (3713 — second
-HostHeap impl cluster remains), `mouse.rs` (3593), `host/present.rs` (3333),
-apps `mips.rs` (3292), `dlssfg.rs` (3252). `opt/tests.rs` (5766) is test-only
-by design. Each gets the same treatment: one file, one commit, three builds
-green before moving on.
+`emit/bitcode/opt.rs` (4088), `upload/heapfeed.rs` (3993),
+`pipeline/make.rs` (3942), `emit/sites.rs` (3824), `apps hooks.rs` (3800),
+`textures/mips.rs` (3719), `descriptors/host.rs` (3713 — second HostHeap impl
+cluster remains), `mouse.rs` (3593), `host/present.rs` (3333), apps
+`mips.rs` (3292), `dlssfg.rs` (3252), `shadow.rs` (4121 — impl Shadow
+chunks), `host.rs` (impl Host #2/#3 remain inline). `opt/tests.rs` (5766) is
+test-only by design. Each gets the same treatment: one file, one commit,
+three builds green before moving on.
 
 ## Appendix A — inventory (measured)
 
