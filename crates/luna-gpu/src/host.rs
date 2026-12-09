@@ -1841,7 +1841,10 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+            crate::submitzones::to(crate::submitzones::Place::HeapFeedSend);
+            let h = crate::heapfeed::take_for_send(number);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            h
         } else {
             None
         };
@@ -4550,17 +4553,18 @@ impl Host {
         self.signal_copies();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        crate::submitzones::to(crate::submitzones::Place::MipsSend);
         crate::textures::send::texture_send(self, this_submission);
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
         if !readback_owned.is_empty() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::submitzones::to(crate::submitzones::Place::ReadbackSend);
             self.send_readback_owned(this_submission, readback_owned);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::SparseSend);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
@@ -5618,24 +5622,11 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
-    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
-    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
-    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
-    pub(crate) fn card_mapped_buffer_as(
-        &self,
-        pool: Pool,
-        size: u64,
-        uav: bool,
-    ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
+    /// Detects whether the host device supports CPU-mapped VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// or NVAPI CVV). Cached once per process.
+    fn card_mapped_kind(&self) -> Option<CardMappedKind> {
+        static KIND: OnceLock<Option<CardMappedKind>> = OnceLock::new();
+        *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -5648,7 +5639,7 @@ impl Host {
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
+                Some(CardMappedKind::GpuUpload)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
@@ -5661,7 +5652,7 @@ impl Host {
                         "card memory the CPU maps"
                     );
                     crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
+                    Some(CardMappedKind::Cvv)
                 } else {
                     let mib = total >> 20;
                     tracing::info!(
@@ -5677,7 +5668,21 @@ impl Host {
                 crate::nvapi::note_status("off or unavailable");
                 None
             }
-        }))?;
+        })
+    }
+
+    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
+    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
+    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
+    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
+    pub(crate) fn card_mapped_buffer_as(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let kind = self.card_mapped_kind()?;
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -5697,7 +5702,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+                CardMappedKind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -5705,7 +5710,7 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
-                Kind::Cvv => {
+                CardMappedKind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
                         Ok(heap) => {
@@ -5874,13 +5879,57 @@ impl Host {
     /// The heap is counted in `pool` (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_kind(pool, size, lead, D3D12_HEAP_TYPE_DEFAULT)
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], backed by native `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// and permanently CPU-mapped (write-only) when the host device advertises
+    /// `GPUUploadHeapSupported`. Returns `None` when unsupported or on allocation/map
+    /// failure so the caller can fall back to `D3D12_HEAP_TYPE_DEFAULT`.
+    #[track_caller]
+    pub(crate) fn uav_gpu_upload_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !matches!(self.card_mapped_kind(), Some(CardMappedKind::GpuUpload)) {
+            return None;
+        }
+        let (buffer, heap) = self.uav_buffer_in_heap_kind(pool, size, lead, D3D12_HEAP_TYPE_GPU_UPLOAD)?;
+        let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `buffer` is a live placed resource in a `GPU_UPLOAD` heap; `empty_read`
+        // declares the CPU writes only and never reads back through this mapping.
+        let mapped = unsafe { buffer.Map(0, Some(&empty_read), Some(&mut data)) };
+        match mapped {
+            Ok(()) if !data.is_null() => Some((buffer, heap, data.cast())),
+            Ok(()) => {
+                tracing::warn!(size, "host buffers: GPU_UPLOAD buffer Map returned null");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: could not map GPU_UPLOAD UAV buffer");
+                None
+            }
+        }
+    }
+
+    #[track_caller]
+    fn uav_buffer_in_heap_kind(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        heap_type: D3D12_HEAP_TYPE,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: heap_type,
                 ..Default::default()
             },
             Alignment: 0,
@@ -5892,7 +5941,7 @@ impl Host {
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
-                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                tracing::warn!(size, ?heap_type, "host buffers: no heap in the card's memory for an unordered-access buffer");
                 return None;
             }
         };
@@ -5934,6 +5983,13 @@ impl Host {
             }
         }
     }
+}
+
+/// How CPU-mapped VRAM is backed on this adapter (`Host::card_mapped_kind`).
+#[derive(Clone, Copy)]
+enum CardMappedKind {
+    GpuUpload,
+    Cvv,
 }
 
 /// For adapters without device-removed data (the software one): the last

@@ -42,41 +42,51 @@ pub(crate) enum Place {
     Flush = 8,
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots = 9,
-    #[allow(dead_code)]
-    PiecesSend = 10,
-    TextureSend = 11,
-    SmallSend = 12,
-    CardBefore = 13,
+    /// `heapfeed::take_for_send` (drain/pack of fed graphics heap).
+    HeapFeedSend = 10,
+    /// `small_and_heap_send` (pieces, owned sends, copy_send_refs, signal_copies).
+    SmallSend = 11,
+    /// `send_readback_owned`.
+    ReadbackSend = 12,
+    /// `textures::send::mips_send`.
+    MipsSend = 13,
+    /// `texevents::take` (waiting/detiling unread texture uploads).
+    TexTake = 14,
+    /// `texture_drain` + `texevents::due` + `texevents::lingered`.
+    TexDrain = 15,
+    /// `sparse::send` (tile mapping updates).
+    SparseSend = 16,
+    CardBefore = 17,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
-    Execute = 14,
+    Execute = 18,
     /// After the send: the ranges the flight declares, until the return.
-    After = 15,
+    After = 19,
     /// A submission that is waited for: from its execute to the return.
-    Sync = 16,
+    Sync = 20,
     // Outside `Host::submit`.
     /// The title's `ExecuteCommandLists`, outside what is below.
-    Queue = 17,
+    Queue = 21,
     /// `execute_late` around its submission: joining the line of flights.
-    Join = 18,
+    Join = 22,
     /// `execute_late` after the join: the settle or wait it asks for
     /// (fewer than 256 lists in the air; bottom-of-pipe writes).
-    Most = 19,
+    Most = 23,
     /// `land`: landed flights' lists reset and kept.
-    Land = 20,
+    Land = 24,
     /// `queue::release_held`, outside the submissions it makes.
-    Release = 21,
+    Release = 25,
     /// The title's present, outside the above.
-    Present = 22,
+    Present = 26,
     /// The title's queue `Signal`.
-    Signal = 23,
+    Signal = 27,
     /// The title's queue `Wait`.
-    Wait = 24,
+    Wait = 28,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
-    FrameWait = 25,
+    FrameWait = 29,
 }
 
-const PLACES: usize = 26;
+const PLACES: usize = 30;
 
 const NAMES: [&str; PLACES] = [
     "lock",
@@ -89,9 +99,13 @@ const NAMES: [&str; PLACES] = [
     "preludes",
     "flush",
     "snapshots",
-    "pieces_send",
-    "texture_send",
+    "heapfeed_send",
     "small_send",
+    "readback_send",
+    "mips_send",
+    "tex_take",
+    "tex_drain",
+    "sparse_send",
     "card_before",
     "execute",
     "after",
@@ -180,9 +194,13 @@ fn of(place: Place) -> Zone {
         Place::Preludes => at!("submit: preludes"),
         Place::Flush => at!("submit: flushes"),
         Place::Snapshots => at!("submit: snapshots"),
-        Place::PiecesSend => at!("submit: pieces_send"),
-        Place::TextureSend => at!("submit: texture_send"),
+        Place::HeapFeedSend => at!("submit: heapfeed_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::ReadbackSend => at!("submit: readback_send"),
+        Place::MipsSend => at!("submit: mips_send"),
+        Place::TexTake => at!("submit: tex_take"),
+        Place::TexDrain => at!("submit: tex_drain"),
+        Place::SparseSend => at!("submit: sparse_send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -205,7 +223,7 @@ pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
     outer_timed: Option<(usize, Instant)>,
-    timed_active: bool,
+    track_timing: bool,
 }
 
 /// In `place` until the guard goes.
@@ -215,16 +233,17 @@ pub(crate) fn enter(place: Place) -> Opened {
     } else {
         (None, None)
     };
-    let (outer_timed, timed_active) = if crate::cardzones::times() {
+    let track_timing = crate::cardzones::times();
+    let outer_timed = if track_timing {
         // Pause outer stage's wall time while inside a nested place (we only
-        // count `Host::submit` stages cleanly, not double-counting outer).
+        // count active stages cleanly, not double-counting outer).
         let prev = TIMED.with(|t| t.replace(None));
         finish_timed(prev);
-        (prev.map(|(i, _)| (i, Instant::now())), false)
+        prev.map(|(i, _)| (i, Instant::now()))
     } else {
-        (None, false)
+        None
     };
-    Opened { zone, outer, outer_timed, timed_active }
+    Opened { zone, outer, outer_timed, track_timing }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
@@ -234,22 +253,22 @@ pub(crate) fn submission() -> Opened {
     } else {
         (None, None)
     };
-    let (outer_timed, timed_active) = if crate::cardzones::times() {
+    let track_timing = crate::cardzones::times();
+    let outer_timed = if track_timing {
         let prev = TIMED.with(|t| t.replace(Some((Place::Lock as usize, Instant::now()))));
         finish_timed(prev);
-        (prev.map(|(i, _)| (i, Instant::now())), true)
+        prev.map(|(i, _)| (i, Instant::now()))
     } else {
-        (None, false)
+        None
     };
-    Opened { zone, outer, outer_timed, timed_active }
+    Opened { zone, outer, outer_timed, track_timing }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if self.timed_active {
-            finish_timed(TIMED.with(|t| t.replace(self.outer_timed.take().map(|(i, _)| (i, Instant::now())))));
-        } else if let Some((i, _)) = self.outer_timed.take() {
-            TIMED.with(|t| t.set(Some((i, Instant::now()))));
+        if self.track_timing {
+            let restore = self.outer_timed.take().map(|(i, _)| (i, Instant::now()));
+            finish_timed(TIMED.with(|t| t.replace(restore)));
         }
         if !luna_tracy::ON {
             return;
@@ -294,4 +313,33 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_with_inner_stage_clears_timed_on_drop() {
+        // Simulate an active `enter(Place::Join)` + `to(Place::Most)` pair with
+        // timing enabled directly on the guard, and confirm `Drop` finishes
+        // `Most` and leaves thread-local `TIMED` empty (no leak into idle gaps).
+        TIMED.with(|t| t.set(None));
+        let before = STAGE_CALLS[Place::Most as usize].load(Ordering::Relaxed);
+        {
+            let _guard = Opened {
+                zone: None,
+                outer: None,
+                outer_timed: None,
+                track_timing: true,
+            };
+            TIMED.with(|t| t.set(Some((Place::Most as usize, Instant::now()))));
+        }
+        assert!(TIMED.with(|t| t.get()).is_none(), "TIMED must be cleared on guard drop");
+        assert_eq!(
+            STAGE_CALLS[Place::Most as usize].load(Ordering::Relaxed),
+            before + 1,
+            "inner stage started inside enter() must be closed on drop"
+        );
+    }
 }

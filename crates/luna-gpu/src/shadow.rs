@@ -120,6 +120,11 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// When the fed heap is backed by native `D3D12_HEAP_TYPE_GPU_UPLOAD`, its
+    /// permanent write-only CPU mapping (`null_mut()` on the legacy `DEFAULT`
+    /// + copy-queue path). Kept separate from `data` so no mirrored-shadow path
+    /// ever treats a fed heap as CPU-mirrored.
+    fed_data: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2133,6 +2138,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_data: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             bufobj_mirror: Mutex::new(None),
@@ -2250,7 +2256,16 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let (buffer, heap, fed_data) = if fed_gpu_upload_enabled()
+            && let Some((buffer, heap, data)) =
+                host.uav_gpu_upload_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (buffer, heap, data)
+        } else {
+            let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (buffer, heap, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2258,8 +2273,15 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_data = fed_data;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Permanent write-only CPU mapping of the fed graphics heap when backed
+    /// by `D3D12_HEAP_TYPE_GPU_UPLOAD`, or null on the legacy `DEFAULT` path.
+    pub(crate) fn fed_data(&self) -> *mut u8 {
+        self.fed_data
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -5094,6 +5116,18 @@ fn lost(copy: Arc<Shadow>) {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
     drop(copy);
+}
+
+/// Bring-up kill-switch (`LUNA_FED_GPU_UPLOAD=0`) for direct `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// placement of the fed graphics heap (default ON when the adapter supports `GPU_UPLOAD`).
+/// Removal plan: delete this switch once RTX 5060 and AMD/Linux A/B runs confirm zero regressions.
+fn fed_gpu_upload_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        luna_core::config::parse_bool_default_on(
+            luna_core::config::env_var("FED_GPU_UPLOAD").as_deref(),
+        )
+    })
 }
 
 /// The fed heap's copy for the title buffer `[start, start + len)` of the

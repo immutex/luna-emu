@@ -22,7 +22,10 @@ pub(crate) fn texture_send(host: &Host, number: u64) {
     // The mip handles' first: a handle's slots are made again after its
     // texture's copies, under the same holds.
     mips_send(host, number);
-    if let Some(drained) = crate::texevents::take() {
+    crate::submitzones::to(crate::submitzones::Place::TexTake);
+    let drained = crate::texevents::take();
+    crate::submitzones::to(crate::submitzones::Place::TexDrain);
+    if let Some(drained) = drained {
         texture_drain(host, number, drained);
     }
     let due = crate::texevents::due();

@@ -784,5 +784,72 @@ mod fault_address_tests {
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
+
+    #[test]
+    fn gpu_upload_uav_heap_supports_lead_and_aliased_grid_placement() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        const LEAD: u64 = 2 << 16;
+        const SIZE: u64 = 4 << 16;
+        let Some((main_buf, heap, mapped)) =
+            host.uav_gpu_upload_buffer_in_heap(crate::hostmem::Pool::FedHeap, SIZE, LEAD)
+        else {
+            // Adapter does not advertise native `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+            return;
+        };
+        // Write a known pattern at offset 0x100 of `main_buf` (which sits at heap offset LEAD + 0x100).
+        let sentinel: [u8; 32] = std::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
+        // SAFETY: `mapped` covers `SIZE` bytes of the mapped `GPU_UPLOAD` buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(sentinel.as_ptr(), mapped.add(0x100), sentinel.len());
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+        }
+        // Place an aliased UAV buffer at heap offset `1 << 16` (matching `Shadow::on_element`),
+        // so `main_buf + 0x100` lies at `alias + (1 << 16) + 0x100`.
+        let alias = host
+            .uav_buffer_from(&heap, 1 << 16, SIZE + (1 << 16))
+            .expect("aliased UAV buffer placement in GPU_UPLOAD heap must succeed");
+
+        // Copy those 32 bytes from `alias` into a readback buffer on the GPU and verify visibility.
+        let readback = host
+            .read_back_buffer(crate::hostmem::Pool::ReadBack, 64)
+            .expect("readback buffer");
+        let list = host.closed_list(crate::allocators::DIRECT).expect("direct list");
+        let lease = crate::allocators::open(crate::allocators::DIRECT, &list).expect("open list");
+        // SAFETY: valid open list and live buffers.
+        let fence_val = unsafe {
+            list.CopyBufferRegion(&readback, 0, &alias, (1 << 16) + 0x100, sentinel.len() as u64);
+            list.Close().expect("close list");
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cast().ok()])
+                .expect("execute list")
+        };
+        let fence = &host.fences[crate::queues::GRAPHICS];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // SAFETY: plain fence completion query.
+        while unsafe { fence.GetCompletedValue() } < fence_val {
+            assert!(std::time::Instant::now() < deadline, "GPU copy timed out");
+            std::thread::yield_now();
+        }
+        let mut rb_ptr = std::ptr::null_mut();
+        let read_range = D3D12_RANGE { Begin: 0, End: sentinel.len() };
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut got = [0u8; 32];
+        // SAFETY: GPU finished copying into `readback`; mapping and unmapping `read_range`.
+        unsafe {
+            readback.Map(0, Some(&read_range), Some(&mut rb_ptr)).expect("map readback");
+            std::ptr::copy_nonoverlapping(rb_ptr as *const u8, got.as_mut_ptr(), got.len());
+            readback.Unmap(0, Some(&empty));
+        }
+        assert_eq!(got, sentinel, "CPU write into GPU_UPLOAD fed heap must be visible via aliased placed UAV buffer");
+        drop(lease);
+        drop(list);
+        drop(readback);
+        drop(alias);
+        drop(main_buf);
+        drop(heap);
+    }
 }
 
