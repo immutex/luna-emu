@@ -43,7 +43,7 @@ Every release states, right under its title, what updating from the previous rel
 | **PARTIAL** | Only pipelines for new/changed features are created on first launch (a bit longer, not a full recompile). The existing shader cache is reused. |
 | **FULL** | The shader translator or replacement shaders changed, so the first launch recompiles all shaders/pipelines (can take a while). Later launches reuse the new cache. Keep your `cache\` folder — it is invalidated automatically, deleting it changes nothing. |
 
-The label is per file when a release ships different builds (e.g. the NVIDIA zip can be **NONE** while the Linux zip in the same release is **FULL**). Maintainers: the label is decided by whether `crates/luna-shader/`, `crates/luna-gpu/src/shader_cache.rs` or `shaders/replace/` changed since the previous tag (`git diff <prev-tag>..<tag> -- crates/luna-shader crates/luna-gpu/src/shader_cache.rs shaders`) — any change there means **FULL** for that build; pipeline-only feature work is **PARTIAL**; neither is **NONE**.
+The label is per file when a release ships different builds (e.g. the NVIDIA zip can be **NONE** while the Linux zip in the same release is **FULL**). Maintainers: the label is decided by whether `crates/luna-shader/`, `crates/luna-gpu/src/shader/shader_cache.rs` or `shaders/replace/` changed since the previous tag (`git diff <prev-tag>..<tag> -- crates/luna-shader crates/luna-gpu/src/shader/shader_cache.rs shaders`) — any change there means **FULL** for that build; pipeline-only feature work is **PARTIAL**; neither is **NONE**.
 
 ## Verifying a download
 

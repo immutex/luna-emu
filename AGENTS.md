@@ -9,8 +9,8 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
 - **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).
 - **Shader cache & milestones:**
-  - `Cache: NONE` (does not touch `crates/luna-shader/`, `shaders/`, `crates/luna-gpu/src/shader_cache.rs`, or blob keys) -> target the active `Cache: NONE` milestone.
-  - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/luna-shader/`, `shaders/`, or `crates/luna-gpu/src/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/luna-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `luna_shader::sources()` (`crates/luna-shader/src/lib.rs`) so stale translations are never silently reused.
+  - `Cache: NONE` (does not touch `crates/luna-shader/`, `shaders/`, `crates/luna-gpu/src/shader/shader_cache.rs`, or blob keys) -> target the active `Cache: NONE` milestone.
+  - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/luna-shader/`, `shaders/`, or `crates/luna-gpu/src/shader/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/luna-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `luna_shader::sources()` (`crates/luna-shader/src/lib.rs`) so stale translations are never silently reused.
 
 ## 2. Issues & Bug Reports (NEVER Create Duplicates)
 - **Start at the grouped backlog (issue 2714):** Check issue 2714 (*Backlog: open issues grouped into fixes*) before claiming work or filing a new issue. When closing or merging duplicates, name it in code format (`` `#2714` ``), never as a link (see [docs/backlog-maintenance.md](docs/backlog-maintenance.md)).

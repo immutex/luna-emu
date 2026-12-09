@@ -1,5 +1,5 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+//! SDK's runtime (`src/nvidia/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled

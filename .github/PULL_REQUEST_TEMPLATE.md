@@ -14,7 +14,7 @@
 
 ## Shader / Pipeline Cache Impact
 <!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/luna-shader/`, `shaders/`, `crates/luna-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
+- [ ] **NONE** — does not modify `crates/luna-shader/`, `shaders/`, `crates/luna-gpu/src/shader/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
 - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
 - [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
 

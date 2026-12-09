@@ -1,5 +1,5 @@
 # The translated shader cache hashes these sources verbatim.
 # Keep cache keys stable across Git checkout settings.
 crates/luna-shader/src/**/*.rs text eol=lf
-crates/luna-gpu/src/shader_cache.rs text eol=lf
+crates/luna-gpu/src/shader/shader_cache.rs text eol=lf
 locales/*.json text eol=lf

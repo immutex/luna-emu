@@ -1252,6 +1252,52 @@ purity guard F8 (crafted-shader only); `parking_lot` adoption decision
 (§3.2 — `LockOrPoison` now makes it a one-line-per-lock-class swap if
 measurements justify it).
 
+## 15. Thermo-nuclear pass (2026‑12‑09)
+
+Baseline committed first (`7a1bb469`, the §14 tree), then structure work in
+separate commits so bisect stays usable. What actually moved, and why:
+
+- **Test modules extracted from god files** (behavior-neutral, verified by
+  line-multiset comparison against HEAD): `draw` (tests + 6 inline test mods +
+  diagnostics `resolved_check`), `shadow` (tests + 4 + diagnostics `padded`),
+  `descriptors/host` (tests 1,930 lines + `free_run_tests` + prod submods
+  `drawstat`/`buffer_null`/`texture_check`), `pipeline/make`, `regions`,
+  `stage`, `mouse` (2,254 lines — rebuilt cleanly from HEAD after a brace-match
+  extraction cut mid-function; lesson recorded in the commit), `audio`,
+  `xasync`, apps `hooks` (4 mods) and `mips` (`row_tests`). God files shrink
+  by ~10k lines of tests; prod/test navigation is now per-file.
+- **Retry pacing deduped**: `retry_due`/`retry_now_ms` existed verbatim in
+  `descriptors/heap.rs` and `textures/heap.rs` (plus each module's own clock
+  epoch). Now one `luna_core::retry` (bound, clock, test); both cells keep
+  their distinct locking/payloads. −2 duplicate tests, +1 canonical.
+- **Loose files grouped into topical folders** with stable module paths
+  (`#[path]` in the parent decl; `crate::` paths unchanged): luna-gpu 89 loose
+  → `memory/ sync/ upscalers/ diag/ device/ shader/` + 9 module roots;
+  luna-loader → `hook/ tls/ diag/`; apps/luna → `nvidia/ run/ report/
+  translate/`; luna-hle → `input/`; luna-shader → `container/`. Child modules
+  moved with their parents (`regions/tests`, `slfg/abi`, `nis/`, `mvfg.hlsl`);
+  `shader_cache.rs`'s page-boundary `#[path]` depth fixed. Docs/CI path refs
+  updated (.gitattributes, AGENTS.md, PR template, releases.md, README,
+  build.rs comment).
+- **Cache impact:** `luna-shader` digest includes relative paths, so the
+  `container/` move rotates `TRANSLATOR_DIGEST` once (one-time retranslation,
+  already the accepted cost of §14/§5017 rotations). No translator logic
+  changed in this pass.
+
+**Deliberately still not done (recorded, not hidden):** prod-code splits of
+`draw.rs` (~9.7k prod), `shadow.rs` (~5.9k), `host.rs` (~6.1k),
+`descriptors/host.rs` (~4.6k prod after extractions) and `lower.rs` (~10.6k)
+along the §10.3 seams (`draw/{record,rect,diag}`, `shadow/{cache,refresh,
+report}`, host submission-vs-lifecycle). These need visibility surgery across
+hundreds of internal references and per-file A/B; doing them blind in the same
+session as a 309-file checkpoint would be exactly the unmeasured churn
+AGENTS.md forbids. They are the next focused PRs, one file per commit.
+
+**Verification:** `tools/verify.ps1` VERIFY OK (fmt, clippy `-D warnings`,
+1,661 tests passed incl. targeted reruns, 0 failed);
+`cargo check --workspace --features diagnostics` passes; release built and
+deployed to `C:\GTAVI\Larp-Runtime\bin\`.
+
 ## Appendix A — inventory (measured)
 
 Rust by crate (pass-2 recount @ `6fe43c06`): luna-gpu 159,960 (148f, 18.8%
