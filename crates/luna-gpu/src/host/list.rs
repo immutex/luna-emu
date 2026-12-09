@@ -1897,6 +1897,9 @@ impl HostList {
         if sparse & LIST_SPARSE_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
+        if sparse & LIST_SPARSE_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if sparse & (LIST_SPARSE_BUDGET | LIST_SPARSE_CARD_CONSTANTS | LIST_SPARSE_INDIRECT_ARGS) != 0 {
@@ -2250,6 +2253,9 @@ impl HostList {
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
     pub(super) fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+        if self.sparse_flags.fetch_and(!LIST_SPARSE_CARD_FILLS, Ordering::Acquire) & LIST_SPARSE_CARD_FILLS == 0 {
+            return None;
+        }
         let _zone = luna_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
@@ -2780,7 +2786,9 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        let mut deferred = self.deferred();
+        deferred.backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.sparse_flags.fetch_or(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
     }
 
     /// For `crate::copyback`: the textures the list moved into a write
@@ -2857,7 +2865,9 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        self.deferred().writes.push((dst as usize, what, bytes));
+        let mut deferred = self.deferred();
+        deferred.writes.push((dst as usize, what, bytes));
+        self.sparse_flags.fetch_or(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for
@@ -3163,6 +3173,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.sparse_flags.fetch_or(LIST_SPARSE_OPEN_USES, Ordering::Release);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -3180,6 +3191,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if self.sparse_flags.fetch_and(!LIST_SPARSE_OPEN_USES, Ordering::Acquire) & LIST_SPARSE_OPEN_USES == 0 {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -3466,7 +3480,10 @@ impl HostList {
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
-                        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
+                        let mut fills = self.card_fills.lock().unwrap_or_else(|e| e.into_inner());
+                        fills.push((chunk, at, shadow, from, len as u64));
+                        self.sparse_flags.fetch_or(LIST_SPARSE_CARD_FILLS, Ordering::Release);
+                        drop(fills);
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]

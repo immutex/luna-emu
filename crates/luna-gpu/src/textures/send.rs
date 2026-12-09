@@ -2,7 +2,6 @@
 //! texture-object uploads.
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 use crate::host::{Host, fail, finished, keep_small, retire, transition};
 
@@ -17,16 +16,20 @@ use crate::host::{Host, fail, finished, keep_small, retire, transition};
 /// (`crate::texevents::hold`); then the held slots whose texture's
 /// copy now runs before every list that may read them, or whose texture
 /// left the registry.
-pub(crate) fn texture_send(host: &Host, number: u64) {
+pub(crate) fn texture_send(
+    host: &Host,
+    number: u64,
+    mut prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+) {
     let _zone = luna_tracy::zone!("texture_send");
     // The mip handles' first: a handle's slots are made again after its
     // texture's copies, under the same holds.
-    mips_send(host, number);
+    mips_send(host, number, prefix.as_deref_mut());
     crate::submitzones::to(crate::submitzones::Place::TexTake);
     let drained = crate::texevents::take();
     crate::submitzones::to(crate::submitzones::Place::TexDrain);
     if let Some(drained) = drained {
-        texture_drain(host, number, drained);
+        texture_drain(host, number, drained, prefix);
     }
     let due = crate::texevents::due();
     if !due.is_empty() {
@@ -56,7 +59,12 @@ pub(crate) fn texture_send(host: &Host, number: u64) {
 }
 
 /// [`Host::texture_send`]'s drain of what the events queued.
-fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
+fn texture_drain(
+    host: &Host,
+    number: u64,
+    drained: crate::texevents::Drained,
+    prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+) {
     // Slots showing a texture whose memory was released keep it for
     // the lists that may still read them (`crate::texevents::linger`).
     for (handle, hosted) in drained.unbind {
@@ -119,12 +127,7 @@ fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
                 if !to_read.is_empty() {
                     list.ResourceBarrier(&to_read);
                 }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                host.finish_graphics_list(&list, prefix)?;
                 Ok(())
             })()
         };
@@ -135,7 +138,6 @@ fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
             h.set_sent(number);
         }
         keep_small(number, (lease, list), Vec::new());
-        host.card_sent(crate::queues::GRAPHICS);
     }
     // Until this submission has finished (it is counted started).
     let mut sent_arenas = Vec::with_capacity(drained.uploads.len());
@@ -170,7 +172,11 @@ fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
 /// showing the handle are made again ([`crate::texevents::hold`] keeps
 /// each on its old texture until the new one's copies run before every
 /// list that can read it).
-fn mips_send(host: &Host, number: u64) {
+fn mips_send(
+    host: &Host,
+    number: u64,
+    prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+) {
     use crate::mips::Op;
     use crate::texevents::Hosted;
     // The kept textures' look at the card's memory, once a submission.
@@ -324,12 +330,7 @@ fn mips_send(host: &Host, number: u64) {
             if !barriers.is_empty() {
                 list.ResourceBarrier(&barriers);
             }
-            crate::cardzones::layer_close(&list);
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                list.Close()?;
-                host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })?;
+            host.finish_graphics_list(&list, prefix)?;
             Ok(())
         })()
     };
@@ -350,7 +351,6 @@ fn mips_send(host: &Host, number: u64) {
         crate::mips::sent(*handle);
     }
     keep_small(number, (lease, list), Vec::new());
-    host.card_sent(crate::queues::GRAPHICS);
     // Until this submission has finished (it is counted started).
     crate::texevents::sent_uploads(number, &arenas);
     if !buffers.is_empty() {
@@ -373,7 +373,11 @@ fn mips_send(host: &Host, number: u64) {
 /// lists submitted so far left it in to the copy destination layout
 /// where those do not hold a copy's write (`crate::barriers::bracket`),
 /// copies every upload in event order, and takes it back.
-pub(crate) fn object_send(host: &Host, number: u64) {
+pub(crate) fn object_send(
+    host: &Host,
+    number: u64,
+    prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+) {
     let _zone = luna_tracy::zone!("object_send");
     let uploads = crate::texevents::take_objects(number);
     if uploads.is_empty() {
@@ -418,12 +422,7 @@ pub(crate) fn object_send(host: &Host, number: u64) {
                 }
             }
             crate::barriers::record_textures(&list, &back);
-            crate::cardzones::layer_close(&list);
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                list.Close()?;
-                host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })?;
+            host.finish_graphics_list(&list, prefix)?;
             Ok(())
         })()
     };
@@ -431,7 +430,6 @@ pub(crate) fn object_send(host: &Host, number: u64) {
         fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
     }
     keep_small(number, (lease, list), Vec::new());
-    host.card_sent(crate::queues::GRAPHICS);
     // Until this submission has finished (it is counted started).
     let mut retired_buffers = Vec::new();
     let mut retired_hosts = Vec::with_capacity(uploads.len());

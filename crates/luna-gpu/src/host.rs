@@ -1822,12 +1822,12 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
-    /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
-    /// clones and batched retirement. Returns any readback-object uploads
-    /// (`owned`) for the caller to submit on the GRAPHICS queue in their
-    /// original position after `texture_send` ([`Host::send_readback_owned`]).
+    /// Unified path: drains disjoint `pieces_send`, `small_send` (non-readback),
+    /// and `heapfeed` copies into a single `copy_send_refs` submission on the
+    /// COPY queue with zero per-copy COM clones and batched retirement. Returns
+    /// any readback-object uploads (`owned`) for the caller to submit on the
+    /// GRAPHICS queue in their original position after `texture_send`
+    /// ([`Host::send_readback_owned`]).
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = luna_tracy::zone!("small_and_heap_send");
         let zeros = crate::ownedslab::take_zeros();
@@ -1947,10 +1947,61 @@ impl Host {
         owned
     }
 
+    /// Closes an internal graphics-queue command list and either appends it to
+    /// `prefix` (so [`Host::flush_graphics_prefix`] batches all internal prefix
+    /// uploads into one `ExecuteCommandLists` call ahead of `sparse::send`,
+    /// `card_before`, and `sends_signal`) or executes it immediately when
+    /// `prefix` is `None`.
+    pub(crate) fn finish_graphics_list(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) -> windows::core::Result<()> {
+        crate::cardzones::layer_close(list);
+        // SAFETY: `list` is open on this thread's allocator.
+        let closed: ID3D12CommandList = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
+                list.Close()?;
+                list.cast()
+            })?
+        };
+        match prefix {
+            Some(out) => out.push(Some(closed)),
+            None => {
+                crate::submitzones::host(|| {
+                    // SAFETY: `closed` is a closed direct command list.
+                    unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(closed)]) };
+                });
+                self.card_sent(crate::queues::GRAPHICS);
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes any buffered internal graphics-queue prefix lists in one
+    /// `ExecuteCommandLists` call ahead of `sparse::send`, `card_before`, and
+    /// `sends_signal`, preserving async compute overlap (`sends_at`).
+    fn flush_graphics_prefix(&self, prefix: &mut Vec<Option<ID3D12CommandList>>) {
+        if prefix.is_empty() {
+            return;
+        }
+        crate::submitzones::host(|| {
+            // SAFETY: every element is a closed direct command list on GRAPHICS.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(prefix) };
+        });
+        self.card_sent(crate::queues::GRAPHICS);
+        prefix.clear();
+    }
+
     /// Submits pending readback-object uploads on the GRAPHICS queue behind
     /// prior compute flights and after `texture_send`, preserving graphics
     /// queue ordering relative to mip/texture uploads.
-    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
+    fn send_readback_owned(
+        &self,
+        number: u64,
+        owned: Vec<crate::shadow::OwnedSend>,
+        prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) {
         if owned.is_empty() {
             return;
         }
@@ -1979,19 +2030,13 @@ impl Host {
                         list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
                     });
                 }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.finish_graphics_list(&list, prefix)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -4097,7 +4142,7 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        crate::textures::send::object_send(self, number);
+        crate::textures::send::object_send(self, number, None);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -4281,10 +4326,14 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // Batch internal graphics-queue prefix lists (`object_send`,
+        // `mips_send`, `texture_drain`, `send_readback_owned`) into a single
+        // `ExecuteCommandLists` call before `sparse::send` and `sends_signal`.
+        let mut prefix_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        crate::textures::send::object_send(self, this_submission);
+        crate::textures::send::object_send(self, this_submission, Some(&mut prefix_lists));
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -4554,13 +4603,14 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::MipsSend);
-        crate::textures::send::texture_send(self, this_submission);
+        crate::textures::send::texture_send(self, this_submission, Some(&mut prefix_lists));
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
         if !readback_owned.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::ReadbackSend);
-            self.send_readback_owned(this_submission, readback_owned);
+            self.send_readback_owned(this_submission, readback_owned, Some(&mut prefix_lists));
         }
+        self.flush_graphics_prefix(&mut prefix_lists);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -4661,16 +4711,18 @@ impl Host {
                     }
                 }
                 // Each write counts from the signal behind its list's group.
-                let mark = marks.get(group).copied().unwrap_or(fence);
-                let deferred = list.deferred();
-                for &(_, at, [row, rows, pitch]) in &deferred.backs {
-                    if row > 0 && rows > 0 {
-                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                        backs.push((at, at.saturating_add(span)));
+                if list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_BACKS_WRITES != 0 {
+                    let mark = marks.get(group).copied().unwrap_or(fence);
+                    let deferred = list.deferred();
+                    for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                        if row > 0 && rows > 0 {
+                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                            backs.push((at, at.saturating_add(span)));
+                        }
                     }
-                }
-                for &(at, what, bytes) in &deferred.writes {
-                    writes.push((at, what, bytes, mark));
+                    for &(at, what, bytes) in &deferred.writes {
+                        writes.push((at, what, bytes, mark));
+                    }
                 }
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
