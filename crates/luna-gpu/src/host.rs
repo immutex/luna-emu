@@ -1944,68 +1944,6 @@ impl Host {
         owned
     }
 
-    /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
-    /// and returns any pending readback-object uploads for
-    /// [`Host::send_readback_owned`].
-    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
-        let _zone = luna_tracy::zone!("small_send");
-        let zeros = crate::ownedslab::take_zeros();
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() && zeros.is_none() {
-            return Vec::new();
-        }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-        let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
-        if zero_count > 0 || !up.is_empty() {
-            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(zero_count + up_copies);
-            if let Some((zero_src, ref zero_items)) = zeros {
-                for (dst, at, len) in zero_items {
-                    copies.push(CopyUp {
-                        class: CopyClass::Taken,
-                        to: dst.clone(),
-                        from: zero_src.clone(),
-                        offset: 0,
-                        at: *at,
-                        len: *len,
-                        arena: None,
-                    });
-                }
-            }
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                send.spans.for_each(|at, offset, len| {
-                    copies.push(CopyUp {
-                        class,
-                        to: send.copy.buffer.clone(),
-                        from: send.upload.clone(),
-                        offset,
-                        at,
-                        len,
-                        arena: None,
-                    });
-                });
-            }
-            self.copy_send(number, &copies);
-            if let Some((_, zero_items)) = zeros {
-                for (dst, ..) in zero_items {
-                    retire(dst);
-                }
-            }
-            // Until this submission has finished (it is counted started),
-            // whose queue runs behind the copies: the copies they go into,
-            // and the upload buffers of their own (an arena's piece is kept
-            // by its arena until then).
-            for send in up {
-                if send.own_buffer() {
-                    retire(send.upload);
-                }
-                retire(send.copy);
-            }
-        }
-        owned
-    }
-
     /// Submits pending readback-object uploads on the GRAPHICS queue behind
     /// prior compute flights and after `texture_send`, preserving graphics
     /// queue ordering relative to mip/texture uploads.
@@ -2111,30 +2049,11 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
-        if copies.is_empty() {
-            return;
-        }
-        let refs: Vec<CopyRef<'_>> = copies
-            .iter()
-            .map(|c| CopyRef {
-                class: c.class,
-                to: &c.to,
-                from: &c.from,
-                offset: c.offset,
-                at: c.at,
-                len: c.len,
-            })
-            .collect();
-        self.copy_send_refs(number, &refs);
-    }
-
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = luna_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
         }
-        let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
@@ -2145,7 +2064,7 @@ impl Host {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
+            runs.emit(k, info, true, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
@@ -2155,7 +2074,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if count > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -2278,50 +2197,6 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
-    }
-
-    /// Ahead of submission `number`'s lists and of everything else of it:
-    /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
-    /// queue, as the title's pager puts its page mappings on a copy queue of
-    /// its own that nothing orders against its other queues. Every host
-    /// submission from this one on goes behind them
-    /// ([`Host::behind_copies`]).
-    ///
-    /// A piece's memory is a chunk of a reserved buffer, mapped on the
-    /// graphics queue (`crate::sparse`): the mappings of every chunk taken
-    /// so far go out first here, which holds those of every copy taken (a
-    /// piece takes its chunks before its bytes are queued), and the copy
-    /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
-        let _zone = luna_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take(number);
-        if copies.is_empty() {
-            return;
-        }
-        crate::sparse::send(self);
-        self.copies_behind_tiles();
-        self.copy_send(number, &copies);
-        crate::pieces::sent(&copies);
-        // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: own upload buffers and the buffer
-        // written (arena pieces are kept by Staging until `number` finishes).
-        if crate::perf_flags::opt_copy_batch() {
-            let mut own = Vec::with_capacity(copies.len() * 2);
-            for c in copies {
-                if c.arena.is_none() {
-                    own.push(c.from);
-                }
-                own.push(c.to);
-            }
-            retire(own);
-        } else {
-            for c in copies {
-                if c.arena.is_none() {
-                    retire(c.from);
-                }
-                retire(c.to);
-            }
-        }
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -4863,7 +4738,7 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
-                crate::watch::ask_once(ranges);
+                let _dirty_window = crate::upload::DirtyWindow::open_win32(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
@@ -4890,8 +4765,14 @@ impl Host {
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
+                // Keep the RAII window open across step execution below; closed
+                // cleanly by `dirty_window.take()` right before snapshots.
+                std::mem::forget(_dirty_window);
             });
         }
+        let dirty_window = crate::upload::DirtyWindow::with_close(|| {
+            crate::watch::ask_once_end();
+        });
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -4991,7 +4872,7 @@ impl Host {
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
-        crate::watch::ask_once_end();
+        dirty_window.close();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
         // (`crate::shadow::take_snapshots`): the refreshes are done, the
@@ -5057,26 +4938,8 @@ impl Host {
         // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
         // are returned and submitted after `texture_send` so mip/texture
         // uploads keep their original graphics-queue ordering.
-        let readback_owned = if crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.small_and_heap_send(this_submission)
-        } else {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            let readback_owned = if crate::shadow::owned_sends_waiting() || crate::ownedslab::has_zeros() {
-                self.small_send(this_submission)
-            } else {
-                Vec::new()
-            };
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
-            readback_owned
-        };
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        let readback_owned = self.small_and_heap_send(this_submission);
         self.signal_copies();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.

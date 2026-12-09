@@ -27,12 +27,6 @@ pub(crate) fn fast_heap_tables() -> bool {
 }
 
 #[inline]
-pub(crate) fn opt_copy_batch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "OPT_COPY_BATCH", "copy-upload batching & coalescing")
-}
-
-#[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "OPT_VIEW_MIRROR", "descriptor view mirror fast path")

@@ -42,6 +42,7 @@ pub(crate) enum Place {
     Flush = 8,
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots = 9,
+    #[allow(dead_code)]
     PiecesSend = 10,
     TextureSend = 11,
     SmallSend = 12,

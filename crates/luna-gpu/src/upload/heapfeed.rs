@@ -56,7 +56,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -2311,28 +2310,15 @@ fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         }
         drop(made);
 
-        // Unlocked sequential write into the exclusively owned staging slices.
+        // Unlocked write into the exclusively owned staging slices.
+        // For multi-block frames (>= 8 blocks and >= 1 MiB total), fan out
+        // disjoint Write-Combined staging slice fills across `shadow::wide_run`
+        // so multiple CPU cores saturate independent WC fill buffers concurrently.
+        let targets: Vec<(Block, *mut u8)> = allocated.iter().map(|(b, p)| (*b, p.data)).collect();
+        pack_blocks_into_slices(&targets, &spans, &slab, heap_start);
+
         direct.reserve(allocated.len());
         for (block, piece) in allocated {
-            let mut cursor = block.at;
-            for s in &spans[block.span_start..block.span_end] {
-                if s.at > cursor {
-                    let gap = (s.at - cursor) as usize;
-                    // SAFETY: `cursor - block.at + gap <= block.len`, inside this staging slice.
-                    let dst = unsafe { piece.data.add((cursor - block.at) as usize) };
-                    take(heap_start + cursor as usize, dst, gap);
-                }
-                let len = s.len as usize;
-                // SAFETY: `s.at - block.at + len <= block.len` and `s.slab_off + len <= slab.len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        slab.as_ptr().add(s.slab_off),
-                        piece.data.add((s.at - block.at) as usize),
-                        len,
-                    );
-                }
-                cursor = s.at + s.len;
-            }
             direct.push(Queued {
                 buffer: piece.buffer,
                 offset: piece.offset,
@@ -2379,39 +2365,153 @@ fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     Some((direct, buffer))
 }
 
+/// Minimum block count and byte volume before fanning Write-Combined staging
+/// fills across the `shadow::wide_run` worker pool.
+const PARALLEL_PACK_MIN_BLOCKS: usize = 8;
+const PARALLEL_PACK_MIN_BYTES: u64 = 1 << 20;
+const PARALLEL_PACK_TARGET_CHUNK_BYTES: u64 = 1 << 20;
+
+#[inline]
+fn pack_one_block(block: Block, dst_base: *mut u8, spans: &[Pending], slab: &[u8], heap_start: usize) {
+    let mut cursor = block.at;
+    for s in &spans[block.span_start..block.span_end] {
+        if s.at > cursor {
+            let gap = (s.at - cursor) as usize;
+            // SAFETY: `cursor - block.at + gap <= block.len`, inside this staging slice.
+            let dst = unsafe { dst_base.add((cursor - block.at) as usize) };
+            take(heap_start + cursor as usize, dst, gap);
+        }
+        let len = s.len as usize;
+        // SAFETY: `s.at - block.at + len <= block.len` and `s.slab_off + len <= slab.len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slab.as_ptr().add(s.slab_off),
+                dst_base.add((s.at - block.at) as usize),
+                len,
+            );
+        }
+        cursor = s.at + s.len;
+    }
+}
+
+/// Copies every pending span into its exclusively owned staging slice. Uses
+/// `shadow::wide_run` in parallel when the batch is large enough to benefit
+/// from concurrent Write-Combined fill buffers; falls back to sequential copy
+/// for small batches.
+fn pack_blocks_into_slices(
+    targets: &[(Block, *mut u8)],
+    spans: &[Pending],
+    slab: &[u8],
+    heap_start: usize,
+) {
+    let total_bytes: u64 = targets.iter().map(|(b, _)| b.len).sum();
+    if targets.len() < PARALLEL_PACK_MIN_BLOCKS || total_bytes < PARALLEL_PACK_MIN_BYTES {
+        for &(block, dst) in targets {
+            pack_one_block(block, dst, spans, slab, heap_start);
+        }
+        return;
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut chunk_bytes = 0u64;
+    for (i, &(block, _)) in targets.iter().enumerate() {
+        chunk_bytes += block.len;
+        if chunk_bytes >= PARALLEL_PACK_TARGET_CHUNK_BYTES && i + 1 < targets.len() {
+            ranges.push((start, i + 1));
+            start = i + 1;
+            chunk_bytes = 0;
+        }
+    }
+    if start < targets.len() {
+        ranges.push((start, targets.len()));
+    }
+    if ranges.len() <= 1 {
+        for &(block, dst) in targets {
+            pack_one_block(block, dst, spans, slab, heap_start);
+        }
+        return;
+    }
+
+    let items: Vec<(Block, usize)> = targets.iter().map(|&(b, p)| (b, p as usize)).collect();
+    let items_ptr = items.as_ptr() as usize;
+    let spans_ptr = spans.as_ptr() as usize;
+    let spans_len = spans.len();
+    let slab_ptr = slab.as_ptr() as usize;
+    let slab_len = slab.len();
+
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = ranges
+        .into_iter()
+        .map(|(lo, hi)| {
+            Box::new(move || {
+                // SAFETY: `wide_run` completes every job before returning to
+                // `pack_blocks_into_slices`, while `items`, `spans`, `slab`, and
+                // every exclusively owned destination slice remain alive and disjoint.
+                let slice_items = unsafe {
+                    std::slice::from_raw_parts((items_ptr as *const (Block, usize)).add(lo), hi - lo)
+                };
+                let slice_spans = unsafe { std::slice::from_raw_parts(spans_ptr as *const Pending, spans_len) };
+                let slice_slab = unsafe { std::slice::from_raw_parts(slab_ptr as *const u8, slab_len) };
+                for &(block, dst_addr) in slice_items {
+                    pack_one_block(block, dst_addr as *mut u8, slice_spans, slice_slab, heap_start);
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    crate::shadow::wide_run(jobs);
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// can batch them with disjoint `small_and_heap_send` copies in one `copy_send_refs` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     drain_and_pack(number)
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_and_pack(number) else {
-        return;
-    };
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
-    // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+#[cfg(test)]
+mod parallel_pack_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_pack_matches_sequential_across_multi_block_spans() {
+        // 16 blocks * 192 KiB = 3 MiB -> crosses both PARALLEL_PACK_MIN_BLOCKS (8)
+        // and PARALLEL_PACK_MIN_BYTES (1 MiB) and splits across multiple wide_run jobs.
+        let block_len = 192 * 1024usize;
+        let num_blocks = 16usize;
+        let mut slab = vec![0u8; block_len * num_blocks];
+        for (i, b) in slab.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
+        }
+        let mut spans = Vec::with_capacity(num_blocks * 2);
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for bi in 0..num_blocks {
+            let base_at = (bi * block_len) as u64;
+            let base_off = bi * block_len;
+            let half = block_len / 2;
+            spans.push(Pending { at: base_at, len: half as u64, slab_off: base_off });
+            spans.push(Pending {
+                at: base_at + half as u64,
+                len: (block_len - half) as u64,
+                slab_off: base_off + half,
+            });
+            blocks.push(Block {
+                at: base_at,
+                len: block_len as u64,
+                span_start: bi * 2,
+                span_end: bi * 2 + 2,
+            });
+        }
+
+        let mut par_bufs: Vec<Vec<u8>> = (0..num_blocks).map(|_| vec![0u8; block_len]).collect();
+        let targets: Vec<(Block, *mut u8)> = blocks
+            .iter()
+            .zip(par_bufs.iter_mut())
+            .map(|(&b, buf)| (b, buf.as_mut_ptr()))
+            .collect();
+        pack_blocks_into_slices(&targets, &spans, &slab, 0);
+
+        for (bi, buf) in par_bufs.iter().enumerate() {
+            let expected = &slab[bi * block_len..(bi + 1) * block_len];
+            assert_eq!(buf.as_slice(), expected, "block {bi} mismatch");
         }
     }
 }

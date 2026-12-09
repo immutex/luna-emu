@@ -31,13 +31,16 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
-mod ownedslab;
-pub mod heapfeed;
+pub mod upload;
+pub use upload::{
+    BitmapDirtyTracker, CopyOp, CopySink, DirtyPageTracker, DirtyWindow, FakeCopySink,
+    UploadBroker, Win32WatchTracker, heapfeed, pieces,
+};
+pub(crate) use upload::{ownedslab, staging, watch};
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
-pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
@@ -115,7 +118,6 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
-mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]
@@ -134,7 +136,6 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
-mod watch;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
