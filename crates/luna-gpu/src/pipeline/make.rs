@@ -2024,6 +2024,11 @@ fn finished() {
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// Read-only `(finished, waiting)` counts for [`super::store::PipelineStore`].
+pub(crate) fn progress_counts() -> (u64, u64) {
+    (FINISHED.load(Ordering::Relaxed), WAITING.load(Ordering::Relaxed))
+}
+
 fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.

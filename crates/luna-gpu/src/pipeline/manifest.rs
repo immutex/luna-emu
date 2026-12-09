@@ -485,37 +485,8 @@ fn translation_settings() -> [u8; 32] {
 /// [`translation_settings`], with the host's float bits given so a test can
 /// prove they change the identity.
 fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&luna_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
     crate::descriptor::host::probe_view_limit();
-    hash.update(&luna_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&luna_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(luna_shader::emit::host_uses_wave32())]);
-    hash.update(&[u8::from(luna_shader::emit::host_nvidia())]);
-    hash.update(&[u8::from(luna_shader::emit::host_uses_native_f16())]);
-    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
-    hash.update(&float_bits.to_le_bytes());
-    hash.update(&luna_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(luna_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in luna_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match luna_core::config::env_var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
+    luna_shader::CompileTarget::with_host_float_bits(float_bits).fingerprint()
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {

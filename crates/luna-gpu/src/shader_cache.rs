@@ -63,38 +63,11 @@ fn build() -> &'static [u8; 32] {
             hash.update(source.as_bytes());
         }
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
+        // Probe view heap limits before snapshotting CompileTarget so every
+        // target capability, float lowering bit, opt pass, and switch is hashed
+        // from one single source of truth (`luna_shader::CompileTarget`).
         crate::descriptor::host::probe_view_limit();
-        hash.update(&luna_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&luna_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) or native SM 6.2 16-bit floats: known once the host is made, as it is now.
-        hash.update(&[u8::from(luna_shader::emit::host_uses_wave32())]);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`luna_shader::emit::USER_ZERO`),
-        // whether the host runs 64-lane waves (`host_waves_of_64`), native SM 6.2
-        // 16-bit floats, plus NVIDIA-only float lowering mode (`LARP_HOST_FLOAT`).
-        hash.update(&[u8::from(luna_shader::emit::host_nvidia())]);
-        hash.update(&[u8::from(luna_shader::emit::host_waves_of_64())]);
-        hash.update(&[u8::from(luna_shader::emit::host_uses_native_f16())]);
-        hash.update(&luna_shader::emit::host_float_bits().to_le_bytes());
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in luna_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = luna_core::config::env_var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&luna_shader::emit::shader_opt().to_le_bytes());
+        luna_shader::CompileTarget::current().hash_into(&mut hash);
         *hash.finalize().as_bytes()
     })
 }
