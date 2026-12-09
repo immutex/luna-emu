@@ -955,28 +955,54 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the background texture worker pool, started at the first
+/// upload. Without any worker thread the drain reads it synchronously.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        ready: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| (n.get() / 2).clamp(2, 4));
+        let pool = Arc::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for i in 0..workers {
+            let shared = Arc::clone(&pool);
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let late = {
+                        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = shared.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().expect("non-empty texture queue")
+                    };
+                    read_late(&late, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("luna-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = i, "texture events: failed to spawn texture worker: {e}");
+                }
             }
         }
+        if spawned > 0 {
+            Some(pool)
+        } else {
+            tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        pool.ready.notify_one();
     }
 }
 
@@ -3633,13 +3659,34 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture workers have not reached yet (in parallel when >= 2 wait),
+    // and only then waits for uploads a worker is already reading so head-of-line
+    // reads never block waiting detiles.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+        let (waiting, reading) = with_queue(|q| {
+            let mut waiting = Vec::new();
+            let mut reading = Vec::new();
+            for p in &q.uploads {
+                match *p.late.state() {
+                    Bytes::Waiting => waiting.push(p.late.clone()),
+                    Bytes::Reading => reading.push(p.late.clone()),
+                    _ => {}
+                }
+            }
+            (waiting, reading)
         });
-        for late in &unread {
+        if waiting.len() >= 2 {
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = waiting
+                .into_iter()
+                .map(|late| Box::new(move || read_late(&late, true)) as Box<dyn FnOnce() + Send>)
+                .collect();
+            crate::shadow::wide_run(jobs);
+        } else {
+            for late in &waiting {
+                read_late(late, true);
+            }
+        }
+        for late in &reading {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
