@@ -988,6 +988,29 @@ pub(super) fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize,
     .as_ref()
 }
 
+/// Drains all entries waiting on submissions `<= finished`, updating `RETIRED_QUEUED`.
+/// Skips `split_off` when nothing is ready or when everything in `map` is ready.
+fn take_settled<T>(
+    map: &Mutex<std::collections::BTreeMap<u64, Vec<T>>>,
+    finished: u64,
+) -> std::collections::BTreeMap<u64, Vec<T>> {
+    let mut retired = map.lock().unwrap_or_else(|e| e.into_inner());
+    if retired.first_key_value().is_none_or(|(&k, _)| k > finished) {
+        return std::collections::BTreeMap::new();
+    }
+    let done = if finished == u64::MAX || retired.last_key_value().is_some_and(|(&k, _)| k <= finished) {
+        std::mem::take(&mut *retired)
+    } else {
+        let keep = retired.split_off(&(finished + 1));
+        std::mem::replace(&mut *retired, keep)
+    };
+    let count = done.values().map(Vec::len).sum::<usize>();
+    if count != 0 {
+        RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
+    }
+    done
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
@@ -997,45 +1020,12 @@ pub(super) fn bury(finished: u64) {
     if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let done = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            std::collections::BTreeMap::new()
-        } else {
-            let done = if finished == u64::MAX {
-                std::mem::take(&mut *retired)
-            } else {
-                let keep = retired.split_off(&(finished + 1));
-                std::mem::replace(&mut *retired, keep)
-            };
-            let count = done.values().map(Vec::len).sum::<usize>();
-            if count != 0 {
-                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-            }
-            done
-        }
-    };
-    drop(done);
-    let release_done: Vec<ReleaseEntry> = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let ready = if finished == u64::MAX {
-            std::mem::take(&mut *retired)
-        } else {
-            let keep = retired.split_off(&(finished + 1));
-            std::mem::replace(&mut *retired, keep)
-        };
-        let count = ready.values().map(Vec::len).sum::<usize>();
-        if count != 0 {
-            RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-        }
-        ready.into_values().flatten().collect()
-    };
-    if release_done.is_empty() {
+    drop(take_settled(&RETIRED, finished));
+    let ready = take_settled(&RETIRED_RELEASE, finished);
+    if ready.is_empty() {
         return;
     }
+    let release_done: Vec<ReleaseEntry> = ready.into_values().flatten().collect();
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
@@ -1075,44 +1065,8 @@ pub(super) fn bury_inline(finished: u64) {
     if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let done = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            std::collections::BTreeMap::new()
-        } else {
-            let done = if finished == u64::MAX {
-                std::mem::take(&mut *retired)
-            } else {
-                let keep = retired.split_off(&(finished + 1));
-                std::mem::replace(&mut *retired, keep)
-            };
-            let count = done.values().map(Vec::len).sum::<usize>();
-            if count != 0 {
-                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-            }
-            done
-        }
-    };
-    drop(done);
-    let release_done = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            std::collections::BTreeMap::new()
-        } else {
-            let done = if finished == u64::MAX {
-                std::mem::take(&mut *retired)
-            } else {
-                let keep = retired.split_off(&(finished + 1));
-                std::mem::replace(&mut *retired, keep)
-            };
-            let count = done.values().map(Vec::len).sum::<usize>();
-            if count != 0 {
-                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-            }
-            done
-        }
-    };
-    drop(release_done);
+    drop(take_settled(&RETIRED, finished));
+    drop(take_settled(&RETIRED_RELEASE, finished));
 }
 
 /// Immediately offloads an already-settled release-only object to the async

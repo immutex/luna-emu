@@ -254,9 +254,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     };
     // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
     // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) {
         SYNC_ALL
     } else {
         sync

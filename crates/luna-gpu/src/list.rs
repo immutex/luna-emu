@@ -985,7 +985,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// above it ran, for an A/B measurement in one run; unset, `0` or anything
 /// else leaves every thread as the title made it.
 fn recording_priority() {
-    if crate::perf_flags::opt_record_priority() == 0 {
+    if opt_record_priority() == 0 {
         return;
     }
     let want = record_priority_wanted();
@@ -1042,29 +1042,50 @@ fn recording_priority() {
     }
 }
 
-/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+static RECORD_PRIORITY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+fn record_priority_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => 1,
+        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        _ => 0,
+    }
+}
+
+fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let mode = record_priority_mode(luna_core::config::env_var("OPT_RECORD_PRIORITY").as_deref());
+        tracing::info!(
+            mode,
+            "perf: title recording threads at HIGHEST priority (LUNA_OPT_RECORD_PRIORITY)"
+        );
+        mode
+    })
+}
+
+/// `LUNA_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
 /// until the next frame-rate line.
 static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether the recording threads are to run raised now ([`recording_priority`]).
 fn record_priority_wanted() -> bool {
-    match crate::perf_flags::opt_record_priority() {
+    match opt_record_priority() {
         0 => false,
         1 => true,
         _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
-/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
+/// At each frame-rate line of the log: with `LUNA_OPT_RECORD_PRIORITY=ab`,
 /// says how the recording threads ran over its frames and switches for the
 /// next ones (each thread follows at its next list reset).
 pub(crate) fn record_priority_line() {
-    if crate::perf_flags::record_priority_if_read() != 2 {
+    if RECORD_PRIORITY.get().copied().unwrap_or(0) != 2 {
         return;
     }
     let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
-        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        "recording threads (LUNA_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
         if was { "raised" } else { "as the title made them" },
         if was { "as the title made them" } else { "raised" },
     );
@@ -4047,5 +4068,23 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(super::record_priority_mode(v), mode, "{v:?}");
+        }
     }
 }

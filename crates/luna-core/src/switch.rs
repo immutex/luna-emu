@@ -67,10 +67,23 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Said::On,
-        "" | "0" | "off" | "false" | "no" => Said::Off,
-        _ => Said::Unknown(value),
+    let lossy = value.to_string_lossy();
+    let trimmed = lossy.trim();
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Said::On
+    } else if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Said::Off
+    } else {
+        Said::Unknown(value)
     }
 }
 

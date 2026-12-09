@@ -361,7 +361,7 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    luna_core::config::parse_bool_default_on(value)
 }
 
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,

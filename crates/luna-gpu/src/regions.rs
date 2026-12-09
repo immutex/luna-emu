@@ -1714,7 +1714,7 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
 pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
     let by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(String, u64, u64)> = by.iter().map(|e| (e.0.to_string(), e.1, e.2)).collect();
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
     out
 }
 

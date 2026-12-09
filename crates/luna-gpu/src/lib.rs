@@ -71,7 +71,6 @@ pub use descriptors as descriptor;
 pub use descriptors::{slotfree, tablefill};
 pub mod device;
 mod draw;
-mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

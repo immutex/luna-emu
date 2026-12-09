@@ -406,7 +406,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
-            kepts.first.push((k.clone(), copy));
+            kepts.first.push((k, copy));
         }
     }
     add(MADE_BY + case as usize, 1);

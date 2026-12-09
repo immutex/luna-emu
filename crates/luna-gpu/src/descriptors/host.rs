@@ -138,7 +138,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::host::FastSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1171,9 +1171,7 @@ impl HostHeap {
         // of its card buffer, from the heap's title buffer's start. Its
         // callers ask only for bytes of a fed copy, so the card buffer is
         // made; none if it is not (a later ask makes the view).
-        let Some((buffer, from, len)) = crate::heapfeed::card_buffer() else {
-            return None;
-        };
+        let (buffer, from, len) = crate::heapfeed::card_buffer()?;
         *tried = true;
         let len = len.min(luna_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
@@ -1340,7 +1338,7 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        changed.drain().collect()
     }
 
     /// Whether title slot `index` is among those the next
@@ -1412,19 +1410,21 @@ impl HostHeap {
         if stride.is_none() && !is_buffer_slot_set(&self.is_buffer, index) {
             return;
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        let was = {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if stride.is_some() {
+                buffers.insert(index);
+                if let Some(w) = self.is_buffer.get(word) {
+                    w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                }
+                true
+            } else {
+                let removed = buffers.remove(&index);
+                if let Some(w) = self.is_buffer.get(word) {
+                    w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+                }
+                removed
             }
-            true
-        } else {
-            let removed = buffers.remove(&index);
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
-            }
-            removed
         };
         if was {
             self.changed
@@ -4818,8 +4818,7 @@ mod tests {
 
     /// The null kind a swept slot is left with is the one `null_kind_for`
     /// gives its view, so the next write of a view of that kind may skip
-    /// its null (`perf_flags::opt_view_mirror`) only where it is the same
-    /// null.
+    /// its null only where it is the same null.
     #[test]
     fn null_kind_of_sig_matches_null_kind_for() {
         for view in &null_test_views() {

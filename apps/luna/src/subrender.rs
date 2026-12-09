@@ -110,7 +110,7 @@ impl Live {
 const TRACK_SHARDS: usize = 64;
 
 #[repr(align(64))]
-struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
+struct TrackShard(std::sync::RwLock<Option<luna_core::FastMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
 
 static TRACK: [TrackShard; TRACK_SHARDS] = [const { TrackShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
 
@@ -148,7 +148,7 @@ fn track_made(entry: usize, _: usize) {
 struct View([u8; 32]);
 
 #[repr(align(64))]
-struct ShadowViewShard(std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>>);
+struct ShadowViewShard(std::sync::RwLock<Option<luna_core::FastMap<(usize, usize, usize), usize>>>);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.

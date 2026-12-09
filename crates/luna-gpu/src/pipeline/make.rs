@@ -471,9 +471,7 @@ static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
+    luna_core::config::parse_bool_default_on(value)
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
@@ -560,7 +558,7 @@ fn drawn_before(key: &str) -> bool {
 /// preloading (pre-compiling only compute, lasting, and previously drawn
 /// graphics pipelines instead of ~87,000 never-drawn graphics pipelines).
 fn parse_preload_drawn_only(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    luna_core::config::parse_bool_default_off(value)
 }
 
 /// Whether `LARP_PRELOAD_DRAWN_ONLY` is active for this run: disabled during
@@ -950,8 +948,7 @@ pub(crate) fn world_loaded() -> bool {
 fn async_pipelines_opt_in() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        luna_core::config::env_var_result("ASYNC_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        luna_core::config::parse_bool_default_off(luna_core::config::env_var("ASYNC_PIPELINES").as_deref())
     })
 }
 
@@ -2140,7 +2137,9 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let title = luna_core::i18n::text(key);
     let count = format!("{made} / {of}");
     let count_w = luna_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = (made * u64::from(u16::MAX))
+        .checked_div(of)
+        .map_or(u16::MAX, |v| v as u16);
     Panel {
         columns: COLUMNS,
         rows: vec![
@@ -3403,7 +3402,7 @@ const PRELOAD_FLUSH_S: u64 = 120;
 /// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
 /// normal run.
 fn preload_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    luna_core::config::parse_bool_default_off(value)
 }
 
 /// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.

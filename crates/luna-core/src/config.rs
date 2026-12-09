@@ -93,13 +93,25 @@ pub fn env_var_result(name: &str) -> std::result::Result<String, std::env::VarEr
 /// Unified boolean parser for opt-in flags (default `false`):
 /// `1`/`on`/`true`/`yes` -> `true`; `0`/`off`/`false`/`no`/empty/unset -> `false`.
 pub fn parse_bool_default_off(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
 }
 
 /// Unified boolean parser for default-on flags (default `true`):
 /// `0`/`off`/`false`/`no` -> `false`; everything else (including unset) -> `true`.
 pub fn parse_bool_default_on(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    !raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
 }
 
 #[derive(Debug, Default, Clone)]

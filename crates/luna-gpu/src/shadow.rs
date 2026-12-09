@@ -1805,7 +1805,7 @@ pub(crate) fn let_go_idle() {
 /// slot shows (a slot keeps the buffer it views) and their bytes. The last
 /// two are what [`let_go_idle`] leaves however long nothing asked for them.
 fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::host::FastSet::default();
     let mut out = [0u64; 6];
     for (copy, bytes, holders, references) in windows {
         if !seen.insert(copy) {

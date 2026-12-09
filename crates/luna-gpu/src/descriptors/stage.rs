@@ -749,35 +749,8 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
-/// Hashes a record's two words; and the keys of the per-list maps
-/// (`crate::host::FastMap`): pointers, addresses and small numbers, each
-/// word mixed once (no SipHash).
-#[derive(Default)]
-pub(crate) struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u64(&mut self, x: u64) {
-        let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 29);
-    }
-    fn write_usize(&mut self, x: usize) {
-        self.write_u64(x as u64);
-    }
-    fn write_u32(&mut self, x: u32) {
-        self.write_u64(u64::from(x));
-    }
-    fn write_u8(&mut self, x: u8) {
-        self.write_u64(u64::from(x));
-    }
-}
+/// Hashes a record's two words and internal integer/pointer keys (no SipHash).
+pub(crate) use luna_core::FastHasher as KeyHasher;
 
 /// A kept view: a record's staged view, the one all threads name.
 pub(crate) struct Kept {

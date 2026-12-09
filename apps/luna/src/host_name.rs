@@ -161,8 +161,12 @@ mod imp {
                 )
             };
             // SAFETY: the two have the signatures above.
-            let (lock, unlock): (LockFn, UnlockFn) =
-                unsafe { (std::mem::transmute(lock), std::mem::transmute(unlock)) };
+            let (lock, unlock) = unsafe {
+                (
+                    std::mem::transmute::<_, LockFn>(lock),
+                    std::mem::transmute::<_, UnlockFn>(unlock),
+                )
+            };
             let mut cookie = 0usize;
             // SAFETY: flags 0 (wait, return status), no state out.
             let status = unsafe { lock(0, std::ptr::null_mut(), &mut cookie) };

@@ -2769,10 +2769,7 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some(Made { copy, twin, .. }) = made {
-            crate::host::retire(copy);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
+            crate::host::retire((copy, twin));
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);

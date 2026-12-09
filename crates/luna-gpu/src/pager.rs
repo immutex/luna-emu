@@ -839,14 +839,17 @@ impl State {
             ));
             return;
         }
-        if !self.small.contains_key(&page) {
-            match self.blocks.get(&page) {
+        let mut s = match self.small.get(&page).copied() {
+            Some(s) => s,
+            None => match self.blocks.get(&page) {
                 Some(b) if b.order == 0 => {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    let s = Small { gpu, used: u16::MAX };
+                    self.set_small(page, s);
                     add(MADE_SMALL, 1);
+                    s
                 }
                 _ => {
                     breach(format_args!(
@@ -854,9 +857,8 @@ impl State {
                     ));
                     return;
                 }
-            }
-        }
-        let mut s = self.small[&page];
+            },
+        };
         let mask = (((1u32 << n) - 1) as u16) << slot;
         if s.used & mask != mask {
             breach(format_args!(
