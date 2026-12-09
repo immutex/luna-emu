@@ -2184,12 +2184,12 @@ fn coalesce_pending_blocks(
 }
 
 /// Groups strictly disjoint, ascending-sorted [`Pending`] spans into contiguous
-/// [`Block`]s, merging touching spans (`gap == 0`) and small gaps (`<= GAP_MOST`
-/// outside `cards_own`) up to `max_block` bytes per block.
+/// [`Block`]s, merging strictly touching spans (`gap == 0`) up to `max_block`
+/// bytes per block without pulling live title memory across unrelated gaps.
 fn group_sorted_spans(
     spans: &[Pending],
-    heap_start: usize,
-    cards_own: &[(usize, usize)],
+    _heap_start: usize,
+    _cards_own: &[(usize, usize)],
     max_block: u64,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::with_capacity(spans.len().min(256));
@@ -2198,11 +2198,7 @@ fn group_sorted_spans(
             let cur_end = cur.at + cur.len;
             let gap = s.at - cur_end;
             let merged_len = (s.at + s.len) - cur.at;
-            let can_merge = merged_len <= max_block
-                && (gap == 0
-                    || (gap <= GAP_MOST as u64
-                        && disjoint(heap_start + cur_end as usize, heap_start + s.at as usize, cards_own)));
-            if can_merge {
+            if gap == 0 && merged_len <= max_block {
                 cur.len = merged_len;
                 cur.span_end = idx + 1;
                 continue;
@@ -3107,8 +3103,8 @@ mod tests {
     fn coalesce_pending_blocks_merges_out_of_order_and_gaps_exact() {
         const BASE: usize = 0x10_0000;
 
-        // 1. Out-of-order adjacent pieces + small gap outside cards_own coalesce into 1 block,
-        //    while a gap intersecting cards_own splits cleanly into 2 blocks.
+        // 1. Out-of-order touching pieces coalesce into 1 block, while non-touching
+        //    spans stay separate blocks (never pulling live title memory across gaps).
         let mut slab = Vec::new();
         let mut add = |pending: &mut Vec<Pending>, at: u64, bytes: &[u8]| {
             let slab_off = slab.len();
@@ -3118,14 +3114,15 @@ mod tests {
         let mut pending = Vec::new();
         add(&mut pending, 64, &[2u8; 32]); // arrived before [0..64]
         add(&mut pending, 0, &[1u8; 64]); // touches [64..96] -> gap == 0!
-        add(&mut pending, 128, &[3u8; 32]); // gap [96..128] = 32 B <= GAP_MOST
-        add(&mut pending, 256, &[4u8; 32]); // gap [160..256] crosses cards_own [200..220] -> must split!
+        add(&mut pending, 128, &[3u8; 32]); // gap [96..128] -> stays separate block!
+        add(&mut pending, 256, &[4u8; 32]); // gap [160..256] -> separate block!
 
         let cards_own = vec![(BASE + 200, BASE + 220)];
         let (spans, blocks) = coalesce_pending_blocks(pending, BASE, &cards_own, 1 << 20);
-        assert_eq!(blocks.len(), 2, "expected 2 blocks split by cards_own");
-        assert_eq!((blocks[0].at, blocks[0].len), (0, 160));
-        assert_eq!((blocks[1].at, blocks[1].len), (256, 32));
+        assert_eq!(blocks.len(), 3, "expected 3 blocks: touching [0..96], [128..160], [256..288]");
+        assert_eq!((blocks[0].at, blocks[0].len), (0, 96));
+        assert_eq!((blocks[1].at, blocks[1].len), (128, 32));
+        assert_eq!((blocks[2].at, blocks[2].len), (256, 32));
         assert_eq!(spans.len(), 4);
 
         // 2. Respects `max_block` cap.

@@ -5575,17 +5575,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         // NVIDIA host float fast-path (`LARP_HOST_FLOAT=1`, bit 3):
         // - RTZ (`v_cvt_pkrtz_f16_f32`): hardware `dx.op.legacyF32ToF16` (1 op vs 30).
-        // - RNE with native f16: hardware `fptrunc` directly without 11-op NaN payload copy.
+        // RNE (`!rtz`) stays on the NaN-payload-preserving native `fptrunc` path below.
         if rtz && host_float_bits() & 8 != 0 {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        }
-        if !rtz && host_uses_native_f16() && host_float_bits() & 8 != 0 {
-            self.s.flags |= flags::NATIVE_LOW_PRECISION;
-            let f16t = self.s.m.half();
-            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
-            return self.half_to_i32(h);
         }
         if !rtz && !host_uses_native_f16() {
             return self.f16_bits_nearest(f);
@@ -5807,13 +5801,6 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
-        if host_float_bits() & 8 != 0
-            && !self.s.m.float_k(a).is_some_and(f32::is_nan)
-            && !self.s.m.float_k(b).is_some_and(f32::is_nan)
-            && !self.s.m.float_k(third).is_some_and(f32::is_nan)
-        {
-            return median;
-        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -11397,7 +11384,6 @@ impl<'a> Lower<'a> {
                 };
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
-                    "v_mac_f32" if host_float_bits() & 8 != 0 => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -11411,16 +11397,12 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name != "v_mad_legacy_f32" && host_float_bits() & 8 != 0 {
-                    self.fmad(a, bb, cc)
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
                 } else {
-                    let m = if name == "v_mad_legacy_f32" {
-                        self.legacy_mul(inst, a, bb)
-                    } else {
-                        self.s.m.bin(c, Bin::Mul, a, bb)
-                    };
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12423,7 +12405,7 @@ impl<'a> Lower<'a> {
                 name,
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16"
             ) || (host_float_bits() & 8 != 0
-                && matches!(name, "v_max3_f16" | "v_min3_f16" | "v_med3_f16")))
+                && matches!(name, "v_max3_f16" | "v_min3_f16")))
         {
             let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -12499,26 +12481,19 @@ impl<'a> Lower<'a> {
         }
         if float1.contains(&name) {
             if native_f16 {
+                // Bit-exact rounding ops stay native SM 6.2 f16; transcendentals
+                // (`v_rcp/rsq/sqrt/log/exp_f16`) keep f32 precision to avoid
+                // half-precision subnormal-to-Inf/NaN spots in lighting shaders.
                 let native_op = match name {
                     "v_trunc_f16" => Some(29),
                     "v_floor_f16" => Some(27),
                     "v_ceil_f16" => Some(28),
                     "v_rndne_f16" => Some(26),
-                    "v_sqrt_f16" if host_float_bits() & 8 != 0 => Some(24),
-                    "v_rsq_f16" if host_float_bits() & 8 != 0 => Some(25),
-                    "v_log_f16" if host_float_bits() & 8 != 0 => Some(23),
-                    "v_exp_f16" if host_float_bits() & 8 != 0 => Some(21),
                     _ => None,
                 };
                 if let Some(op) = native_op {
                     let h = self.half_f16_src(inst, 0)?;
                     let r = self.unary_f16(op, h);
-                    return half_result(self, r);
-                }
-                if name == "v_rcp_f16" && host_float_bits() & 8 != 0 {
-                    let h = self.half_f16_src(inst, 0)?;
-                    let one = self.s.m.f16(0x3C00);
-                    let r = self.s.m.bin(c, Bin::SDiv, one, h);
                     return half_result(self, r);
                 }
             }

@@ -1325,16 +1325,9 @@ mod gpu {
                 dxil_base.len()
             );
 
-            // Dynamic `v_med3_f32 v0, v1, v2, v3` shrinks under bit 3 and matches on non-NaN inputs.
+            // Dynamic `v_med3_f32 v0, v1, v2, v3` keeps NaN-safe RDNA2 semantics (`min(a,b)` on NaN)
+            // even under bit 3.
             let dyn_med = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
-            let med_base = with_float_bits(0, || build_valu_cs(&dyn_med).dxil);
-            let med_bit3 = with_float_bits(8, || build_valu_cs(&dyn_med).dxil);
-            assert!(
-                med_bit3.len() < med_base.len(),
-                "bit 3 dynamic med3 must shrink DXIL: {} vs {}",
-                med_bit3.len(),
-                med_base.len()
-            );
 
             // Evaluate v_cvt_pkrtz_f16_f32 on finite, zero, subnormal, overflow, and infinity pairs.
             let finite_vals: &[u32] = &[
@@ -1402,7 +1395,8 @@ mod gpu {
 
         #[test]
         fn phase7_mad_f32_u24_int_min_max_med3_and_f16_unary_match_gpu() {
-            // VOP3 `v_mad_f32 v0, v1, v2, v3` (opcode 0x141) emits `dx.op.tertiary.f32` (FMad) under bit 3.
+            // VOP3 `v_mad_f32 v0, v1, v2, v3` (opcode 0x141) keeps unfused mul+add semantics
+            // even under bit 3 to preserve exact RDNA2 cancellation behavior.
             let vop3_3 = |op: u32, dst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
                 [
                     0xD400_0000 | (op << 16) | dst as u32,
@@ -1410,14 +1404,10 @@ mod gpu {
                 ]
             };
             let mad_body = vop3_3(0x141, 0, vgpr(1), vgpr(2), vgpr(3));
-            let (_, ops_base) = crate::emit::shader::recording(|| {
-                with_float_bits(0, || build_valu_cs(&mad_body))
-            });
             let (_, ops_bit3) = crate::emit::shader::recording(|| {
                 with_float_bits(8, || build_valu_cs(&mad_body))
             });
-            assert!(!ops_base.iter().any(|o| o == "tertiary.f32"), "baseline v_mad_f32 should stay mul+add: {ops_base:?}");
-            assert!(ops_bit3.iter().any(|o| o == "tertiary.f32"), "bit 3 v_mad_f32 should emit FMad: {ops_bit3:?}");
+            assert!(!ops_bit3.iter().any(|o| o == "tertiary.f32"), "v_mad_f32 must stay unfused mul+add: {ops_bit3:?}");
 
             // Exact-representable f32 triples match bit-for-bit across RTX 5060 and WARP.
             let mad_cases: Vec<[u32; 4]> = [
