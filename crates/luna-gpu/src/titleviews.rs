@@ -235,45 +235,4 @@ mod tests {
     fn a_range_no_view_holds_has_no_aliases() {
         assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
     }
-
-    /// Not a check: how long the views of a frame reset take to look up, by
-    /// block and by range (`cargo test --release -p luna-gpu -- --ignored
-    /// --nocapture titleviews`). The shape measured in game: about 28,000
-    /// views, most of 5 to 33 or more blocks, most blocks shown at a few
-    /// other addresses.
-    #[test]
-    #[ignore]
-    fn time_a_frame_reset_of_views() {
-        let (section, base) = (0x5ec7_1002, 0x7600_0000_0000);
-        let b = ALIAS_BLOCK;
-        let (views_n, blocks, shown_at) = (28_000usize, 24usize, 4usize);
-        let mut ranges = Vec::new();
-        for i in 0..views_n {
-            let at = base + i * (blocks + 1) * b;
-            // Every `shown_at` views show the same bytes.
-            map(
-                at,
-                blocks * b,
-                section,
-                ((i / shown_at) * blocks * b) as u64,
-            );
-            ranges.push(at);
-        }
-        let t = std::time::Instant::now();
-        let mut n = 0;
-        for &at in &ranges {
-            n += by_block(at, blocks * b, 64).len();
-        }
-        let old = t.elapsed();
-        let t = std::time::Instant::now();
-        let mut m = 0;
-        for &at in &ranges {
-            aliases_of_range(at, blocks * b, 64, |_| m += 1);
-        }
-        let new = t.elapsed();
-        assert_eq!(n, m);
-        println!(
-            "{views_n} views of {blocks} blocks, each shown at {shown_at} addresses: by block {old:?}, by range {new:?} ({n} aliases)"
-        );
-    }
 }

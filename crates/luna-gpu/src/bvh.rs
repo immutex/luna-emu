@@ -434,48 +434,4 @@ mod tests {
         // Subsequent smaller read still matches after shrink-back.
         assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
     }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn packed_indices_benchmark_before_vs_after() {
-        for &(blocks, iters) in &[(512u32, 20_000usize), (4096u32, 10_000usize)] {
-            let d1 = 4096u32;
-            let mut buf = Vec::with_capacity(12 + (blocks as usize) * 16);
-            buf.extend_from_slice(&blocks.to_le_bytes());
-            buf.extend_from_slice(&d1.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            for i in 0..blocks {
-                buf.extend_from_slice(&record(0, (i * 37) & 0x7FFF));
-            }
-            let addr = buf.as_ptr() as u64;
-            let expected = packed_indices_len(blocks, d1, &buf[12..]);
-            assert_eq!(super::packed_indices(addr), expected);
-
-            let t_before = std::time::Instant::now();
-            let mut acc_before = 0u64;
-            for _ in 0..iters {
-                let d0 = super::read::<u32>(addr).unwrap();
-                let d1v = super::read::<u32>(addr + 4).unwrap();
-                let mut recs = vec![0u8; ((d0 & 0x1FFFF) as usize) * 16];
-                let ok = crate::host::read_into((addr + 12) as *const u8, &mut recs);
-                acc_before = acc_before.wrapping_add(packed_indices_len(d0, d1v, if ok { &recs } else { &[] }));
-            }
-            let before_ms = t_before.elapsed().as_secs_f64() * 1000.0;
-
-            let t_after = std::time::Instant::now();
-            let mut acc_after = 0u64;
-            for _ in 0..iters {
-                acc_after = acc_after.wrapping_add(super::packed_indices(addr));
-            }
-            let after_ms = t_after.elapsed().as_secs_f64() * 1000.0;
-
-            assert_eq!(acc_before, acc_after);
-            println!(
-                "{iters} packed_indices({blocks} blocks, {} KiB) calls: before = {before_ms:.2} ms | after = {after_ms:.2} ms ({:.2}x)",
-                (blocks * 16) / 1024,
-                before_ms / after_ms.max(1e-6)
-            );
-            assert!(after_ms < before_ms);
-        }
-    }
 }
