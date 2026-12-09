@@ -5671,6 +5671,29 @@ impl Host {
         })
     }
 
+    /// Returns true when the adapter supports native `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+    pub(crate) fn gpu_upload_supported(&self) -> bool {
+        matches!(self.card_mapped_kind(), Some(CardMappedKind::GpuUpload))
+    }
+
+    /// Permanently maps a `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer for write-only CPU access.
+    pub(crate) fn map_write_only(buffer: &ID3D12Resource) -> Option<*mut u8> {
+        let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `buffer` is a live `GPU_UPLOAD` buffer; `empty_read` declares write-only access.
+        match unsafe { buffer.Map(0, Some(&empty_read), Some(&mut data)) } {
+            Ok(()) if !data.is_null() => Some(data.cast()),
+            Ok(()) => {
+                tracing::warn!("host buffers: GPU_UPLOAD buffer Map returned null");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "host buffers: could not map GPU_UPLOAD buffer");
+                None
+            }
+        }
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
@@ -5893,26 +5916,12 @@ impl Host {
         size: u64,
         lead: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
-        if !matches!(self.card_mapped_kind(), Some(CardMappedKind::GpuUpload)) {
+        if !self.gpu_upload_supported() {
             return None;
         }
         let (buffer, heap) = self.uav_buffer_in_heap_kind(pool, size, lead, D3D12_HEAP_TYPE_GPU_UPLOAD)?;
-        let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
-        let mut data = std::ptr::null_mut();
-        // SAFETY: `buffer` is a live placed resource in a `GPU_UPLOAD` heap; `empty_read`
-        // declares the CPU writes only and never reads back through this mapping.
-        let mapped = unsafe { buffer.Map(0, Some(&empty_read), Some(&mut data)) };
-        match mapped {
-            Ok(()) if !data.is_null() => Some((buffer, heap, data.cast())),
-            Ok(()) => {
-                tracing::warn!(size, "host buffers: GPU_UPLOAD buffer Map returned null");
-                None
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: could not map GPU_UPLOAD UAV buffer");
-                None
-            }
-        }
+        let data = Self::map_write_only(&buffer)?;
+        Some((buffer, heap, data))
     }
 
     #[track_caller]

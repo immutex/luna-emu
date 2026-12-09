@@ -120,11 +120,11 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
-    /// When the fed heap is backed by native `D3D12_HEAP_TYPE_GPU_UPLOAD`, its
-    /// permanent write-only CPU mapping (`null_mut()` on the legacy `DEFAULT`
-    /// + copy-queue path). Kept separate from `data` so no mirrored-shadow path
-    /// ever treats a fed heap as CPU-mirrored.
-    fed_data: *mut u8,
+    /// When a fed heap, `taken` (`wcheap`), or `bufobj` copy is backed by native
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD`, its permanent write-only CPU mapping
+    /// (`null_mut()` on the legacy `DEFAULT` + copy-queue path). Kept separate
+    /// from `data` so no mirrored-shadow path ever treats it as CPU-mirrored.
+    direct_data: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2138,7 +2138,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
-            fed_data: std::ptr::null_mut(),
+            direct_data: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             bufobj_mirror: Mutex::new(None),
@@ -2185,6 +2185,8 @@ impl Shadow {
     /// Returns `(shadow, needs_zero_bytes)`.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<(Shadow, u64)> {
         let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
@@ -2192,22 +2194,30 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`).
         let mut needs_zero_bytes = 0u64;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, needs_zero, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
+        let mut direct_data = std::ptr::null_mut();
+        let buffer = if let Some(buffer) = pooled {
+            buffer
+        } else if taken
+            && readback.is_none()
+            && fed_gpu_upload_enabled()
+            && let Some((buffer, ptr, nz)) = direct_uav_copy(size)
+        {
+            direct_data = ptr;
+            needs_zero_bytes = nz;
+            buffer
+        } else if let Some((heap, offset, needs_zero, placed)) = crate::ownedslab::place(size)
+            && let Some(buffer) = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        {
             crate::ownedslab::attach(&buffer, placed);
             if needs_zero {
                 needs_zero_bytes = size;
             }
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            buffer
+        } else {
+            host()?.owned_title_buffer(size, None)?
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2216,7 +2226,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
+        shadow.direct_data = direct_data;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2225,12 +2236,13 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
             len,
             window,
+            direct = !direct_data.is_null(),
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some((shadow, needs_zero_bytes))
@@ -2273,7 +2285,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.fed_data = fed_data;
+        shadow.direct_data = fed_data;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -2281,7 +2293,7 @@ impl Shadow {
     /// Permanent write-only CPU mapping of the fed graphics heap when backed
     /// by `D3D12_HEAP_TYPE_GPU_UPLOAD`, or null on the legacy `DEFAULT` path.
     pub(crate) fn fed_data(&self) -> *mut u8 {
-        self.fed_data
+        self.direct_data
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2390,23 +2402,27 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let mut needs_zero_bytes = 0u64;
-        let placed_buf = if size > 0 {
-            crate::ownedslab::place(size).and_then(|(heap, offset, needs_zero, placed)| {
-                let buffer = host()?
-                    .uav_buffer_from(&heap, offset, size)
-                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-                crate::ownedslab::attach(&buffer, placed);
-                if needs_zero {
-                    needs_zero_bytes = size;
-                }
-                Some(buffer)
-            })
+        let mut direct_data = std::ptr::null_mut();
+        let buffer = if size > 0
+            && fed_gpu_upload_enabled()
+            && let Some((buffer, ptr, nz)) = direct_uav_copy(size)
+        {
+            direct_data = ptr;
+            needs_zero_bytes = nz;
+            buffer
+        } else if size > 0
+            && let Some((heap, offset, needs_zero, placed)) = crate::ownedslab::place(size)
+            && let Some(buffer) = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        {
+            crate::ownedslab::attach(&buffer, placed);
+            if needs_zero {
+                needs_zero_bytes = size;
+            }
+            buffer
         } else {
-            None
-        };
-        let buffer = match placed_buf {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2414,6 +2430,7 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.direct_data = direct_data;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4203,7 +4220,177 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Flushes CPU Write-Combining buffers so direct `GPU_UPLOAD` writes are
+/// visible to subsequent GPU submissions.
+#[inline]
+fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `SFENCE` is baseline SSE on x86-64 and only drains WC store buffers.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// Allocates a permanently CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` UAV buffer
+/// for CPU-written copies (`taken` / `bufobj`), preferring the 16 MiB
+/// `ownedslab` sub-allocator for buffers <= 1 MiB and falling back to a
+/// committed `GPU_UPLOAD` buffer for larger ones.
+fn direct_uav_copy(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    let host = host()?;
+    if !host.gpu_upload_supported() || size == 0 {
+        return None;
+    }
+    if let Some((heap, offset, needs_zero, placed)) = crate::ownedslab::place_gpu_upload(size)
+        && let Some(buffer) = host
+            .uav_buffer_from(&heap, offset, size)
+            .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        && let Some(ptr) = crate::host::Host::map_write_only(&buffer)
+    {
+        crate::ownedslab::attach(&buffer, placed);
+        return Some((buffer, ptr, if needs_zero { size } else { 0 }));
+    }
+    let (buffer, ptr) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)?;
+    Some((buffer, ptr, 0))
+}
+
+/// Copies `[src, src + len)` from title memory into write-combined `dst`,
+/// zeroing if unreadable.
+fn copy_title_to_direct(src: u64, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        return;
+    }
+    // SAFETY: `dst` points to `len` writable bytes of mapped `GPU_UPLOAD` memory.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+}
+
+/// Direct `GPU_UPLOAD` write for a non-readback `taken` or `bufobj` shadow:
+/// bypasses `OWNED_SENDS`, staging arenas, and the COPY queue completely.
+fn owned_upload_direct(shadow: &Arc<Shadow>, why: Upload) {
+    let len = shadow.len as usize;
+    let dst = shadow.direct_data;
+    match &shadow.uploaded {
+        Some(object) => {
+            let sent_why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+                wc_sfence();
+                crate::bufobj::sent(object, sent_why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                copy_title_to_direct(shadow.start, dst, len);
+                wc_sfence();
+                // SAFETY: `sent` ignores the slice in non-diagnostics builds.
+                crate::bufobj::sent(object, sent_why, &[]);
+            }
+        }
+        None => {
+            copy_title_to_direct(shadow.start, dst, len);
+            wc_sfence();
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Incremental direct `GPU_UPLOAD` write for a `bufobj` shadow on `Upload::Written`:
+/// diffs title memory against `shadow.bufobj_mirror` (under the per-shadow lock only,
+/// never contending on `OWNED_SENDS`) and writes only dirty 256-byte spans straight to VRAM.
+fn owned_upload_direct_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) {
+    thread_local! {
+        static DIRECT_DIFF: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let len = shadow.len as usize;
+    let dst = shadow.direct_data;
+    DIRECT_DIFF.with(|cell| {
+        let (cur, spans) = &mut *cell.borrow_mut();
+        cur.resize(len, 0);
+        let readable = crate::safecopy::copy_known(shadow.start as *const u8, cur.as_mut_ptr(), len)
+            || crate::host::read_title(shadow.start as *const u8, cur);
+        let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
+        let dirty_len: usize;
+        if !readable {
+            if let Some(old) = mirror.take() {
+                release_bufobj_mirror_bytes(old.len() as u64);
+            }
+            // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
+            unsafe { std::ptr::write_bytes(dst, 0, len) };
+            wc_sfence();
+            dirty_len = len;
+        } else if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
+            bufobj_dirty_spans(prev, cur, spans);
+            if spans.is_empty() {
+                dirty_len = 0;
+            } else {
+                let mut bytes = 0usize;
+                for &(a, b) in spans.iter() {
+                    let n = b - a;
+                    prev[a..b].copy_from_slice(&cur[a..b]);
+                    // SAFETY: `a < b <= len`, within mapped `GPU_UPLOAD` buffer `dst`.
+                    unsafe { std::ptr::copy_nonoverlapping(cur.as_ptr().add(a), dst.add(a), n) };
+                    bytes += n;
+                }
+                wc_sfence();
+                dirty_len = bytes;
+            }
+        } else {
+            // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
+            unsafe { std::ptr::copy_nonoverlapping(cur.as_ptr(), dst, len) };
+            wc_sfence();
+            if let Some(old) = mirror.take() {
+                release_bufobj_mirror_bytes(old.len() as u64);
+            }
+            if try_reserve_bufobj_mirror_bytes(len as u64) {
+                *mirror = Some(cur.clone());
+            }
+            dirty_len = len;
+        }
+        drop(mirror);
+        crate::bufobj::sent_partial(object, cur, dirty_len as u64);
+        if cur.capacity() > (4 << 20)
+            || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
+        {
+            cur.clear();
+            cur.shrink_to_fit();
+        }
+    });
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if !shadow.direct_data.is_null() && shadow.readback.is_none() {
+        if matches!(why, Upload::Written)
+            && let Some(object) = &shadow.uploaded
+        {
+            if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
+                owned_upload_direct_bufobj_written(shadow, object);
+                return;
+            }
+            clear_bufobj_mirror(shadow);
+        }
+        owned_upload_direct(shadow, why);
+        return;
+    }
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
@@ -5045,7 +5232,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_mapped = !copy.direct_data.is_null() && copy.readback.is_none();
+            let sends = if first && !no_memory && !direct_mapped {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5075,8 +5263,25 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
-            entry.shadow = Some(copy.clone());
-            if needs_zero_size > 0 {
+            if direct_mapped {
+                // Populate initial data and zero any reused slab tail directly
+                // into GPU_UPLOAD VRAM before publishing `entry.shadow` so no
+                // concurrent thread can submit a draw reading stale bytes.
+                if first {
+                    owned_upload_direct(&copy, Upload::First);
+                    if needs_zero_size > copy.len {
+                        let tail = (needs_zero_size - copy.len) as usize;
+                        // SAFETY: `[copy.len, needs_zero_size)` lies inside the
+                        // mapped `GPU_UPLOAD` buffer of `size == needs_zero_size` bytes.
+                        unsafe { std::ptr::write_bytes(copy.direct_data.add(copy.len as usize), 0, tail) };
+                        wc_sfence();
+                    }
+                } else if needs_zero_size > 0 {
+                    // SAFETY: `direct_data` covers `needs_zero_size` bytes.
+                    unsafe { std::ptr::write_bytes(copy.direct_data, 0, needs_zero_size as usize) };
+                    wc_sfence();
+                }
+            } else if needs_zero_size > 0 {
                 if sends.is_some() {
                     if copy.len < needs_zero_size {
                         crate::ownedslab::queue_zero_range(
@@ -5089,11 +5294,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     crate::ownedslab::queue_zero_range(&copy.buffer, 0, needs_zero_size);
                 }
             }
+            entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            if !direct_mapped {
+                match sends {
+                    Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                    None if first => no_upload(&copy),
+                    None => {}
+                }
             }
             if let Some(old) = old {
                 crate::host::retire(old);

@@ -851,5 +851,69 @@ mod fault_address_tests {
         drop(main_buf);
         drop(heap);
     }
+
+    #[test]
+    fn ownedslab_gpu_upload_placement_maps_and_is_gpu_visible() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        if !host.gpu_upload_supported() {
+            return;
+        }
+        const SIZE: u64 = 1 << 16;
+        let (heap, offset, _needs_zero, placed) =
+            crate::ownedslab::place_gpu_upload(SIZE).expect("place_gpu_upload must succeed on GPU_UPLOAD adapter");
+        let buf = host
+            .uav_buffer_from(&heap, offset, SIZE)
+            .expect("uav_buffer_from on GPU_UPLOAD ownedslab");
+        assert!(crate::poolheap::hold(&buf, &heap));
+        let ptr = Host::map_write_only(&buf).expect("map_write_only on GPU_UPLOAD ownedslab buffer");
+        crate::ownedslab::attach(&buf, placed);
+
+        let sentinel: [u8; 32] = std::array::from_fn(|i| 0x5Au8 ^ (i as u8));
+        // SAFETY: `ptr` maps `SIZE` writable bytes of `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(sentinel.as_ptr(), ptr.add(0x40), sentinel.len());
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+        }
+
+        let readback = host
+            .read_back_buffer(crate::hostmem::Pool::ReadBack, 64)
+            .expect("readback buffer");
+        let list = host.closed_list(crate::allocators::DIRECT).expect("direct list");
+        let lease = crate::allocators::open(crate::allocators::DIRECT, &list).expect("open list");
+        // SAFETY: valid open list and live buffers.
+        let fence_val = unsafe {
+            list.CopyBufferRegion(&readback, 0, &buf, 0x40, sentinel.len() as u64);
+            list.Close().expect("close list");
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cast().ok()])
+                .expect("execute list")
+        };
+        let fence = &host.fences[crate::queues::GRAPHICS];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // SAFETY: plain fence query.
+        while unsafe { fence.GetCompletedValue() } < fence_val {
+            assert!(std::time::Instant::now() < deadline, "GPU copy timed out");
+            std::thread::yield_now();
+        }
+        let mut rb_ptr = std::ptr::null_mut();
+        let read_range = D3D12_RANGE { Begin: 0, End: sentinel.len() };
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut got = [0u8; 32];
+        // SAFETY: GPU finished copying into `readback`.
+        unsafe {
+            readback.Map(0, Some(&read_range), Some(&mut rb_ptr)).expect("map readback");
+            std::ptr::copy_nonoverlapping(rb_ptr as *const u8, got.as_mut_ptr(), got.len());
+            readback.Unmap(0, Some(&empty));
+        }
+        assert_eq!(got, sentinel, "CPU write into GPU_UPLOAD ownedslab buffer must be visible to GPU");
+        drop(lease);
+        drop(list);
+        drop(readback);
+        drop(buf);
+        drop(heap);
+    }
 }
 

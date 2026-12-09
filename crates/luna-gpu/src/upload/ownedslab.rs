@@ -33,7 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Heap,
+    ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -341,6 +342,7 @@ fn place_in<H: Clone + Send>(
 }
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
+static MAPPED_SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
 
 /// A heap, offset in it, whether the range was reused and must be zeroed on
 /// the GPU before use, and its [`Placed`] guard; `None` for a copy to commit
@@ -348,6 +350,13 @@ static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
     let allow_reuse = zero_source().is_some();
     place_in(&SLABS, SinkRef::Static(&SLABS), size, allow_reuse, make)
+}
+
+/// Like [`place`], backed by native `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps so
+/// CPU-written copies (`taken` / `bufobj`) can write directly to VRAM without
+/// staging or copy-queue transfers. Reused ranges are zeroed by the CPU.
+pub(crate) fn place_gpu_upload(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
+    place_in(&MAPPED_SLABS, SinkRef::Static(&MAPPED_SLABS), size, true, make_gpu_upload)
 }
 
 #[repr(C)]
@@ -482,11 +491,19 @@ pub(crate) fn take_zeros() -> Option<(&'static ID3D12Resource, Vec<(ID3D12Resour
 }
 
 fn make() -> Option<ID3D12Heap> {
+    make_of(D3D12_HEAP_TYPE_DEFAULT, "host copies of memory the GPU owns")
+}
+
+fn make_gpu_upload() -> Option<ID3D12Heap> {
+    make_of(D3D12_HEAP_TYPE_GPU_UPLOAD, "host copies of CPU-written GPU buffers (GPU_UPLOAD)")
+}
+
+fn make_of(heap_type: D3D12_HEAP_TYPE, label: &'static str) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
+            Type: heap_type,
             ..Default::default()
         },
         Alignment: 0,
@@ -498,14 +515,15 @@ fn make() -> Option<ID3D12Heap> {
     let Some(heap) = made.as_ref().ok().and(heap) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+            tracing::warn!(error = ?made.err(), ?heap_type, "host copies: no heap to place them in: each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
+        ?heap_type,
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
