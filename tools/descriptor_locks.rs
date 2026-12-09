@@ -9,7 +9,7 @@
 // Compare the actual Larp 64-stripe map with Darner-derived 1024/16384 caps.
 // Adapted from Darner scripts/rtx3070/descriptor_locks.rs.
 #[allow(dead_code)]
-#[path = "../crates/larp-gpu/src/descriptor/host/stripes.rs"]
+#[path = "../crates/luna-gpu/src/descriptor/host/stripes.rs"]
 mod plan;
 use std::{
     hint::black_box,

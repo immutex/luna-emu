@@ -11,16 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-larp-core = { path = "crates/larp-core" }
-larp-pe = { path = "crates/larp-pe" }
-larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
-larp-gpu = { path = "crates/larp-gpu" }
-larp-shader = { path = "crates/larp-shader" }
-larp-formats = { path = "crates/larp-formats" }
-larp-pipeline = { path = "crates/larp-pipeline" }
-larp-game = { path = "crates/larp-game" }
-larp-tracy = { path = "crates/larp-tracy" }
+luna-core = { path = "crates/luna-core" }
+luna-pe = { path = "crates/luna-pe" }
+luna-loader = { path = "crates/luna-loader" }
+luna-hle = { path = "crates/luna-hle" }
+luna-gpu = { path = "crates/luna-gpu" }
+luna-shader = { path = "crates/luna-shader" }
+luna-formats = { path = "crates/luna-formats" }
+luna-pipeline = { path = "crates/luna-pipeline" }
+luna-game = { path = "crates/luna-game" }
+luna-tracy = { path = "crates/luna-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -68,8 +68,8 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
+# Across crates: every title call enters `luna-hle` and crosses into
+# `luna-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`

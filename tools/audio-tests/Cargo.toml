@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-larp-formats = { path = "../../crates/larp-formats" }
+luna-formats = { path = "../../crates/luna-formats" }
 tracing = "0.1.44"
 
 [features]
