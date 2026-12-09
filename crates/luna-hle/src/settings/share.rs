@@ -19,7 +19,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use luna_game::settings::{SETTINGS, When};
+#[cfg(test)]
+use luna_game::settings::SETTINGS;
+
+use luna_core::title::When;
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
@@ -252,13 +255,16 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == luna_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
-                None => plan.ignored.push(name),
-                Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
-                    Some(pick) => plan.settings.push((i, pick)),
-                    None => bad(&mut plan),
-                },
-            },
+            SETTINGS_SECTION => {
+                let catalog = super::catalog();
+                match catalog.settings.iter().position(|d| d.key == (catalog.renamed_key)(&l.key).unwrap_or(&l.key)) {
+                    None => plan.ignored.push(name),
+                    Some(i) => match parse_choice(&catalog.settings[i], &l.value) {
+                        Some(pick) => plan.settings.push((i, pick)),
+                        None => bad(&mut plan),
+                    },
+                }
+            }
             MENU_SECTION => match l.key.as_str() {
                 "style" => match l.value.to_ascii_lowercase().as_str() {
                     "classic" => plan.menu.push(MenuSet::Style { classic: true }),
@@ -377,7 +383,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut applied = 0;
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
-        let key = SETTINGS[i].key;
+        let key = super::catalog().settings[i].key;
         if let Some(var) = s.opts[i].def.env.filter(|_| s.opts[i].env.is_some()) {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;

@@ -52,7 +52,7 @@ static FORCE_STEREO_ADDR: AtomicUsize = AtomicUsize::new(0);
 /// running yet.
 pub unsafe fn install(
     base: usize,
-    spec: &luna_game::hooks::SpatialAudioInit,
+    spec: &luna_core::title::SpatialAudioSpec,
 ) -> Result<(), luna_loader::DetourError> {
     FORCE_STEREO_ADDR.store(base + spec.force_stereo_rva, Ordering::Release);
     // SAFETY: caller guarantees `base` matches `spec` and no title code runs yet.

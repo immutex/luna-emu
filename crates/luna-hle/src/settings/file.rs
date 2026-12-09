@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use luna_game::settings::{Page, SETTINGS, Setting, When};
+use luna_core::title::{Page, Setting, When};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -51,7 +51,7 @@ impl File {
             lines: text
                 .trim_start_matches('\u{FEFF}')
                 .lines()
-                .map(|l| match entry(l).and_then(|(k, _)| luna_game::settings::renamed_key(k).map(|new| (k, new))) {
+                .map(|l| match entry(l).and_then(|(k, _)| (super::catalog().renamed_key)(k).map(|new| (k, new))) {
                     // An option's old key is read, and saved again, as its current one.
                     Some((old, new)) => l.replacen(old, new, 1),
                     None => l.to_owned(),
@@ -206,7 +206,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in super::catalog().settings.iter().filter(|s| s.page == page) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));

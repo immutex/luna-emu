@@ -22,17 +22,15 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use luna_game::hooks::RainHeightRange;
-
-static TABLE: OnceLock<&'static RainHeightRange> = OnceLock::new();
+static RANGE_AT: OnceLock<usize> = OnceLock::new();
 /// The top and the bottom as the phase had them at its last prepare (the
 /// floats' bits), laid out as the phase has them: the title's two loads
 /// read them here.
 static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// The hooks are about to be placed for this build. Call before them.
-pub fn hooked(table: &'static RainHeightRange) {
-    if TABLE.set(table).is_ok() {
+pub fn hooked(range_at: usize) {
+    if RANGE_AT.set(range_at).is_ok() {
         #[cfg(feature = "diagnostics")]
         luna_gpu::on_report(count::report);
     }
@@ -44,9 +42,9 @@ pub fn hooked(table: &'static RainHeightRange) {
 /// # Safety
 /// `phase` is the rain collision phase object, whose prepare just ran.
 pub unsafe fn prepared(phase: usize) {
-    let Some(table) = TABLE.get() else { return };
+    let Some(&range_at) = RANGE_AT.get() else { return };
     // SAFETY: two floats of the phase object (the caller); read as bits.
-    let pair = unsafe { ((phase + table.range_at) as *const [u32; 2]).read_unaligned() };
+    let pair = unsafe { ((phase + range_at) as *const [u32; 2]).read_unaligned() };
     RANGE[0].store(pair[0], Relaxed);
     RANGE[1].store(pair[1], Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -57,7 +55,7 @@ pub unsafe fn prepared(phase: usize) {
 /// `range_at` is the copy, so the load after each call reads the top or
 /// the bottom of the last prepare.
 pub fn read() -> usize {
-    let range_at = TABLE.get().map_or(0, |t| t.range_at);
+    let range_at = RANGE_AT.get().copied().unwrap_or(0);
     #[cfg(feature = "diagnostics")]
     count::read(range_at);
     (RANGE.as_ptr() as usize).wrapping_sub(range_at)

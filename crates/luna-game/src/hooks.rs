@@ -4,17 +4,7 @@
 //! means to us. Offsets are for one exact executable.
 
 /// A title function to detour.
-#[derive(Debug, Clone, Copy)]
-pub struct Function {
-    /// Its offset in the image.
-    pub rva: usize,
-    /// Its first whole instructions, five bytes or more: what the detour's
-    /// jump displaces. None is a relative branch or a branch's target.
-    pub entry: &'static [u8],
-    /// Offsets in `entry` of the 32-bit displacements of RIP-relative
-    /// operands.
-    pub rip_relative: &'static [usize],
-}
+pub use luna_core::title::Function;
 
 /// Streamed buffers on the card as pieces of the layer's buffers
 /// (`luna_gpu` `pieces`, `apps/larp` `pieces.rs`): the title functions
@@ -666,40 +656,7 @@ pub struct MipCounts {
 /// (`crate::settings`) reach it: at every apply of a settings block, and
 /// for a change made while the game runs, by the route the title's own
 /// changes take.
-#[derive(Debug, Clone, Copy)]
-pub struct SettingsManager {
-    /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
-    /// block (0x6F8 bytes) over the manager's current one and applies it. The
-    /// only writer of the current block: the boot preset, the pending and the
-    /// restart-pending blocks all go through it, the boot one before the
-    /// device's frame interval and the game timer's least step are made from
-    /// the frame-rate cap.
-    pub apply: Function,
-    /// `frame_settings_mgr_update(manager)`, the manager's vt+0x18: commits
-    /// the pending block when its flag is set (`frame_settings_mgr_commit_pending`,
-    /// then `apply`) and clears the flag. One argument; `al` returned.
-    pub update: Function,
-    /// `frame_settings_mgr_needs_update(manager) -> bool`, the manager's
-    /// vt+0x20: the condition of the update's node in a job graph the title
-    /// begins every frame. True while the settings file is being read or
-    /// written or a pending block waits; in the world neither holds and
-    /// the update is not entered.
-    pub needs_update: Function,
-    /// Offsets in the manager: the current block, the pending block's flag
-    /// (a byte, 1 while a pending block waits for the update) and the
-    /// restart-pending flag (a byte; while it is 1 the update commits
-    /// nothing).
-    pub current_at: usize,
-    pub pending_flag_at: usize,
-    pub restart_flag_at: usize,
-    /// The manager's vtable slot of `frame_settings_mgr_set(manager, settings)
-    /// -> bool`: nothing when the block equals the current one; else a copy
-    /// of it becomes the restart-pending block when a field of the title's
-    /// restart list differs (`frame_settings_needs_restart_cmp`), the pending
-    /// block otherwise. The title's menu pages change a setting so: a copy
-    /// of the current block, the field changed, this call.
-    pub set_slot: usize,
-}
+pub use luna_core::title::SettingsManagerSpec as SettingsManager;
 
 /// The title's own globals for the world LOD scale and the distance made of
 /// it (`luna_hle::settings` `lod_scale_once`): the scale is a f32 at
@@ -1264,14 +1221,7 @@ impl AudioMixUnlock {
 /// Detoured by `luna_hle::spatial_fallback` to diagnose COM failures and fall
 /// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
 /// last-resort deadlock guard if no endpoint supports spatial audio.
-#[derive(Debug, Clone, Copy)]
-pub struct SpatialAudioInit {
-    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
-    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
-    pub init: Function,
-    /// Offset in the image of the title's `u8` force-stereo flag.
-    pub force_stereo_rva: usize,
-}
+pub use luna_core::title::SpatialAudioSpec as SpatialAudioInit;
 
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]

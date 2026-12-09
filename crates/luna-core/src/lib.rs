@@ -12,6 +12,7 @@ pub mod logging;
 pub mod pad;
 pub mod policy;
 pub mod switch;
+pub mod title;
 
 pub use config::{Config, EnvSource, MapEnv, OsEnv, RuntimeConfig};
 pub use policy::{PolicyError, ensure_outside_repo};

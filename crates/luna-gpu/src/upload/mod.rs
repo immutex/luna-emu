@@ -18,6 +18,7 @@ pub(crate) mod watch;
 
 use std::sync::Mutex;
 
+#[cfg(test)]
 use crate::host::CopyClass;
 
 /// One logical buffer-to-buffer copy operation handed to a [`CopySink`].
@@ -231,6 +232,7 @@ impl<S: CopySink> UploadBroker<S> {
 }
 
 /// Converts a [`CopyClass`] enum into its numeric class tag for [`CopyOp`].
+#[cfg(test)]
 #[inline]
 pub(crate) const fn class_tag(class: CopyClass) -> usize {
     class as usize

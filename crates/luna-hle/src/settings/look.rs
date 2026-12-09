@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use luna_game::settings::{Page, When};
+use luna_core::title::{Page, When};
 
 use crate::modules::gameinput::mouse;
 
@@ -912,7 +912,7 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
 /// The output size chosen (at the next start), else the console's default.
 fn output_size(s: &State) -> (u32, u32) {
     match opt_of(s, "resolution").and_then(value_of) {
-        Some(v) => luna_game::settings::size_of(v),
+        Some(v) => luna_core::title::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),
     }

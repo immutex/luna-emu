@@ -192,6 +192,11 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     luna_hle::modules::placement::start();
+    // Inject the concrete title adapter's settings catalog into `luna-hle`
+    // before loading `settings.ini`, keeping `luna-hle` title-agnostic.
+    let title_adapter = luna_game::DefaultTitleAdapter::new();
+    luna_core::title::TitleAdapter::pre_device_init(&title_adapter);
+    luna_hle::settings::register_catalog(luna_core::title::TitleAdapter::settings_catalog(&title_adapter));
     // The settings file before the hooks that read it.
     luna_hle::settings::load(luna_hle::runtime::title().settings_file());
     if let Some(res) = luna_hle::settings::requested_resolution() {

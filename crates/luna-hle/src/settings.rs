@@ -25,11 +25,36 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use luna_game::hooks::SettingsManager;
-use luna_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+#[cfg(test)]
+use luna_game::settings::SETTINGS;
+
+use luna_core::title::{
+    Kind, Setting, SettingsCatalog, SettingsManagerSpec as SettingsManager, Target, When, size,
+    size_of,
+};
+
+static CATALOG: OnceLock<&'static SettingsCatalog> = OnceLock::new();
+
+/// Registers the active title's [`SettingsCatalog`] (injected by `TitleAdapter`
+/// at startup so `luna-hle` remains title-agnostic).
+pub fn register_catalog(catalog: &'static SettingsCatalog) {
+    let _ = CATALOG.set(catalog);
+}
+
+/// Active title settings catalog.
+pub(crate) fn catalog() -> &'static SettingsCatalog {
+    #[cfg(test)]
+    {
+        CATALOG.get().copied().unwrap_or_else(luna_game::settings::catalog)
+    }
+    #[cfg(not(test))]
+    {
+        CATALOG.get().copied().unwrap_or(&SettingsCatalog::EMPTY)
+    }
+}
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -680,7 +705,7 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = SETTINGS
+    let mut opts: Vec<Opt> = catalog().settings
         .iter()
         .map(|def| Opt {
             def,
@@ -894,7 +919,7 @@ mod count {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    use luna_game::hooks::SettingsManager;
+    use luna_core::title::SettingsManagerSpec as SettingsManager;
 
     /// The manager's offsets, read at every entry without the state's lock.
     pub(super) static TABLE: OnceLock<&'static SettingsManager> = OnceLock::new();
@@ -1288,13 +1313,14 @@ unsafe fn hand_over(manager: usize) {
         count::held();
         return;
     }
+    let block_size = catalog().block_size;
     // Aligned as the title's own blocks; a copy the title only reads.
-    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let mut copy = vec![0u128; block_size.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
-    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
+    // SAFETY: the manager's current block, `block_size` bytes; written only
     // on this thread (by the apply).
     unsafe {
-        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, block_size)
     };
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;

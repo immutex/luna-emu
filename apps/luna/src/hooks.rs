@@ -2318,7 +2318,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    luna_hle::rainrange::hooked(r);
+    luna_hle::rainrange::hooked(r.range_at);
     let f = &r.prepare;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.

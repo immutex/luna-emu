@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use luna_game::settings::{Page, Target, When};
+use luna_core::title::{Page, Target, When};
 use luna_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -989,12 +989,12 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-pub(super) fn setting_label(def: &luna_game::settings::Setting) -> &str {
+pub(super) fn setting_label(def: &luna_core::title::Setting) -> &str {
     let key = format!("setting.{}.label", def.key);
     luna_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
-pub(super) fn setting_about(def: &luna_game::settings::Setting) -> &str {
+pub(super) fn setting_about(def: &luna_core::title::Setting) -> &str {
     let key = format!("setting.{}.about", def.key);
     luna_core::i18n::lookup(&key).unwrap_or(def.about)
 }

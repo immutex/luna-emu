@@ -12,186 +12,20 @@
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
 
-/// How a field is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// One byte, 0 or 1.
-    Bool,
-    U32,
-    I32,
-    F32,
-}
+pub use luna_core::title::{
+    Choice, Kind, Page, Setting, SettingsCatalog, Target, When, size, size_of,
+};
 
-/// What an option sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// A field of the title's settings block, at this offset.
-    Field { at: usize, kind: Kind },
-    /// The render size while an upscaler of ours answers the title's, as
-    /// a part of the output size (`apps/larp` `fsr_render_size`).
-    UpscalerScale,
-    /// The driver's low latency mode (`luna_gpu::reflex`): 0 off, 1 on,
-    /// 2 on with boost.
-    Reflex,
-    /// What answers the title's upscaler (`luna_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
-    Upscaler,
-    /// The upscaled picture's sharpening (`luna_gpu::sharpen`): 0 off
-    /// to 1.
-    Sharpening,
-    /// Live exposure brightness offset in EV (`luna_gpu::planes`): -2.0 to +2.0.
-    Exposure,
-    HudPlacement,
-    HudScale,
-    /// The pictures frame generation makes to each of the title's frames
-    /// (`luna_gpu::dlssfg`): 0 none, 1 to 5.
-    FrameGeneration,
-    /// What generates them (`luna_gpu::dlssfg`): 1 DLSS, 2 FSR.
-    FrameGenerator,
-    /// The levels below the title's choice every streamed texture is asked
-    /// for (`luna_gpu::cardmem` `ask_texture_drop`): 0 to 2.
-    TextureDetail,
-    /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
-    /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
-    NvapiCvv,
-    /// The title's first-person view (`luna_hle::firstperson`): 0 off,
-    /// 1 on.
-    FirstPerson,
-    /// Display language for the layer's menu, overlay and advisor
-    /// (`luna_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
-    Language,
-    /// A size, two u32 fields of the title's settings block: the width at
-    /// `width_at`, the height at `height_at`. Its choices' values are
-    /// [`size`]'s.
-    OutputSize { width_at: usize, height_at: usize },
-    /// Composite draw distance scale (`object_detail_distance`, `grass_lod`, and inverse
-    /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
-    DrawScale,
-    /// Live ambient & scenario pedestrian crowd density multiplier (`luna_hle::population`).
-    CrowdDensity,
-    /// Live road & parked vehicle traffic density multiplier (`luna_hle::population`).
-    TrafficDensity,
-}
+/// Static [`SettingsCatalog`] descriptor injected into `luna-hle::settings`
+/// by [`crate::DefaultTitleAdapter`].
+pub static CATALOG: SettingsCatalog = SettingsCatalog {
+    block_size: BLOCK_SIZE,
+    settings: SETTINGS,
+    renamed_key,
+};
 
-impl Target {
-    /// The text of what the layer does with one of its own options left
-    /// at default; `None` for a field of the title's, whose default is the
-    /// title's value.
-    pub const fn layer_default(self) -> Option<&'static str> {
-        match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
-            Target::Exposure => Some("0.0 EV"),
-            Target::HudPlacement => Some("centered"),
-            Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on"),
-            Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
-            Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-        }
-    }
-
-    /// Whether it sets fields of the title's settings block (else it is one
-    /// of the layer's own options).
-    pub const fn in_block(self) -> bool {
-        match self {
-            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::Sharpening
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::TextureDetail
-            | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Language
-            | Target::CrowdDensity
-            | Target::TrafficDensity => false,
-        }
-    }
-}
-
-/// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
-/// width x 65536 + height. Both sides are below 65536, so the number is
-/// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
-pub const fn size(width: u32, height: u32) -> f64 {
-    (width as u64 * 65536 + height as u64) as f64
-}
-
-/// The width and the height of a number made by [`size`].
-pub fn size_of(v: f64) -> (u32, u32) {
-    let n = v as u64;
-    ((n >> 16) as u32, (n & 0xFFFF) as u32)
-}
-
-/// When a changed value reaches the game.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum When {
-    /// While it runs: the title does not list the field among those
-    /// whose change needs a restart (`frame_settings_needs_restart_cmp`),
-    /// and the change goes the way the title's own changes go (its
-    /// settings manager's set, then its commit at the manager's update).
-    Now,
-    /// While it runs, by the title's frame reset: the title lists the
-    /// field among those whose change it keeps apart
-    /// (`frame_settings_needs_restart_cmp`). Its settings manager's set
-    /// puts such a change into its restart-pending block and asks for a
-    /// frame reset; at the next frame boundary the render thread commits
-    /// the block, gives the alias pool back, runs the 48 callbacks that
-    /// make the targets, pools and passes again from the current
-    /// settings, and builds the pool anew (the frame reset).
-    /// The change goes to the same set as one that takes
-    /// effect at once.
-    Reset,
-    /// At the next start, for the reason given: the field's only reader
-    /// runs once.
-    Start(&'static str),
-}
-
-/// The page of the menu and the section of the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    /// Fields whose effect was read in the title's code, and the layer's
-    /// own option.
-    Picture,
-    /// Fields the title reads whose effect on this host is not known.
-    Untested,
-}
-
-/// One value offered: its text in the file and the menu, and the number
-/// stored (as the field's kind; for one of the layer's own options, as its
-/// [`Target`] says).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Choice {
-    pub text: &'static str,
-    pub value: f64,
-}
-
-/// One option of the file and the menu.
-#[derive(Debug, Clone, Copy)]
-pub struct Setting {
-    /// The file's key (ours, not the title's).
-    pub key: &'static str,
-    pub page: Page,
-    pub label: &'static str,
-    /// What it does, in one line.
-    pub about: &'static str,
-    pub target: Target,
-    pub choices: &'static [Choice],
-    pub when: When,
-    /// An environment variable that sets the same thing and wins over
-    /// the file.
-    pub env: Option<&'static str>,
+pub fn catalog() -> &'static SettingsCatalog {
+    &CATALOG
 }
 
 const fn c(text: &'static str, value: f64) -> Choice {

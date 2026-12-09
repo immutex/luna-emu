@@ -2,12 +2,34 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod dof;
 pub mod hooks;
 pub mod mips;
 pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+
+/// Concrete [`luna_core::title::TitleAdapter`] supplying build-specific
+/// settings catalogs and hook descriptors without inverting crate dependencies.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultTitleAdapter;
+
+impl DefaultTitleAdapter {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl luna_core::title::TitleAdapter for DefaultTitleAdapter {
+    fn name(&self) -> &'static str {
+        KNOWN_BUILDS[0].label
+    }
+
+    fn settings_catalog(&self) -> &'static luna_core::title::SettingsCatalog {
+        settings::catalog()
+    }
+}
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

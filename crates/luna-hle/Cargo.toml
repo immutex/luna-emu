@@ -13,7 +13,6 @@ luna-gpu.workspace = true
 luna-loader.workspace = true
 luna-pe.workspace = true
 luna-formats.workspace = true
-luna-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
@@ -55,6 +54,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+luna-game.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
