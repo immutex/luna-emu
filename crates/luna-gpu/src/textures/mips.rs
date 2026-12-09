@@ -570,8 +570,10 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+/// texture of its own. Returns the newly allocated (non-found) `Hosted` so
+/// callers that will not run a storage read (mip shrinks) can pre-create its
+/// host texture outside `with_mips` instead of stalling `mips_send`.
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) -> Option<Arc<Hosted>> {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -582,6 +584,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    let fresh = (!found).then(|| hosted.clone()).flatten();
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -608,6 +611,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
+    fresh
 }
 
 /// The levels of `r`'s description.
@@ -692,15 +696,22 @@ fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    with_mips(|m| {
+    let precreate = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let fresh = open_change(&mut m.store, r, first, (first, before.max(first)));
+        // Shrinks issue no storage reads (`read_done` never runs), so pre-create
+        // the host texture here outside `with_mips` instead of stalling `mips_send`.
+        (first >= before).then_some(fresh).flatten()
     });
+    if let Some(hosted) = precreate {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1085,6 +1096,10 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Create the host D3D12 texture on this DirectStorage worker thread
+            // so `mips_send` does not pay `CreateHeap`/`CreatePlacedResource`
+            // under the global submission lock.
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -1993,6 +2008,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+            // Pre-create the D3D12 texture on this loader thread instead of
+            // deferring `CreateHeap`/`CreatePlacedResource` to `mips_send`.
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
