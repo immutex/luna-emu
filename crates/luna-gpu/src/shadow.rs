@@ -64,11 +64,15 @@ use flights::{
     Flights, HAS_SNAPS, NOT_WATCHED, PIECE, POOL, Pending, SNAPS, first_difference, give_back,
     last_difference, locked, merge_piece, pooled, store_runs,
 };
+#[cfg(feature = "diagnostics")]
+use flights::{GAPS, SNAP_STATS, STORED};
 #[cfg(test)]
 use flights::{Job, SNAPSHOT_POOL_KEPT, WideBatch, next_batch, run_batch, wide};
 pub(crate) use flights::{find_all, take_snapshots, wide_behind, wide_run};
 #[cfg(feature = "diagnostics")]
 pub(crate) use flights::{gaps_stats, snap_stats, wide_stats};
+#[cfg(feature = "diagnostics")]
+use registry::KEPT_ASKS;
 #[cfg(feature = "diagnostics")]
 pub(crate) use registry::kept_report;
 use registry::{Buffers, Entry, KEPT_ANSWERS, Kept, OPENED, buffers, buffers_mut, keep, kept};
@@ -76,6 +80,8 @@ pub(crate) use registry::{
     Found, Registered, let_go_object, let_go_taken, meets_registered, object_written,
     readback_written, register, register_object, taken_written,
 };
+#[cfg(feature = "diagnostics")]
+pub(crate) use uploads::OWNED_UPLOADS;
 #[cfg(test)]
 use uploads::{BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, bufobj_dirty_spans, try_reserve_mirror_in};
 pub(crate) use uploads::{OwnedSend, owned_sends, owned_sends_waiting, trim_uploads};

@@ -1,10 +1,3 @@
-use super::build::*;
-use super::passes::*;
-use super::pool::*;
-use super::record::*;
-use super::registry::*;
-use super::shown::*;
-use super::slabs::*;
 use super::*;
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -303,7 +296,7 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
-    const ALL: [Refusal; 8] = [
+    pub(super) const ALL: [Refusal; 8] = [
         Refusal::VertexFormat,
         Refusal::IndexFormat,
         Refusal::Alignment,

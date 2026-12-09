@@ -1298,6 +1298,60 @@ AGENTS.md forbids. They are the next focused PRs, one file per commit.
 `cargo check --workspace --features diagnostics` passes; release built and
 deployed to `C:\GTAVI\Larp-Runtime\bin\`.
 
+## 16. Thermo-nuclear pass 2 — prod god-file splits (2026‑12‑09)
+
+The §15 deferral is now executed for the five named files, one file per
+commit, each verified (lib + test + diagnostics builds) before the next:
+
+- **`descriptors/host.rs` 4738 → 3583**: validate / shifts / memo / nullview
+  clusters to `host/{validate,shifts,memo,nullview}.rs`; CopyMemo tests moved
+  into `memo.rs` (they exercise its internals).
+- **`shadow.rs` 6005 → 4121**: `shadow/{flights,registry,uploads}.rs`
+  (wide-refresh workers, buffer registry, owned uploads).
+- **`draw.rs` 9467 → 2099**: `draw/{picks,roots,tail}.rs` clusters, then the
+  5,656-line `impl State` by method theme into
+  `draw/{state_set,state_bind,state_heap,state_record}.rs`. The `once!` and
+  `count_constant_view!` macros hoisted to the top of `draw.rs` (they were
+  defined mid-file, inside a moved range — textual macro scope made the
+  move break every call site until hoisted).
+- **`host.rs` 6834 → 1196**: `host/{copies,clock,report}.rs` clusters, then
+  `impl Host` into `host/{make,send,submit}.rs` by method theme.
+- **`emit/lower.rs` 10696 → 1109**: `lower/{analysis,hostcfg,packed,tail}.rs`
+  clusters, then the 7,093-line `impl Lower` into
+  `lower/{setup,inputs,loads,operands,waves,writes,lanes,inst,sop}.rs`.
+  `super::` emission-level paths adjusted one level in chunks.
+- **`device/rt.rs` 6076 → 280**: `rt/{pool,counters,registry,slabs,shown,
+  build,record,passes}.rs`; parent keeps decls + re-exports only.
+
+Pattern that worked (and its failure modes, all compiler-enumerated):
+contiguous ranges by doc-start walks; private cross-chunk items →
+`pub(super)`; originally-`pub(super)` re-exported items → `pub(crate)` in the
+child (re-export width rule); diagnostics-only items keep their cfg gates on
+the re-export/import side; test-only references get `#[cfg(test)]` imports in
+the parent (never widen prod visibility for tests). Two real bugs found by
+the diagnostics build (which the default build cannot see): parents relying
+on moved diag-only statics/fns, and sibling `super::` paths in `alu`/`mem`/
+`tex`/`copy_stream` that silently pointed at the wrong module until the
+split forced the issue. One flaky test fixed: `a_resident_run_takes_no_region_slot`
+assumed a re-asked resident run returns the identical end; under full-suite
+load pages leave the working set between asks, so it now asserts freshness
+properties instead of equality.
+
+**Verification:** `tools/verify.ps1` VERIFY OK (1,661 passed incl. targeted);
+`cargo check --workspace --features diagnostics` passes; release deployed to
+`C:\GTAVI\Larp-Runtime\bin\`. `TRANSLATOR_DIGEST` rotated again (lower.rs
+paths/contents) — one-time retranslation next run.
+
+**Remaining >2500-line files (next sequence, seams recorded):**
+`device/resource.rs` (5094), `textures/events.rs` (5569), `list.rs` (4430),
+`host/list.rs` (4280), `emit/bitcode/opt.rs` (4088), `upload/heapfeed.rs`
+(3993), `pipeline/make.rs` (3942), `emit/sites.rs` (3824), `apps hooks.rs`
+(3800), `textures/mips.rs` (3719), `descriptors/host.rs` (3713 — second
+HostHeap impl cluster remains), `mouse.rs` (3593), `host/present.rs` (3333),
+apps `mips.rs` (3292), `dlssfg.rs` (3252). `opt/tests.rs` (5766) is test-only
+by design. Each gets the same treatment: one file, one commit, three builds
+green before moving on.
+
 ## Appendix A — inventory (measured)
 
 Rust by crate (pass-2 recount @ `6fe43c06`): luna-gpu 159,960 (148f, 18.8%

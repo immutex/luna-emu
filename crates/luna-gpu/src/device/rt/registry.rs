@@ -1,8 +1,7 @@
-use super::build::*;
 use super::counters::*;
+#[cfg(feature = "diagnostics")]
 use super::passes::*;
 use super::pool::*;
-use super::record::*;
 use super::shown::*;
 use super::slabs::*;
 use super::*;

@@ -1,11 +1,19 @@
-use super::build::*;
-use super::counters::*;
-use super::pool::*;
-use super::record::*;
-use super::registry::*;
-use super::shown::*;
-use super::slabs::*;
 use super::*;
+
+#[cfg(feature = "diagnostics")]
+use super::build::*;
+#[cfg(feature = "diagnostics")]
+use super::counters::*;
+#[cfg(feature = "diagnostics")]
+use super::pool::*;
+#[cfg(feature = "diagnostics")]
+use super::record::*;
+#[cfg(feature = "diagnostics")]
+use super::registry::*;
+#[cfg(feature = "diagnostics")]
+use super::shown::*;
+#[cfg(feature = "diagnostics")]
+use super::slabs::*;
 
 /// A compute pass of ours.
 pub(super) struct Pass {

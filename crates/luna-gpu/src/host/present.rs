@@ -1,5 +1,7 @@
 //! Swapchain presentation, Win32 window loop, frame pacing (`Meter`/`Plots`), and `DisplaySurface` seam.
 
+#[cfg(feature = "diagnostics")]
+use super::report::ON_REPORT;
 use super::*;
 
 /// The swap chain formats a presented texture can be copied into: its own

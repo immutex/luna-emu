@@ -104,7 +104,7 @@ const KIND_STRUCTURE: u32 = 16;
 /// `u<SLOT_INSTANCES + k> space1`, the instance array of that top level,
 /// `u<SLOT_POOL> space1`, the pool of the bottom levels' copies of their
 /// triangles' positions, and `u<SLOT_RT_COUNTS> space1`, the counters the
-/// replacement adds to (`crate::rt::POSITION_COUNTS_AT`), all read only but
+/// replacement adds to (`crate::rt::pool::POSITION_COUNTS_AT`), all read only but
 /// the counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct View {

@@ -206,7 +206,6 @@ pub(super) fn left_null(
 /// on 16 of its copy, which is not null but read through raw handles
 /// (`crate::nullviews::MISMATCH`); a root view not on 16 bytes whose
 /// program adds no bias to its offsets (`crate::draw`, root SRVs).
-
 /// Diagnostics: why the buffer view being made reads nothing
 /// (`crate::nullviews`, one of [`buffer_null`]), counted for the path
 /// making it.

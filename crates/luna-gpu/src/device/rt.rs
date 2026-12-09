@@ -130,16 +130,16 @@ mod slabs;
 pub(crate) use build::{built, copied, prebuild, rehydrated};
 #[cfg(feature = "diagnostics")]
 pub(crate) use passes::report;
-pub(crate) use pool::{
-    POSITION_COUNTS_AT, Range, SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot,
-};
+#[cfg(test)]
+use passes::{COPY, TRIANGLES};
+#[cfg(test)]
+use pool::{OwnedRange, Range};
+pub(crate) use pool::{SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot};
+#[cfg(test)]
+use registry::live_parts;
 pub(crate) use registry::{released, size_copied, structure};
 pub(crate) use shown::{counters, heap_structures, pool, show, walks_bound, walks_unbuilt};
 pub(crate) use slabs::{block, freed, window_opened};
-#[cfg(test)]
-use registry::live_parts;
-use passes::{COPY, TRIANGLES};
-use pool::OwnedRange;
 
 #[cfg(test)]
 mod live_parts_tests {

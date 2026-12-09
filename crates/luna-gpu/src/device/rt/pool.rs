@@ -1,10 +1,5 @@
-use super::build::*;
 use super::counters::*;
 use super::passes::*;
-use super::record::*;
-use super::registry::*;
-use super::shown::*;
-use super::slabs::*;
 use super::*;
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -227,7 +222,7 @@ pub(super) const COUNT_DWORDS: u32 =
 /// [`COUNT_DWORDS`] and it are unused.
 pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
 pub(super) const POSITION_COUNTS: u32 = 16;
-pub(super) const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
+const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 pub(super) const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;

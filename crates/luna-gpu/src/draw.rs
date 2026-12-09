@@ -737,16 +737,24 @@ mod state_record;
 mod state_set;
 mod tail;
 
+#[cfg(test)]
+use picks::WATCH_LARGE;
 pub(crate) use picks::{HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES, HEAP_PASS_VIEWS, HEAP_PASS_WHY};
 use picks::{HEAP_PICKS, Picked, RootSlot, forget_heap_at, joined};
-#[cfg(test)]
-use picks::{Picks, WATCH_LARGE, meets};
+#[cfg(feature = "diagnostics")]
+pub(crate) use picks::{HEAP_SWEEP_FOUND, HEAP_VIEWS_ELSEWHERE, input_report};
+#[cfg(feature = "diagnostics")]
+use picks::{INPUT_SETS, SWEEP_PASSES};
+#[cfg(any(test, feature = "diagnostics"))]
+use picks::{Picks, meets};
 #[cfg(test)]
 use roots::constant_span;
 use roots::{
     Arg, DirectMemo, Sent, constants_in_place, direct_bytes, refresh_root_srv, root_at,
     root_srv_at, root_view, view_bias,
 };
+#[cfg(feature = "diagnostics")]
+use tail::split_report;
 use tail::{
     CastUse, RECTANGLES, bytes_word_of, depth_state, emit_topology, entry_kind, f32_array_eq,
     group_base, groups_of, half_twins, host_signature, lasts_of, readable, rects_eq, viewports_eq,
@@ -754,7 +762,7 @@ use tail::{
 };
 pub(crate) use tail::{blend_factor, depth_bounds, scissors, stencil_ref, viewports};
 #[cfg(feature = "diagnostics")]
-use tail::{describe, note_based};
+use tail::{bytes_word, describe, note_based};
 
 #[cfg(feature = "diagnostics")]
 mod resolved_check;

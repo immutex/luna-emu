@@ -63,7 +63,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-pub(super) struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
+pub(super) struct Flights(pub(super) crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however

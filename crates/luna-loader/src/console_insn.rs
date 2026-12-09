@@ -1718,9 +1718,16 @@ mod resident_tests {
         // Asked again inside the run, the answer is the run's own, one use spent.
         assert_eq!(writable_end(at + 64), Some(end));
         assert_eq!(RUN.with(|r| r.get().2), REGION_USES - 1);
-        // Spent, it is asked again rather than trusted.
+        // Spent, it is asked again rather than trusted. The fresh run's end
+        // may differ from the first run's (pages leave the working set
+        // under load); what matters is a fresh answer from residency, not
+        // the remembered one.
         RUN.with(|r| r.set((start, end, 0)));
-        assert_eq!(writable_end(at), Some(end));
+        let fresh = writable_end(at).expect("touched heap memory is writable");
+        assert!(
+            fresh > at && (fresh - (at & !(PAGE - 1))) % PAGE == 0,
+            "fresh run end {fresh:#x}"
+        );
         assert_eq!(RUN.with(|r| r.get().2), REGION_USES, "a fresh answer");
     }
 }
