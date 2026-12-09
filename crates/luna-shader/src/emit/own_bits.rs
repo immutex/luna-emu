@@ -172,7 +172,9 @@ fn effect(inst: &Inst) -> bool {
         || name.contains("store")
         || name.contains("atomic")
         || matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !(name.starts_with("ds_read")
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute"))
         || matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
 }
 
@@ -275,7 +277,9 @@ impl Ctx<'_> {
             .into_iter()
             .flatten()
             .filter_map(|u| match *u {
-                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => Some((b, k)),
+                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => {
+                    Some((b, k))
+                }
                 _ => None,
             })
             .collect();
@@ -363,9 +367,11 @@ impl Ctx<'_> {
         // an unguarded copy
         let copy = |u: (usize, usize)| -> Option<Value> {
             let i = self.inst(u);
-            (matches!(i.name(), "v_mov_b32" | "s_mov_b32") && args(i).len() == 1 && st.guards[u.0][u.1].is_none())
-                .then(|| result(i))
-                .flatten()
+            (matches!(i.name(), "v_mov_b32" | "s_mov_b32")
+                && args(i).len() == 1
+                && st.guards[u.0][u.1].is_none())
+            .then(|| result(i))
+            .flatten()
         };
         let mut init = vec![t];
         // (SCC, whether it is set when the OR is empty)
@@ -373,8 +379,10 @@ impl Ctx<'_> {
         for u in self.readers(t) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, t) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, t) == Some(Arg::K(0))
                 && zero.is_none()
                 && let Some(scc) = i.write(Reg::Scc)
             {
@@ -449,7 +457,9 @@ impl Ctx<'_> {
             }
             match (name, &args(i)[..]) {
                 ("s_ff1_i32_b32", [Arg::Val(_)]) if idx.is_none() => idx = result(i),
-                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)]) if next.is_none() => {
+                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)])
+                    if next.is_none() =>
+                {
                     let bit = match (name, &args(i)[..]) {
                         ("s_andn2_b32", [Arg::Val(c), Arg::Val(b)]) if *c == cur && *b != cur => *b,
                         ("s_xor_b32", _) => match other(i, cur) {
@@ -498,7 +508,9 @@ impl Ctx<'_> {
         };
         let by_idx = shifted.is_some_and(|sh| {
             sh == idx
-                || made(sh).is_some_and(|(_, i)| i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31)))
+                || made(sh).is_some_and(|(_, i)| {
+                    i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31))
+                })
         });
         if !by_idx {
             return Err((head, SHAPE));
@@ -509,8 +521,10 @@ impl Ctx<'_> {
         for u in self.readers(nx) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, nx) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, nx) == Some(Arg::K(0))
                 && let Some(scc) = i.write(Reg::Scc)
             {
                 more.push((scc, name.contains("_lg_")));
@@ -537,7 +551,11 @@ impl Ctx<'_> {
             }
         }
         for (q, a) in p.blocks[h].preds.iter().zip(&phi.args) {
-            let ok = if lp[*q] { nexts.contains(a) } else { init.contains(a) };
+            let ok = if lp[*q] {
+                nexts.contains(a)
+            } else {
+                init.contains(a)
+            };
             if !ok {
                 return Err((head, SHAPE));
             }
@@ -552,7 +570,11 @@ impl Ctx<'_> {
                 continue;
             }
             let (u, set, clear) = self.branch(scc).ok_or((head, USED))?;
-            let (on, out) = if set_while_more { (set, clear) } else { (clear, set) };
+            let (on, out) = if set_while_more {
+                (set, clear)
+            } else {
+                (clear, set)
+            };
             if !lp[u.0] || !lp[on] || lp[out] {
                 return Err((self.at(u), SHAPE));
             }
@@ -571,7 +593,11 @@ impl Ctx<'_> {
             }
             if !self.readers(scc).is_empty() {
                 let (u, set, clear) = self.branch(scc).ok_or((here, USED))?;
-                let (none, some) = if set_when_empty { (set, clear) } else { (clear, set) };
+                let (none, some) = if set_when_empty {
+                    (set, clear)
+                } else {
+                    (clear, set)
+                };
                 if none == some || lp[u.0] {
                     return Err((self.at(u), SHAPE));
                 }
@@ -600,7 +626,10 @@ impl Ctx<'_> {
         let mut tests: Vec<(Atom, usize, usize)> = Vec::new();
         for u in self.readers(bit) {
             let i = self.inst(u);
-            if i.name() != "v_and_b32" || other(i, bit) != Some(Arg::Val(x)) || st.guards[u.0][u.1].is_some() {
+            if i.name() != "v_and_b32"
+                || other(i, bit) != Some(Arg::Val(x))
+                || st.guards[u.0][u.1].is_some()
+            {
                 continue;
             }
             let Some(y) = result(i) else { continue };
@@ -608,8 +637,14 @@ impl Ctx<'_> {
                 let ci = self.inst(c);
                 if matches!(
                     ci.name(),
-                    "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_lg_u32" | "v_cmpx_lg_u32" | "v_cmp_ne_i32" | "v_cmpx_ne_i32"
-                        | "v_cmp_lg_i32" | "v_cmpx_lg_i32"
+                    "v_cmp_ne_u32"
+                        | "v_cmpx_ne_u32"
+                        | "v_cmp_lg_u32"
+                        | "v_cmpx_lg_u32"
+                        | "v_cmp_ne_i32"
+                        | "v_cmpx_ne_i32"
+                        | "v_cmp_lg_i32"
+                        | "v_cmpx_lg_i32"
                 ) && other(ci, y) == Some(Arg::K(0))
                     && lp[c.0]
                 {
@@ -633,7 +668,8 @@ impl Ctx<'_> {
                 || lp[b]
                     && st.guards[b][i].is_some_and(|g| {
                         tests.iter().enumerate().any(|(j, &(a, tb, ti))| {
-                            (b == tb && i > ti || b != tb && self.dominates(tb, b)) && self.implied(g, a, &mut memo[j])
+                            (b == tb && i > ti || b != tb && self.dominates(tb, b))
+                                && self.implied(g, a, &mut memo[j])
                         })
                     })
         };
@@ -645,7 +681,10 @@ impl Ctx<'_> {
                 }
                 let u = (b, i);
                 for &(reg, w) in &inst.writes {
-                    if rem.contains(&w) || is_mask(w) || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    if rem.contains(&w)
+                        || is_mask(w)
+                        || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    {
                         continue;
                     }
                     for user in self.users.get(&w).into_iter().flatten() {
@@ -673,7 +712,9 @@ impl Ctx<'_> {
                     || name.contains("lane")
                     || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
                     || super::lower::reads_mask_as_data(st, inst)
-                    || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
+                    || self.sections[b]
+                        .iter()
+                        .any(|(&s, sec)| i >= s && i <= sec.end);
                 if cross {
                     return Err((self.at(u), CROSS));
                 }
@@ -699,7 +740,9 @@ impl Ctx<'_> {
             changed = false;
             for (&id, edges) in &st.phi_masks {
                 if !dep.contains(&Atom::Phi(id))
-                    && edges.iter().any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
+                    && edges
+                        .iter()
+                        .any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
                 {
                     dep.insert(Atom::Phi(id));
                     changed = true;
@@ -729,7 +772,9 @@ impl Ctx<'_> {
             for user in self.users.get(&v).into_iter().flatten() {
                 let outside = match *user {
                     User::Inst(b2, _) => !lp[b2],
-                    User::Phi(b2, k2) => !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value),
+                    User::Phi(b2, k2) => {
+                        !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value)
+                    }
                 };
                 if outside {
                     return Err((head, STALE));
@@ -759,7 +804,8 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
                 };
                 let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st));
                 // (values only the section itself reads are not results)
-                let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
+                let inside =
+                    |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
                 if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
                     continue;
                 }

@@ -3,7 +3,7 @@
 Run alone, in an optimized build:
 
 ```text
-cargo test --release -p larp-hle --lib benchmark_submit_capacity_with_real_commands -- --ignored --nocapture --test-threads=1
+cargo test --release -p luna-hle --lib benchmark_submit_capacity_with_real_commands -- --ignored --nocapture --test-threads=1
 ```
 
 The ignored test exercises the actual `Lanes::submit` implementation using actual

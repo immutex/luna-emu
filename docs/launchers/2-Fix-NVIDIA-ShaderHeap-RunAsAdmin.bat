@@ -16,7 +16,7 @@ if errorlevel 1 (
 )
 
 echo ====================================================================
-echo  STEP 2: Set NVIDIA Driver Shader Heap for larp.exe (prevents 0x887A0005)
+echo  STEP 2: Set NVIDIA Driver Shader Heap for luna.exe (prevents 0x887A0005)
 echo ====================================================================
 echo.
 echo  Choose your GPU VRAM size:
@@ -31,11 +31,11 @@ if errorlevel 2 (
 )
 
 echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LARP_ROOT%\bin\larp.exe"...
-"%LARP_ROOT%\bin\larp.exe" nv-profile --mb %HEAP_MB%
+echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LARP_ROOT%\bin\luna.exe"...
+"%LARP_ROOT%\bin\luna.exe" nv-profile --mb %HEAP_MB%
 echo.
 echo Verifying current status:
-"%LARP_ROOT%\bin\larp.exe" nv-profile
+"%LARP_ROOT%\bin\luna.exe" nv-profile
 echo.
 echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
 echo.

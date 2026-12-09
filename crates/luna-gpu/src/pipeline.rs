@@ -16,6 +16,7 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -92,7 +93,8 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static KEPT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -114,7 +116,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shaders = SHADERS.lock_or_poison();
     shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
@@ -157,17 +159,21 @@ pub(crate) struct Translated {
 
 impl Shader {
     pub(crate) fn translation_state(&self) -> u8 {
-        self.translation_state.load(std::sync::atomic::Ordering::Acquire)
+        self.translation_state
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn claim_prequeue(&self) -> bool {
-        !self.prequeued.swap(true, std::sync::atomic::Ordering::Relaxed)
+        !self
+            .prequeued
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
             && self.translation_state() == TRANSLATION_UNTRANSLATED
     }
 
     #[cfg(test)]
     pub(crate) fn set_translation_state_for_test(&self, state: u8) {
-        self.translation_state.store(state, std::sync::atomic::Ordering::Release);
+        self.translation_state
+            .store(state, std::sync::atomic::Ordering::Release);
         if state == TRANSLATION_DONE {
             TRANSLATION_DONE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -218,10 +224,13 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied =
+                            crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
-                            done = Err("it does not translate, and its replacement was refused".to_owned());
+                            done =
+                                Err("it does not translate, and its replacement was refused"
+                                    .to_owned());
                         }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
@@ -245,7 +254,10 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(
+                        t.host.dxil.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -283,7 +295,10 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in luna_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in luna_shader::emit::lane_reads(&self.container)
+                        .into_iter()
+                        .enumerate()
+                    {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -303,47 +318,44 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
-            &self.quad,
-            || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
-                    return None;
+        timed(&self.quad, || {
+            if self.stage != "pixel" || self.translated()?.replaced {
+                if self.stage == "pixel" {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                 }
-                let zone = luna_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false);
-                drop(zone);
-                match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            error = %e,
-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
-                        );
-                        None
-                    }
+                return None;
+            }
+            let zone = luna_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+            let done = translate(&self.container, true, false);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    let first = depth_first(&self.container);
+                    let stores = t.stores || t.stores_images;
+                    tracing::trace!(
+                        hash = %self.hash,
+                        depth_tested_first_on_the_console = first,
+                        stores,
+                        "quad mask variant: translated"
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_translated(first, stores);
+                    Some(t)
                 }
-            },
-        )
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+                    );
+                    None
+                }
+            }
+        })
     }
 
     /// The translation that reads every table constant view through the lists
@@ -369,7 +381,10 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed(
+    cell: &OnceLock<Option<Translated>>,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -397,7 +412,10 @@ fn timed_state<'a>(
     impl Drop for ResetOnUnwind<'_> {
         fn drop(&mut self) {
             if !self.1 {
-                self.0.store(TRANSLATION_UNTRANSLATED, std::sync::atomic::Ordering::Release);
+                self.0.store(
+                    TRANSLATION_UNTRANSLATED,
+                    std::sync::atomic::Ordering::Release,
+                );
             }
         }
     }
@@ -405,7 +423,10 @@ fn timed_state<'a>(
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        state.store(TRANSLATION_TRANSLATING, std::sync::atomic::Ordering::Release);
+        state.store(
+            TRANSLATION_TRANSLATING,
+            std::sync::atomic::Ordering::Release,
+        );
         let mut reset = ResetOnUnwind(state, false);
         let result = init();
         reset.1 = true;
@@ -482,7 +503,12 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     let c = Container::parse(container).ok()?;
     let programs = luna_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     use luna_shader::HwStage;
-    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let native = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    })?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(native_half(host, programs))
 }
@@ -511,7 +537,10 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: luna_shader::emit::HostShader, programs: Vec<luna_shader::NativeProgram>) -> Translated {
+fn native_half(
+    host: luna_shader::emit::HostShader,
+    programs: Vec<luna_shader::NativeProgram>,
+) -> Translated {
     use luna_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
@@ -530,7 +559,15 @@ fn native_half(host: luna_shader::emit::HostShader, programs: Vec<luna_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -595,7 +632,9 @@ fn stores_images(program: &luna_shader::NativeProgram) -> bool {
         return true;
     };
     code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+        matches!(i.encoding, Encoding::Mimg)
+            && i.name()
+                .is_none_or(|n| n.contains("store") || n.contains("atomic"))
     })
 }
 
@@ -612,9 +651,9 @@ fn stores_by_address(program: &luna_shader::NativeProgram) -> bool {
     code.iter().any(|i| {
         let name = i.name();
         match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
             Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
             _ => false,
         }
@@ -685,7 +724,10 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(
+        p.quad
+            .get_or_init(|| make::shared(make::Pending::quad_of(&p.host))),
+    )
 }
 
 /// Host pipelines queued and not made yet.
@@ -698,7 +740,12 @@ pub(crate) fn making() -> u64 {
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [
+        blobs::MADE.load(Relaxed),
+        blobs::LOADED.load(Relaxed),
+        make::making_now(),
+        make::waiting(),
+    ]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -792,14 +839,17 @@ pub(crate) fn note_why_of(this: This, why: String) {
         }
         line
     });
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    let mut drops = DROPS.lock_or_poison();
+    *drops
+        .get_or_insert_with(HashMap::new)
+        .entry(why)
+        .or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let drops = DROPS.lock_or_poison().take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
@@ -1069,6 +1119,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1122,13 +1173,15 @@ pub(crate) fn blobs_report() {
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
 /// quad, and their kills (`luna_shader::emit::live_quad_kills`).
 #[cfg(feature = "diagnostics")]
-static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Compute programs translated (or taken from the cache), not replaced, whose console waves run
 /// as two host waves that meet around their LDS accesses, with their meetings made and left out
 /// (`luna_shader::emit::HostShader::lds_meetings`).
 #[cfg(feature = "diagnostics")]
-static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The diagnostics report's line of [`LDS_MEETINGS`].
 #[cfg(feature = "diagnostics")]
@@ -1148,7 +1201,8 @@ pub(crate) fn lds_meetings_report() {
 /// those instructions, by kind (`luna_shader::emit::lane_reads`): pixel reads within a quad,
 /// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
 #[cfg(feature = "diagnostics")]
-static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static LANE_READS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The diagnostics report's line of [`LANE_READS`].
 #[cfg(feature = "diagnostics")]

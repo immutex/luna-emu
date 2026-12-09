@@ -27,13 +27,17 @@
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
 //! (256 by default).
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -43,7 +47,9 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| luna_core::config::env_var_os("DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| {
+            luna_core::config::env_var_os("DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1")
+        })
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
@@ -176,10 +182,44 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock_or_poison();
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock_or_poison();
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(luna_core::config::env_var_result("DSTORAGE_CACHE_GB").ok().as_deref());
+    let cap = parse_cap_bytes(
+        luna_core::config::env_var_result("DSTORAGE_CACHE_GB")
+            .ok()
+            .as_deref(),
+    );
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -195,13 +235,18 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -212,10 +257,7 @@ pub(crate) fn open(dir: PathBuf) {
 fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&FORMAT.to_le_bytes());
-    for part in luna_formats::bcpack::IDENTITY {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
+    hash.update(&luna_formats::bcpack::BCPACK_DIGEST);
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(luna_formats::bcpack::old_bc7_reading())]);
     *hash.finalize().as_bytes()
@@ -307,7 +349,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let bytes = take * INDEX_RECORD;
         read_all_at(&index, &mut chunk[..bytes], at)?;
         for record in chunk[..bytes].chunks_exact(INDEX_RECORD) {
-            let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default());
+            let word = |off: usize| {
+                u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default())
+            };
             let own = word(INDEX_RECORD - 4);
             let loc = Loc {
                 offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
@@ -349,7 +393,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+    *store.index.write_or_poison() = map;
     Ok(Files {
         data,
         index,
@@ -374,11 +418,12 @@ fn append_entry(
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+    if store.index.read_or_poison().contains_key(&entry.key) {
         return Ok(WriteOutcome::Duplicate);
     }
     let bytes = &entry.bytes.0;
-    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len()))
+    else {
         return Ok(WriteOutcome::Oversized);
     };
     let loc = Loc {
@@ -393,7 +438,11 @@ fn append_entry(
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
-    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.reserve(if merge {
+        head_len + bytes.len()
+    } else {
+        head_len
+    });
     write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
     write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
     write_buf.extend_from_slice(&entry.key.0);
@@ -423,7 +472,7 @@ fn append_entry(
     files.data_end += loc.record_len();
     files.index_end += INDEX_RECORD as u64;
     let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut index = store.index.write_or_poison();
         index.insert(entry.key, loc);
         index.len()
     };
@@ -441,7 +490,7 @@ fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
     loop {
         let entry = {
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = store.queue.lock_or_poison();
             loop {
                 if !WRITING.load(Acquire) {
                     queue.clear();
@@ -472,9 +521,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing_with(store, &WRITING);
                 return;
             }
         }
@@ -504,7 +551,9 @@ impl FileId {
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What decides a request's decoded bytes.
@@ -524,12 +573,21 @@ impl Key {
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
-        let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
+        let intermediate = if decoding & ZLIB != 0 {
+            request.intermediate_size
+        } else {
+            0
+        };
         let words = [file.path_hash, file.size, file.time, request.offset];
         for (i, w) in words.iter().enumerate() {
             key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
-        let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
+        let small = [
+            request.source_size,
+            intermediate,
+            request.destination_size,
+            decoding as u32,
+        ];
         for (i, w) in small.iter().enumerate() {
             key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -663,7 +721,7 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+        let Some(loc) = store.index.read_or_poison().get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
@@ -679,7 +737,7 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+                let mut index = store.index.write_or_poison();
                 if index.get(&self.key) == Some(&loc) {
                     index.remove(&self.key);
                 }
@@ -717,9 +775,16 @@ impl Wanted<'_> {
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
-            Ok(Stored { record, start, end: need })
+            Ok(Stored {
+                record,
+                start,
+                end: need,
+            })
         } else {
-            READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
+            READER.with(|cell| {
+                cell.borrow_mut()
+                    .return_scratch(std::mem::take(&mut record))
+            });
             Err(Unread::Bad)
         }
     }
@@ -751,13 +816,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -849,7 +908,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = READER.try_with(|cell| {
                 if let Ok(mut reader) = cell.try_borrow_mut()
-                    && reader.open.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0))
+                    && reader
+                        .open
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.starts_with(&self.0))
                 {
                     reader.open = None;
                 }
@@ -910,7 +972,9 @@ mod tests {
         let mut files = load(&store, &dir.0).expect("load new store");
         let file = fake_file("G:\\data\\textures.rpf");
 
-        let small: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let small: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
         let large: Vec<u8> = (0..(WRITE_MERGE_MAX + 8192))
             .map(|i| ((i * 17 + 3) & 0xff) as u8)
             .collect();
@@ -931,10 +995,22 @@ mod tests {
             WriteOutcome::Stored
         ));
 
-        let w_small = Wanted { key: e_small.key, file: &file };
-        let w_large = Wanted { key: e_large.key, file: &file };
-        assert_eq!(w_small.get_from(&store).expect("hit small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&store).expect("hit large").bytes(), large.as_slice());
+        let w_small = Wanted {
+            key: e_small.key,
+            file: &file,
+        };
+        let w_large = Wanted {
+            key: e_large.key,
+            file: &file,
+        };
+        assert_eq!(
+            w_small.get_from(&store).expect("hit small").bytes(),
+            small.as_slice()
+        );
+        assert_eq!(
+            w_large.get_from(&store).expect("hit large").bytes(),
+            large.as_slice()
+        );
 
         // Append torn trailing bytes to both files and verify reload truncates cleanly.
         write_all_at(&files.index, &[0xAB; 13], files.index_end).expect("torn index");
@@ -948,8 +1024,14 @@ mod tests {
         let reloaded_files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded_files.index_end, expected_index_end);
         assert_eq!(reloaded_files.data_end, expected_data_end);
-        assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+        assert_eq!(
+            w_small.get_from(&reloaded).expect("reloaded small").bytes(),
+            small.as_slice()
+        );
+        assert_eq!(
+            w_large.get_from(&reloaded).expect("reloaded large").bytes(),
+            large.as_slice()
+        );
     }
 
     #[test]
@@ -970,7 +1052,10 @@ mod tests {
         READER.with(|c| c.borrow_mut().scratch.clear());
         READER.with(|c| c.borrow_mut().scratch.shrink_to_fit());
 
-        let w_normal = Wanted { key: e_normal.key, file: &file };
+        let w_normal = Wanted {
+            key: e_normal.key,
+            file: &file,
+        };
         let first_ptr = {
             let s = w_normal.get_from(&store).expect("first read");
             assert_eq!(s.bytes(), normal.as_slice());
@@ -981,9 +1066,15 @@ mod tests {
             assert_eq!(s.bytes(), normal.as_slice());
             s.record.as_ptr() as usize
         };
-        assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
+        assert_eq!(
+            first_ptr, second_ptr,
+            "steady-state cache hits must reuse the scratch buffer"
+        );
 
-        let w_outlier = Wanted { key: e_outlier.key, file: &file };
+        let w_outlier = Wanted {
+            key: e_outlier.key,
+            file: &file,
+        };
         {
             let s = w_outlier.get_from(&store).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
@@ -1003,7 +1094,10 @@ mod tests {
         let file = fake_file("G:\\data\\transient.rpf");
         let payload = vec![0x33u8; 4096];
         let entry = make_entry(&file, 0x400, payload.clone());
-        let wanted = Wanted { key: entry.key, file: &file };
+        let wanted = Wanted {
+            key: entry.key,
+            file: &file,
+        };
 
         // Before `data.bin` exists, `read` returns `NoReader` without permanently
         // poisoning the thread-local reader handle.
@@ -1013,13 +1107,18 @@ mod tests {
             len: payload.len() as u32,
             crc: zlib_rs::crc32::crc32(0, &payload),
         };
-        assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
+        assert!(matches!(
+            wanted.read(&store, dummy_loc),
+            Err(Unread::NoReader)
+        ));
 
         // Once the store is created, the same thread immediately succeeds.
         let mut files = load(&store, &dir.0).expect("load store");
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("write entry");
-        let stored = wanted.get_from(&store).expect("reader must recover and hit");
+        let stored = wanted
+            .get_from(&store)
+            .expect("reader must recover and hit");
         assert_eq!(stored.bytes(), payload.as_slice());
     }
 
@@ -1043,11 +1142,20 @@ mod tests {
         let payload_at = loc_a.offset + (RECORD_HEAD + loc_a.path_len as usize) as u64;
         write_all_at(&files.data, &[0xFF], payload_at).expect("corrupt a");
 
-        let w_a = Wanted { key: e_a.key, file: &file };
-        let w_b = Wanted { key: e_b.key, file: &file };
+        let w_a = Wanted {
+            key: e_a.key,
+            file: &file,
+        };
+        let w_b = Wanted {
+            key: e_b.key,
+            file: &file,
+        };
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
-        assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+        assert_eq!(
+            w_b.get_from(&store).expect("b intact").bytes(),
+            b.as_slice()
+        );
     }
 
     #[test]
@@ -1072,7 +1180,10 @@ mod tests {
         let _files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded.index.read().unwrap().len(), count);
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
-            let w = Wanted { key: keys[idx], file: &file };
+            let w = Wanted {
+                key: keys[idx],
+                file: &file,
+            };
             let got = w.get_from(&reloaded).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
@@ -1090,12 +1201,17 @@ mod tests {
 
         // 1. Read benchmark: 512 KiB entry, 1,000 hits (512 MiB total).
         let payload_len = 512 << 10;
-        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 73 + 11) & 0xff) as u8)
+            .collect();
         let entry = make_entry(&file, 0x1000, payload);
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
         let loc = store.index.read().unwrap()[&entry.key];
-        let wanted = Wanted { key: entry.key, file: &file };
+        let wanted = Wanted {
+            key: entry.key,
+            file: &file,
+        };
         let iters = 1000usize;
 
         // Baseline read (old implementation: fresh `vec![0u8; need]` every hit).
@@ -1154,7 +1270,10 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    let w = Wanted { key: entry.key, file: &file };
+                    let w = Wanted {
+                        key: entry.key,
+                        file: &file,
+                    };
                     let mut local = 0u64;
                     for _ in 0..per_thread {
                         let st = w.get_from(&store).expect("hit");
@@ -1246,5 +1365,62 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let dir = TempDir::new("failed-open");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+
+        for i in 0..3u64 {
+            let entry = make_entry(&file, i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // A worker that already passed `keep()` before open failed must not
+        // leave an orphaned entry behind in `store.queue`.
+        let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let dir = TempDir::new("failed-open-race");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\race.rpf");
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_entry(file, (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

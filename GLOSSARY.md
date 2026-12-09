@@ -8,14 +8,14 @@ Canonical domain vocabulary and crate boundaries for the **Luna** Xbox Series co
 | --- | --- | --- |
 | `apps/luna` | CLI front end (`luna.exe`), title runner, offline shader translator, mod loader | `main`, `run`, `translate`, `mods` |
 | `crates/luna-core` | Fork identity (`brand`), unified `LUNA_`/`LARP_` env/config (`config`), repo-guard (`policy`), title-agnostic schemas (`title`), logging, i18n | `brand`, `config`, `title::TitleAdapter`, `switch` |
-| `crates/luna-pe` | PE/COFF image parsing for console executables and DLLs | `PeImage` |
-| `crates/luna-loader` | Native PE loader, import resolver, TLS/SEH setup, detour patching | `Loader`, `detour` |
+| `crates/luna-pe` | PE/COFF image parsing for console executables and DLLs | `ImageInfo` |
+| `crates/luna-loader` | Native PE loader, import resolver, TLS/SEH setup, detour patching | `detour`, `patch`, `prepare` |
 | `crates/luna-formats` | Console binary formats: BCPack textures, XMA audio, GFX/tile layouts | `bcpack`, `xma`, `texture` |
 | `crates/luna-shader` | GFX10 (RDNA2) ISA decoder, IR, DXIL emitter, bitcode optimizer, `dxil.dll` validator | `CompileTarget`, `emit::translate`, auto-generated `sources()` |
 | `crates/luna-gpu` | Xbox D3D12.X → host D3D12 runtime: host flights, retirement, uploads, textures, descriptors, pipelines, raytracing, upscalers, overlay | `host/`, `upload/`, `textures/`, `descriptors/`, `pipeline/`, `rt` |
 | `crates/luna-hle` | Title-agnostic Xbox OS/WinRT/XDK/DirectStorage/input/audio emulation & F10 settings runtime | `dstorage`, `audio`, `settings` |
-| `crates/luna-pipeline` | Shared offline/runtime pipeline descriptor serialization | `pipeline` |
-| `crates/luna-game` | Title-specific RVAs, detours, build `1.0.2.1` DoF table, settings catalog, controller prompts | `DefaultTitleAdapter`, `hooks`, `settings`, `dof` |
+| `crates/luna-pipeline` | Content-addressed converter cache (bytes in, bytes out) | `Cache`, `Converter` |
+| `crates/luna-game` | Title-specific RVAs, detours, settings catalog, controller prompts | `DefaultTitleAdapter`, `hooks`, `settings` |
 | `crates/luna-tracy` | Optional Tracy profiler instrumentation (`--features tracy`) | `zone!`, `frame_mark` |
 
 ## Core Runtime Subsystems (`luna-gpu`)

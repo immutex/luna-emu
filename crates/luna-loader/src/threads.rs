@@ -5,6 +5,7 @@
 //! runtime), passes each notice on to every attached image: its TLS
 //! callbacks, then a DLL's `DllMain`.
 
+use luna_core::LockOrPoison as _;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,7 @@ struct Mapped {
 static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
 fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
-    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+    IMAGES.lock_or_poison()
 }
 
 pub(crate) fn mapped(image: &LoadedImage) {
@@ -164,8 +165,8 @@ fn end_other_threads(keep: &[u32]) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_TERMINATE, TerminateThread,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -328,7 +329,10 @@ impl OwnTls {
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
-    starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
+    starts_in(
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() },
+        c"",
+    )
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`

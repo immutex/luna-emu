@@ -124,7 +124,10 @@ pub const LETTER_POSITIONS: [(u32, u8); 17] = [
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
 #[must_use]
 pub fn letter_position(vk: u8) -> Option<u32> {
-    LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
+    LETTER_POSITIONS
+        .iter()
+        .find(|(_, letter)| *letter == vk)
+        .map(|&(scan, _)| scan)
 }
 
 /// The key a layout has where the US layout has `letter`, for the letters read by their
@@ -167,8 +170,17 @@ mod tests {
         assert_eq!(shown(b'M'), b'M');
         assert_eq!(letter_in_layout(b'E', |_| 0), b'E');
         // A US layout changes nothing.
-        let us = |scan| super::LETTER_POSITIONS.iter().find(|(s, _)| *s == scan).map_or(0, |&(_, l)| u32::from(l));
-        assert!(super::LETTER_POSITIONS.iter().all(|&(_, l)| letter_in_layout(l, us) == l));
+        let us = |scan| {
+            super::LETTER_POSITIONS
+                .iter()
+                .find(|(s, _)| *s == scan)
+                .map_or(0, |&(_, l)| u32::from(l))
+        };
+        assert!(
+            super::LETTER_POSITIONS
+                .iter()
+                .all(|&(_, l)| letter_in_layout(l, us) == l)
+        );
     }
 
     #[test]

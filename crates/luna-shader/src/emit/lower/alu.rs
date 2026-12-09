@@ -56,10 +56,12 @@ impl<'a> Lower<'a> {
         // A value made of scalars alone ([`crate::emit::made`]): computed from what the scalars
         // made of its operands, so that every thread has it, not only the lanes of EXEC.
         self.free_on = match inst.writes.as_slice() {
-            &[(Reg::V(_), w)] if self.scalars.needed.contains(&w) => crate::emit::made::operands(self.x.p, inst)
-                .into_iter()
-                .filter(|r| matches!(r, Reg::V(_)))
-                .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
+            &[(Reg::V(_), w)] if self.scalars.needed.contains(&w) => {
+                crate::emit::made::operands(self.x.p, inst)
+                    .into_iter()
+                    .filter(|r| matches!(r, Reg::V(_)))
+                    .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x)))
+            }
             _ => false,
         };
         let r = self.valu_op(inst, guard);
@@ -86,12 +88,21 @@ impl<'a> Lower<'a> {
         }
         // A pixel program's quad permutation goes through quad operations ([`Self::quad_read`]).
         let pixel_quad: Option<[u32; 4]> = match dpp {
-            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if self.s.pixel => {
-                Some(std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3))
-            }
+            Dpp::Row {
+                ctrl: ctrl @ 0..=0xFF,
+                ..
+            } if self.s.pixel => Some(std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3)),
             _ => None,
         };
-        if let (Some(pick), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) = (pixel_quad, dpp) {
+        if let (
+            Some(pick),
+            Dpp::Row {
+                row_mask: 0xF,
+                bank_mask: 0xF,
+                ..
+            },
+        ) = (pixel_quad, dpp)
+        {
             return Ok((self.quad_read(x, pick), None));
         }
         let c = self.cur;
@@ -645,9 +656,7 @@ impl<'a> Lower<'a> {
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
-                let r = if inst.name() == "v_rcp_f32"
-                    && self.rcp_quantized(inst)
-                {
+                let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
                     self.rcp_rounded(a, r)
                 } else {
                     r
@@ -711,7 +720,9 @@ impl<'a> Lower<'a> {
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
                 let i32t = self.s.t.i32;
-                let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let lane = self
+                    .s
+                    .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
                 let [k15, k8, k7, k2, k16, not31, not15] =
                     [15, 8, 7, 2, 16, !31, !15].map(|x| self.s.m.i32(x));
                 let low = self.s.m.bin(c, Bin::And, lane, k15);
@@ -891,7 +902,9 @@ impl<'a> Lower<'a> {
                 // a select among values made of scalars: on the compare's answer, which every
                 // thread has, not on the lane's bit of the mask (clear outside EXEC)
                 let answer = match mask {
-                    Some(m) if self.free_on && self.free_bits.contains(&m) => self.lane_bits.get(&m).copied(),
+                    Some(m) if self.free_on && self.free_bits.contains(&m) => {
+                        self.lane_bits.get(&m).copied()
+                    }
                     _ => None,
                 };
                 if answer.is_none() {
@@ -1067,8 +1080,13 @@ impl<'a> Lower<'a> {
             {
                 // A value made of scalars, which the lanes in EXEC hold: the number it was made
                 // as, which every lane of the console wave computed for itself.
-                let Some(&Operand::Vector { reg, .. }) = v.src.first() else { unreachable!() };
-                let m = inst.read(Reg::V(reg)).and_then(|x| self.made.get(&x).copied()).expect("checked");
+                let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+                    unreachable!()
+                };
+                let m = inst
+                    .read(Reg::V(reg))
+                    .and_then(|x| self.made.get(&x).copied())
+                    .expect("checked");
                 int(self, m)
             }
             "v_readfirstlane_b32"
@@ -1081,7 +1099,10 @@ impl<'a> Lower<'a> {
                 let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
                     unreachable!()
                 };
-                let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
+                let made = inst
+                    .read(Reg::V(reg))
+                    .and_then(|x| self.free.get(&x).copied())
+                    .expect("checked");
                 int(self, made)
             }
             "v_readfirstlane_b32" => {
@@ -1089,10 +1110,12 @@ impl<'a> Lower<'a> {
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| match &self.alike {
-                        Some(al) => al.holds(x, self.cur_ir),
-                        None => self.uniform.contains(&x),
-                    }),
+                    Some(&Operand::Vector { reg, .. }) => {
+                        inst.read(Reg::V(reg)).is_some_and(|x| match &self.alike {
+                            Some(al) => al.holds(x, self.cur_ir),
+                            None => self.uniform.contains(&x),
+                        })
+                    }
                     _ => true,
                 };
                 if alike && self.alike.is_some() {
@@ -1112,7 +1135,9 @@ impl<'a> Lower<'a> {
                         return int(self, mine);
                     }
                     let c = self.cur;
-                    if guard.is_none() && crate::emit::shader_opt() & crate::emit::bitcode::opt::FIRST != 0 {
+                    if guard.is_none()
+                        && crate::emit::shader_opt() & crate::emit::bitcode::opt::FIRST != 0
+                    {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
                         // has. No half needs to ask the other whether it has
@@ -1167,9 +1192,9 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            Operand::Const(k) if super::inline64(k).is_some() => {
+                let x = super::inline64(k).expect("checked");
+                Ok(self.s.m.int_const(i64t, x as i64))
             }
             _ => {
                 // Literals and the null register: zero-extended.
@@ -1201,18 +1226,7 @@ impl<'a> Lower<'a> {
             }
             Operand::Const(128) => (self.s.m.i32(0), self.s.m.i32(0)),
             Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    1.0 / std::f64::consts::TAU,
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+                let bits = super::inline64(c).expect("an inline float");
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
@@ -1353,10 +1367,22 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
-    /// op_sel (or an SDWA word select) picks the high half; inline float
+    /// Source `k` of a 16-bit float operation in the low 16 bits (the rest
+    /// 0): op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     pub(super) fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, false)
+    }
+
+    /// [`Self::half_src`] of a 16-bit integer operation: an inline float
+    /// constant is the f32's bits, as for packed integer operations
+    /// (LLVM's `getInlineEncodingV216`), so 1.0 reads 0x0000, or 0x3F80
+    /// with op_sel.
+    pub(super) fn half_int_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, true)
+    }
+
+    fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -1372,6 +1398,7 @@ impl<'a> Lower<'a> {
         }
         let x = match self.src0 {
             Some(x) if k == 0 => x,
+            _ if int => self.operand(inst, &op)?,
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
@@ -1472,7 +1499,12 @@ impl<'a> Lower<'a> {
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
-    pub(super) fn valu16(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Option<Result<(), Why>> {
+    pub(super) fn valu16(
+        &mut self,
+        inst: &Inst,
+        name: &str,
+        guard: Option<V>,
+    ) -> Option<Result<(), Why>> {
         const FLOAT2: &[&str] = &[
             "v_add_f16",
             "v_sub_f16",
@@ -1613,11 +1645,8 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if native_f16
-            && (matches!(
-                name,
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16"
-            ) || (host_float_bits() & 8 != 0
-                && matches!(name, "v_max3_f16" | "v_min3_f16")))
+            && (matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
+                || (host_float_bits() & 8 != 0 && matches!(name, "v_max3_f16" | "v_min3_f16")))
         {
             let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -1711,7 +1740,7 @@ impl<'a> Lower<'a> {
             }
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
-                    let mut x = self.half_src(inst, 0)?;
+                    let mut x = self.half_int_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
                         let k16 = self.s.m.i32(16);
                         let t = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -1788,7 +1817,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a 16-bit integer operation");
         }
         let r = {
-            let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
             let k16 = self.s.m.i32(16);
             let sext = |l: &mut Self, x: V| {
                 let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -1910,7 +1939,13 @@ impl<'a> Lower<'a> {
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
     /// bits of an inline float constant.
-    pub(super) fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
+    pub(super) fn packed_src(
+        &mut self,
+        inst: &Inst,
+        k: usize,
+        high: bool,
+        float: bool,
+    ) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -2201,7 +2236,8 @@ impl<'a> Lower<'a> {
                     _ => 40,           // UMin
                 };
                 let i32t = self.s.t.i32;
-                self.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[a, b])
+                self.s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, code, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -2576,7 +2612,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {
@@ -2640,5 +2676,4 @@ impl<'a> Lower<'a> {
                 .or_insert(Val::Missing("a lane mask read as data"));
         }
     }
-
 }

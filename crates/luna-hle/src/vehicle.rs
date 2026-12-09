@@ -441,7 +441,11 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        tracing::debug!(
+            cinematic = active,
+            director,
+            "vehicle controls: cinematic camera changed"
+        );
     }
     active
 }
@@ -691,7 +695,10 @@ pub fn is_unarmed() -> Option<bool> {
         Some(true) => 2,
     };
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?unarmed, "vehicle controls: local player unarmed state changed");
+        tracing::debug!(
+            ?unarmed,
+            "vehicle controls: local player unarmed state changed"
+        );
     }
     unarmed
 }
@@ -728,9 +735,17 @@ mod tests {
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Off,
+            0,
+            10_000_000
+        ));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            0,
+            500_000
+        ));
         // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
@@ -810,7 +825,11 @@ mod tests {
 
         let elem_size = 0x1930usize;
         let mut comp_pool = vec![0u8; elem_size];
-        write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+        write_u32(
+            &mut comp_pool,
+            PED_WEAPON_HASH_OFF as usize,
+            WEAPON_UNARMED_HASH,
+        );
 
         let mut pools = vec![0u64; stride * 2];
         pools[PED_COMP_WEAPON * 2] = comp_pool.as_ptr() as u64;

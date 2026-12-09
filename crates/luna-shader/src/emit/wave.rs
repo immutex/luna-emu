@@ -322,9 +322,11 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 && let Some(w) = inst.write(Reg::S(*dc))
             {
                 let sym = match *s0 {
-                    Operand::Scalar { code, .. } if code != NULL => inst
-                        .read(Reg::S(code))
-                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
+                    Operand::Scalar { code, .. } if code != NULL => {
+                        inst.read(Reg::S(code)).map_or(Sym::Unknown, |x| {
+                            uni.get(&x).copied().unwrap_or(Sym::Uni(x))
+                        })
+                    }
                     Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
                     Operand::Literal(x) => Sym::K(x),
                     _ => Sym::Unknown,

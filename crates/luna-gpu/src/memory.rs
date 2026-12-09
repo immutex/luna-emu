@@ -37,6 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -115,7 +116,10 @@ impl Numbered {
     }
 
     fn key(&self) -> (usize, u64) {
-        (Arc::as_ptr(&self.shadow) as usize, self.section.map_or(u64::MAX, |s| s.0))
+        (
+            Arc::as_ptr(&self.shadow) as usize,
+            self.section.map_or(u64::MAX, |s| s.0),
+        )
     }
 }
 
@@ -138,7 +142,8 @@ static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Copies let go because only this table still held them
 /// ([`Memory::orphans`]), since the start, and their bytes.
-static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static ORPHANS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a numbered copy is let go: only this table holds it (`holders`,
 /// the strong count of its `Arc`, is 1) and nothing named it for
@@ -201,7 +206,8 @@ pub(crate) fn held() -> [u64; 6] {
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
 /// copies, then copies and bytes brought up to date, and left out as idle.
-static WHOLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static WHOLE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const W_LISTS: usize = 0;
 const W_REFRESHED: usize = 1;
 const W_IDLE: usize = 3;
@@ -218,6 +224,15 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+}
+
+/// A directory offset that fits the entry's 32 bits, or `None` where the
+/// page lies past them in its copy: sections of [`SECTION`] and 4 MiB
+/// windows keep real offsets inside, so this guards a larger copy rather
+/// than changing reachable behaviour — such a page stays unmapped (the
+/// fault path) instead of wrapping to a wrong offset in its copy.
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
 }
 
 impl Memory {
@@ -240,7 +255,9 @@ impl Memory {
         // PC's memory each was a trip over the bus.
         let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
             Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
+                crate::host::name(&buffer, || {
+                    "title memory by address: directory, in the card's memory".into()
+                });
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
                 // SAFETY: a live buffer.
@@ -257,7 +274,11 @@ impl Memory {
         };
         #[cfg(feature = "diagnostics")]
         DIRECTORY_ON_CARD.store(
-            if crate::host::heap_kind(&directory.0).contains("PC memory") { 1 } else { 2 },
+            if crate::host::heap_kind(&directory.0).contains("PC memory") {
+                1
+            } else {
+                2
+            },
             std::sync::atomic::Ordering::Relaxed,
         );
         // The faults: in the PC's memory. Shaders store to them only for a
@@ -304,7 +325,9 @@ impl Memory {
             return Err("not the title's memory");
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
-        if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
+        if !crate::pieces::holds(start, PAGE)
+            && !crate::texture::committed(start as *const u8, PAGE as usize)
+        {
             self.refused.insert(page);
             return Err("not the title's memory");
         }
@@ -328,7 +351,10 @@ impl Memory {
             let at = (start - first) / SECTION * SECTION;
             (at, SECTION.min(len - at))
         });
-        let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
+        let key = (
+            Arc::as_ptr(&shadow) as usize,
+            section.map_or(u64::MAX, |s| s.0),
+        );
         let n = match self.by_shadow.get(&key) {
             Some(&n) => usize::from(n),
             None => {
@@ -361,12 +387,17 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
+                        // Past the directory's 32 bits the page stays
+                        // unmapped instead of wrapping to a wrong offset.
+                        if let Some(off) = directory_offset(at - first) {
+                            self.fill(
+                                at / PAGE,
+                                CopyNumber::try_from(n + 1)
+                                    .expect("copy number is bounded by COPIES"),
+                                off,
+                            );
+                            pages.push((at / PAGE) as u32);
+                        }
                     }
                     at += PAGE;
                 }
@@ -382,10 +413,20 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
+            let Some(off) = directory_offset(offset) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        offset,
+                        "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
+                    )
+                });
+                return Err("past the directory's 32-bit offsets");
+            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
+                off,
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
@@ -498,14 +539,21 @@ impl Memory {
             .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
             .map(|(n, _)| n)
             .collect();
-        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        let gone: Vec<Arc<Shadow>> = numbers
+            .into_iter()
+            .filter_map(|n| self.take_back(n))
+            .map(|c| c.shadow)
+            .collect();
         if !gone.is_empty() {
             // No number was handed out, but the view heaps' slots of these
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
             self.handed += 1;
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(
+                gone.iter().map(|s| s.span().1).sum::<u64>(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         gone
     }
@@ -556,15 +604,13 @@ fn c_used(c: &Numbered, now: u64) {
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
-    MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+    MEMORY.lock_or_poison()
 }
 
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
 /// is destroyed (registered via `descriptors::register_heap_drop_hook`).
 fn forget_heap_at(host_ptr: usize) {
-    let gone = memory()
-        .as_mut()
-        .and_then(|m| m.heaps.remove(&host_ptr));
+    let gone = memory().as_mut().and_then(|m| m.heaps.remove(&host_ptr));
     drop(gone);
 }
 
@@ -612,7 +658,11 @@ pub(crate) fn where_text() -> String {
     let copies: Vec<String> = by
         .iter()
         .map(|(p, n, len, n_now, len_now)| {
-            format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
+            format!(
+                "{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)",
+                *len as f64 / 1e6,
+                *len_now as f64 / 1e6
+            )
         })
         .collect();
     format!(
@@ -632,9 +682,18 @@ pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
     let (now, recent) = memory().as_ref().map_or((0, 0), |m| {
         let now = crate::frame::current();
         let live = m.copies.iter().flatten();
-        (live.clone().count(), live.filter(|c| c.used.get() + IDLE_FRAMES > now).count())
+        (
+            live.clone().count(),
+            live.filter(|c| c.used.get() + IDLE_FRAMES > now).count(),
+        )
     });
-    (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
+    (
+        now,
+        recent,
+        COPIES,
+        GIVEN_BACK.swap(0, Relaxed),
+        NO_NUMBER.swap(0, Relaxed),
+    )
 }
 
 /// The report's line of title memory by address (diagnostics): the numbered copies and what
@@ -717,11 +776,16 @@ pub(crate) fn ready(
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => {
             static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
-            HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
+            HOOK_REGISTERED
+                .call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
             heap.null_raw_uav_at(base);
-            e.insert(HeapRun { base, shown: Vec::new(), handed: 0 })
+            e.insert(HeapRun {
+                base,
+                shown: Vec::new(),
+                handed: 0,
+            })
         }
     };
     if run.handed != handed {
@@ -795,7 +859,8 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                c.shadow
+                    .refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
@@ -811,12 +876,24 @@ pub(crate) fn ready(
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some(Ready {
+        directory: m.directory.2,
+        faults: m.faults.2,
+        base,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_offsets_fit_or_stay_unmapped() {
+        assert_eq!(directory_offset(0), Some(0));
+        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(directory_offset(1 << 32), None);
+        assert_eq!(directory_offset(u64::MAX), None);
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
@@ -824,9 +901,18 @@ mod tests {
     #[test]
     fn a_numbered_copy_another_holder_has_keeps_its_number() {
         for holders in [2, 3, 64] {
-            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
-            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
-            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+            assert!(
+                !orphaned(holders, 0, 0),
+                "{holders} holders, named this frame"
+            );
+            assert!(
+                !orphaned(holders, 0, IDLE_FRAMES),
+                "{holders} holders, idle"
+            );
+            assert!(
+                !orphaned(holders, 0, u64::from(u32::MAX)),
+                "{holders} holders, idle for a run"
+            );
         }
     }
 
@@ -837,7 +923,10 @@ mod tests {
     fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
         let used = 100;
         for now in used..used + IDLE_FRAMES {
-            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+            assert!(
+                !orphaned(1, used, now),
+                "named in frame {used}, asked in frame {now}"
+            );
         }
         assert!(orphaned(1, used, used + IDLE_FRAMES));
         assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));

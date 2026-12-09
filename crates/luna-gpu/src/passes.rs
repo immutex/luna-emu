@@ -29,6 +29,7 @@
 //! views behind them; a clear through another descriptor of a bound
 //! image.
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -147,11 +148,17 @@ static PASSES: [Mutex<Vec<Pass>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
 
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut Pass) -> R) -> R {
     let list = list as usize;
-    let mut passes = PASSES[(list >> 6) % PASSES.len()].lock().unwrap_or_else(|e| e.into_inner());
-    let at = passes.iter().position(|p| p.list == list).unwrap_or_else(|| {
-        passes.push(Pass { list, ..Default::default() });
-        passes.len() - 1
-    });
+    let mut passes = PASSES[(list >> 6) % PASSES.len()].lock_or_poison();
+    let at = passes
+        .iter()
+        .position(|p| p.list == list)
+        .unwrap_or_else(|| {
+            passes.push(Pass {
+                list,
+                ..Default::default()
+            });
+            passes.len() - 1
+        });
     f(&mut passes[at])
 }
 
@@ -237,7 +244,9 @@ static SIGNATURES: RwLock<Vec<(usize, i32)>> = RwLock::new(Vec::new());
 /// `signature` executes arguments of kind `kind`
 /// (`D3D12_INDIRECT_ARGUMENT_TYPE`).
 pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
-    SIGNATURES.write().unwrap_or_else(|e| e.into_inner()).push((signature.as_raw() as usize, kind as i32));
+    SIGNATURES
+        .write_or_poison()
+        .push((signature.as_raw() as usize, kind as i32));
 }
 
 /// The host's method table as it was, and where it is.
@@ -289,7 +298,7 @@ counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0().
 counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original().base__.DispatchMesh, { draw(this) });
 counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
     end(this, DISPATCH);
-    *GROUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
+    *GROUPS.lock_or_poison().get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
 counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
 counted!(
@@ -297,8 +306,7 @@ counted!(
     l0().ExecuteIndirect,
     {
         let kind = SIGNATURES
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_poison()
             .iter()
             .rfind(|(s, _)| *s == signature as usize)
             .map(|(_, kind)| D3D12_INDIRECT_ARGUMENT_TYPE(*kind));
@@ -355,7 +363,7 @@ counted!(
                     (first.Type.0, 0, 0, false)
                 }
             };
-            let mut by = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by = TRANSITIONS.lock_or_poison();
             let n = by.get_or_insert_default().entry(key).or_default();
             n.0 += 1;
             n.1 += u64::from(ended);
@@ -473,11 +481,14 @@ pub(crate) fn submitted(queue: usize, kind: u32, lists: impl Iterator<Item = usi
         sum[4] += u64::from(said[0]);
         sum[5] += u64::from(said[1]);
     }
-    let mut all = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-    let at = all.iter().position(|(k, _)| *k == (queue, kind)).unwrap_or_else(|| {
-        all.push(((queue, kind), [0; 6]));
-        all.len() - 1
-    });
+    let mut all = SUBMITTED.lock_or_poison();
+    let at = all
+        .iter()
+        .position(|(k, _)| *k == (queue, kind))
+        .unwrap_or_else(|| {
+            all.push(((queue, kind), [0; 6]));
+            all.len() - 1
+        });
     for (a, s) in all[at].1.iter_mut().zip(sum) {
         *a += s;
     }
@@ -485,7 +496,12 @@ pub(crate) fn submitted(queue: usize, kind: u32, lists: impl Iterator<Item = usi
 
 /// The list at `list` is reset: nothing is bound in it, nothing recorded.
 fn forget(list: *mut c_void) {
-    with(list, |pass| *pass = Pass { list: list as usize, ..Default::default() });
+    with(list, |pass| {
+        *pass = Pass {
+            list: list as usize,
+            ..Default::default()
+        }
+    });
 }
 
 /// vkd3d-proton's `d3d12_command_list_barrier_is_noop`: every global and
@@ -535,7 +551,7 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     static INSTALL: Mutex<()> = Mutex::new(());
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
-    let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = INSTALL.lock_or_poison();
     let watched = TABLE.load(Relaxed);
     if watched == table || watched == usize::MAX {
         return;
@@ -543,14 +559,24 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     if watched != 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::debug!(table, watched, "render passes: a host list with another method table, its calls are not counted");
+            tracing::debug!(
+                table,
+                watched,
+                "render passes: a host list with another method table, its calls are not counted"
+            );
         });
         return;
     }
     // The table must be the newest interface's too (it is one table in
     // vkd3d-proton), or the entries past the first interface are not there.
-    if list.cast::<ID3D12GraphicsCommandList7>().map(|l| l.as_raw() != list.as_raw()).unwrap_or(true) {
-        tracing::debug!("render passes: the host list's newest interface is another object, they are not counted");
+    if list
+        .cast::<ID3D12GraphicsCommandList7>()
+        .map(|l| l.as_raw() != list.as_raw())
+        .unwrap_or(true)
+    {
+        tracing::debug!(
+            "render passes: the host list's newest interface is another object, they are not counted"
+        );
         TABLE.store(usize::MAX, Relaxed);
         return;
     }
@@ -563,8 +589,16 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
         std::ptr::copy_nonoverlapping(table as *const usize, copy.as_mut_ptr(), words);
         ORIGINAL.store(copy.as_ptr() as usize, Relaxed);
         let mut old = 0;
-        if VirtualProtect(table as *const c_void, size_of::<Table>(), PAGE_READWRITE, &mut old) == 0 {
-            tracing::debug!("render passes: the host list's method table cannot be written, they are not counted");
+        if VirtualProtect(
+            table as *const c_void,
+            size_of::<Table>(),
+            PAGE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            tracing::debug!(
+                "render passes: the host list's method table cannot be written, they are not counted"
+            );
             TABLE.store(usize::MAX, Relaxed);
             return;
         }
@@ -599,7 +633,9 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
         VirtualProtect(table as *const c_void, size_of::<Table>(), old, &mut old);
     }
     TABLE.store(table, Relaxed);
-    tracing::debug!("render passes: the host lists' calls are counted for the passes they end (method table {table:#x})");
+    tracing::debug!(
+        "render passes: the host lists' calls are counted for the passes they end (method table {table:#x})"
+    );
 }
 
 /// The render pass lines of the diagnostics report, per frame.
@@ -642,25 +678,32 @@ pub(crate) fn report(frames: f64) {
         }
     }
     tracing::debug!("  passes suspended a frame, by the call{suspended}");
-    let transitions = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let transitions = TRANSITIONS.lock_or_poison().take().unwrap_or_default();
     let mut transitions: Vec<_> = transitions.into_iter().collect();
     transitions.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut text = String::new();
     for ((kind, before, after, buffer), (calls, ended)) in transitions.into_iter().take(16) {
         let what = match kind {
-            0 => format!("{} {before:#x} to {after:#x}", if buffer { "buffer" } else { "texture" }),
+            0 => format!(
+                "{} {before:#x} to {after:#x}",
+                if buffer { "buffer" } else { "texture" }
+            ),
             1 => "aliasing".to_owned(),
             2 => "unordered access".to_owned(),
             other => format!("type {other}"),
         };
-        text += &format!("; {what} {:.1} ({:.1})", calls as f64 / frames, ended as f64 / frames);
+        text += &format!(
+            "; {what} {:.1} ({:.1})",
+            calls as f64 / frames,
+            ended as f64 / frames
+        );
     }
     if !text.is_empty() {
         tracing::debug!(
             "  the ResourceBarrier calls of ours a frame, by their first entry (of them ending a pass), most first{text}"
         );
     }
-    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let groups = GROUPS.lock_or_poison().take().unwrap_or_default();
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let kinds = groups.len();
@@ -669,9 +712,11 @@ pub(crate) fn report(frames: f64) {
         text += &format!("; {x}x{y}x{z} {:.1}", n as f64 / frames);
     }
     if !text.is_empty() {
-        tracing::debug!("  direct compute dispatches a frame, by their groups ({kinds} sizes), most first{text}");
+        tracing::debug!(
+            "  direct compute dispatches a frame, by their groups ({kinds} sizes), most first{text}"
+        );
     }
-    let mut queues = std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut queues = std::mem::take(&mut *SUBMITTED.lock_or_poison());
     queues.sort_by_key(|&((queue, kind), _)| (kind, queue));
     let mut text = String::new();
     for ((queue, kind), n) in queues {

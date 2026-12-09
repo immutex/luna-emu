@@ -9,6 +9,7 @@ pub mod brand;
 pub mod config;
 pub mod hash;
 pub mod i18n;
+pub mod locks;
 pub mod logging;
 pub mod pad;
 pub mod policy;
@@ -17,6 +18,7 @@ pub mod title;
 
 pub use config::{Config, EnvSource, MapEnv, OsEnv};
 pub use hash::{FastHash, FastHasher, FastMap, FastSet};
+pub use locks::{LockOrPoison, RwLockOrPoison};
 pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.

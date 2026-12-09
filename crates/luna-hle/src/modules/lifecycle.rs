@@ -7,6 +7,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,15 +39,25 @@ struct Notifications {
 }
 impl Notifications {
     const fn new() -> Self {
-        Self { subscribers: Mutex::new(Subscribers { entries: Vec::new(), running: Vec::new() }), done: Condvar::new() }
+        Self {
+            subscribers: Mutex::new(Subscribers {
+                entries: Vec::new(),
+                running: Vec::new(),
+            }),
+            done: Condvar::new(),
+        }
     }
 
     fn register(&self, routine: Option<Routine>, context: *mut c_void, out: *mut usize) -> u32 {
-        let Some(routine) = routine else { return ERROR_INVALID_PARAMETER };
-        if out.is_null() { return ERROR_INVALID_PARAMETER; }
+        let Some(routine) = routine else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        if out.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.subscribers.lock_or_poison();
         // SAFETY: the title provides room for its token; publish it before the callback can run.
         unsafe { out.write(id) };
         state.entries.push((id, routine, context as usize));
@@ -55,7 +66,7 @@ impl Notifications {
 
     fn unregister(&self, id: usize) {
         let me = std::thread::current().id();
-        let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.subscribers.lock_or_poison();
         state.entries.retain(|entry| entry.0 != id);
         while state.running.iter().any(|t| t.0 == id && t.1 != me) {
             state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -63,16 +74,27 @@ impl Notifications {
     }
 
     fn notify(&self) {
-        let ids: Vec<_> = self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().map(|e| e.0).collect();
+        let ids: Vec<_> = self
+            .subscribers
+            .lock_or_poison()
+            .entries
+            .iter()
+            .map(|e| e.0)
+            .collect();
         let me = std::thread::current().id();
         for id in ids {
-            let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, routine, context)) = state.entries.iter().find(|e| e.0 == id).copied() else { continue };
+            let mut state = self.subscribers.lock_or_poison();
+            let Some((_, routine, context)) = state.entries.iter().find(|e| e.0 == id).copied()
+            else {
+                continue;
+            };
             state.running.push((id, me));
             drop(state);
             routine(1, context as *mut c_void);
-            let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = state.running.iter().rposition(|v| *v == (id, me)) { state.running.swap_remove(i); }
+            let mut state = self.subscribers.lock_or_poison();
+            if let Some(i) = state.running.iter().rposition(|v| *v == (id, me)) {
+                state.running.swap_remove(i);
+            }
             drop(state);
             self.done.notify_all();
         }
@@ -93,7 +115,11 @@ mod suspend_tests {
 
     #[test]
     fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
-        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
+        struct State {
+            suspend: Notifications,
+            cancel: usize,
+            calls: Mutex<Vec<u8>>,
+        }
         extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
             // SAFETY: these callbacks run on this test's thread while the state lives.
             let s = unsafe { &*ctx.cast::<State>() };
@@ -102,9 +128,17 @@ mod suspend_tests {
         }
         extern "system" fn save(flag: u8, ctx: *mut c_void) {
             // SAFETY: same caller-owned test context as `prepare`.
-            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
+            unsafe { &*ctx.cast::<State>() }
+                .calls
+                .lock()
+                .unwrap()
+                .push(1 + flag);
         }
-        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
+        let mut s = State {
+            suspend: Notifications::new(),
+            cancel: 0,
+            calls: Default::default(),
+        };
         let ctx = std::ptr::from_mut(&mut s).cast();
         let constrained = Notifications::new();
         let mut id = 0;
@@ -134,7 +168,9 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 }
 
 pub extern "system" fn RegisterAppConstrainedChangeNotification(
-    routine: Option<Routine>, context: *mut c_void, registration: *mut usize,
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
 ) -> u32 {
     CONSTRAINED.register(routine, context, registration)
 }
@@ -258,17 +294,11 @@ fn hook(hwnd: HWND) {
         if previous == 0 || previous == ours {
             return;
         }
-        TITLE_PROCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(hwnd as usize, previous);
+        TITLE_PROCS.lock_or_poison().insert(hwnd as usize, previous);
         SetLastError(0);
         let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
         if replaced == 0 && GetLastError() != 0 {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(hwnd as usize));
+            TITLE_PROCS.lock_or_poison().remove(&(hwnd as usize));
             tracing::warn!(
                 hwnd = hwnd as usize,
                 error = %std::io::Error::last_os_error(),
@@ -277,10 +307,7 @@ fn hook(hwnd: HWND) {
             return;
         }
         if replaced != 0 && replaced != previous && replaced != ours {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(hwnd as usize, replaced);
+            TITLE_PROCS.lock_or_poison().insert(hwnd as usize, replaced);
         }
     }
     super::theme::apply(hwnd);
@@ -293,7 +320,11 @@ fn hook(hwnd: HWND) {
 fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
-        luna_core::config::env_var_result("IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
+        luna_core::config::env_var_result("IME_DETACH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
     });
     if !enabled || hwnd.is_null() {
         return;
@@ -346,7 +377,7 @@ extern "system" fn window_proc(
         return 0;
     }
     let title = {
-        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut procs = TITLE_PROCS.lock_or_poison();
         if message == wm::WM_NCDESTROY {
             procs.remove(&(hwnd as usize))
         } else {
@@ -367,10 +398,16 @@ extern "system" fn window_proc(
     }
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether final shutdown has started, including the title's suspend callbacks.
+pub fn title_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -379,7 +416,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+        let mut then = then.lock_or_poison();
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
             then();
@@ -408,7 +445,9 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -433,6 +472,12 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or
+        // never started), so this process's handle goes back.
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
     }
 }
 
@@ -527,7 +572,8 @@ mod wndproc_tests {
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 
-        let class_name = CString::new(format!("larp_lifecycle_test_{}", std::process::id())).unwrap();
+        let class_name =
+            CString::new(format!("larp_lifecycle_test_{}", std::process::id())).unwrap();
         // SAFETY: registering a temporary ANSI window class for this test process.
         let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
         let wc = wm::WNDCLASSA {
@@ -537,7 +583,12 @@ mod wndproc_tests {
             ..Default::default()
         };
         let atom = unsafe { wm::RegisterClassA(&wc) };
-        assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
+        assert_ne!(
+            atom,
+            0,
+            "RegisterClassA failed: {}",
+            std::io::Error::last_os_error()
+        );
 
         // CreateWindowExA hooks the window via `hook(hwnd)` and produces a
         // Win32 ANSI->Unicode call-proc handle from `GetWindowLongPtrW`.
@@ -555,7 +606,11 @@ mod wndproc_tests {
             instance,
             std::ptr::null(),
         );
-        assert!(!hwnd.is_null(), "CreateWindowExA failed: {}", std::io::Error::last_os_error());
+        assert!(
+            !hwnd.is_null(),
+            "CreateWindowExA failed: {}",
+            std::io::Error::last_os_error()
+        );
 
         // Must not depend on `SetPropW(hwnd, L"larp.wndproc", ...)`.
         // SAFETY: querying property on a live HWND we own.
@@ -571,7 +626,11 @@ mod wndproc_tests {
         assert_eq!(PAINT_COUNT.load(Ordering::SeqCst), 1);
         let mut rect = RECT::default();
         // SAFETY: valid HWND we own.
-        assert_eq!(unsafe { GetUpdateRect(hwnd, &mut rect, 0) }, 0, "update region must be validated");
+        assert_eq!(
+            unsafe { GetUpdateRect(hwnd, &mut rect, 0) },
+            0,
+            "update region must be validated"
+        );
 
         // Custom message reaches the original ANSI procedure.
         // SAFETY: valid HWND we own.
@@ -588,7 +647,7 @@ mod wndproc_tests {
         // SAFETY: valid HWND we own.
         assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
         assert!(
-            !TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize)),
+            !TITLE_PROCS.lock_or_poison().contains_key(&(hwnd as usize)),
             "WM_NCDESTROY must remove the TITLE_PROCS entry"
         );
 

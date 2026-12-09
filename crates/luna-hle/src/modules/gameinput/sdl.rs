@@ -614,6 +614,9 @@ mod tests {
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        assert_eq!(
+            buttons_from(|b| b == 0 || b == 6 || b == 20),
+            A | MENU | VIEW
+        );
     }
 }

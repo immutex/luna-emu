@@ -54,6 +54,8 @@
 //! views at 1 MiB once left mesh streams stale ("meshes without bodies,
 //! exploded triangles"); the sizes seen so far reach 0.58 MB.
 
+#[cfg(feature = "diagnostics")]
+use luna_core::LockOrPoison as _;
 use std::cell::Cell;
 #[cfg(feature = "diagnostics")]
 use std::collections::{BTreeMap, HashMap};
@@ -158,7 +160,7 @@ pub fn learned(compute: bool, address: u64, size: u64) {
         if before.0 != 0 {
             UNCONSUMED.fetch_add(1, Relaxed);
         }
-        let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sizes = SIZES.lock_or_poison();
         sizes.get_or_insert_with(HashMap::new).insert(address, size);
     }
     #[cfg(not(feature = "diagnostics"))]
@@ -167,7 +169,7 @@ pub fn learned(compute: bool, address: u64, size: u64) {
 
 #[cfg(feature = "diagnostics")]
 fn size_of_view(address: u64) -> Option<u64> {
-    let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let sizes = SIZES.lock_or_poison();
     sizes.as_ref()?.get(&address).copied()
 }
 
@@ -205,8 +207,12 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
 #[cfg(feature = "diagnostics")]
 fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {
     let by_address = address != 0 && size.is_none() && size_of_view(address).is_some();
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let binds = tally.get_or_insert_with(Tally::default).binds.entry((compute, uav, slot)).or_default();
+    let mut tally = TALLY.lock_or_poison();
+    let binds = tally
+        .get_or_insert_with(Tally::default)
+        .binds
+        .entry((compute, uav, slot))
+        .or_default();
     match (address, size) {
         (0, _) => binds.null += 1,
         (_, Some(_)) => binds.sized += 1,
@@ -226,7 +232,7 @@ pub(crate) fn used(uav: bool, address: u64, size: u64, taken: u64, left: u64) {
     if !HOOKED.load(Relaxed) {
         return;
     }
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tally = TALLY.lock_or_poison();
     let tally = tally.get_or_insert_with(Tally::default);
     let uses = &mut tally.uses[usize::from(uav)];
     if size == 0 {
@@ -255,7 +261,7 @@ pub(crate) fn used(uav: bool, address: u64, size: u64, taken: u64, left: u64) {
 /// writes, in `us`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn taken_exact(ranges: usize, bytes: u64, busy: u64, us: u64) {
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tally = TALLY.lock_or_poison();
     let tally = tally.get_or_insert_with(Tally::default);
     tally.exact += ranges as u64;
     tally.exact_bytes += bytes;
@@ -270,8 +276,8 @@ pub(crate) fn report(frames: f64) {
     if !HOOKED.load(Relaxed) {
         return;
     }
-    let held = SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
-    let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let held = SIZES.lock_or_poison().as_ref().map_or(0, HashMap::len);
+    let tally = TALLY.lock_or_poison().take().unwrap_or_default();
     tracing::debug!(
         "  root view sizes: used, sized views by size; {:.0} a frame stored by the engine's setters, {:.1} a frame \
          stored over before a bind took them; {held} addresses seen",

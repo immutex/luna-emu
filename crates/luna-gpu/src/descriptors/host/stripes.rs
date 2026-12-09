@@ -1,6 +1,8 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap (read once per
+//! process, `host::stripes_mode`). The default is mode 2: hashed into at most
+//! 16384 locks, so regular strides (slots 0, 64, 128, ...) do not alias onto one
+//! lock. Mode 0 keeps the original 64 low-bit locks; mode 1 hashes into at most
+//! 1024 locks (1 MiB and 64 KiB per large heap respectively).
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every

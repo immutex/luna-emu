@@ -77,7 +77,7 @@ $env:LARP_PROMPTS = 'keys'
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4
 
-Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
+Enhanced `luna.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
@@ -100,12 +100,12 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
-Without extra files, `larp.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
+Without extra files, `luna.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
-`larp.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
+`luna.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
 
 1. Download the official Windows build from the [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (larp is built against SDL 3.4's headers; take a 3.4.x or newer release).
-2. Extract **`SDL3.dll`** only, into **`Larp\bin\`** (next to `larp.exe`). To keep it somewhere else, set `$env:LARP_SDL_PATH` in `Larp\bin\launch.ps1` to that folder.
+2. Extract **`SDL3.dll`** only, into **`Larp\bin\`** (next to `luna.exe`). To keep it somewhere else, set `$env:LARP_SDL_PATH` in `Larp\bin\launch.ps1` to that folder.
 3. Start the game as usual. `Larp\logs\play.log` says which reader is in use:
    - without the DLL: `host pads: from XInput, which sees no DualShock 4 or DualSense: SDL3.dll not loaded from …`
    - with it, when a pad connects: `host pads: connected: <pad name>`
@@ -135,10 +135,10 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
-Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
+Enhanced `luna.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
 1. Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Larp\mods\`.
-   - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, larp leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, larp loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by larp alone, put it in another mods folder, such as `%LOCALAPPDATA%\larp\mods`.
-3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
+   - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, larp leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, larp loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by larp alone, put it in another mods folder, such as `%LOCALAPPDATA%\luna\mods`.
+3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `luna.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

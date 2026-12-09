@@ -17,7 +17,11 @@ mod rcp_tests {
         // range, and a spread of others.
         let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
         values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
-        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        values.extend([
+            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE * 1.5,
+            2.0f32.powi(124) * 1.7,
+        ]);
         let mut x = 0x1234_5678u32;
         for _ in 0..20_000 {
             x ^= x << 13;
@@ -40,13 +44,24 @@ mod rcp_tests {
                 }
             }
         }
-        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(
+            rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409),
+            0x3A85_3408
+        );
         assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
     }
 
     #[test]
     fn zero_denormals_infinities_and_nans_keep_the_quotient() {
-        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+        for a in [
+            0.0f32,
+            -0.0,
+            1e-40,
+            f32::INFINITY,
+            f32::NAN,
+            2.0f32.powi(125),
+            f32::MAX,
+        ] {
             let r = (1.0 / a).to_bits();
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
         }
@@ -207,8 +222,8 @@ mod int_image_load_tests {
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
         super::lower(&super::Parts {
             native: &native,
@@ -228,7 +243,8 @@ mod int_image_load_tests {
     /// (`wanted`) or not.
     fn lower_with_user_zero(wanted: bool) -> (Vec<super::UserData>, Vec<u8>) {
         super::TEST_USER_ZERO.set(Some(wanted));
-        let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
+        let lowered =
+            lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
         super::TEST_USER_ZERO.set(None);
         (lowered.user_data, lowered.dxil)
     }
@@ -239,13 +255,20 @@ mod int_image_load_tests {
         // #433): the program reads several user-data dwords and asks for the zero once.
         let zero = RootType::Other(crate::emit::USER_ZERO);
         let (user_data, _) = lower_with_user_zero(true);
-        assert_eq!(user_data.iter().filter(|u| u.root == zero).count(), 1, "{user_data:?}");
+        assert_eq!(
+            user_data.iter().filter(|u| u.root == zero).count(),
+            1,
+            "{user_data:?}"
+        );
         assert!(user_data.iter().any(|u| u.root != zero), "{user_data:?}");
         // Otherwise the translation is the one without it: no zero dword, the same DXIL as
         // with the host's own choice for a compute program (never wanted).
         let (user_data, dxil) = lower_with_user_zero(false);
         assert!(user_data.iter().all(|u| u.root != zero), "{user_data:?}");
-        assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
+        assert_eq!(
+            dxil,
+            emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)])
+        );
     }
 
     /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
@@ -278,8 +301,8 @@ mod int_image_load_tests {
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
         let target = super::SigElement {
             name: "SV_Target".into(),
@@ -313,14 +336,27 @@ mod int_image_load_tests {
     /// `row + USER_ZERO`), checking that every added value is the same one (the zero, loaded
     /// once, at a constant row).
     fn user_reads(l: &super::Lowered) -> Vec<(i64, bool)> {
-        let added: std::collections::BTreeSet<_> = l.user_rows.iter().filter_map(|&(_, z)| z).collect();
-        assert!(added.len() <= 1, "one zero, added to each row: {:?}", l.user_rows);
+        let added: std::collections::BTreeSet<_> =
+            l.user_rows.iter().filter_map(|&(_, z)| z).collect();
+        assert!(
+            added.len() <= 1,
+            "one zero, added to each row: {:?}",
+            l.user_rows
+        );
         let zero_loads = l.user_rows.iter().filter(|&&(_, z)| z.is_none()).count();
-        let mut reads: Vec<_> = l.user_rows.iter().map(|&(row, z)| (row, z.is_some())).collect();
+        let mut reads: Vec<_> = l
+            .user_rows
+            .iter()
+            .map(|&(row, z)| (row, z.is_some()))
+            .collect();
         if !added.is_empty() {
             assert!(zero_loads >= 1, "{:?}", l.user_rows);
             // The zero's own load is the one at a constant row (and only that one).
-            assert_eq!(zero_loads, 1, "a read left at its constant row: {:?}", l.user_rows);
+            assert_eq!(
+                zero_loads, 1,
+                "a read left at its constant row: {:?}",
+                l.user_rows
+            );
             reads.retain(|&(_, adds)| adds);
         }
         reads
@@ -335,14 +371,22 @@ mod int_image_load_tests {
         // merges equal loads, so the emitted DXIL no longer shows one `add` per read.)
         let load = |wanted| {
             super::TEST_USER_ZERO.set(Some(wanted));
-            let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
+            let lowered =
+                lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
             super::TEST_USER_ZERO.set(None);
             lowered
         };
         let (on, off) = (load(true), load(false));
         let (on, off) = (user_reads(&on), user_reads(&off));
         let rows = |r: &[(i64, bool)]| r.iter().map(|&(row, _)| row).collect::<Vec<_>>();
-        assert!(rows(&on).iter().collect::<std::collections::BTreeSet<_>>().len() >= 2, "reads on more than one row: {on:?}");
+        assert!(
+            rows(&on)
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 2,
+            "reads on more than one row: {on:?}"
+        );
         assert!(on.iter().all(|&(_, adds)| adds), "{on:?}");
         assert_eq!(rows(&on), rows(&off));
         assert!(off.iter().all(|&(_, adds)| !adds), "{off:?}");
@@ -355,17 +399,34 @@ mod int_image_load_tests {
         // on another host it is translated as before, with no zero and no `add`.
         let zero = RootType::Other(crate::emit::USER_ZERO);
         let (nv, other) = (lower_user_data_ps(true), lower_user_data_ps(false));
-        assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1, "{:?}", nv.user_data);
+        assert_eq!(
+            nv.user_data.iter().filter(|u| u.root == zero).count(),
+            1,
+            "{:?}",
+            nv.user_data
+        );
         assert_eq!(user_reads(&nv), [(0, true); 4], "{:?}", nv.user_rows);
-        assert!(other.user_data.iter().all(|u| u.root != zero), "{:?}", other.user_data);
+        assert!(
+            other.user_data.iter().all(|u| u.root != zero),
+            "{:?}",
+            other.user_data
+        );
         assert_eq!(user_reads(&other), [(0, false); 4], "{:?}", other.user_rows);
         // The vendor alone does not turn it on for compute: the same NVIDIA predicate leaves
         // a compute program as it was.
         super::TEST_HOST_NVIDIA.set(Some(true));
         let cs = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
         super::TEST_HOST_NVIDIA.set(None);
-        assert!(cs.user_data.iter().all(|u| u.root != zero), "{:?}", cs.user_data);
-        assert!(cs.user_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", cs.user_rows);
+        assert!(
+            cs.user_data.iter().all(|u| u.root != zero),
+            "{:?}",
+            cs.user_data
+        );
+        assert!(
+            cs.user_rows.iter().all(|&(_, z)| z.is_none()),
+            "{:?}",
+            cs.user_rows
+        );
     }
 
     #[test]
@@ -379,7 +440,11 @@ mod int_image_load_tests {
             (false, HwStage::Ms, false),
             (false, HwStage::Cs, false),
         ] {
-            assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+            assert_eq!(
+                super::user_zero_for(nvidia, stage),
+                wanted,
+                "nvidia {nvidia}, {stage:?}"
+            );
         }
     }
 
@@ -470,7 +535,9 @@ mod int_image_load_tests {
     /// casts and selects are other records).
     fn binops(dxil: &[u8]) -> usize {
         let mut n = 0;
-        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+        dxil_records(dxil, |blk, code, _| {
+            n += usize::from(blk == Some(12) && code == 2)
+        });
         n
     }
 
@@ -496,12 +563,26 @@ mod int_image_load_tests {
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
         // The correction's own binary operations: the estimate and the check.
         const CORRECTION: usize = 21;
-        assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
-        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
-        assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
+        assert_eq!(
+            ceiled - plain,
+            CORRECTION,
+            "ceil(x * rcp(y)): {ceiled} vs {plain} binops"
+        );
+        assert_eq!(
+            selected - sel_plain,
+            CORRECTION,
+            "rcp, select, mul, select, ceil"
+        );
+        assert!(
+            far <= plain + 2,
+            "two multiplies before the ceil: {far} vs {plain}"
+        );
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
         let k = madak - madak_plain;
-        assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+        assert_eq!(
+            k, CORRECTION,
+            "ceil(x * rcp(y) + k): {madak} vs {madak_plain}"
+        );
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
@@ -565,8 +646,8 @@ mod int_image_load_tests {
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
         let target = super::SigElement {
             name: "SV_Target".into(),
@@ -605,7 +686,11 @@ mod int_image_load_tests {
         // all get 32, and glass that dithers by lane number shows bands.
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(
+            wave32,
+            wave64 + 1,
+            "`and`s, low half: wave32 {wave32}, wave64 {wave64}"
+        );
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
         // It takes the same masked lane (`lane & 31`, upper bound 31 < 32), so the
         // DXIL integer folder proves the high half is always 0 and eliminates the
@@ -613,35 +698,58 @@ mod int_image_load_tests {
         let hi_wave32 = emit_lane_number_ps(false, false, true);
         let hi_wave64 = emit_lane_number_ps(true, false, true);
         assert!(
-            !dxil_names(&hi_wave32).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            !dxil_names(&hi_wave32)
+                .iter()
+                .any(|n| n == "dx.op.waveGetLaneIndex"),
             "wave32 high half should fold away waveGetLaneIndex completely"
         );
         assert!(
-            dxil_names(&hi_wave64).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            dxil_names(&hi_wave64)
+                .iter()
+                .any(|n| n == "dx.op.waveGetLaneIndex"),
             "wave64 high half must still read waveGetLaneIndex"
         );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(
+            wave32,
+            wave64 + 1,
+            "`and`s, the pair: wave32 {wave32}, wave64 {wave64}"
+        );
     }
 
     #[test]
     fn int_image_load_emits_texture_load_i32() {
         // v_cvt_f32_u32 v0, v5
         let names = dxil_names(&emit_image_load_cs(&[vop1(0x006, 0, 256 + 5)]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(names.iter().any(|n| n == "dx.types.ResRet.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "dx.types.ResRet.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
     fn int_image_load_signed_cvt_emits_texture_load_i32() {
         // v_cvt_f32_i32 v0, v5
         let names = dxil_names(&emit_image_load_cs(&[vop1(0x005, 0, 256 + 5)]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     const fn vop3_omod(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, omod: u8) -> [u32; 2] {
@@ -760,7 +868,11 @@ mod int_image_load_tests {
         assert_eq!(f16_to_f32_ref(a_h), 350.0);
         assert_eq!(f16_to_f32_ref(b_h), 200.0);
         let f32_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h) * 0.5);
-        let half_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h))) * 0.5);
+        let half_then_omod = f32_to_f16_rne_ref(
+            f16_to_f32_ref(f32_to_f16_rne_ref(
+                f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h),
+            )) * 0.5,
+        );
         assert_eq!(f32_then_omod, 0x7846);
         assert_eq!(half_then_omod, 0x7C00);
 
@@ -768,11 +880,23 @@ mod int_image_load_tests {
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 3);
         let dxil = with_native_f16(true, || emit_image_load_cs(&body));
         let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
-        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        assert_eq!(
+            fpexts, 2,
+            "expected 2 fpext half->float before f32 mul+omod"
+        );
         assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
-        assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
-        assert!(f32_consts.contains(&0.5f32.to_bits()), "expected f32 0.5 omod constant: {f32_consts:?}");
-        assert!(!f16_consts.contains(&0x3800), "must not apply omod in half: {f16_consts:?}");
+        assert_eq!(
+            fptruncs, 1,
+            "expected single final fptrunc float->half after omod"
+        );
+        assert!(
+            f32_consts.contains(&0.5f32.to_bits()),
+            "expected f32 0.5 omod constant: {f32_consts:?}"
+        );
+        assert!(
+            !f16_consts.contains(&0x3800),
+            "must not apply omod in half: {f16_consts:?}"
+        );
     }
 
     #[test]
@@ -783,7 +907,11 @@ mod int_image_load_tests {
         // 2^-26 bit and yields 0x0400.
         let (a_h, b_h) = (0x1C00u16, 0x1C01u16);
         let f32_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h) * 4.0);
-        let half_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h))) * 4.0);
+        let half_then_omod = f32_to_f16_rne_ref(
+            f16_to_f32_ref(f32_to_f16_rne_ref(
+                f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h),
+            )) * 4.0,
+        );
         assert_eq!(f32_then_omod, 0x0401);
         assert_eq!(half_then_omod, 0x0400);
 
@@ -791,11 +919,23 @@ mod int_image_load_tests {
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 2);
         let dxil = with_native_f16(true, || emit_image_load_cs(&body));
         let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
-        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        assert_eq!(
+            fpexts, 2,
+            "expected 2 fpext half->float before f32 mul+omod"
+        );
         assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
-        assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
-        assert!(f32_consts.contains(&4.0f32.to_bits()), "expected f32 4.0 omod constant: {f32_consts:?}");
-        assert!(!f16_consts.contains(&0x4400), "must not apply omod in half: {f16_consts:?}");
+        assert_eq!(
+            fptruncs, 1,
+            "expected single final fptrunc float->half after omod"
+        );
+        assert!(
+            f32_consts.contains(&4.0f32.to_bits()),
+            "expected f32 4.0 omod constant: {f32_consts:?}"
+        );
+        assert!(
+            !f16_consts.contains(&0x4400),
+            "must not apply omod in half: {f16_consts:?}"
+        );
     }
 
     #[test]
@@ -804,8 +944,14 @@ mod int_image_load_tests {
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 0);
         let dxil = with_native_f16(true, || emit_image_load_cs(&body));
         let (muls, fpexts, fptruncs, _, _) = inspect_f16_ops(&dxil);
-        assert_eq!(fpexts, 0, "omod = 0 should stay in native half without fpext");
-        assert_eq!(fptruncs, 0, "omod = 0 should stay in native half without fptrunc");
+        assert_eq!(
+            fpexts, 0,
+            "omod = 0 should stay in native half without fpext"
+        );
+        assert_eq!(
+            fptruncs, 0,
+            "omod = 0 should stay in native half without fptrunc"
+        );
         assert_eq!(muls, 1, "omod = 0 should emit one native half mul");
     }
 
@@ -832,18 +978,34 @@ mod int_image_load_tests {
             (Some(11), 4) if cur_const_ty == i32_ty && !ops.is_empty() => {
                 // Decode LLVM signed VBR encoding: even = positive, odd = negative.
                 let raw = ops[0];
-                let val = if raw & 1 == 0 { (raw >> 1) as i64 } else { -((raw >> 1) as i64) };
+                let val = if raw & 1 == 0 {
+                    (raw >> 1) as i64
+                } else {
+                    -((raw >> 1) as i64)
+                };
                 i32_consts.push(val as u32);
             }
             (Some(12), 28) if ops.get(2) == Some(&34) => iugt_cmps += 1, // pred::IUGT = 34
             (Some(12), 29) => selects += 1,                              // Op::Select
             _ => {}
         });
-        assert!(iugt_cmps >= 1, "expected integer IUGT NaN check against 0x7F80_0000");
+        assert!(
+            iugt_cmps >= 1,
+            "expected integer IUGT NaN check against 0x7F80_0000"
+        );
         assert!(selects >= 1, "expected NaN-preserving select");
-        assert!(i32_consts.contains(&0x7F80_0000), "missing infinity threshold: {i32_consts:#x?}");
-        assert!(i32_consts.contains(&0x7E00), "missing quiet NaN mask: {i32_consts:#x?}");
-        assert!(i32_consts.contains(&0x3FF), "missing 10-bit payload mask: {i32_consts:#x?}");
+        assert!(
+            i32_consts.contains(&0x7F80_0000),
+            "missing infinity threshold: {i32_consts:#x?}"
+        );
+        assert!(
+            i32_consts.contains(&0x7E00),
+            "missing quiet NaN mask: {i32_consts:#x?}"
+        );
+        assert!(
+            i32_consts.contains(&0x3FF),
+            "missing 10-bit payload mask: {i32_consts:#x?}"
+        );
     }
 
     #[test]
@@ -853,8 +1015,14 @@ mod int_image_load_tests {
             image_load_mip_2d(5, 1, 16, 1),
             &[vop1(0x006, 0, 256 + 5)],
         ));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -864,8 +1032,14 @@ mod int_image_load_tests {
             image_load_2d(5, 1, 16, 0xA),
             &[vop2(0x25, 0, 6, 256 + 5)],
         ));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -876,8 +1050,14 @@ mod int_image_load_tests {
             0xff,
             vop1(0x006, 0, 256 + 6),
         ]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -893,8 +1073,14 @@ mod int_image_load_tests {
         body.push(s_cmp_eq_u32(2, 128));
         body.push(vop1(0x006, 0, 2));
         let names = dxil_names(&emit_image_load_cs(&body));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -907,16 +1093,28 @@ mod int_image_load_tests {
             vop1(0x001, 5, 256 + 3),
             vop1(0x006, 0, 256 + 5),
         ]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
     }
 
     #[test]
     fn float_image_load_stays_texture_load_f32() {
         // v_add_f32 v0, v5, v3
         let names = dxil_names(&emit_image_load_cs(&[vop2(0x03, 0, 3, 256 + 5)]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -927,8 +1125,14 @@ mod int_image_load_tests {
             0x7fff_ffff,
             vop2(0x03, 0, 3, 256 + 6),
         ]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -939,8 +1143,14 @@ mod int_image_load_tests {
         bfi_body.push(0x7fff_ffff);
         bfi_body.push(vop2(0x03, 0, 4, 256 + 6));
         let names = dxil_names(&emit_image_load_cs(&bfi_body));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
 
         // sign-bit injection: v_and_or_b32 v6, v5, 0x7fffffff, v3; v_add_f32 v0, v6, v4
         let mut and_or_body = Vec::new();
@@ -948,8 +1158,14 @@ mod int_image_load_tests {
         and_or_body.push(0x7fff_ffff);
         and_or_body.push(vop2(0x03, 0, 4, 256 + 6));
         let names = dxil_names(&emit_image_load_cs(&and_or_body));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -959,8 +1175,14 @@ mod int_image_load_tests {
             vop2(0x16, 6, 5, 128 + 16),
             vop2(0x03, 0, 6, 256 + 5),
         ]));
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.textureLoad.i32"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -983,11 +1205,180 @@ mod int_image_load_tests {
         let uniform = super::lane_uniform(&program, &st, &all);
         let mov_val = program.blocks[0].insts[0].writes[0].1;
         let fmac_val = program.blocks[0].insts[1].writes[0].1;
-        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
+        assert!(
+            uniform.contains(&mov_val),
+            "v_mov_b32 of constant should be uniform"
+        );
         assert!(
             !uniform.contains(&fmac_val),
             "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
         );
+    }
+
+    /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
+    /// perspective center: i and j in v0 and v1) into a half of v3, whose old value is
+    /// v1, and writes v3 to its target. `opsel`, `clamp` and `omod` are the
+    /// `v_interp_p2_f16`'s VOP3 fields.
+    fn emit_interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        // v_mov_b32 v3, v1
+        // v_interp_p1ll_f16 v2, v0, attr0.x
+        // v_interp_p2_f16 v3, v1, attr0.x, v2 (op_sel, clamp, omod)
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        words.extend_from_slice(&vop3(0x342, 2, 0, 256, 0));
+        let mut p2 = vop3(0x35a, 3, 0, 256 + 1, 256 + 2);
+        p2[0] |= u32::from(clamp) << 15 | u32::from(opsel & 0xF) << 11;
+        p2[1] |= u32::from(omod & 3) << 27;
+        words.extend_from_slice(&p2);
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let element = |name: &str, kind, interp, usage| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    /// The integer constants of the emitted module (CONSTANTS_BLOCK `CST_CODE_INTEGER`
+    /// records, signed VBR), as their low 32 bits.
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    /// The binary operations of the emitted function with LLVM opcode `op` (7 `shl`).
+    fn dxil_binops(dxil: &[u8], op: u64) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            n += usize::from(blk == Some(12) && code == 2 && ops.get(2) == Some(&op))
+        });
+        n
+    }
+
+    /// The calls of the emitted function (FUNCTION_BLOCK `INST_CALL` records).
+    fn dxil_calls(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| {
+            n += usize::from(blk == Some(12) && code == 34)
+        });
+        n
+    }
+
+    #[test]
+    fn interp_p2_f16_op_sel_writes_the_high_half_and_keeps_the_low() {
+        // op_sel[3] of `v_interp_p2_f16` puts the f16 result in the destination's high
+        // half and keeps its low half, as every other 16-bit VOP3 result does
+        // (`write_half`). It used to be ignored: the result always went to the low half
+        // and the high half was kept, so both forms translated alike.
+        let (low, high) = (
+            emit_interp_f16_ps(0, false, 0),
+            emit_interp_f16_ps(8, false, 0),
+        );
+        assert_ne!(low, high, "op_sel[3] changes nothing");
+        let (kl, kh) = (dxil_int_constants(&low), dxil_int_constants(&high));
+        // The low half written: the old value's high half kept (`& 0xFFFF0000`).
+        assert!(kl.contains(&0xFFFF_0000), "low: {kl:x?}");
+        // The high half written: the old value's low half kept (`& 0xFFFF`), the result
+        // moved up 16 bits, and no mask that keeps the old high half.
+        assert!(!kh.contains(&0xFFFF_0000), "high: {kh:x?}");
+        assert!(kh.contains(&0xFFFF) && kh.contains(&16), "high: {kh:x?}");
+        let shl = |d: &[u8]| dxil_binops(d, 7);
+        assert_eq!(
+            shl(&high),
+            shl(&low) + 1,
+            "`shl`s: high {}, low {}",
+            shl(&high),
+            shl(&low)
+        );
+    }
+
+    #[test]
+    fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
+        // clamp saturates the f32 sum before it is rounded to 16 bits (one
+        // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
+        let plain = emit_interp_f16_ps(0, false, 0);
+        let clamped = emit_interp_f16_ps(0, true, 0);
+        // Our interp lowering already declares `dx.op.unary.f32` for the
+        // perspective reciprocal, so clamp is pinned by call count (one more
+        // saturate call), not by the name's presence.
+        assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+        // FMul is LLVM binop 2 on floats (the same code as `mul`).
+        let doubled = emit_interp_f16_ps(0, false, 1);
+        assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
+        // Clamp and the high half together.
+        let both = emit_interp_f16_ps(8, true, 0);
+        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+        assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+    }
+
+    #[test]
+    fn a_16_bit_integer_operand_reads_an_inline_float_as_its_f32_bits() {
+        // An inline float constant of a 16-bit integer instruction is the f32's bits, as
+        // for packed integer instructions (LLVM's `getInlineEncodingV216`); only f16
+        // instructions see the f16 value. `v_add_nc_u16 v0, 1.0, 0` adds 0x0000, the low
+        // half of 0x3F800000, and with op_sel[0] the high half, 0x3F80. It used to add
+        // the f16 1.0 (0x3C00), and 0 with op_sel.
+        const V_ADD_NC_U16: u16 = 0x303;
+        const ONE: u16 = 242;
+        let low = dxil_int_constants(&emit_image_load_cs(&vop3(V_ADD_NC_U16, 0, ONE, 128, 0)));
+        assert!(!low.contains(&0x3C00), "low half of 1.0: {low:x?}");
+        let [lo, hi] = vop3(V_ADD_NC_U16, 0, ONE, 128, 0);
+        let high = dxil_int_constants(&emit_image_load_cs(&[lo | 1 << 11, hi]));
+        assert!(high.contains(&0x3F80), "high half of 1.0: {high:x?}");
     }
 }
 
@@ -1017,7 +1408,11 @@ mod walked_tests {
             let v = Value(next(&mut state) as u32 % 64);
             // (now and then no condition at all, which every later walk from the join is under)
             let r = next(&mut state) as usize;
-            let len = if r.is_multiple_of(64) { 0 } else { 1 + r % MAX_KNOWN };
+            let len = if r.is_multiple_of(64) {
+                0
+            } else {
+                1 + r % MAX_KNOWN
+            };
             let known: Vec<(u32, bool)> = (0..len)
                 .map(|_| {
                     let r = next(&mut state);
@@ -1064,11 +1459,13 @@ mod walked_tests {
         // SOPC: s_cmp_eq_u32 s0, 0  (op=0, ssrc0=0, ssrc1=128)
         let s_cmp_eq_u32 = |a: u32, b: u32| (0b1011_1111_0u32 << 23) | (0 << 16) | (b << 8) | a;
         // SOPP: op in bits 22..16, simm16 in bits 15..0
-        let sopp = |op: u32, simm: i16| (0b1011_1111_1u32 << 23) | (op << 16) | (simm as u16 as u32);
+        let sopp =
+            |op: u32, simm: i16| (0b1011_1111_1u32 << 23) | (op << 16) | (simm as u16 as u32);
         // SOP1: s_mov_b32 sd, ssrc0 (op=3)
         let s_mov_b32 = |sd: u32, src: u32| (0b1011_1110_1u32 << 23) | (sd << 16) | (3 << 8) | src;
         // SOP2: s_add_u32 sd, ssrc0, ssrc1 (op=0)
-        let s_add_u32 = |sd: u32, a: u32, b: u32| (0b10u32 << 30) | (0 << 23) | (sd << 16) | (b << 8) | a;
+        let s_add_u32 =
+            |sd: u32, a: u32, b: u32| (0b10u32 << 30) | (0 << 23) | (sd << 16) | (b << 8) | a;
         // SOP1: s_mov_b32 s4, scc (253) — joins an SCC bit with an SGPR integer so fill_round
         // triggers Stop::Retry on all three independent phis (s4, s5, s6).
         let words: Vec<u32> = vec![
@@ -1106,8 +1503,8 @@ mod walked_tests {
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
         let res = super::lower(&super::Parts {
             native: &native,
@@ -1120,7 +1517,11 @@ mod walked_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         });
-        assert!(res.is_ok(), "lower should succeed once dead mismatched phis settle: {:?}", res.err());
+        assert!(
+            res.is_ok(),
+            "lower should succeed once dead mismatched phis settle: {:?}",
+            res.err()
+        );
         assert_eq!(
             super::RETRY_ROUNDS.get(),
             1,

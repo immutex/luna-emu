@@ -278,6 +278,5 @@ mod device_type {
             ],
         }
     }
-
 }
 pub(crate) use device_type::module;

@@ -32,7 +32,9 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh")
+        }
     }
 }
 
@@ -41,9 +43,10 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`luna_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// What identifies this translator: `luna_shader::TRANSLATOR_DIGEST` (a
+/// build-time BLAKE3 over the translator's non-test sources; the rules by
+/// hash are not among them, each program's key takes its own, [`cached`]),
+/// of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `luna_shader::SWITCHES`).
@@ -58,10 +61,8 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in luna_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
+        hash.update(&luna_shader::TRANSLATOR_DIGEST);
+        hash.update(include_str!("shader_cache.rs").as_bytes());
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         // Probe view heap limits before snapshotting CompileTarget so every
         // target capability, float lowering bit, opt pass, and switch is hashed
@@ -84,7 +85,8 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// for a program with a replacement (`crate::shader_replace`), whose code
 /// reads them so: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| luna_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    let translate =
+        |c: &[u8]| luna_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
     translation(container, "shader-lists.dxil", translate)
 }
 
@@ -92,7 +94,8 @@ pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, Str
 /// (`luna_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| luna_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate =
+        |c: &[u8]| luna_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
@@ -124,6 +127,12 @@ struct Translate<F> {
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// The translation's own error, recorded when it fails: a failed cache
+    /// write after a successful conversion may be retried by translating
+    /// directly ([`cached`]), but after the translation itself failed a
+    /// second attempt only repeats it (seconds at startup for a program
+    /// whose lists variant does not translate, once per run).
+    failed: std::sync::Mutex<Option<String>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -137,7 +146,13 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = match (self.translate)(&input[KEYED..]) {
+            Ok(shader) => shader,
+            Err(e) => {
+                *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+                return Err(anyhow::Error::msg(e));
+            }
+        };
         let _zone = luna_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -153,6 +168,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`luna_shader::emit::rules_for`).
+#[allow(clippy::too_many_arguments)]
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -163,17 +179,50 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let input = [
+        &build[..],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
+        &rules[..],
+        container,
+    ]
+    .concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
+        failed: std::sync::Mutex::new(None),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        // A cache that cannot be read or written (full, unwritable) must not
+        // fail every shader: translate directly, as the unreadable-entry
+        // fallback below does. But a failure of the translation itself is
+        // not the cache's: translating directly would only fail again the
+        // same way, so its recorded error is returned at once.
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                let failed = converter
+                    .failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(e) = failed {
+                    let name = blake3::hash(container).to_hex();
+                    tracing::warn!(
+                        shader = %&name[..16],
+                        error = %e,
+                        "shader cache: the translation failed, nothing is stored"
+                    );
+                    return Err(e);
+                }
+                let name = blake3::hash(container).to_hex();
+                tracing::warn!(shader = %&name[..16], error = %format!("{e:#}"), "shader cache: cannot store entry, translating without it");
+                return (converter.translate)(container);
+            }
+        };
         let read = {
             let _zone = luna_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
@@ -308,7 +357,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.direct_constants.len() as u32);
     for d in &s.direct_constants {
-        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+        for value in [
+            u32::from(d.root_slot),
+            u32::from(d.table_param),
+            d.entry,
+            d.end,
+        ] {
             word(&mut out, value);
         }
     }
@@ -390,7 +444,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
+        constant_reads.push((
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+            r.word()?,
+        ));
     }
     let n = r.word()? as usize;
     let mut slot_views = Vec::with_capacity(n.min(256));
@@ -401,7 +460,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let mut direct_constants = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         direct_constants.push(DirectConstant {
-            root_slot: u8::try_from(r.word()?).ok().filter(|&s| luna_shader::emit::is_direct_constant_slot(s))?,
+            root_slot: u8::try_from(r.word()?)
+                .ok()
+                .filter(|&s| luna_shader::emit::is_direct_constant_slot(s))?,
             table_param: u8::try_from(r.word()?).ok()?,
             entry: r.word()?,
             // (The host keeps that many bytes readable: none read is no entry's.)
@@ -436,8 +497,18 @@ fn direct_constants_read_back_as_written() {
     let mut s = luna_shader::emit::host::stub_ps();
     s.root_srvs = vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1];
     s.direct_constants = vec![
-        DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 3, entry: 7, end: 64 },
-        DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 1 << 16 },
+        DirectConstant {
+            root_slot: SLOT_DIRECT_BASE,
+            table_param: 3,
+            entry: 7,
+            end: 64,
+        },
+        DirectConstant {
+            root_slot: SLOT_DIRECT_BASE + 1,
+            table_param: 0,
+            entry: 0,
+            end: 1 << 16,
+        },
     ];
     let bytes = encode(&s);
     assert_eq!(decode(&bytes), Some(s.clone()));
@@ -447,6 +518,46 @@ fn direct_constants_read_back_as_written() {
     assert_eq!(decode(&encode(&other)), None);
     s.direct_constants.clear();
     assert_ne!(encode(&s), bytes);
+}
+
+/// A translation that fails is not retried directly: the recorded error is
+/// returned at once, so a program whose variant does not translate costs
+/// one failed attempt per run, not two.
+#[test]
+fn a_failed_translation_is_not_tried_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "luna-shader-cache-fail-{}-{unique}",
+        std::process::id()
+    ));
+    let cache = Cache::open(&dir).expect("create cache");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let failed = cached(
+        &cache,
+        "shader-lists.dxil",
+        &[0; 32],
+        false,
+        false,
+        &[0; 32],
+        b"a container that does not translate",
+        move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Err("boom".to_owned())
+        },
+    );
+    assert_eq!(failed.map(|_| ()), Err("boom".to_owned()));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "translated once, not retried"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]
@@ -464,33 +575,49 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("luna-shader-boundary-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "luna-shader-boundary-{}-{unique}",
+        std::process::id()
+    ));
     let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-    };
+    let lookup =
+        |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+            let build = build();
+            cached(
+                cache,
+                "shader.dxil",
+                build,
+                emit::host_uses_wave32(),
+                emit::differs_by_diagnostics(container),
+                &emit::rules_for(container),
+                container,
+                translate,
+            )
+            .expect("load shader translation")
+        };
 
     let before = counts();
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+        lookup(&cache, container, |bytes| {
+            emit::translate(bytes).map_err(|e| e.to_string())
+        })
     });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    assert_eq!(
+        counts(),
+        (before.0, before.1 + 1),
+        "cold dispatch must translate"
+    );
 
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+        lookup(&cache, container, |_| {
+            panic!("disk cache did not serve the translation")
+        })
     });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    assert_eq!(
+        counts(),
+        (before.0 + 1, before.1 + 1),
+        "warm dispatch must load from disk"
+    );
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }

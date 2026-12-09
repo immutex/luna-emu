@@ -136,7 +136,13 @@ pub fn rank_fallback_candidates(
             _ => true,
         })
         .collect();
-    viable.sort_by_key(|c| (form_factor_rank(c.form_factor), Reverse(c.format_count), c.index));
+    viable.sort_by_key(|c| {
+        (
+            form_factor_rank(c.form_factor),
+            Reverse(c.format_count),
+            c.index,
+        )
+    });
     viable.into_iter().map(|c| c.index).collect()
 }
 
@@ -235,7 +241,11 @@ impl SpatialStep {
             Self::GetCountFailed(hr) => ("IAudioFormatEnumerator::GetCount", Some(hr), 0),
             Self::EmptyFormats => ("IAudioFormatEnumerator::GetCount(0)", None, 0),
             Self::GetFormatFailed(hr) => ("IAudioFormatEnumerator::GetFormat(0)", Some(hr), 0),
-            Self::FormatUnsupported(hr) => ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(hr), 0),
+            Self::FormatUnsupported(hr) => (
+                "ISpatialAudioClient::IsAudioObjectFormatSupported",
+                Some(hr),
+                0,
+            ),
             Self::PostFormatStage { format_count } => (
                 "ActivateSpatialAudioStream or post-format setup (exact step/HRESULT unavailable)",
                 None,
@@ -519,8 +529,7 @@ mod win_probe {
             let Some(info) = candidates.iter().find(|c| c.index == idx) else {
                 continue;
             };
-            let fallback_headphones =
-                headphones_flag_for_form_factor(info.form_factor, headphones);
+            let fallback_headphones = headphones_flag_for_form_factor(info.form_factor, headphones);
             let raw = dev.as_raw();
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
@@ -585,17 +594,59 @@ mod tests {
     fn skips_failed_virtual_sonar_and_ranks_physical_endpoints_first() {
         let candidates = vec![
             // Default virtual Sonar endpoint that failed.
-            cand(0, "{sonar-game}", "SteelSeries Sonar - Gaming", Some(10), true, 4),
+            cand(
+                0,
+                "{sonar-game}",
+                "SteelSeries Sonar - Gaming",
+                Some(10),
+                true,
+                4,
+            ),
             // Broken virtual cable (no spatial support).
-            cand(1, "{vb-cable}", "CABLE Input (VB-Audio)", Some(10), false, 0),
+            cand(
+                1,
+                "{vb-cable}",
+                "CABLE Input (VB-Audio)",
+                Some(10),
+                false,
+                0,
+            ),
             // Unknown virtual endpoint that supports spatial.
-            cand(2, "{sonar-chat}", "SteelSeries Sonar - Chat", Some(10), true, 8),
+            cand(
+                2,
+                "{sonar-chat}",
+                "SteelSeries Sonar - Chat",
+                Some(10),
+                true,
+                8,
+            ),
             // HDMI monitor audio.
-            cand(3, "{hdmi}", "NVIDIA High Definition Audio", Some(9), true, 4),
+            cand(
+                3,
+                "{hdmi}",
+                "NVIDIA High Definition Audio",
+                Some(9),
+                true,
+                4,
+            ),
             // Desktop speakers.
-            cand(4, "{speakers}", "Speakers (Realtek Audio)", Some(1), true, 2),
+            cand(
+                4,
+                "{speakers}",
+                "Speakers (Realtek Audio)",
+                Some(1),
+                true,
+                2,
+            ),
             // Physical headset (highest priority).
-            cand(5, "{headset}", "Headphones (Arctis Nova Pro)", Some(3), true, 2),
+            cand(
+                5,
+                "{headset}",
+                "Headphones (Arctis Nova Pro)",
+                Some(3),
+                true,
+                2,
+            ),
             // Endpoint with 0 formats must be excluded.
             cand(6, "{empty}", "Empty Spatial", Some(5), true, 0),
         ];
@@ -678,7 +729,11 @@ mod tests {
         );
         assert_eq!(
             SpatialStep::FormatUnsupported(0x8889_0008).summary(),
-            ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(0x8889_0008), 0)
+            (
+                "ISpatialAudioClient::IsAudioObjectFormatSupported",
+                Some(0x8889_0008),
+                0
+            )
         );
         assert_eq!(
             SpatialStep::EmptyFormats.summary(),

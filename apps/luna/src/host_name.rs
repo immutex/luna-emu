@@ -163,8 +163,8 @@ mod imp {
             // SAFETY: the two have the signatures above.
             let (lock, unlock) = unsafe {
                 (
-                    std::mem::transmute::<_, LockFn>(lock),
-                    std::mem::transmute::<_, UnlockFn>(unlock),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, LockFn>(lock),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, UnlockFn>(unlock),
                 )
             };
             let mut cookie = 0usize;

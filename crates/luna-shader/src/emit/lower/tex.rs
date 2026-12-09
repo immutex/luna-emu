@@ -158,9 +158,30 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // omod, then clamp, before the one rounding to 16 bits (as
+                    // `valu16_op` does); op_sel[3] picks the destination half and
+                    // the other half is kept.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if v.opsel >> 3 & 1 == 0 {
+                        // The low half: the shared write below, keeping the
+                        // emitted bytes (and so drivers' caches) as before.
+                        self.low_half(inst, reg, lo)
+                    } else {
+                        // A pixel interpolates in every lane; guards only hide inactive ones.
+                        return self.write_half(inst, lo, None);
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -538,7 +559,8 @@ impl<'a> Lower<'a> {
             // Implicit derivatives: pixel shaders only.
             "image_sample_c" if self.s.pixel => (64, true),
             "image_sample_c_cl" if self.s.pixel => (64, true),
-            "image_gather4" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => (73, true),
+            "image_gather4" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l"
+            | "image_gather4_l_o" => (73, true),
             "image_load" | "image_load_mip" => (66, false),
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
@@ -627,11 +649,7 @@ impl<'a> Lower<'a> {
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
             let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
+                if *a16 { grads.div_ceil(2) } else { grads }
             } else {
                 0
             };
@@ -672,7 +690,8 @@ impl<'a> Lower<'a> {
                     let i32t = l.s.t.i32;
                     let dims = l.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = l.s.m.i32(0);
-                    let d = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let d =
+                        l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
@@ -740,7 +759,10 @@ impl<'a> Lower<'a> {
                             if x >= 32 { x - 64 } else { x }
                         })
                         .collect();
-                    fields.iter().all(|&f| (-8..=7).contains(&f)).then_some(fields)
+                    fields
+                        .iter()
+                        .all(|&f| (-8..=7).contains(&f))
+                        .then_some(fields)
                 });
                 if let Some(fields) = folded {
                     for (o, f) in os.iter_mut().zip(fields) {
@@ -790,7 +812,11 @@ impl<'a> Lower<'a> {
                 // one the bias moves to, and their ratio (anisotropy) is kept.
                 60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
                     self.cross_lane(false)?;
-                    let bias = if op == 61 { Some(read_bias(self)?) } else { None };
+                    let bias = if op == 61 {
+                        Some(read_bias(self)?)
+                    } else {
+                        None
+                    };
                     let mut lanes: [Vec<V>; 3] = Default::default();
                     for (j, &x) in raw.iter().enumerate() {
                         let r = *regs.get(coord_base + j).ok_or("an image address")?;
@@ -977,7 +1003,12 @@ impl<'a> Lower<'a> {
                         }
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
+                        let texels = [
+                            (lo[0], hi[1]),
+                            (hi[0], hi[1]),
+                            (hi[0], lo[1]),
+                            (lo[0], lo[1]),
+                        ];
                         for (slot, (x, y)) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
@@ -1003,7 +1034,14 @@ impl<'a> Lower<'a> {
                     let mut rs = Vec::new();
                     for &sh in &shs {
                         args[1] = sh;
-                        rs.push(self.s.op(c, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
+                        rs.push(self.s.op(
+                            c,
+                            op_name,
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            opcode,
+                            &args,
+                        ));
                     }
                     rs
                 }
@@ -1029,7 +1067,10 @@ impl<'a> Lower<'a> {
             if int_load {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
+                vec![
+                    self.s
+                        .op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args),
+                ]
             } else {
                 vec![self.s.op(
                     c,
@@ -1055,7 +1096,8 @@ impl<'a> Lower<'a> {
                 Some(g) => g[ch as usize],
                 None => {
                     // The channel of the last result, or of the result the number picks.
-                    let (&last, rest) = rs.split_last().ok_or("an image access without a result")?;
+                    let (&last, rest) =
+                        rs.split_last().ok_or("an image access without a result")?;
                     let mut x = self.s.m.extract(c, last, ch);
                     if let Some(edge) = chosen {
                         for (k, &r) in rest.iter().enumerate().rev() {
@@ -1224,12 +1266,20 @@ impl<'a> Lower<'a> {
             let mut args = vec![h];
             args.extend(coords);
             args.extend([vals[1], vals[0]]);
-            self.s.op(self.cur, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args)
+            self.s.op(
+                self.cur,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &args,
+            )
         } else {
             let mut args = vec![h, self.s.m.i32(op)];
             args.extend(coords);
             args.push(vals[0]);
-            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+            self.s
+                .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
         }
     }
 
@@ -1333,18 +1383,27 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
-        let scalar_uint = typed && !d16 && used.is_some_and(|u| {
-            u.kind == ResourceType::Uav
-                && crate::emit::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
-                && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
-        });
+        let scalar_uint = typed
+            && !d16
+            && used.is_some_and(|u| {
+                u.kind == ResourceType::Uav
+                    && crate::emit::by_hash::current_lowering().uint_buffer
+                        == Some((u.user_data, u.table_offset_dwords))
+                    && self
+                        .table_place(src)
+                        .is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+            });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
         // handle, and the host is told the place, where it shows a 16-bit
         // float or signed view as its unsigned twin
         // ([`crate::emit::HostShader::half_views`]).
-        let half = if typed { self.half_place(src, inst) } else { None };
+        let half = if typed {
+            self.half_place(src, inst)
+        } else {
+            None
+        };
         let halves = half.is_some();
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
@@ -1569,9 +1628,14 @@ impl<'a> Lower<'a> {
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
-                    let [on_typed, on_uint, on_sint, on_raw, join] = [(); 5].map(|()| self.s.m.new_block());
-                    self.s.m.terminate(self.cur, Term::CondBr(typed, on_typed, on_raw));
-                    self.s.m.terminate(on_typed, Term::CondBr(signed, on_sint, on_uint));
+                    let [on_typed, on_uint, on_sint, on_raw, join] =
+                        [(); 5].map(|()| self.s.m.new_block());
+                    self.s
+                        .m
+                        .terminate(self.cur, Term::CondBr(typed, on_typed, on_raw));
+                    self.s
+                        .m
+                        .terminate(on_typed, Term::CondBr(signed, on_sint, on_uint));
                     // One 32-bit integer a element, of the view's sign: a
                     // handle of the other is a mismatch of its own ("Component
                     // Type Expected: UINT, Component Type In Descriptor: SINT").
@@ -1617,7 +1681,11 @@ impl<'a> Lower<'a> {
                 // shortcut: a view a table holds at a place not every access
                 // through which moves halves, or that the program picks from
                 // a table at run time, is still taken as one of floats.
-                let integer = if typed && !halves { self.integer_view(src)? } else { None };
+                let integer = if typed && !halves {
+                    self.integer_view(src)?
+                } else {
+                    None
+                };
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -1728,7 +1796,14 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                self.s.op(
+                    c,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    ret,
+                    68,
+                    &[h, index, iu],
+                )
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
                 self.s.op(
@@ -1766,7 +1841,11 @@ impl<'a> Lower<'a> {
             // halves (`halves`), the 16 bits of each as they are, and so
             // the low 16 bits of each through an integer view the program
             // picks from the heap (see the stores above).
-            let integer = if typed && !halves { self.integer_view(src)? } else { None };
+            let integer = if typed && !halves {
+                self.integer_view(src)?
+            } else {
+                None
+            };
             let k16 = self.s.m.i32(16);
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
@@ -1802,10 +1881,13 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if scalar_uint || halves { x } else { self.as_int(x) };
+            let x = if scalar_uint || halves {
+                x
+            } else {
+                self.as_int(x)
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
     }
-
 }

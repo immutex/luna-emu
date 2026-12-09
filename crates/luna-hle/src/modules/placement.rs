@@ -55,6 +55,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -132,7 +133,11 @@ fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
     if len == 0 || describe(relation, words.as_mut_ptr().cast(), &mut len) == 0 {
         return None;
     }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take(len as usize)
+        .collect();
     let mut entries = Vec::new();
     let mut at = 0;
     while at + 8 <= bytes.len() {
@@ -150,7 +155,10 @@ fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
 
 /// The `n` bytes of `bytes` at `at` as a number.
 fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
-    bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
+    bytes[at..at + n]
+        .iter()
+        .rev()
+        .fold(0u64, |v, &b| v << 8 | u64::from(b))
 }
 
 /// The host's cores: of each, its efficiency class and its processors.
@@ -216,7 +224,10 @@ fn better() -> Option<u64> {
     const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let fast = cores
+        .iter()
+        .filter(|core| core.0 == fastest)
+        .fold(0, |all, core| all | core.1);
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
@@ -226,7 +237,11 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    Some(if under & fast != 0 {
+        under & fast
+    } else {
+        fast
+    })
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -297,11 +312,15 @@ fn chosen() -> Option<usize> {
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
-        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        tracing::warn!(
+            "thread placement: the host would not say the process's processors; nothing is bound"
+        );
         return None;
     }
     let Some(better) = better() else {
-        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        tracing::info!(
+            "thread placement: the host does not describe its cores in one group; nothing is bound"
+        );
         return None;
     };
     // (Inside what the process was started with.)
@@ -381,7 +400,7 @@ fn frame_thread() {
 fn report() {
     static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
     let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock_or_poison();
     if *said == now {
         return;
     }
@@ -413,7 +432,14 @@ pub extern "system" fn CreateThread(
     if bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = create(
+        attributes,
+        stack,
+        start,
+        parameter,
+        flags | CREATE_SUSPENDED,
+        id,
+    );
     if thread.is_null() {
         return thread;
     }
@@ -424,22 +450,94 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// What [`SetThreadAffinityMask`] does with a mask asked by a title image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AffinityAction {
+    /// Keep [`bound_to`]'s mask (`Mode::Fast` when bound) and report it as the previous mask.
+    KeepBound(usize),
+    /// Drop the console mask without calling the host (`Mode::Free`, unbound `Mode::Fast`, or
+    /// `Mode::Title` when the host lacks one fast core per console processor) and report the
+    /// thread's existing mask.
+    DropMask { title_mode: bool },
+    /// Translate console processors to the host's mapped core mask (`Mode::Title`).
+    Translate(u64),
+    /// Pass through to `kernel32!SetThreadAffinityMask` (`mask == 0`, or non-console masks in
+    /// `Mode::Title`).
+    PassThrough,
+}
+
+fn decide_affinity_mask(
+    mode: Mode,
+    bound: Option<usize>,
+    mask: usize,
+    place_title: impl FnOnce(u64) -> Placed,
+) -> AffinityAction {
+    if mask == 0 {
+        return AffinityAction::PassThrough;
+    }
+    match mode {
+        Mode::Title => match place_title(mask as u64) {
+            Placed::AsItIs => AffinityAction::PassThrough,
+            Placed::Host(host) => AffinityAction::Translate(host),
+            Placed::Dropped => AffinityAction::DropMask { title_mode: true },
+        },
+        Mode::Fast | Mode::Free => match bound {
+            Some(bound) => AffinityAction::KeepBound(bound),
+            None => AffinityAction::DropMask { title_mode: false },
+        },
+    }
+}
+
+/// The mask `thread` currently runs on, as `SetThreadAffinityMask` would have returned had it
+/// changed it (`0` if `thread` is not a valid thread handle).
+fn current_thread_mask(thread: *mut c_void) -> usize {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut previous = GroupAffinity {
+        mask: 0,
+        group: 0,
+        reserved: [0; 3],
+    };
+    if get(thread, &mut previous) == 0 {
+        0
+    } else {
+        previous.mask
+    }
+}
+
+/// A title image's mask for a thread: in [`Mode::Fast`] and [`Mode::Free`] not
+/// passed on (the module's text; the answer is the mask the thread already
+/// has); in [`Mode::Title`] translated from console processors to host cores
+/// just like [`SetThreadGroupAffinity`].
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let log_dropped = || {
+        SAID.call_once(|| {
+            tracing::debug!(
+                asked = listed(mask as u64),
+                "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+            )
+        });
+    };
+    match decide_affinity_mask(mode(), bound_to(), mask, placed) {
+        AffinityAction::KeepBound(bound) => {
+            log_dropped();
             bound
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        AffinityAction::DropMask { title_mode } => {
+            if title_mode {
+                said(mask as u64, None, true);
+            } else {
+                log_dropped();
+            }
+            current_thread_mask(thread)
+        }
+        AffinityAction::Translate(host_mask) => {
+            let previous = set(thread, host_mask as usize);
+            said(mask as u64, Some(host_mask), previous != 0);
+            previous
+        }
+        AffinityAction::PassThrough => set(thread, mask),
     }
 }
 
@@ -447,8 +545,16 @@ fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     // (efficiency class, the core's processors)
     let found = classed_cores()?;
     // On a host with two kinds of core, the faster kind (the higher class).
-    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
-    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
+    let fastest = found
+        .iter()
+        .map(|core| core.0)
+        .max()
+        .ok_or(NoCores::NotTold)?;
+    let mut masks: Vec<u64> = found
+        .iter()
+        .filter(|core| core.0 == fastest && core.1 != 0)
+        .map(|core| core.1)
+        .collect();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
     if masks.len() < CONSOLE_PROCESSORS {
         return Err(NoCores::Few(masks.len()));
@@ -469,7 +575,11 @@ fn listed(mask: u64) -> String {
         while n < 64 && mask >> n & 1 == 1 {
             n += 1;
         }
-        out.push(if n - 1 == first { format!("{first}") } else { format!("{first}-{}", n - 1) });
+        out.push(if n - 1 == first {
+            format!("{first}")
+        } else {
+            format!("{first}-{}", n - 1)
+        });
     }
     out.join(", ")
 }
@@ -494,7 +604,9 @@ fn placed(mask: u64) -> Placed {
     }
     match cores() {
         Ok(cores) => Placed::Host(
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
+            (0..CONSOLE_PROCESSORS)
+                .filter(|k| mask >> k & 1 == 1)
+                .fold(0, |host, k| host | cores[k]),
         ),
         Err(_) => Placed::Dropped,
     }
@@ -504,7 +616,7 @@ fn placed(mask: u64) -> Placed {
 /// with what became of it.
 fn said(mask: u64, host: Option<u64>, done: bool) {
     static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock_or_poison();
     if said.contains(&mask) {
         return;
     }
@@ -516,7 +628,10 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
             accepted = done,
             "thread placement: the title places a thread on console processors; it runs on the host's"
         ),
-        None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+        None => tracing::debug!(
+            console = listed(mask),
+            "thread placement: the title places a thread on console processors; not passed on"
+        ),
     }
 }
 
@@ -533,13 +648,20 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = if mode() == Mode::Title {
+        placed(asked.mask as u64)
+    } else {
+        Placed::Dropped
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
             // (The group as the title has it: it reads the thread's own
             // first, and the cores are all of group 0.)
-            let host = GroupAffinity { mask: mask as usize, ..asked };
+            let host = GroupAffinity {
+                mask: mask as usize,
+                ..asked
+            };
             let done = set(thread, &host, previous);
             said(asked.mask as u64, Some(mask), done != 0);
             done
@@ -565,13 +687,20 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        AffinityAction, CONSOLE_PROCESSORS, Mode, Placed, current_thread, current_thread_mask,
+        decide_affinity_mask, largest_cache_mask, parse_mode,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -669,6 +798,60 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_drops_console_masks_in_fast_and_free_even_when_unbound() {
+        // Bound `Mode::Fast` keeps returning the bound mask.
+        assert_eq!(
+            decide_affinity_mask(Mode::Fast, Some(0x303c03), 1 << 4, |_| unreachable!()),
+            AffinityAction::KeepBound(0x303c03)
+        );
+        // Unbound `Mode::Fast` (uniform CPUs or small/non-SMT hybrids) and `Mode::Free`
+        // must drop console single-processor masks instead of pinning onto raw logical CPUs.
+        for mode in [Mode::Fast, Mode::Free] {
+            assert_eq!(
+                decide_affinity_mask(mode, None, 1 << 4, |_| unreachable!()),
+                AffinityAction::DropMask { title_mode: false },
+                "{mode:?}"
+            );
+        }
+        // `mask == 0` still passes through so Win32 reports ERROR_INVALID_PARAMETER.
+        for (mode, bound) in [
+            (Mode::Fast, Some(0xff)),
+            (Mode::Fast, None),
+            (Mode::Free, None),
+            (Mode::Title, None),
+        ] {
+            assert_eq!(
+                decide_affinity_mask(mode, bound, 0, |_| unreachable!()),
+                AffinityAction::PassThrough
+            );
+        }
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_translates_or_drops_in_title_mode() {
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << 2, |_| Placed::Host(0x30)),
+            AffinityAction::Translate(0x30)
+        );
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << 2, |_| Placed::Dropped),
+            AffinityAction::DropMask { title_mode: true }
+        );
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << CONSOLE_PROCESSORS, |_| {
+                Placed::AsItIs
+            }),
+            AffinityAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn current_thread_mask_reports_live_non_zero_affinity_and_rejects_null() {
+        assert_ne!(current_thread_mask(current_thread()), 0);
+        assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
     }
 }
 

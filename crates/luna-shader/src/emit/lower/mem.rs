@@ -85,8 +85,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let raw: Vec<(V, V)> =
-                self.raw_dwords(h, addr, count, shift).into_iter().map(|x| (x, zero)).collect();
+            let raw: Vec<(V, V)> = self
+                .raw_dwords(h, addr, count, shift)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -109,7 +112,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for (k, x) in self.raw_dwords(h, addr, count, shift).into_iter().enumerate() {
+            for (k, x) in self
+                .raw_dwords(h, addr, count, shift)
+                .into_iter()
+                .enumerate()
+            {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -222,10 +229,13 @@ impl<'a> Lower<'a> {
         let x = self.x;
         let loaded_uses = &self.readers.loaded_uses;
         let uses = |of: Site| loaded_uses.get(&of).into_iter().flatten().copied();
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
+        let by_scalar_load =
+            |u: &(Site, u8)| matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. });
+        let use_of = |of: Site| {
+            uses(of)
+                .find(|u| !by_scalar_load(u))
+                .or_else(|| uses(of).next())
         };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -360,8 +370,7 @@ impl<'a> Lower<'a> {
                 first: 0,
             };
             let used = self.used_kind(&src);
-            if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv)
-            {
+            if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv) {
                 return Err(ONLY_DATA);
             }
             (0, src, (2, 0x409), Some(2), false, used)
@@ -438,7 +447,9 @@ impl<'a> Lower<'a> {
                     && let Some(shift) = self.view_shift(&src)?
                 {
                     let i32t = self.s.t.i32;
-                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
+                    let most = self
+                        .s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
                 let stride = used.map_or(0, |u| u.stride);
@@ -503,13 +514,19 @@ impl<'a> Lower<'a> {
             // A term held per lane reached the address through
             // `v_readfirstlane_b32`: the first lane's.
             let per_lane = self.def_block.get(&value).is_some_and(|&b| {
-                let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
+                let writes = |i: &Inst| {
+                    i.writes
+                        .iter()
+                        .any(|w| w.1 == value && matches!(w.0, Reg::V(_)))
+                };
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
             if per_lane {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
-                d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+                d = self
+                    .s
+                    .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
             }
             addr = self.s.m.bin(c, Bin::Add, addr, d);
         }
@@ -556,7 +573,13 @@ impl<'a> Lower<'a> {
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
     // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
-    pub(super) fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+    pub(super) fn format_load(
+        &mut self,
+        h: V,
+        off: V,
+        format: u8,
+        channels: u32,
+    ) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
@@ -1047,7 +1070,9 @@ impl<'a> Lower<'a> {
                 let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                Ok(self
+                    .s
+                    .heap_handle(self.cur, index, sampler, per_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -1074,7 +1099,9 @@ impl<'a> Lower<'a> {
     /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     pub(super) fn whole_blocks(&self) -> Option<&[bool]> {
-        self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
+        self.whole_blocks
+            .get_or_init(|| all_lane_blocks(self.x.st))
+            .as_deref()
     }
 
     pub(super) fn split_join(&self, src: &Source) -> Result<bool, Why> {
@@ -1113,9 +1140,12 @@ impl<'a> Lower<'a> {
                             out.push(q);
                         }
                     }
-                    args.iter().for_each(|a| split_preds_dag(p, whole, a, visited, out));
+                    args.iter()
+                        .for_each(|a| split_preds_dag(p, whole, a, visited, out));
                 }
-                Source::Select { args, .. } => args.iter().for_each(|a| split_preds_dag(p, whole, a, visited, out)),
+                Source::Select { args, .. } => args
+                    .iter()
+                    .for_each(|a| split_preds_dag(p, whole, a, visited, out)),
                 _ => {}
             }
         }
@@ -1143,7 +1173,8 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let wb = self.whole_blocks();
                 let whole = |q: &usize| wb.is_some_and(|w| w.get(*q).copied().unwrap_or(false));
-                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+                self.x.p.blocks[*block].preds.iter().all(whole)
+                    && args.iter().all(|a| self.joined_alike(a))
             }
             Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
@@ -1169,7 +1200,11 @@ impl<'a> Lower<'a> {
             self.note_slot(src);
             return index;
         }
-        if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+        if self.through_tables(src, false) {
+            self.in_heap(index).1
+        } else {
+            index
+        }
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -1193,13 +1228,18 @@ impl<'a> Lower<'a> {
         }
         let none = HashSet::new();
         let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
-            let at = &p.blocks[b].insts[i];
-            !takes.contains(&(b, i)) && {
-                let operands = crate::ir::operand_reads(p, at);
-                at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
-            }
-        })
+        values
+            .iter()
+            .flat_map(|v| r.insts.get(v).into_iter().flatten())
+            .any(|&(b, i)| {
+                let at = &p.blocks[b].insts[i];
+                !takes.contains(&(b, i)) && {
+                    let operands = crate::ir::operand_reads(p, at);
+                    at.reads
+                        .iter()
+                        .any(|r| values.contains(&r.1) && operands.contains(&r.0))
+                }
+            })
     }
 
     /// The word of what `src` names is taken as a view's slot alone (a
@@ -1224,7 +1264,11 @@ impl<'a> Lower<'a> {
             let fixed = matches!(leaf, Source::Loaded { .. })
                 && a.dynamic.is_none()
                 && !self.x.res.waterfall.loads.contains(load);
-            let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { crate::emit::EVERY_ENTRY };
+            let entry = if fixed {
+                (a.offset / 4 + u32::from(*first)) / 8
+            } else {
+                crate::emit::EVERY_ENTRY
+            };
             self.slot_entries.insert((rp.slot, entry));
         }
     }
@@ -1256,7 +1300,9 @@ impl<'a> Lower<'a> {
         let mut leaves = Vec::new();
         fn walk<'s>(src: &'s Source, leaves: &mut Vec<&'s Source>) {
             match src {
-                Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                Source::Phi { args, .. }
+                | Source::Select { args, .. }
+                | Source::Lanes { args, .. } => {
                     args.iter().for_each(|a| walk(a, leaves));
                 }
                 Source::LanePhi { args, .. } => args.iter().flatten().for_each(|a| walk(a, leaves)),
@@ -1300,7 +1346,11 @@ impl<'a> Lower<'a> {
     /// of that: `end`, the end of the bytes this read takes at fixed offsets
     /// (none at an offset the code computes), is within those the host
     /// keeps readable there, or the view is read otherwise ([`Self::clash`]).
-    pub(super) fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
+    pub(super) fn table_constants(
+        &mut self,
+        src: &Source,
+        end: Option<u32>,
+    ) -> Result<Option<(V, V)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -1354,7 +1404,11 @@ impl<'a> Lower<'a> {
     /// The root SRV of its own the table's constant view at dword `first`
     /// of what the scalar load at `load` reads is read through ([`Direct`]),
     /// with its place (root parameter, entry).
-    pub(super) fn direct_at(&self, load: Site, first: u8) -> Option<((u8, u32), crate::emit::DirectConstant)> {
+    pub(super) fn direct_at(
+        &self,
+        load: Site,
+        first: u8,
+    ) -> Option<((u8, u32), crate::emit::DirectConstant)> {
         if self.direct.places.is_empty() {
             return None;
         }
@@ -1433,7 +1487,12 @@ impl<'a> Lower<'a> {
 
     /// The heap index of a descriptor chosen by SCC (uniform) between two
     /// loaded ones, in the current block.
-    pub(super) fn select_index(&mut self, scc: Value, args: &[Source], sampler: bool) -> Result<V, Why> {
+    pub(super) fn select_index(
+        &mut self,
+        scc: Value,
+        args: &[Source],
+        sampler: bool,
+    ) -> Result<V, Why> {
         let [
             Source::Loaded { load: a, first: fa },
             Source::Loaded { load: b, first: fb },
@@ -1478,9 +1537,10 @@ impl<'a> Lower<'a> {
                     self.cur = here;
                     index?
                 }
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
-                }
+                Source::Phi {
+                    block: inner,
+                    args: inner_args,
+                } if depth > 0 => self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?,
                 _ => return Err(WHY),
             };
             incoming.push((index, at));
@@ -1507,7 +1567,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         if !crate::emit::by_hash::current_lowering().chosen_samplers
-            || !args.iter().all(|a| matches!(a, Source::Constant(w) if w.len() >= 4))
+            || !args
+                .iter()
+                .all(|a| matches!(a, Source::Constant(w) if w.len() >= 4))
         {
             return Ok(None);
         }
@@ -1563,7 +1625,11 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let [int, signed] = [crate::emit::shader::VIEW_INTEGER, crate::emit::shader::VIEW_SIGNED].map(|bit| {
+        let [int, signed] = [
+            crate::emit::shader::VIEW_INTEGER,
+            crate::emit::shader::VIEW_SIGNED,
+        ]
+        .map(|bit| {
             let bit = self.s.m.i32(bit);
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
@@ -1596,7 +1662,9 @@ impl<'a> Lower<'a> {
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
@@ -1670,7 +1738,9 @@ impl<'a> Lower<'a> {
         // its own (the heap's slots all lie below its end).
         let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(crate::emit::shader::SLOT_SHIFTS);
@@ -1936,11 +2006,11 @@ impl<'a> Lower<'a> {
                 limit => {
                     // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
                     let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                    self.s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
                 }
             },
             _ => index,
         }
     }
-
 }

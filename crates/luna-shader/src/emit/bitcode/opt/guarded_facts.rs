@@ -251,7 +251,10 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
                 matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
             }
             TypeDef::Int(_) => {
-                matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                matches!(
+                    op,
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor
+                )
             }
             _ => false,
         },
@@ -277,9 +280,10 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
 pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
     match v {
         V::Global(_) | V::Func(_) => true,
-        V::Const(c) => {
-            !matches!(m.consts.get(c as usize), Some((_, super::super::Const::Undef)) | None)
-        }
+        V::Const(c) => !matches!(
+            m.consts.get(c as usize),
+            Some((_, super::super::Const::Undef)) | None
+        ),
         V::Inst(id) => {
             if depth == 0 {
                 return false;
@@ -308,7 +312,10 @@ pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
                             matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
                         }
                         TypeDef::Int(_) => {
-                            matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                            matches!(
+                                op,
+                                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor
+                            )
                         }
                         _ => false,
                     };
@@ -318,7 +325,12 @@ pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
                 Op::Cast(cast, x) => {
                     matches!(
                         cast,
-                        Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::UiToFp | Cast::SiToFp | Cast::Bitcast
+                        Cast::Trunc
+                            | Cast::ZExt
+                            | Cast::SExt
+                            | Cast::UiToFp
+                            | Cast::SiToFp
+                            | Cast::Bitcast
                     ) && is_poison_free_value(m, *x, depth - 1)
                 }
                 Op::Cmp(_, a, b) => {
@@ -339,9 +351,10 @@ pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
 fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
     match v {
         V::Global(_) | V::Func(_) => true,
-        V::Const(c) => {
-            !matches!(m.consts.get(c as usize), Some((_, super::super::Const::Undef)) | None)
-        }
+        V::Const(c) => !matches!(
+            m.consts.get(c as usize),
+            Some((_, super::super::Const::Undef)) | None
+        ),
         V::Inst(id) => {
             if depth == 0 {
                 return false;
@@ -406,7 +419,13 @@ impl Module {
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if self.has_effect(&effects, i) {
-                    push(&mut demand, &mut in_work, &mut work, V::Inst(i), Facts::NONE);
+                    push(
+                        &mut demand,
+                        &mut in_work,
+                        &mut work,
+                        V::Inst(i),
+                        Facts::NONE,
+                    );
                 }
             }
             if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
@@ -416,7 +435,9 @@ impl Module {
 
         while let Some(i) = work.pop() {
             in_work[i as usize] = false;
-            let Some(d) = demand[i as usize] else { continue };
+            let Some(d) = demand[i as usize] else {
+                continue;
+            };
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
@@ -432,7 +453,13 @@ impl Module {
                 &Op::Select(c, t, f) => {
                     if let Some(want) = implied_cond(self, c, &d) {
                         push(&mut demand, &mut in_work, &mut work, c, Facts::NONE);
-                        push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
+                        push(
+                            &mut demand,
+                            &mut in_work,
+                            &mut work,
+                            if want { t } else { f },
+                            d,
+                        );
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
                         let td = arm_true(&self.insts, d, c);
@@ -489,7 +516,9 @@ impl Module {
         for &b in &tree.order {
             for n in 0..self.blocks[b].phis.len() {
                 let p = self.blocks[b].phis[n];
-                let Some(d) = demand[p as usize] else { continue };
+                let Some(d) = demand[p as usize] else {
+                    continue;
+                };
                 let pd = Facts {
                     t: d.t.filter_dom(&def_block, &tree.idom, b),
                     f: d.f.filter_dom(&def_block, &tree.idom, b),
@@ -517,10 +546,15 @@ impl Module {
         for &b in tree.order.iter().rev() {
             for n in (0..self.blocks[b].body.len()).rev() {
                 let i = self.blocks[b].body[n];
-                let Some(d) = demand[i as usize] else { continue };
+                let Some(d) = demand[i as usize] else {
+                    continue;
+                };
                 if let Some((a, b2)) = is_i1_and(self, i) {
-                    let (a_first, first, second) =
-                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
+                    let (a_first, first, second) = if a <= b2 {
+                        (true, a, b2)
+                    } else {
+                        (false, b2, a)
+                    };
                     let sd = if is_poison_free_cone(self, &effects, second, 8) {
                         arm_true(&self.insts, d, first)
                     } else {

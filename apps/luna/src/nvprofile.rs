@@ -143,7 +143,8 @@ struct Api {
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
-    find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+    find_application:
+        unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
@@ -177,25 +178,68 @@ impl Api {
             }
         };
         let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
-        let status =
-            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
+        let status = unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)()
+        };
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
         unsafe {
             Ok(Self {
-                create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
-                destroy_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
-                load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
-                save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
-                find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
-                create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
-                delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
-                find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
-                set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
-                get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
-                get_profile_info: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32>(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
+                create_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut Session) -> i32,
+                >(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
+                destroy_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
+                load_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
+                save_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
+                find_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
+                >(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
+                create_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
+                >(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
+                delete_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle) -> i32,
+                >(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
+                create_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
+                >(get(
+                    0x4347_A9DE,
+                    "NvAPI_DRS_CreateApplication",
+                )?),
+                find_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+                >(get(
+                    0xEEE5_66B2,
+                    "NvAPI_DRS_FindApplicationByName",
+                )?),
+                set_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
+                >(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
+                get_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
+                >(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
+                get_profile_info: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+                >(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
             })
         }
     }
@@ -237,7 +281,9 @@ impl Drs {
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
-        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
+        match unsafe {
+            (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app)
+        } {
             OK => Ok(Some((handle, self.profile_name(handle)?))),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
@@ -354,6 +400,22 @@ pub fn status(exes: &[String]) -> Result<()> {
 /// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
 /// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
 /// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
+/// The startup read [`crate::nvheap_auto`] offers on: the heap size as
+/// [`query_heap_mb`] reads it, and whether the basename lookup named this
+/// program's own profile (or no profile): raising another profile's heap
+/// by basename match is not ours to do.
+pub fn startup_heap() -> Option<(Option<u32>, bool)> {
+    let drs = Drs::open().ok()?;
+    let own = own_name();
+    match drs.profile_of(&own).ok()? {
+        Some((handle, name)) => {
+            let bytes = drs.heap(handle).ok()?;
+            Some((bytes.map(|b| b >> 20), name == PROFILE))
+        }
+        None => Some((None, true)),
+    }
+}
+
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     let drs = Drs::open().ok()?;
     let bytes = match drs.profile_of(exe).ok()? {
@@ -402,9 +464,7 @@ pub fn remove() -> Result<()> {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
         }
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }

@@ -29,9 +29,10 @@
 //! threads do otherwise is theirs, and is in the sampled profile's shares
 //! of a processor by thread.
 
+use luna_core::LockOrPoison as _;
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A call of the title's into the layer that its frame's threads make.
@@ -81,7 +82,8 @@ const SLICES: usize = 48;
 
 /// Per [`Then`] and per millisecond since the present before: how many
 /// since the last report.
-static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::new(0) }; SLICES] }; 2];
+static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] =
+    [const { [const { AtomicU64::new(0) }; SLICES] }; 2];
 
 /// When the title's last present began, in [`now`]'s nanoseconds.
 static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
@@ -158,7 +160,8 @@ pub(crate) enum PresentPart {
 }
 
 const PART_NAMES: [&str; 3] = ["title lock wait", "pacer lock hold", "pacer DXGI Present"];
-static PARTS: [[AtomicU64; 3]; PART_NAMES.len()] = [const { [const { AtomicU64::new(0) }; 3] }; PART_NAMES.len()];
+static PARTS: [[AtomicU64; 3]; PART_NAMES.len()] =
+    [const { [const { AtomicU64::new(0) }; 3] }; PART_NAMES.len()];
 
 pub(crate) struct PresentTimed(Option<(PresentPart, Instant)>);
 
@@ -193,7 +196,10 @@ struct Fences {
     sums: Vec<(usize, [u64; 3])>,
 }
 
-static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Vec::new() });
+static FENCES: Mutex<Fences> = Mutex::new(Fences {
+    pending: Vec::new(),
+    sums: Vec::new(),
+});
 
 /// Signals kept at most: a fence that never takes a value signalled (one
 /// released, or moved only by a list's write into its memory) is dropped
@@ -205,7 +211,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
-    let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fences = FENCES.lock_or_poison();
     if fences.pending.len() >= PENDING_MOST {
         fences.pending.clear();
     }
@@ -218,7 +224,7 @@ pub(crate) fn reached(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
-    let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fences = FENCES.lock_or_poison();
     let Fences { pending, sums } = &mut *fences;
     pending.retain(|&(f, v, since)| {
         if f != fence || v > value {
@@ -249,14 +255,22 @@ struct Place {
     sums: [AtomicU64; 4],
 }
 
-static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
+static SLEEPS: [Place; PLACES + 1] = [const {
+    Place {
+        at: AtomicUsize::new(0),
+        sums: [const { AtomicU64::new(0) }; 4],
+    }
+}; PLACES + 1];
 
 /// The sums of the place `key`, which takes a free one the first time.
 fn place(key: usize) -> &'static [AtomicU64; 4] {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
-            0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
+            0 => place
+                .at
+                .compare_exchange(0, key, Relaxed, Relaxed)
+                .err()
+                .unwrap_or(key),
             at => at,
         };
         if at == key {
@@ -347,9 +361,21 @@ pub(crate) fn report(frames: f64) {
     sleeps(frames);
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {
-        let mut counts: Vec<u64> = AFTER_PRESENT[what as usize].iter().map(|c| c.swap(0, Relaxed)).collect();
-        counts.truncate(counts.iter().rposition(|&n| n > 0).map_or(0, |last| last + 1));
-        counts.iter().map(|&n| format!("{:.decimals$}", n as f64 / frames)).collect::<Vec<_>>().join(" ")
+        let mut counts: Vec<u64> = AFTER_PRESENT[what as usize]
+            .iter()
+            .map(|c| c.swap(0, Relaxed))
+            .collect();
+        counts.truncate(
+            counts
+                .iter()
+                .rposition(|&n| n > 0)
+                .map_or(0, |last| last + 1),
+        );
+        counts
+            .iter()
+            .map(|&n| format!("{:.decimals$}", n as f64 / frames))
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let (draws, executes) = (by_ms(Then::Draw, 0), by_ms(Then::Execute, 1));
     if !draws.is_empty() {
@@ -369,7 +395,7 @@ pub(crate) fn report(frames: f64) {
     }
     let calls = describe(&IN, &NAMES, frames);
     let [slept, slept_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
-    let mut sums = std::mem::take(&mut FENCES.lock().unwrap_or_else(|e| e.into_inner()).sums);
+    let mut sums = std::mem::take(&mut FENCES.lock_or_poison().sums);
     sums.sort_by_key(|s| std::cmp::Reverse(s.1[0]));
     let fences: Vec<String> = sums
         .iter()
@@ -392,7 +418,11 @@ pub(crate) fn report(frames: f64) {
         calls.join("; "),
         slept as f64 / frames,
         slept_us as f64 / 1e3 / frames,
-        if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
+        if fences.is_empty() {
+            "none signalled".to_owned()
+        } else {
+            fences.join("; ")
+        },
     );
 }
 
@@ -402,7 +432,12 @@ fn describe(sums: &[[AtomicU64; 3]], names: &[&str], frames: f64) -> Vec<String>
         .filter_map(|(sum, name)| {
             let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
             (n > 0).then(|| {
-                format!("{name} {:.2} ({:.1}, {:.2})", us as f64 / 1e3 / frames, n as f64 / frames, longest as f64 / 1e3)
+                format!(
+                    "{name} {:.2} ({:.1}, {:.2})",
+                    us as f64 / 1e3 / frames,
+                    n as f64 / frames,
+                    longest as f64 / 1e3
+                )
             })
         })
         .collect()
@@ -421,7 +456,10 @@ mod tests {
         INSIDE.set(true);
         let title = Timed(Some((Call::Present, Instant::now())));
         let hold = PresentTimed(Some((PresentPart::PacerLockHold, Instant::now())));
-        drop(PresentTimed(Some((PresentPart::PacerPresent, Instant::now()))));
+        drop(PresentTimed(Some((
+            PresentPart::PacerPresent,
+            Instant::now(),
+        ))));
         assert!(INSIDE.get());
         assert_eq!(count(PresentPart::PacerPresent), presents + 1);
         assert_eq!(count(PresentPart::PacerLockHold), holds);

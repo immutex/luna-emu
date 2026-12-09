@@ -27,6 +27,7 @@
 //! Addresses are raw; the log's "image mapped base=..." lines turn them into
 //! offsets in the title's image.
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -34,8 +35,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
-    GetModuleHandleW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleExW, GetModuleHandleW,
 };
 
 /// Frames kept per chain.
@@ -147,7 +148,16 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
             } else {
                 let mut data = std::ptr::null_mut();
                 let mut frame = 0u64;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx, &mut data, &mut frame, std::ptr::null_mut());
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    base,
+                    pc,
+                    entry,
+                    &mut ctx,
+                    &mut data,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                );
             }
         }
     }
@@ -163,27 +173,33 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let class = match &object {
         Some(o) if o.in_class() && o.lock_open() => AT_OPEN,
         Some(o) if o.in_class() => AT_OUTSIDE,
-        _ if crate::regions::in_wc_heap(at, 1) => match crate::wcheap::states(&[(at, at + 1)]).first() {
-            Some([_, open, _]) if *open > 0 => AT_OPEN,
-            Some([fin, _, _]) if *fin > 0 => AT_FINAL,
-            Some([_, _, ours]) if *ours > 0 => AT_OURS,
-            _ => AT_OUTSIDE,
-        },
+        _ if crate::regions::in_wc_heap(at, 1) => {
+            match crate::wcheap::states(&[(at, at + 1)]).first() {
+                Some([_, open, _]) if *open > 0 => AT_OPEN,
+                Some([fin, _, _]) if *fin > 0 => AT_FINAL,
+                Some([_, _, ours]) if *ours > 0 => AT_OURS,
+                _ => AT_OUTSIDE,
+            }
+        }
         _ => AT_UNTRACKED,
     };
     let block = at & !(BLOCK - 1);
     let shared = crate::bufobj::seen::meeting(block, block + BLOCK, 0).1 > 1;
     let state = object.as_ref().map(|o| o.left_words());
     let key = (chain, crate::regions::base_of(at));
-    let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = FAULTS.lock_or_poison();
     let w = map.get_or_insert_with(HashMap::new).entry(key).or_default();
     w.seen.note(at as u64);
     w.at[class] += 1;
     w.shared += u64::from(shared);
-    let hit = w
-        .hits
-        .entry(desc)
-        .or_insert(Hit { count: 0, lowest: at as u64, highest: at as u64, at: [0; ATS], shared: 0, object: None });
+    let hit = w.hits.entry(desc).or_insert(Hit {
+        count: 0,
+        lowest: at as u64,
+        highest: at as u64,
+        at: [0; ATS],
+        shared: 0,
+        object: None,
+    });
     hit.count += 1;
     hit.lowest = hit.lowest.min(at as u64);
     hit.highest = hit.highest.max(at as u64);
@@ -211,9 +227,17 @@ fn layers_frame(chain: &[u64; DEPTH]) -> Option<u64> {
 
 /// Counts by what the written byte was in, as the lines print them.
 fn at_words(at: &[u64; ATS]) -> String {
-    let parts: Vec<String> =
-        AT_WORDS.iter().zip(at).filter(|(_, n)| **n > 0).map(|(w, n)| format!("{w} {n}")).collect();
-    if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+    let parts: Vec<String> = AT_WORDS
+        .iter()
+        .zip(at)
+        .filter(|(_, n)| **n > 0)
+        .map(|(w, n)| format!("{w} {n}"))
+        .collect();
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
 }
 
 /// A buffer object's state at the last fault, as the lines print it.
@@ -236,12 +260,18 @@ pub(crate) fn view(compute: bool, slot: u32, address: u64, sizeless: bool) {
     }
     let chain = title_chain();
     let key = (chain, (slot as u8) | if compute { 0x80 } else { 0 });
-    let mut map = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+    let mut map = VIEWS.lock_or_poison();
+    map.get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .note(address);
     drop(map);
     if sizeless {
-        let mut map = SIZELESS.lock().unwrap_or_else(|e| e.into_inner());
-        map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+        let mut map = SIZELESS.lock_or_poison();
+        map.get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_default()
+            .note(address);
     }
 }
 
@@ -256,10 +286,21 @@ pub(crate) fn title_chain() -> [u64; DEPTH] {
 pub(crate) fn title_chain_within<const FRAMES: usize>() -> [u64; DEPTH] {
     let mut frames = [std::ptr::null_mut(); FRAMES];
     // SAFETY: room for the frames asked for.
-    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let n = unsafe {
+        RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
     let ours = ours();
     let mut chain = [0u64; DEPTH];
-    for (slot, &f) in chain.iter_mut().zip(frames[..n as usize].iter().filter(|&&f| module_of(f as usize) != ours)) {
+    for (slot, &f) in chain.iter_mut().zip(
+        frames[..n as usize]
+            .iter()
+            .filter(|&&f| module_of(f as usize) != ours),
+    ) {
         *slot = f as u64;
     }
     chain
@@ -267,7 +308,12 @@ pub(crate) fn title_chain_within<const FRAMES: usize>() -> [u64; DEPTH] {
 
 /// A chain as the reports print it.
 pub(crate) fn chain_text(chain: &[u64; DEPTH]) -> String {
-    chain.iter().take_while(|&&f| f != 0).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" < ")
+    chain
+        .iter()
+        .take_while(|&&f| f != 0)
+        .map(|f| format!("{f:#x}"))
+        .collect::<Vec<_>>()
+        .join(" < ")
 }
 
 pub(crate) fn module_of(address: usize) -> usize {
@@ -294,18 +340,22 @@ fn ours() -> usize {
 pub(crate) fn report() {
     use crate::bufobj::seen::{Desc, Kind};
     let chain = chain_text;
-    let faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let faults = FAULTS.lock_or_poison().take().unwrap_or_default();
     let total: u64 = faults.values().map(|w| w.seen.count).sum();
     let mut faults: Vec<_> = faults.into_iter().collect();
     faults.sort_by_key(|(_, w)| std::cmp::Reverse(w.seen.count));
-    let layers: u64 = faults.iter().filter(|(k, _)| layers_frame(&k.0).is_some()).map(|(_, w)| w.seen.count).sum();
+    let layers: u64 = faults
+        .iter()
+        .filter(|(k, _)| layers_frame(&k.0).is_some())
+        .map(|(_, w)| w.seen.count)
+        .sum();
     tracing::debug!(
         "  writers: {total} guard faults in {} chains ({layers} of them by chains whose writing frame is the layer's); \
          the most frequent follow, each with what the written bytes were in at the fault and the creations they lie in \
          (each fault's own address; only the first write to a 64 KiB block after a refresh marked it faults)",
         faults.len()
     );
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shown = SHOWN.lock_or_poison();
     let shown = shown.get_or_insert_with(Default::default);
     for (i, (key, w)) in faults.iter().enumerate() {
         let new = shown.insert(*key);
@@ -318,7 +368,10 @@ pub(crate) fn report() {
                 .take(3)
                 .map(|(d, h)| match d {
                     Some(d) => format!("{}x {}{}", h.count, d.words(), object_words(h.object)),
-                    None => format!("{}x in no creation seen, at {:#x}..={:#x}", h.count, h.lowest, h.highest),
+                    None => format!(
+                        "{}x in no creation seen, at {:#x}..={:#x}",
+                        h.count, h.lowest, h.highest
+                    ),
                 })
                 .collect();
             tracing::debug!(
@@ -336,9 +389,17 @@ pub(crate) fn report() {
                 at_words(&w.at),
                 w.shared,
                 w.hits.keys().filter(|d| d.is_some()).count(),
-                if w.hits.contains_key(&None) { " and in none" } else { "" },
+                if w.hits.contains_key(&None) {
+                    " and in none"
+                } else {
+                    ""
+                },
                 named.join("; "),
-                if hits.len() > 3 { format!("; and {} more", hits.len() - 3) } else { String::new() },
+                if hits.len() > 3 {
+                    format!("; and {} more", hits.len() - 3)
+                } else {
+                    String::new()
+                },
             );
         }
     }
@@ -396,7 +457,11 @@ pub(crate) fn report() {
         let objects = if g.in_class + g.left.values().sum::<u64>() == 0 {
             String::new()
         } else {
-            let left: Vec<String> = g.left.iter().map(|(w, n)| format!("{n} in one that left it by {w}")).collect();
+            let left: Vec<String> = g
+                .left
+                .iter()
+                .map(|(w, n)| format!("{n} in one that left it by {w}"))
+                .collect();
             format!(
                 "; buffer objects: {} faults in one in the class{}{}",
                 g.in_class,
@@ -408,7 +473,11 @@ pub(crate) fn report() {
             Some(kind) => format!(
                 "{} creations of {}, {}",
                 g.creations.len(),
-                if g.len.0 == g.len.1 { format!("{} B", g.len.0) } else { format!("{} to {} B", g.len.0, g.len.1) },
+                if g.len.0 == g.len.1 {
+                    format!("{} B", g.len.0)
+                } else {
+                    format!("{} to {} B", g.len.0, g.len.1)
+                },
                 Desc::kind_words(kind)
             ),
             None => "in no creation seen".to_owned(),
@@ -428,13 +497,20 @@ pub(crate) fn report() {
     if !observing() {
         return;
     }
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let views = VIEWS.lock_or_poison().take().unwrap_or_default();
     let total: u64 = views.values().map(|s| s.count).sum();
     let mut views: Vec<_> = views.into_iter().collect();
     views.sort_by_key(|(_, s)| std::cmp::Reverse(s.count));
-    tracing::debug!("  root view binders: {total} binds in {} chains; the most frequent follow", views.len());
+    tracing::debug!(
+        "  root view binders: {total} binds in {} chains; the most frequent follow",
+        views.len()
+    );
     for ((c, slot), s) in views.iter().take(25) {
-        let kind = if slot & 0x80 != 0 { "compute" } else { "graphics" };
+        let kind = if slot & 0x80 != 0 {
+            "compute"
+        } else {
+            "graphics"
+        };
         tracing::debug!(
             "  binder {}x {kind} slot {} at {:#x}..={:#x}: {}",
             s.count,
@@ -445,7 +521,7 @@ pub(crate) fn report() {
         );
     }
     // With the hooks in only: the binds they do not cover.
-    let Some(sizeless) = SIZELESS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some(sizeless) = SIZELESS.lock_or_poison().take() else {
         return;
     };
     let total: u64 = sizeless.values().map(|s| s.count).sum();
@@ -456,7 +532,11 @@ pub(crate) fn report() {
         sizeless.len()
     );
     for ((c, slot), s) in sizeless.iter().take(25) {
-        let kind = if slot & 0x80 != 0 { "compute" } else { "graphics" };
+        let kind = if slot & 0x80 != 0 {
+            "compute"
+        } else {
+            "graphics"
+        };
         tracing::debug!(
             "  sizeless binder {}x {kind} slot {} at {:#x}..={:#x}: {}",
             s.count,

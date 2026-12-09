@@ -29,10 +29,11 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use luna_core::LockOrPoison as _;
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -180,7 +181,7 @@ impl Ring {
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
-    RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    RING_STATE.lock_or_poison()
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
@@ -196,13 +197,36 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
-fn gain_from_env() -> f32 {
-    let db = luna_core::config::env_var_result("HAPTICS_GAIN_DB")
-        .ok()
+/// The actuator gain's range in dB, for the variable and the F10 row alike.
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
+/// for NaN or an infinity.
+fn linear_gain(db: f32) -> Option<f32> {
+    db.is_finite()
+        .then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+}
+
+/// The start gain from `HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`] when it
+/// is unset or not a number, and clamped like the F10 row, so a value such
+/// as `40` cannot turn every effect into a clipped full-strength buzz.
+fn gain_from_text(text: Option<&str>) -> f32 {
+    let db = text
         .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
-    10f32.powf(db / 20.0)
+        .filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+    }
+    db.and_then(linear_gain)
+        .unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+}
+
+fn gain_from_env() -> f32 {
+    gain_from_text(
+        luna_core::config::env_var_result("HAPTICS_GAIN_DB")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -238,7 +262,9 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
+    }
 }
 
 /// Copies the group's frame into the ring.
@@ -355,11 +381,9 @@ pub(super) fn on_playstation_connected() {
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
 pub(super) fn set_gain_db(db: f32) {
-    if !db.is_finite() {
-        return;
+    if let Some(linear) = linear_gain(db) {
+        GAIN.store(linear.to_bits(), Ordering::Relaxed);
     }
-    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
-    GAIN.store(linear.to_bits(), Ordering::Relaxed);
 }
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
@@ -446,7 +470,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
-    let setting = parse_haptics_setting(luna_core::config::env_var_result("DS_HAPTICS").ok().as_deref());
+    let setting = parse_haptics_setting(
+        luna_core::config::env_var_result("DS_HAPTICS")
+            .ok()
+            .as_deref(),
+    );
     match setting {
         HapticsSetting::Off => {
             tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
@@ -458,7 +486,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
         HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
-    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(
+        super::playstation::env_flag("LARP_HAPTICS_LOG"),
+        Ordering::Relaxed,
+    );
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         return;
     }
@@ -581,9 +612,10 @@ mod player {
                     announced = false;
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) }
-                        && !STOPPING.load(Ordering::Acquire) {
-                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
-                        }
+                        && !STOPPING.load(Ordering::Acquire)
+                    {
+                        tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                    }
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
@@ -612,7 +644,10 @@ mod player {
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    pub(super) fn select_endpoint<D, E, I, F>(
+        candidates: I,
+        mut probe_channels: F,
+    ) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
@@ -625,7 +660,11 @@ mod player {
             match probe_channels(&device, &name) {
                 Ok(4) => return Some((device, name)),
                 Ok(channels) => {
-                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                    tracing::debug!(
+                        name,
+                        channels,
+                        "haptics: skipping non-4-channel controller endpoint"
+                    );
                 }
                 Err(error) => {
                     tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
@@ -684,7 +723,10 @@ mod player {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                tracing::warn!(
+                    name,
+                    "haptics: controller returned null mix format; retrying"
+                );
                 return Ok(());
             }
             let f = *format;
@@ -923,7 +965,10 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
-        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+        assert_eq!(
+            parse_haptics_setting(Some(" true ")),
+            HapticsSetting::ForceOn
+        );
     }
 
     #[test]
@@ -941,5 +986,18 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_start_gain_is_clamped_like_the_live_one() {
+        let db = |db: f32| 10f32.powf(db / 20.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(gain_from_text(Some("40")), db(24.0)));
+        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("0")), 1.0));
+        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
     }
 }

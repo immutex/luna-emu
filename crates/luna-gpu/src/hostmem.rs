@@ -54,6 +54,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Pool {
     /// The textures the title places in its memory and streams: pieces of
     /// D3D12 Memory Allocator's heaps (`crate::texheap`), the kept mip
@@ -184,9 +185,15 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        unsafe {
+            host.device
+                .GetResourceAllocationInfo(0, &[desc])
+                .SizeInBytes
+        }
     };
     tag(resource, pool, place_of(heap), bytes);
 }
@@ -225,7 +232,13 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        place,
+        bytes,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -260,13 +273,21 @@ struct Methods {
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, release: Tag::release };
+static METHODS: Methods = Methods {
+    query: Tag::query,
+    add_ref: Tag::add_ref,
+    release: Tag::release,
+};
 
 /// The key of a [`Tag`] in an object's private data.
 const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
 
 impl Tag {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe extern "system" fn query(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
         }
@@ -284,12 +305,18 @@ impl Tag {
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
-        unsafe { &*this.cast::<Tag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        unsafe { &*this.cast::<Tag>() }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
-        let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        let left = unsafe { &*this.cast::<Tag>() }
+            .refs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1;
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
@@ -317,8 +344,11 @@ impl Account {
 
     /// The pools at `place` with bytes, largest first.
     pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
-        let mut pools: Vec<(Pool, u64)> =
-            POOLS.iter().map(|&p| (p, self.pools[p as usize][place as usize])).filter(|&(_, b)| b > 0).collect();
+        let mut pools: Vec<(Pool, u64)> = POOLS
+            .iter()
+            .map(|&p| (p, self.pools[p as usize][place as usize]))
+            .filter(|&(_, b)| b > 0)
+            .collect();
         pools.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
         pools
     }
@@ -333,13 +363,21 @@ pub(crate) fn now() -> Account {
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
+    let free_of = |i: usize| {
+        HEAPS[i]
+            .load(Ordering::Relaxed)
+            .saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed))
+    };
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
-    Account { pools, free, streamed_free }
+    Account {
+        pools,
+        free,
+        streamed_free,
+    }
 }
 
 /// The title's write-combined heap's allocator object, 0 until named
@@ -432,7 +470,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
-        if passed { ", as the card's use passes its budget" } else { "" },
+        if passed {
+            ", as the card's use passes its budget"
+        } else {
+            ""
+        },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
@@ -448,7 +490,10 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(size),
                 mb(largest),
                 match crate::wcdemand::figures() {
-                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
+                    Some((
+                        [now, most, outside, refused],
+                        [commits, commit_ms, decommits, decommit_ms],
+                    )) => format!(
                         ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
                          allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
                          {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",

@@ -16,6 +16,8 @@
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
 #[cfg(feature = "diagnostics")]
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -38,7 +40,8 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -89,8 +92,10 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
 /// length of a packed index buffer with header dwords `d0`, `d1` and its
-/// block records read (empty where there are none or they could not be
-/// read, in which case the furthest placement is the format's maximum).
+/// block records read (empty where they could not be read, in which case —
+/// with blocks or triangle dwords present — the furthest placement is the
+/// format's maximum, keeping the old bound `DECODE` reads within; with
+/// neither there are no records and nothing is placed furthest).
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
@@ -101,7 +106,7 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
         let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
         furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
     }
-    if records.is_empty() {
+    if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -127,6 +132,18 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     (at != 0).then_some(at)
 }
 
+/// Writes the 24-byte prebuild answer to the title's `info` out-parameter
+/// when it gave one; a null `info` writes nothing. Used for both the host
+/// answer and the zero sizes answered on the unbound path, so a caller
+/// reading `info` always gets a definite answer instead of whatever bytes
+/// were already in its output.
+fn write_info(info: *mut u8, sizes: [u64; 3]) {
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
+    }
+}
+
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
@@ -134,16 +151,26 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = luna_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
+        Some(sizes) => write_info(info, sizes),
         None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
+            // The DLL's function as the title's import was bound (recorded by
+            // `now_hooked` when the hooks went in, after the imports were
+            // written), called as the title calls it. A call that reaches
+            // this hook with nothing bound - only possible in the window
+            // between detour placement and `now_hooked`, or after a partial
+            // install - must not transmute a null address into a function
+            // pointer: there is no console answer to fall back to, so the
+            // hook just returns (with zero sizes written below).
+            let addr = CONSOLE_PREBUILD.load(Ordering::Acquire);
+            if addr == 0 {
+                // The ABI returns no status: answer zero sizes (see
+                // write_info) instead of leaving the caller's bytes.
+                write_info(info, [0; 3]);
+                return;
+            }
+            // SAFETY: `addr` is the bound import address `now_hooked` stored.
             let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
+                unsafe { std::mem::transmute(addr) };
             console(this, inputs, stream, info);
         }
     }
@@ -160,7 +187,13 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+pub extern "system" fn rehydrate(
+    _this: usize,
+    list: usize,
+    count: u32,
+    descs: *const u8,
+    cpu: *const u64,
+) -> i32 {
     let _zone = luna_tracy::zone!("ray tracing: the title rehydrates structures");
     crate::rt::rehydrated(list, count, descs, cpu);
     0
@@ -229,7 +262,9 @@ fn arena_entry(slot: u64) -> Option<(u64, u64)> {
 /// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
 /// lock of the layer held.
 pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
+    let Some((arena, entry)) = arena_entry(0x48) else {
+        return 0;
+    };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
     let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
     size(arena, at)
@@ -239,7 +274,9 @@ pub(crate) fn handed_out(at: u64) -> u64 {
 /// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
 /// [`handed_out`].
 pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+    let Some((arena, entry)) = arena_entry(0xC0) else {
+        return false;
+    };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
     let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
     owns(arena, at) != 0
@@ -266,7 +303,7 @@ static WALKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// Counted by program for the report.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn walker_bound(hash: &str) {
-    let mut w = WALKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = WALKS.lock_or_poison();
     match w.iter_mut().find(|e| e.0 == hash) {
         Some(e) => e.1 += 1,
         None => w.push((hash.to_owned(), 1)),
@@ -276,7 +313,7 @@ pub(crate) fn walker_bound(hash: &str) {
 /// The frame line (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    let mut walks = std::mem::take(&mut *WALKS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut walks = std::mem::take(&mut *WALKS.lock_or_poison());
     if !walks.is_empty() {
         walks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let text: Vec<String> = walks
@@ -300,17 +337,29 @@ pub(crate) fn report(frames: f64) {
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
     ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
+    (
+        "17829ac71aab4e8d",
+        "RTDistantShadowTraceTemporalUpsample4X32_Tiled",
+    ),
     ("32ed072b9f845048", "LaserLightShadowRaytracing"),
     ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
     ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
     ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
+    (
+        "6d7fe7745ab9c6d8",
+        "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar",
+    ),
     ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
+    (
+        "afeea48bbb9913ad",
+        "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled",
+    ),
     ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
     ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
+    (
+        "f22a76fcb967ee59",
+        "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar",
+    ),
     ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
 ];
 
@@ -338,19 +387,28 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
     let walk_text: Vec<String> = walks
         .iter()
         .map(|(name, n, us, longest)| {
-            format!("{name} {:.2} ms in {:.1} (longest {:.2} ms)", ms(*us), *n as f64 / frames, *longest as f64 / 1e3)
+            format!(
+                "{name} {:.2} ms in {:.1} (longest {:.2} ms)",
+                ms(*us),
+                *n as f64 / frames,
+                *longest as f64 / 1e3
+            )
         })
         .collect();
     tracing::debug!(
         "  the card's time (timing run), ray tracing: the programs that walk structures {:.1} ms a frame: {}",
         ms(walks.iter().map(|w| w.2).sum()),
-        if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
+        if walk_text.is_empty() {
+            "none".to_owned()
+        } else {
+            walk_text.join(", ")
+        },
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{packed_indices_len, write_info};
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -395,10 +453,62 @@ mod tests {
     }
 
     #[test]
+    fn write_info_zeroes_all_three_words_on_the_unbound_path() {
+        // The addr == 0 fallback answers zero sizes: a non-null info buffer
+        // pre-filled with garbage must come back all-zero in every word.
+        let mut buf = [0xFFu8; 24];
+        write_info(buf.as_mut_ptr(), [0; 3]);
+        assert_eq!(buf, [0u8; 24]);
+    }
+
+    #[test]
+    fn prebuild_with_nothing_bound_zeroes_info() {
+        // No host ray tracing in the test environment, so rt::prebuild
+        // answers None and nothing was ever bound (CONSOLE_PREBUILD is 0):
+        // the hook must zero the caller's 24-byte out-parameter instead of
+        // transmuting a null address, and accept a null out-parameter.
+        let mut buf = [0xAAu8; 24];
+        super::prebuild(0, std::ptr::null(), std::ptr::null(), buf.as_mut_ptr());
+        assert_eq!(buf, [0u8; 24]);
+        super::prebuild(0, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn write_info_writes_sizes_and_tolerates_null() {
+        let mut buf = [0u8; 24];
+        write_info(buf.as_mut_ptr(), [7, 8, 9]);
+        // SAFETY: buf is a live 24-byte buffer.
+        let words = unsafe { buf.as_ptr().cast::<[u64; 3]>().read_unaligned() };
+        assert_eq!(words, [7, 8, 9]);
+        // Null info (the title gave no out-parameter) writes nothing.
+        write_info(std::ptr::null_mut(), [0; 3]);
+        write_info(std::ptr::null_mut(), [7, 8, 9]);
+    }
+
+    /// An empty buffer (no blocks and no triangle dwords): no records exist
+    /// to read, so nothing is placed furthest. Before the fix the
+    /// read-failed maximum sized ~256 KiB of nothing here; blocks (or
+    /// triangle dwords) whose records could not be read still fall back to
+    /// that maximum.
+    #[test]
+    fn packed_indices_len_of_an_empty_buffer_places_nothing_furthest() {
+        assert_eq!(packed_indices_len(0, 0, &[]), 12 + 256 + 4);
+        let expected = 12 + 16 + 2 * 0x1FFFF + 256 + 4;
+        assert_eq!(packed_indices_len(1, 0, &[]), expected);
+        // No blocks but triangle dwords present: `DECODE` would read a
+        // block record past the shorter copy, so keep the old bound.
+        let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
+        assert_eq!(packed_indices_len(0, 5, &[]), expected);
+    }
+
+    #[test]
     fn packed_indices_reuses_scratch_across_sizes_and_mutations() {
         // Zero blocks short-circuits cleanly.
         let empty = [0u32, 32u32, 0u32];
-        assert_eq!(super::packed_indices(empty.as_ptr() as u64), packed_indices_len(0, 32, &[]));
+        assert_eq!(
+            super::packed_indices(empty.as_ptr() as u64),
+            packed_indices_len(0, 32, &[])
+        );
 
         // Medium buffer (64 blocks) + interior record mutation.
         let blocks = 64u32;
@@ -411,12 +521,18 @@ mod tests {
             buf.extend_from_slice(&record(0, if i == 50 { 0x2000 } else { 0x100 }));
         }
         let addr = buf.as_ptr() as u64;
-        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+        assert_eq!(
+            super::packed_indices(addr),
+            packed_indices_len(blocks, d1, &buf[12..])
+        );
 
         // Mutating an interior record (neither first, mid, nor last) is observed immediately.
         let off = 12 + 7 * 16;
         buf[off..off + 16].copy_from_slice(&record(0, 0x9000));
-        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+        assert_eq!(
+            super::packed_indices(addr),
+            packed_indices_len(blocks, d1, &buf[12..])
+        );
 
         // Giant buffer (> 256 KiB, triggering scratch shrink-back) followed by small buffer.
         let big_blocks = 20_000u32;
@@ -432,6 +548,9 @@ mod tests {
             packed_indices_len(big_blocks, 1024, &big[12..])
         );
         // Subsequent smaller read still matches after shrink-back.
-        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+        assert_eq!(
+            super::packed_indices(addr),
+            packed_indices_len(blocks, d1, &buf[12..])
+        );
     }
 }

@@ -5,6 +5,7 @@
 //! addresses show the same bytes ([`aliases_of_block`], for the write
 //! guards).
 
+use luna_core::LockOrPoison as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -20,7 +21,10 @@ struct Views {
     by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: Mutex<Views> = Mutex::new(Views {
+    views: BTreeMap::new(),
+    by_bytes: BTreeMap::new(),
+});
 
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
@@ -51,7 +55,11 @@ impl Views {
 /// bytes as the block at `block` (a block start), if a view holds it.
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     let v = views();
-    let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
+    let Some((&base, &(_, section, offset))) = v
+        .views
+        .range(..=block)
+        .next_back()
+        .filter(|(b, w)| **b + w.0 > block)
     else {
         return Vec::new();
     };
@@ -104,7 +112,7 @@ pub(crate) fn aliases_of_range(
 }
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+    VIEWS.lock_or_poison()
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -132,8 +140,20 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         return;
     }
     let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    let first = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)
+        .map(|(base, _)| *base);
+    let gone: Vec<usize> = first
+        .into_iter()
+        .chain(
+            v.views
+                .range(at.saturating_add(1)..end)
+                .map(|(base, _)| *base),
+        )
+        .collect();
     for base in gone {
         if let Some(view) = v.views.remove(&base) {
             v.index(base, view, false);
@@ -148,7 +168,12 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 pub(crate) fn shown(at: usize, len: usize) -> bool {
     let v = views();
     let end = at + len.max(1);
-    let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+    let Some((&base, &(bytes, ..))) = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)
+    else {
         return false;
     };
     let mut reached = base + bytes;

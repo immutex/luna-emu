@@ -7,6 +7,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::ffi::{CStr, c_void};
 
 use crate::modules::files::host;
@@ -277,7 +278,12 @@ pub fn report_host_aborts() {
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
         };
         let stack: Vec<_> = frames[..usize::from(n)]
             .iter()
@@ -383,7 +389,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
 fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut refused = REFUSED.lock_or_poison();
     if !refused.contains(&file) {
         tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
         refused.push(file);
@@ -404,23 +410,29 @@ static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 /// runtime, where its first argument is our subcommand (the title compares
 /// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
+    // Set once: `get_or_init` runs the building closure exactly once, so
+    // concurrent repeat calls neither race a check-then-set nor allocate
+    // and leak a losing set of strings/vector into the process.
+    TITLE_ARGS.get_or_init(|| {
+        let strings: Vec<*mut std::ffi::c_char> =
+            std::iter::once(exe.to_string_lossy().into_owned())
+                .chain(args.iter().cloned())
+                .filter_map(|arg| std::ffi::CString::new(arg).ok())
+                .map(std::ffi::CString::into_raw)
+                .collect();
+        let argc = Box::leak(Box::new(strings.len() as i32));
+        // The vector ends with a null pointer, as the C runtime's does.
+        let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
+            strings
+                .into_iter()
+                .chain(std::iter::once(std::ptr::null_mut()))
+                .collect(),
+        );
+        let argv = Box::leak(Box::new(vector.as_mut_ptr()));
+        TitleArgs {
+            argc: std::ptr::from_mut(argc) as usize,
+            argv: std::ptr::from_mut(argv) as usize,
+        }
     });
 }
 
@@ -437,7 +449,8 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
         None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)(
+            )
         }
     }
 }
@@ -631,5 +644,28 @@ mod host {
             .map(|&f| luna_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn title_args_are_set_once() {
+        super::set_title_args(
+            std::path::Path::new(r"C:\first\game.exe"),
+            &["-skipToIIS".to_owned()],
+        );
+        super::set_title_args(std::path::Path::new(r"C:\second\game.exe"), &[]);
+        let argc = super::__p___argc();
+        assert!(!argc.is_null());
+        assert_eq!(unsafe { *argc }, 2);
+        let argv = super::__p___argv();
+        assert!(!argv.is_null());
+        let first = unsafe { **argv };
+        assert!(!first.is_null());
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(first) }.to_string_lossy(),
+            r"C:\first\game.exe"
+        );
     }
 }

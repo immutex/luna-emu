@@ -24,6 +24,7 @@
 //! bytes; the heap view has no size, and a read past it gets the title's
 //! bytes that follow.
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -123,9 +124,11 @@ impl Held {
 
     /// The first address and the end of the ranges together.
     fn span(&self) -> (u64, u64) {
-        self.ranges.iter().fold((u64::MAX, 0), |(from, to), &(address, size, _)| {
-            (from.min(address), to.max(address + u64::from(size)))
-        })
+        self.ranges
+            .iter()
+            .fold((u64::MAX, 0), |(from, to), &(address, size, _)| {
+                (from.min(address), to.max(address + u64::from(size)))
+            })
     }
 
     /// At the list's submission: the ranges' bytes as they are now.
@@ -153,7 +156,11 @@ impl Held {
             return;
         };
         let (from, to) = self.span();
-        let held = if self.bytes.is_empty() { None } else { readable(from, to) };
+        let held = if self.bytes.is_empty() {
+            None
+        } else {
+            readable(from, to)
+        };
         if held.is_none() {
             add(at::NOT_READ, self.ranges.len() as u64);
         } else {
@@ -199,12 +206,30 @@ impl Held {
 /// `pipeline`, held `then` at their list's submission (in `frame`, at
 /// `when`) and hold `now`, which differs: counted, and said for the first
 /// of each size.
-fn differs(address: u64, size: u32, pipeline: usize, then: &[u8], now: &[u8], frame: u64, when: std::time::Instant) {
+fn differs(
+    address: u64,
+    size: u32,
+    pipeline: usize,
+    then: &[u8],
+    now: &[u8],
+    frame: u64,
+    when: std::time::Instant,
+) {
     let differ = then.iter().zip(now).filter(|(a, b)| a != b).count();
     let first = then.iter().zip(now).position(|(a, b)| a != b).unwrap_or(0) & !3;
     let transient = crate::regions::in_execute_read(address as usize, size as usize);
-    add(if transient { at::DIFFERENT_TRANSIENT } else { at::DIFFERENT_ELSEWHERE }, 1);
-    add(at::DIFFERENT_OFF_256, u64::from(!address.is_multiple_of(256)));
+    add(
+        if transient {
+            at::DIFFERENT_TRANSIENT
+        } else {
+            at::DIFFERENT_ELSEWHERE
+        },
+        1,
+    );
+    add(
+        at::DIFFERENT_OFF_256,
+        u64::from(!address.is_multiple_of(256)),
+    );
     add(at::DIFFERENT_BYTES, differ as u64);
     if !said(size, transient) {
         return;
@@ -221,7 +246,11 @@ fn differs(address: u64, size: u32, pipeline: usize, then: &[u8], now: &[u8], fr
         "table constants: those read in the heap view changed between their list's submission and its run: {address:#x}+{size:#x} \
          ({} 256 bytes; {}), named by a bind of pipeline {pipeline:#x}; {differ} bytes differ, from +{first:#x}: {} at \
          the submission, {} now; submitted in frame {frame}, {:.1} ms ago, now frame {}",
-        if address.is_multiple_of(256) { "on" } else { "off" },
+        if address.is_multiple_of(256) {
+            "on"
+        } else {
+            "off"
+        },
         crate::regions::describe(crate::regions::base_of(address as usize)),
         dwords(then),
         dwords(now),
@@ -233,7 +262,7 @@ fn differs(address: u64, size: u32, pipeline: usize, then: &[u8], now: &[u8], fr
 /// Counts a range of `size` bytes that differs; whether a line is said
 /// about it.
 fn said(size: u32, transient: bool) -> bool {
-    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sizes = SIZES.lock_or_poison();
     let all: u32 = sizes.iter().map(|s| s.3).sum();
     let at = match sizes.iter().position(|s| s.0 == size && s.1 == transient) {
         Some(at) => at,
@@ -274,7 +303,7 @@ pub(crate) fn read_past(
     }
     let which = usize::from(!past);
     {
-        let mut said = PAST_SAID[which].lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = PAST_SAID[which].lock_or_poison();
         if said.len() >= PAST_SAID_MOST[which] || said.contains(&place) {
             return;
         }
@@ -287,7 +316,11 @@ pub(crate) fn read_past(
         program(),
         place.1,
         place.2,
-        if address.is_multiple_of(256) { "on" } else { "off" },
+        if address.is_multiple_of(256) {
+            "on"
+        } else {
+            "off"
+        },
         if past_room {
             " (past the room on 256 bytes)"
         } else if past {
@@ -302,12 +335,21 @@ pub(crate) fn read_past(
 pub(crate) fn line(frames: f64) {
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
     let f = |i: usize| c[i] as f64 / frames;
-    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut sizes = SIZES.lock_or_poison().clone();
     sizes.sort_unstable_by_key(|s| std::cmp::Reverse(s.2));
     let by_size: Vec<String> = sizes
         .iter()
         .take(16)
-        .map(|&(size, transient, n, _)| format!("{n} of {size} bytes {}", if transient { "in the transient pool" } else { "elsewhere" }))
+        .map(|&(size, transient, n, _)| {
+            format!(
+                "{n} of {size} bytes {}",
+                if transient {
+                    "in the transient pool"
+                } else {
+                    "elsewhere"
+                }
+            )
+        })
         .collect();
     tracing::debug!(
         "  constants read in the heap view, their bytes at the list's submission against those when it has run, per \
@@ -322,9 +364,16 @@ pub(crate) fn line(frames: f64) {
         f(at::DIFFERENT_BYTES),
         f(at::LISTS),
         c[at::FRAMES],
-        if by_size.is_empty() { "none".to_owned() } else { by_size.join(", ") },
+        if by_size.is_empty() {
+            "none".to_owned()
+        } else {
+            by_size.join(", ")
+        },
     );
-    let p: Vec<f64> = PAST.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    let p: Vec<f64> = PAST
+        .iter()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames)
+        .collect();
     tracing::debug!(
         "  constant views in the heap view that binds' stages read, per frame: {:.0}; read at fixed offsets past \
          their size {:.1}, {:.1} of them past their room on 256 bytes; read at offsets the code computes {:.1}; \
@@ -333,7 +382,7 @@ pub(crate) fn line(frames: f64) {
         p[1],
         p[2],
         p[3],
-        PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()).len(),
-        PAST_SAID[1].lock().unwrap_or_else(|e| e.into_inner()).len(),
+        PAST_SAID[0].lock_or_poison().len(),
+        PAST_SAID[1].lock_or_poison().len(),
     );
 }

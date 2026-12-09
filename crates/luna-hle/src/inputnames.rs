@@ -270,7 +270,11 @@ mod tests {
         assert_eq!(param_by_name("KEY_PAGEUP"), Some(0x21));
         assert_eq!(param_by_name("KEY_PRIOR"), Some(0x21));
         assert_eq!(first_name(0x21), Some("KEY_PAGEUP"));
-        assert_eq!(param_name(0x21), Some("KEY_PAGEUP"), "logs use the same spelling");
+        assert_eq!(
+            param_name(0x21),
+            Some("KEY_PAGEUP"),
+            "logs use the same spelling"
+        );
         assert_eq!(Some(param_label(0x22).as_str()), first_name(0x22));
     }
 
@@ -286,9 +290,17 @@ mod tests {
     fn the_table_round_trips() {
         for &(param, name) in &PARAMS {
             assert_eq!(param_by_name(name), Some(param), "{name}");
-            assert_eq!(param_by_name(first_name(param).unwrap()), Some(param), "{name}");
+            assert_eq!(
+                param_by_name(first_name(param).unwrap()),
+                Some(param),
+                "{name}"
+            );
             let first = PARAMS.iter().find(|&&(p, _)| p == param).map(|&(_, n)| n);
-            assert_eq!(param_name(param), first, "{name}: the label is the table's first spelling");
+            assert_eq!(
+                param_name(param),
+                first,
+                "{name}: the label is the table's first spelling"
+            );
         }
     }
 }

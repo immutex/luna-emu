@@ -47,6 +47,7 @@
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
+use luna_core::LockOrPoison as _;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -104,7 +105,11 @@ pub(crate) enum Kind {
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self == Kind::Card {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        }
     }
 }
 
@@ -139,10 +144,22 @@ struct Pool {
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool {
+        heaps: Vec::new(),
+        refused: false,
+    },
+    Pool {
+        heaps: Vec::new(),
+        refused: false,
+    },
+    Pool {
+        heaps: Vec::new(),
+        refused: false,
+    },
+    Pool {
+        heaps: Vec::new(),
+        refused: false,
+    },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -150,7 +167,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+    POOLS.lock_or_poison()
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -195,14 +212,27 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let physical = if kind == Kind::Card { card_physical_vram() } else { 0 };
+    let physical = if kind == Kind::Card {
+        card_physical_vram()
+    } else {
+        0
+    };
     let heap_bytes = heap_size_for(kind, physical);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Card => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Kind::Upload => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -221,7 +251,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let pool = &mut pools[kind as usize];
         if !pool.refused {
             pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            tracing::warn!(
+                kind = kind as usize,
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            );
         }
         return None;
     };
@@ -230,14 +263,23 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind == Kind::Card {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Low
+        },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if heap_bytes > len {
         free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len };
+    let made = Heap {
+        heap: heap.clone(),
+        size: heap_bytes,
+        free,
+        free_bytes: heap_bytes - len,
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -266,7 +308,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+        let Some(Some(h)) = pool.heaps.get_mut(heap) else {
+            return;
+        };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
             && before + n == at
@@ -280,7 +324,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        let other_empty = || {
+            pool.heaps
+                .iter()
+                .enumerate()
+                .any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+        };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
@@ -289,7 +338,11 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if kind == Kind::Card as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -318,13 +371,21 @@ struct Methods {
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-static METHODS: Methods = Methods { query: Piece::query, add_ref: Piece::add_ref, release: Piece::release };
+static METHODS: Methods = Methods {
+    query: Piece::query,
+    add_ref: Piece::add_ref,
+    release: Piece::release,
+};
 
 /// The key of a [`Piece`] in a buffer's private data.
 const KEY: GUID = GUID::from_u128(0x8f3a_2c51_6d0b_4e7a_9c14_5b2e_71d8_a6f3);
 
 impl Piece {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe extern "system" fn query(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
         }
@@ -342,12 +403,18 @@ impl Piece {
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: a live `Piece`.
-        unsafe { &*this.cast::<Piece>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        unsafe { &*this.cast::<Piece>() }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // SAFETY: a live `Piece`.
-        let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        let left = unsafe { &*this.cast::<Piece>() }
+            .refs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1;
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
@@ -382,7 +449,10 @@ pub(crate) fn buffer(
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: flags,
         ..Default::default()
@@ -474,19 +544,34 @@ impl Drop for Tiles {
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
-pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+pub(crate) fn tiles(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles {
+        heap,
+        number,
+        at,
+        len,
+        kind,
+        pool,
+    })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = pools()
+        .iter()
+        .map(|p| p.heaps.iter().flatten().count() as u64)
+        .sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),

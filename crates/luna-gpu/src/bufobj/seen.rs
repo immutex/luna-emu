@@ -11,6 +11,7 @@
 //! creation chain), or, inside none, by its 64 KiB page and the ask's title
 //! return chain.
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,7 +42,11 @@ impl Verdict {
             Verdict::Texture => "no class (a texture)",
             Verdict::Undecided => "no class (not decided)",
         };
-        if borrowed { format!("borrowed memory, {what}") } else { what.to_owned() }
+        if borrowed {
+            format!("borrowed memory, {what}")
+        } else {
+            what.to_owned()
+        }
     }
 }
 
@@ -74,7 +79,14 @@ pub(crate) type Kind = (bool, Verdict, Option<(u16, u16, bool)>, [u64; DEPTH]);
 
 impl Desc {
     fn of(start: usize, c: &Creation) -> Desc {
-        Desc { start, len: c.len, borrowed: c.borrowed, verdict: c.verdict, flags: c.flags, chain: c.chain }
+        Desc {
+            start,
+            len: c.len,
+            borrowed: c.borrowed,
+            verdict: c.verdict,
+            flags: c.flags,
+            chain: c.chain,
+        }
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -91,17 +103,30 @@ impl Desc {
                 "bind {bind:#x}, mem_flags {mem_flags:#x} (CPU's kind {}, GPU's kind {}{}){}",
                 mem_flags & 3,
                 (mem_flags >> 3) & 3,
-                if (mem_flags >> 3) & 2 != 0 { ", the readback mark" } else { "" },
+                if (mem_flags >> 3) & 2 != 0 {
+                    ", the readback mark"
+                } else {
+                    ""
+                },
                 if *ring { ", a ring member" } else { "" },
             ),
             None => "flags not read".to_owned(),
         };
-        format!("{flags}, {}, created by {}", verdict.words(*borrowed), chain_words(chain))
+        format!(
+            "{flags}, {}, created by {}",
+            verdict.words(*borrowed),
+            chain_words(chain)
+        )
     }
 
     /// As [`Desc::kind_words`], with its start and size first.
     pub(crate) fn words(&self) -> String {
-        format!("{} B at {:#x}, {}", self.len, self.start, Desc::kind_words(&self.kind()))
+        format!(
+            "{} B at {:#x}, {}",
+            self.len,
+            self.start,
+            Desc::kind_words(&self.kind())
+        )
     }
 }
 
@@ -110,12 +135,18 @@ static CREATIONS: Mutex<BTreeMap<(usize, u64), Creation>> = Mutex::new(BTreeMap:
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn creations() -> std::sync::MutexGuard<'static, BTreeMap<(usize, u64), Creation>> {
-    CREATIONS.lock().unwrap_or_else(|e| e.into_inner())
+    CREATIONS.lock_or_poison()
 }
 
 /// A creation of `[start, start + len)` in the two heaps returned true;
 /// `object`: the object of the class it made (its chain is taken from it).
-pub(crate) fn seen(start: usize, len: usize, borrowed: bool, verdict: Verdict, object: Option<&Object>) {
+pub(crate) fn seen(
+    start: usize,
+    len: usize,
+    borrowed: bool,
+    verdict: Verdict,
+    object: Option<&Object>,
+) {
     if len == 0 {
         return;
     }
@@ -126,13 +157,27 @@ pub(crate) fn seen(start: usize, len: usize, borrowed: bool, verdict: Verdict, o
     let mut map = creations();
     if !borrowed {
         // Memory just allocated: what was recorded over it is gone.
-        let gone: Vec<(usize, u64)> =
-            map.range(..(end, 0)).rev().take(64).filter(|(k, c)| k.0 + c.len > start).map(|(k, _)| *k).collect();
+        let gone: Vec<(usize, u64)> = map
+            .range(..(end, 0))
+            .rev()
+            .take(64)
+            .filter(|(k, c)| k.0 + c.len > start)
+            .map(|(k, _)| *k)
+            .collect();
         for k in gone {
             map.remove(&k);
         }
     }
-    map.insert((start, seq), Creation { len, borrowed, verdict, chain, flags });
+    map.insert(
+        (start, seq),
+        Creation {
+            len,
+            borrowed,
+            verdict,
+            chain,
+            flags,
+        },
+    );
 }
 
 /// Records looked at back from an address (a creation starting before it
@@ -198,7 +243,11 @@ pub(crate) fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Option<Desc>)
     let mut out: Vec<(usize, usize, Option<Desc>)> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let d = meet.iter().filter(|d| d.start <= a && b <= d.start + d.len).min_by_key(|d| d.len).copied();
+        let d = meet
+            .iter()
+            .filter(|d| d.start <= a && b <= d.start + d.len)
+            .min_by_key(|d| d.len)
+            .copied();
         match out.last_mut() {
             Some(last) if last.1 == a && last.2 == d => last.1 = b,
             _ => out.push((a, b, d)),
@@ -211,8 +260,11 @@ pub(crate) fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Option<Desc>)
 /// caller's): its records go.
 pub(crate) fn gone(start: usize, borrowed: bool) {
     let mut map = creations();
-    let gone: Vec<(usize, u64)> =
-        map.range((start, 0)..=(start, u64::MAX)).filter(|(_, c)| c.borrowed == borrowed).map(|(k, _)| *k).collect();
+    let gone: Vec<(usize, u64)> = map
+        .range((start, 0)..=(start, u64::MAX))
+        .filter(|(_, c)| c.borrowed == borrowed)
+        .map(|(k, _)| *k)
+        .collect();
     for k in gone {
         map.remove(&k);
     }
@@ -264,8 +316,11 @@ pub(crate) fn missed(address: usize, end: usize) {
     match hit {
         Some((start, len, verdict, borrowed, chain)) => {
             NAMED[0].fetch_add(1, Relaxed);
-            let mut rows = INSIDE.lock().unwrap_or_else(|e| e.into_inner());
-            let row = rows.get_or_insert_with(HashMap::new).entry((verdict, borrowed, chain)).or_default();
+            let mut rows = INSIDE.lock_or_poison();
+            let row = rows
+                .get_or_insert_with(HashMap::new)
+                .entry((verdict, borrowed, chain))
+                .or_default();
             row.asks += 1;
             if end > start + len {
                 row.crossing += 1;
@@ -277,7 +332,7 @@ pub(crate) fn missed(address: usize, end: usize) {
         None => {
             let chain = title_chain_within::<48>();
             let size = end - address;
-            let mut rows = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rows = OUTSIDE.lock_or_poison();
             let rows = rows.get_or_insert_with(HashMap::new);
             let key = (address >> 16, chain);
             if let Some(row) = rows.get_mut(&key) {
@@ -286,7 +341,14 @@ pub(crate) fn missed(address: usize, end: usize) {
                 row.max = row.max.max(size);
                 NAMED[1].fetch_add(1, Relaxed);
             } else if rows.len() < PAGE_ROWS {
-                rows.insert(key, PageRow { asks: 1, min: size, max: size });
+                rows.insert(
+                    key,
+                    PageRow {
+                        asks: 1,
+                        min: size,
+                        max: size,
+                    },
+                );
                 NAMED[1].fetch_add(1, Relaxed);
             } else {
                 NAMED[2].fetch_add(1, Relaxed);
@@ -318,10 +380,14 @@ pub(crate) fn report() {
         .collect();
     tracing::debug!(
         "  buffer objects, creations seen in the two heaps and not released: {now}; by what became of them: {}",
-        if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") },
+        if kinds.is_empty() {
+            "none".to_owned()
+        } else {
+            kinds.join(", ")
+        },
     );
     let inside: Vec<String> = {
-        let rows = INSIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = INSIDE.lock_or_poison();
         let mut rows: Vec<(&InKey, &InRow)> = rows.iter().flatten().collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.1.asks));
         rows.iter()
@@ -341,7 +407,7 @@ pub(crate) fn report() {
             .collect()
     };
     let outside: Vec<String> = {
-        let rows = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = OUTSIDE.lock_or_poison();
         let mut rows: Vec<(&PageKey, &PageRow)> = rows.iter().flatten().collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.1.asks));
         rows.iter()
@@ -365,11 +431,19 @@ pub(crate) fn report() {
         NAMED[0].load(Relaxed),
         NAMED[1].load(Relaxed),
         NAMED[2].load(Relaxed),
-        if inside.is_empty() { "none".to_owned() } else { inside.join("; ") },
+        if inside.is_empty() {
+            "none".to_owned()
+        } else {
+            inside.join("; ")
+        },
     );
     tracing::debug!(
         "  buffer objects, the misses inside no creation since the start by 64 KiB page and the ask's title chain, the \
          {ROWS} most: {}",
-        if outside.is_empty() { "none".to_owned() } else { outside.join("; ") },
+        if outside.is_empty() {
+            "none".to_owned()
+        } else {
+            outside.join("; ")
+        },
     );
 }

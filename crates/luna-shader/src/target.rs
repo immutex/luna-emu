@@ -20,6 +20,11 @@ pub struct CompileTarget {
     pub host_float_bits: u32,
     pub loop_limit: u32,
     pub shader_opt: u32,
+    /// The resolved loop-report switch (`emit::loop_report`): feature-gated
+    /// in effect, so it must be hashed resolved, not as the raw env value —
+    /// a diagnostics and a release build would otherwise share cache entries
+    /// whose translations differ.
+    pub loop_report: bool,
     pub switches: Vec<(String, Option<Vec<u8>>)>,
 }
 
@@ -50,6 +55,7 @@ impl CompileTarget {
             host_float_bits,
             loop_limit: emit::loop_limit(),
             shader_opt: emit::shader_opt(),
+            loop_report: emit::loop_report(),
             switches,
         }
     }
@@ -68,6 +74,7 @@ impl CompileTarget {
         ]);
         hash.update(&self.host_float_bits.to_le_bytes());
         hash.update(&self.shader_opt.to_le_bytes());
+        hash.update(&[u8::from(self.loop_report)]);
         hash.update(&(self.switches.len() as u64).to_le_bytes());
         for (name, value) in &self.switches {
             hash.update(&(name.len() as u64).to_le_bytes());
@@ -110,6 +117,7 @@ mod tests {
             host_float_bits: 0x7,
             loop_limit: 1 << 20,
             shader_opt: 0xff,
+            loop_report: false,
             switches: vec![
                 ("LUNA_SHADER_OPT".into(), None),
                 ("LUNA_LOOP_REPORT".into(), Some(b"0".to_vec())),
@@ -121,6 +129,14 @@ mod tests {
         let mut mutated = base.clone();
         mutated.wave32 = false;
         assert_ne!(fp, mutated.fingerprint());
+
+        let mut mutated = base.clone();
+        mutated.loop_report = true;
+        assert_ne!(
+            fp,
+            mutated.fingerprint(),
+            "loop_report must change the fingerprint"
+        );
 
         let mut mutated = base.clone();
         mutated.native_f16 = false;

@@ -41,8 +41,12 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
@@ -98,48 +102,136 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+/// How long a failed allocator make rests before another is tried:
+/// placements come by the thousand a second, and a make is a factory,
+/// adapter and allocator creation - not a per-texture retry (upstream
+/// #4950).
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// Whether a make may be tried at `now_ms`, the last failure at
+/// `last_fail_ms` (0: never failed).
+fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
+    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
+}
+
+/// Milliseconds since the cell's first ask (the retry clock's epoch).
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// The allocator cell: a made allocator published for the run, or nothing
+/// while every make has failed. A failed make is not cached forever (the
+/// `OnceLock` it replaces cached `None` for the session, upstream audit
+/// item 10 of #4513): after [`RETRY_AFTER_MS`] the next placement tries
+/// again. The made allocator is leaked into the cell, never freed, as the
+/// `OnceLock` static's was.
+struct AllocatorCell {
+    ptr: std::sync::atomic::AtomicPtr<Allocator>,
+    making: std::sync::Mutex<()>,
+    last_fail_ms: AtomicU64,
+}
+
+// SAFETY: `ptr` is null or points at a leaked `Allocator` published with a
+// Release store after its making completed under `making`; readers load
+// it Acquire and never free it. The allocator itself is thread-safe.
+unsafe impl Sync for AllocatorCell {}
+
+impl AllocatorCell {
+    const fn new() -> Self {
+        Self {
+            ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            making: std::sync::Mutex::new(()),
+            last_fail_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> Option<&'static Allocator> {
+        let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: published by `get_or_make_at`'s Release store and never
+        // freed or rewritten.
+        (!ptr.is_null()).then(|| unsafe { &*ptr })
+    }
+
+    /// The allocator, making it at `now_ms` where the last failure rests
+    /// at least [`RETRY_AFTER_MS`] (or never happened).
+    fn get_or_make_at(
+        &self,
+        now_ms: u64,
+        make: impl FnOnce() -> Option<Allocator>,
+    ) -> Option<&'static Allocator> {
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        let _guard = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        if !retry_due(self.last_fail_ms.load(Relaxed), now_ms) {
+            return None;
+        }
+        match make() {
+            Some(a) => {
+                let raw = Box::into_raw(Box::new(a));
+                self.ptr.store(raw, std::sync::atomic::Ordering::Release);
+                // SAFETY: just published, never freed.
+                Some(unsafe { &*raw })
+            }
+            None => {
+                // At least 1, so `retry_due`'s never-failed 0 stays distinct.
+                self.last_fail_ms.store(now_ms.max(1), Relaxed);
+                None
+            }
+        }
+    }
+}
+
+static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            let block = block_size_for(host.adapter_memory());
-            BLOCK_BYTES.store(block, Relaxed);
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    let residency_priority = i32::from(crate::residency::enabled());
-                    larp_d3d12ma_create(
-                        host.device.as_raw(),
-                        adapter.as_raw(),
-                        block,
-                        residency_priority,
-                        &mut allocator,
-                    )
-                    .ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        block >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    ALLOCATOR.get_or_make_at(now_ms(), || make_allocator(host))
+}
+
+fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
+    let block = block_size_for(host.adapter_memory());
+    BLOCK_BYTES.store(block, Relaxed);
+    // SAFETY: plain queries and object creation; the allocator
+    // holds the device and the adapter it is given.
+    let made = unsafe {
+        (|| -> windows::core::Result<Allocator> {
+            let adapter: IDXGIAdapter =
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                    .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let mut allocator = std::ptr::null_mut();
+            let residency_priority = i32::from(crate::residency::enabled());
+            larp_d3d12ma_create(
+                host.device.as_raw(),
+                adapter.as_raw(),
+                block,
+                residency_priority,
+                &mut allocator,
+            )
+            .ok()?;
+            Ok(Allocator(allocator))
+        })()
+    };
+    match made {
+        Ok(allocator) => {
+            tracing::info!(
+                "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                 layer's pools, a heap made while the card's budget allows",
+                block >> 20
+            );
+            Some(allocator)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            None
+        }
+    }
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -204,7 +296,7 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
@@ -215,7 +307,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
@@ -227,7 +319,8 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, block_size_for};
+    use super::{Allocator, AllocatorCell, BLOCK, block_size_for, retry_due};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn block_size_scales_down_on_low_vram_cards() {
@@ -236,5 +329,51 @@ mod tests {
         assert_eq!(block_size_for(10 << 30), 64 << 20);
         assert_eq!(block_size_for(8 << 30), 32 << 20);
         assert_eq!(block_size_for(6 << 30), 16 << 20);
+    }
+
+    #[test]
+    fn a_failed_make_rests_before_the_next_try() {
+        assert!(retry_due(0, 0));
+        assert!(!retry_due(100, 1099));
+        assert!(retry_due(100, 1100));
+    }
+
+    #[test]
+    fn a_failed_make_is_retried_after_the_rest_and_a_made_one_is_kept() {
+        let cell = AllocatorCell::new();
+        let tries = AtomicUsize::new(0);
+        let fail = || {
+            tries.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        assert!(cell.get_or_make_at(10, fail).is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // Still resting: no new try is made.
+        assert!(
+            cell.get_or_make_at(500, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // Rested: tried again, and this make succeeds and is kept.
+        assert!(
+            cell.get_or_make_at(1010, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_some()
+        );
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert!(
+            cell.get_or_make_at(2000, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+            .is_some()
+        );
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+        assert!(cell.get().is_some());
     }
 }

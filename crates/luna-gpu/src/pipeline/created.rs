@@ -38,6 +38,7 @@
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
+use luna_core::LockOrPoison as _;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
@@ -62,7 +63,16 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 
 /// The stages a record names, by their number in it.
-const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+const STAGES: [&str; 8] = [
+    "vertex",
+    "pixel",
+    "domain",
+    "hull",
+    "geometry",
+    "compute",
+    "amplification",
+    "mesh",
+];
 
 /// The input layout's subobject type: the one whose data is pointers.
 const INPUT_LAYOUT: u32 = 12;
@@ -79,12 +89,18 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn new(stream: bool) -> Record {
-        Record { shaders: Vec::new(), count: 0, state: stream.then(Vec::new) }
+        Record {
+            shaders: Vec::new(),
+            count: 0,
+            state: stream.then(Vec::new),
+        }
     }
 
     pub(crate) fn shader(&mut self, s: &Shader) {
-        let (Some(stage), Ok(hash)) = (STAGES.iter().position(|&n| n == s.stage), u64::from_str_radix(&s.hash, 16))
-        else {
+        let (Some(stage), Ok(hash)) = (
+            STAGES.iter().position(|&n| n == s.stage),
+            u64::from_str_radix(&s.hash, 16),
+        ) else {
             return;
         };
         self.shaders.push(stage as u8);
@@ -107,7 +123,10 @@ impl Record {
                 if layout.pInputElementDescs.is_null() {
                     return;
                 }
-                let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
+                let elements = std::slice::from_raw_parts(
+                    layout.pInputElementDescs,
+                    layout.NumElements as usize,
+                );
                 data.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
@@ -127,7 +146,9 @@ impl Record {
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(at.add(4), size.saturating_sub(4))
+            });
         }
         state.extend_from_slice(&kind.to_le_bytes());
         state.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -181,8 +202,10 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.get_or_insert_with(Noted::default).note(key, record, shaders);
+    let mut noted = NOTED.lock_or_poison();
+    noted
+        .get_or_insert_with(Noted::default)
+        .note(key, record, shaders);
 }
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
@@ -190,7 +213,7 @@ pub(crate) fn note_quad(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = NOTED.lock_or_poison();
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.quads.insert(key.to_owned()) {
         noted.fresh_quads.push(key.to_owned());
@@ -203,7 +226,7 @@ pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = NOTED.lock_or_poison();
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
@@ -212,16 +235,12 @@ pub(crate) fn note_drawn(key: &str) {
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| {
-            !n.fresh.is_empty()
-                || !n.fresh_shaders.is_empty()
-                || !n.fresh_quads.is_empty()
-                || !n.fresh_drawn.is_empty()
-        })
+    NOTED.lock_or_poison().as_ref().is_some_and(|n| {
+        !n.fresh.is_empty()
+            || !n.fresh_shaders.is_empty()
+            || !n.fresh_quads.is_empty()
+            || !n.fresh_drawn.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -263,13 +282,16 @@ impl FileFingerprint {
     fn matches_at(self, path: &Path, whole: u64) -> bool {
         match self {
             Self::Missing => {
-                whole == 0 && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                whole == 0
+                    && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
             }
             Self::Present { len, hash } => {
                 if len != whole {
                     return false;
                 }
-                let Ok(file) = File::open(path) else { return false };
+                let Ok(file) = File::open(path) else {
+                    return false;
+                };
                 if file.metadata().ok().map(|meta| meta.len()) != Some(len) {
                     return false;
                 }
@@ -307,7 +329,10 @@ struct SeedFingerprints {
 
 impl Default for SeedFingerprints {
     fn default() -> Self {
-        Self { list: FileFingerprint::Missing, shaders: FileFingerprint::Missing }
+        Self {
+            list: FileFingerprint::Missing,
+            shaders: FileFingerprint::Missing,
+        }
     }
 }
 
@@ -316,13 +341,22 @@ impl Default for SeedFingerprints {
 fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), FileFingerprint::Missing));
+        }
         Err(error) => return Err(error),
     };
-    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
+    let cap = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
     let mut bytes = Vec::with_capacity(cap);
     file.read_to_end(&mut bytes)?;
-    let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
+    let fingerprint = FileFingerprint::Present {
+        len: bytes.len() as u64,
+        hash: blake3::hash(&bytes),
+    };
     Ok((bytes, fingerprint))
 }
 
@@ -359,7 +393,9 @@ impl Disk {
     fn still_seeded(&self, dir: &Path) -> bool {
         let Some(seed) = self.seed else { return true };
         seed.list.matches_at(&dir.join(FILE), self.whole)
-            && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
+            && seed
+                .shaders
+                .matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
@@ -375,7 +411,9 @@ impl Disk {
                 // that changed while we were reading it.
                 let repair = OpenOptions::new().write(true).open(path)?;
                 if repair.metadata()?.len() != bytes.len() as u64 {
-                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
+                    return Err(io::Error::other(
+                        "drawn pipeline history changed during recovery",
+                    ));
                 }
                 repair.set_len(end)?;
             } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
@@ -409,7 +447,14 @@ impl Disk {
     /// still lose each other's appends after that, as they could before
     /// seeding.
     fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
-        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints, without_shader: _ } = read;
+        let ListedRead {
+            keys,
+            whole,
+            shaders,
+            shaders_whole,
+            fingerprints,
+            without_shader: _,
+        } = read;
         Ok(Self {
             keys,
             whole,
@@ -434,7 +479,9 @@ impl Disk {
 /// the start rather than at the first save ([`Disk::seeded`] on what that
 /// means, and how the first save checks them).
 pub(crate) fn seed(read: ListedRead) -> bool {
-    let Some(dir) = super::blobs::dir() else { return false };
+    let Some(dir) = super::blobs::dir() else {
+        return false;
+    };
     seed_into(&DISK, dir, read)
 }
 
@@ -457,7 +504,11 @@ fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
-    let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
     file.set_len(whole)?;
     file.seek(SeekFrom::Start(whole))?;
     Ok(file)
@@ -469,7 +520,12 @@ fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> io::Result<u64> {
+fn append<'a>(
+    path: &Path,
+    whole: u64,
+    tag: &[u8; 8],
+    bodies: impl Iterator<Item = &'a [u8]>,
+) -> io::Result<u64> {
     let mut out = buffered_writer(open_at(path, whole)?);
     let end = write_records(&mut out, whole, tag, bodies).and_then(|end| {
         out.flush()?;
@@ -494,8 +550,12 @@ fn write_records<'a>(
         whole = tag.len() as u64;
     }
     for body in bodies {
-        let len = u32::try_from(body.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipeline catalog record exceeds u32 length"))?;
+        let len = u32::try_from(body.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pipeline catalog record exceeds u32 length",
+            )
+        })?;
         out.write_all(&len.to_le_bytes())?;
         out.write_all(body)?;
         whole += 4 + u64::from(len);
@@ -504,7 +564,12 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append(
+        path,
+        whole,
+        SHADERS_TAG,
+        shaders.iter().map(|shader| shader.container.as_slice()),
+    )
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -515,7 +580,7 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
 pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
-    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = DISK.lock_or_poison();
     save_to(dir, &mut disk, &NOTED, append_shaders)
 }
 
@@ -526,7 +591,7 @@ fn save_to(
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
-        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut noted = noted.lock_or_poison();
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
@@ -535,11 +600,15 @@ fn save_to(
             std::mem::take(&mut noted.fresh_drawn),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+    {
         return None;
     }
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
-        if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(noted) = noted.lock_or_poison().as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
@@ -550,7 +619,10 @@ fn save_to(
     // files instead if they changed since, rather than cut what another
     // instance appended off at them, or leave out what a replaced file no
     // longer holds ([`Disk::seeded`]).
-    if disk.as_ref().is_some_and(|seeded| !seeded.still_seeded(dir)) {
+    if disk
+        .as_ref()
+        .is_some_and(|seeded| !seeded.still_seeded(dir))
+    {
         *disk = None;
     }
     if let Some(seeded) = disk.as_mut() {
@@ -566,15 +638,25 @@ fn save_to(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
-    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
-    let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
+    let new_shaders: Vec<_> = fresh_shaders
+        .into_iter()
+        .filter(|s| !disk.shaders.contains(&s.hash))
+        .collect();
+    let new: Vec<_> = fresh
+        .into_iter()
+        .filter(|(key, _)| !disk.keys.contains(key))
+        .collect();
+    let new_quads: Vec<_> = fresh_quads
+        .into_iter()
+        .filter(|key| !disk.quads.contains(key))
+        .collect();
     let mut new_drawn = fresh_drawn;
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                disk.shaders
+                    .extend(new_shaders.iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
@@ -583,7 +665,12 @@ fn save_to(
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
+        match append(
+            &dir.join(FILE),
+            disk.whole,
+            TAG,
+            new.iter().map(|(_, body)| body.as_slice()),
+        ) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads, new_drawn);
@@ -613,7 +700,11 @@ fn save_to(
 }
 
 fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
-    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
     let mut batch = String::new();
     // Check the file on every append. A failed write since Disk::read
     // may have left the last key without its newline.
@@ -727,7 +818,9 @@ fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
 /// lowercase hex digits of `Shader::hash` without heap allocation.
 fn short_hash(full: blake3::Hash) -> u64 {
     let bytes = full.as_bytes();
-    u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
 }
 
 /// Lowercase 16-digit hex representation of a `u64` hash on the stack.
@@ -751,7 +844,9 @@ impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
         Self::new_with_threads(
             bytes,
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8),
         )
     }
 
@@ -776,20 +871,25 @@ impl<'a> ListedShaders<'a> {
             (0..chunks.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|s| {
             for _ in 0..threads {
-                s.spawn(|| loop {
-                    let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&chunk) = chunks.get(idx) else { break };
-                    let mut hashed = Vec::with_capacity(chunk.len());
-                    for &container in chunk {
-                        let full = blake3::hash(container);
-                        hashed.push((short_hash(full), full));
+                s.spawn(|| {
+                    loop {
+                        let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(idx) else { break };
+                        let mut hashed = Vec::with_capacity(chunk.len());
+                        for &container in chunk {
+                            let full = blake3::hash(container);
+                            hashed.push((short_hash(full), full));
+                        }
+                        *results[idx].lock_or_poison() = Some(hashed);
                     }
-                    *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(hashed);
                 });
             }
         });
         for (chunk, slot) in chunks.into_iter().zip(results) {
-            let hashed = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
+            let hashed = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("all chunks hashed");
             for (&container, (short, full)) in chunk.iter().zip(hashed) {
                 entries.insert(short, (full, container, None));
             }
@@ -799,12 +899,18 @@ impl<'a> ListedShaders<'a> {
 
     /// The hashes of the stored containers, as `shader_index` has them.
     pub(crate) fn hashes(&self) -> HashSet<String> {
-        self.0.values().map(|(full, _, _)| full.to_hex()[..16].to_owned()).collect()
+        self.0
+            .values()
+            .map(|(full, _, _)| full.to_hex()[..16].to_owned())
+            .collect()
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(&short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        Some(
+            held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full))
+                .clone(),
+        )
     }
 
     #[cfg(test)]
@@ -847,7 +953,11 @@ pub(crate) struct ShaderList {
 
 impl ShaderList {
     const fn new() -> Self {
-        Self { inline: [("", 0); 4], len: 0, overflow: Vec::new() }
+        Self {
+            inline: [("", 0); 4],
+            len: 0,
+            overflow: Vec::new(),
+        }
     }
 
     fn push(&mut self, entry: (&'static str, u64)) {
@@ -912,7 +1022,12 @@ fn try_read_key_file(dir: &Path, file: &str) -> io::Result<HashSet<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    Ok(listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// One creation read back from the file, borrowing its raw subobject bytes
@@ -978,9 +1093,10 @@ impl<'a> Listed<'a> {
             &heap
         };
         super::make::key_of_described(
-            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
-                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-            }),
+            shaders
+                .iter()
+                .zip(hexes)
+                .map(|(&(stage, _), buf)| (stage, std::str::from_utf8(buf).expect("ASCII hex"))),
             described,
         )
     }
@@ -990,10 +1106,16 @@ fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
     let mut graphics = GraphicsState::default();
     let mut at = Reader(raw);
     while !at.0.is_empty() {
-        let (Some(kind), Some(len)) = (at.u32(), at.u32()) else { break };
-        let Some(data) = at.bytes(len as usize) else { break };
+        let (Some(kind), Some(len)) = (at.u32(), at.u32()) else {
+            break;
+        };
+        let Some(data) = at.bytes(len as usize) else {
+            break;
+        };
         if kind == INPUT_LAYOUT {
-            let Some((names, fields)) = input_layout(data) else { continue };
+            let Some((names, fields)) = input_layout(data) else {
+                continue;
+            };
             graphics.set_input_layout(names, fields);
         } else {
             // The type, then the data as the title had it at +4; the
@@ -1022,7 +1144,14 @@ fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<[u32; 6]>)> {
     for _ in 0..count {
         let len = at.u32()? as usize;
         names.push(CString::new(at.bytes(len)?).ok()?);
-        fields.push([at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?]);
+        fields.push([
+            at.u32()?,
+            at.u32()?,
+            at.u32()?,
+            at.u32()?,
+            at.u32()?,
+            at.u32()?,
+        ]);
     }
     Some((names, fields))
 }
@@ -1041,11 +1170,15 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Option<u32> {
-        self.bytes(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
+        self.bytes(4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> Option<u64> {
-        self.bytes(8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
+        self.bytes(8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
     }
 }
 
@@ -1081,9 +1214,11 @@ pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>
     }
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
-    while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
-        listed(body).map(|l| (len, l))
-    }) {
+    while let Some(record) = at
+        .u32()
+        .and_then(|len| Some((len, at.bytes(len as usize)?)))
+        .and_then(|(len, body)| listed(body).map(|l| (len, l)))
+    {
         whole += 4 + record.0 as usize;
         visit(record.1);
     }
@@ -1132,8 +1267,11 @@ pub(crate) fn read_listed_batched(
     let batch_size = batch_size.max(1);
     let mut batch = Vec::with_capacity(batch_size);
     let whole = visit_listed(&list, |listed| {
-        let shaders: Option<Vec<Arc<Shader>>> =
-            listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders()
+            .iter()
+            .map(|&(stage, hash)| stored.resolve(stage, hash))
+            .collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
             keys.insert(listed.key_with(described));
@@ -1141,19 +1279,39 @@ pub(crate) fn read_listed_batched(
             return;
         };
         // A container first resolved under another stage keeps that stage.
-        let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
+        let same = shaders
+            .iter()
+            .zip(listed.shaders())
+            .all(|(s, &(stage, _))| s.stage == stage);
         let p = super::make::Pending::new_described(shaders, graphics, described);
-        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        keys.insert(if same {
+            p.key().to_owned()
+        } else {
+            listed.key_with(described)
+        });
         batch.push(p);
         if batch.len() >= batch_size {
-            hand_batch(std::mem::replace(&mut batch, Vec::with_capacity(batch_size)));
+            hand_batch(std::mem::replace(
+                &mut batch,
+                Vec::with_capacity(batch_size),
+            ));
         }
     });
     if !batch.is_empty() {
         hand_batch(batch);
     }
-    let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+    let fingerprints = SeedFingerprints {
+        list: list_fingerprint,
+        shaders: shaders_fingerprint,
+    };
+    Ok(ListedRead {
+        keys,
+        whole,
+        shaders: stored.hashes(),
+        shaders_whole,
+        fingerprints,
+        without_shader,
+    })
 }
 
 #[cfg(test)]
@@ -1189,13 +1347,20 @@ mod tests {
         let mut visited = 0;
         assert_eq!(visit_listed(&file, |_| visited += 1), whole);
         assert_eq!(visited, 1);
-        assert_eq!(visit_listed(b"wrong tag", |_| panic!("unexpected recipe")), 0);
+        assert_eq!(
+            visit_listed(b"wrong tag", |_| panic!("unexpected recipe")),
+            0
+        );
     }
 
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_catalog_peak() {
-        let Some(dir) = luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let Some(dir) =
+            luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
         let bytes = std::fs::read(dir.join(FILE)).unwrap();
         fn run_mode<'a>(
             bytes: &'a [u8],
@@ -1213,7 +1378,11 @@ mod tests {
             let mut states = GraphicsStates::default();
             let mut consume = |record: &Listed<'a>| {
                 count += 1;
-                let key = if cached { record.key_cached(&mut states) } else { record.key() };
+                let key = if cached {
+                    record.key_cached(&mut states)
+                } else {
+                    record.key()
+                };
                 hash.update(key.as_bytes());
                 let cap = capacity(record);
                 total += cap;
@@ -1226,12 +1395,30 @@ mod tests {
                 records.iter().for_each(consume);
                 (whole, records.capacity())
             };
-            let peak = slots * std::mem::size_of::<Listed<'a>>() + if mode != "uncached_parse" { largest } else { total };
-            (count, whole, hash.finalize(), states.0.len(), peak, start.elapsed().as_millis())
+            let peak = slots * std::mem::size_of::<Listed<'a>>()
+                + if mode != "uncached_parse" {
+                    largest
+                } else {
+                    total
+                };
+            (
+                count,
+                whole,
+                hash.finalize(),
+                states.0.len(),
+                peak,
+                start.elapsed().as_millis(),
+            )
         }
         let mut expected = None;
-        for (mode, cached) in [("uncached_visit", false), ("cached_visit", true), ("cached_visit", true), ("uncached_parse", false)] {
-            let (count, whole, digest, unique_states, peak, elapsed_ms) = run_mode(&bytes, mode, cached);
+        for (mode, cached) in [
+            ("uncached_visit", false),
+            ("cached_visit", true),
+            ("cached_visit", true),
+            ("uncached_parse", false),
+        ] {
+            let (count, whole, digest, unique_states, peak, elapsed_ms) =
+                run_mode(&bytes, mode, cached);
             assert!(count > 0);
             let result = (count, whole, digest);
             assert_eq!(*expected.get_or_insert(result), result);
@@ -1257,9 +1444,18 @@ mod tests {
         let (mut stored, stored_whole) = ListedShaders::new(&file);
         assert_eq!(stored_whole, whole as u64);
         assert_eq!(stored.hashes(), HashSet::from([live.hash.clone()]));
-        assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
+        assert!(
+            stored
+                .resolve("pixel", short_hash(blake3::hash(b"absent")))
+                .is_none()
+        );
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
-        for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(
+                &live,
+                &stored.resolve_hex("pixel", &live.hash).unwrap()
+            ));
+        }
     }
 
     #[test]
@@ -1310,7 +1506,10 @@ mod tests {
             ..Noted::default()
         }));
         let mut disk = None;
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert!(matches!(
+            save_to(&dir, &mut disk, &noted, append_shaders),
+            Some(Ok((0, 0)))
+        ));
         assert_eq!(
             read_key_file(&dir, DRAWN_FILE),
             HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
@@ -1322,7 +1521,10 @@ mod tests {
             n.fresh_drawn.push("aaa".to_owned());
             n.fresh_drawn.push("ccc".to_owned());
         }
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert!(matches!(
+            save_to(&dir, &mut disk, &noted, append_shaders),
+            Some(Ok((0, 0)))
+        ));
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
@@ -1337,9 +1539,18 @@ mod tests {
             let buf = hex_u64(h);
             assert_eq!(std::str::from_utf8(&buf).unwrap(), &full.to_hex()[..16]);
         }
-        assert_eq!(std::str::from_utf8(&hex_u64(0)).unwrap(), "0000000000000000");
-        assert_eq!(std::str::from_utf8(&hex_u64(0x0001_0203_abcd_ef09)).unwrap(), "00010203abcdef09");
-        assert_eq!(std::str::from_utf8(&hex_u64(u64::MAX)).unwrap(), "ffffffffffffffff");
+        assert_eq!(
+            std::str::from_utf8(&hex_u64(0)).unwrap(),
+            "0000000000000000"
+        );
+        assert_eq!(
+            std::str::from_utf8(&hex_u64(0x0001_0203_abcd_ef09)).unwrap(),
+            "00010203abcdef09"
+        );
+        assert_eq!(
+            std::str::from_utf8(&hex_u64(u64::MAX)).unwrap(),
+            "ffffffffffffffff"
+        );
     }
 
     #[test]
@@ -1399,7 +1610,10 @@ mod tests {
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             InstanceDataStepRate: 0,
         };
-        let layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 1 };
+        let layout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: &elem,
+            NumElements: 1,
+        };
         let mut layout_sub = [0u64; 3];
         layout_sub[0] = u64::from(INPUT_LAYOUT);
         let mut mask_sub = [0u8; 8];
@@ -1410,11 +1624,20 @@ mod tests {
         let mut expected = GraphicsState::default();
         let default_desc = expected.describe().to_owned();
         unsafe {
-            layout_sub.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
+            layout_sub
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(8)
+                .cast::<D3D12_INPUT_LAYOUT_DESC>()
+                .write_unaligned(layout);
             assert!(expected.read(INPUT_LAYOUT, layout_sub.as_ptr().cast()));
             assert!(expected.read(9, mask_sub.as_ptr()));
         }
-        assert_ne!(expected.describe(), default_desc, "describe cache must invalidate on mutation");
+        assert_ne!(
+            expected.describe(),
+            default_desc,
+            "describe cache must invalidate on mutation"
+        );
 
         // Record two recipes with the same graphics state bytes and one with a different mask.
         let mut rec_a = Record::new(true);
@@ -1453,7 +1676,10 @@ mod tests {
         let g_a = recipes[0].graphics_cached(&mut cache).0.unwrap();
         let g_b = recipes[1].graphics_cached(&mut cache).0.unwrap();
         let g_c = recipes[2].graphics_cached(&mut cache).0.unwrap();
-        assert!(Arc::ptr_eq(&g_a, &g_b), "identical state slices should share one Arc<GraphicsState>");
+        assert!(
+            Arc::ptr_eq(&g_a, &g_b),
+            "identical state slices should share one Arc<GraphicsState>"
+        );
         assert!(!Arc::ptr_eq(&g_a, &g_c));
         assert_eq!(g_a.describe(), expected.describe());
         // Golden values captured on unmodified main (16a6aa1) for recipe `rec_a`
@@ -1489,25 +1715,31 @@ mod tests {
     fn bench_listed_startup_separate_process() {
         use std::collections::HashMap;
         use std::time::Instant;
-        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         fn mem_mib() -> (f64, f64) {
             let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
             pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
             let ok = unsafe {
-                K32GetProcessMemoryInfo(
-                    GetCurrentProcess(),
-                    (&raw mut pmc).cast(),
-                    pmc.cb,
-                )
+                K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), pmc.cb)
             };
             assert_ne!(ok, 0);
-            (pmc.PrivateUsage as f64 / (1024.0 * 1024.0), pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
+            (
+                pmc.PrivateUsage as f64 / (1024.0 * 1024.0),
+                pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0),
+            )
         }
 
-        let Some(dir) = luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        let mode = luna_core::config::env_var_result("LIST_BENCH_MODE").unwrap_or_else(|_| "full".to_owned());
+        let Some(dir) =
+            luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let mode = luna_core::config::env_var_result("LIST_BENCH_MODE")
+            .unwrap_or_else(|_| "full".to_owned());
         let share_states = mode != "parse_only";
         let io_start = Instant::now();
         let shader_bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
@@ -1556,7 +1788,11 @@ mod tests {
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
         use std::time::Instant;
-        let Some(dir) = luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let Some(dir) =
+            luna_core::config::env_var_os("LIST_BENCH_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
         let list_bytes = std::fs::read(dir.join(FILE)).unwrap();
         let recipes = parse(&list_bytes).0;
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
@@ -1568,8 +1804,11 @@ mod tests {
             let mut fingerprint = blake3::Hasher::new();
             for r in &recipes {
                 for &(stage, short) in r.shaders() {
-                    let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.0.get(&short).unwrap().1) };
+                    let s = if fast {
+                        stored.resolve(stage, short).unwrap()
+                    } else {
+                        super::super::shader(stage, stored.0.get(&short).unwrap().1)
+                    };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;
@@ -1577,7 +1816,12 @@ mod tests {
             }
             let digest = fingerprint.finalize();
             assert_eq!(expected.get_or_insert(digest), &digest);
-            println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
+            println!(
+                "listed resolver cached={fast} records={} references={used} containers={} ms={:.2}",
+                recipes.len(),
+                stored.0.len(),
+                began.elapsed().as_secs_f64() * 1000.0
+            );
         }
     }
 }
@@ -1594,7 +1838,10 @@ mod seed_tests {
         let dir = std::env::temp_dir().join(format!(
             "larp-seed-{tag}-{}-{}-{seq}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1636,7 +1883,10 @@ mod seed_tests {
     }
 
     fn write_catalog(dir: &Path, key_files: bool) {
-        let (c1, c2) = (b"first stored container".as_slice(), b"second stored container".as_slice());
+        let (c1, c2) = (
+            b"first stored container".as_slice(),
+            b"second stored container".as_slice(),
+        );
         let (h1, h2) = (stored_short(c1), stored_short(c2));
         let unstored = stored_short(b"never stored");
         let a = body(&[(1, h1)], false);
@@ -1677,15 +1927,28 @@ mod seed_tests {
             let seeded = disk.into_inner().unwrap().unwrap();
             // Left for the first save to check against the files, which
             // are as the seed read them.
-            let fingerprints = seeded.seed.unwrap_or_else(|| panic!("{name}: not left to check"));
+            let fingerprints = seeded
+                .seed
+                .unwrap_or_else(|| panic!("{name}: not left to check"));
             let expect_missing = name == "empty";
-            assert_eq!(fingerprints.list == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
-            assert_eq!(fingerprints.shaders == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
+            assert_eq!(
+                fingerprints.list == FileFingerprint::Missing,
+                expect_missing,
+                "{name}: {fingerprints:?}"
+            );
+            assert_eq!(
+                fingerprints.shaders == FileFingerprint::Missing,
+                expect_missing,
+                "{name}: {fingerprints:?}"
+            );
             // Trusted only where no torn record or unknown tag follows the
             // last whole record: elsewhere the first save reads and repairs.
             assert_eq!(seeded.still_seeded(&dir), name == "empty", "{name}");
             // Every other field as a save reads it.
-            let seeded = Disk { seed: None, ..seeded };
+            let seeded = Disk {
+                seed: None,
+                ..seeded
+            };
             let read = Disk::read(&dir).unwrap();
             assert_eq!(seeded, read, "{name}");
             if name == "full" {
@@ -1709,8 +1972,17 @@ mod seed_tests {
     /// records, as one that read the files itself would.
     #[test]
     fn a_first_save_keeps_records_appended_since_the_seed() {
-        let (ours, theirs, mine) = (body(&[(1, 1)], false), body(&[(1, 2)], false), body(&[(1, 3)], false));
-        let noted_mine = || Mutex::new(Some(Noted { fresh: vec![("mine".to_owned(), mine.clone())], ..Noted::default() }));
+        let (ours, theirs, mine) = (
+            body(&[(1, 1)], false),
+            body(&[(1, 2)], false),
+            body(&[(1, 3)], false),
+        );
+        let noted_mine = || {
+            Mutex::new(Some(Noted {
+                fresh: vec![("mine".to_owned(), mine.clone())],
+                ..Noted::default()
+            }))
+        };
         for grown in [false, true] {
             let dir = temp_dir(if grown { "grown" } else { "unchanged" });
             std::fs::write(dir.join(FILE), file_of(TAG, &[&ours], None)).unwrap();
@@ -1723,9 +1995,19 @@ mod seed_tests {
             } else {
                 &[&ours]
             };
-            assert!(matches!(save_to(&dir, &mut disk, &noted_mine(), append_shaders), Some(Ok((1, _)))), "{grown}");
+            assert!(
+                matches!(
+                    save_to(&dir, &mut disk, &noted_mine(), append_shaders),
+                    Some(Ok((1, _)))
+                ),
+                "{grown}"
+            );
             let after: Vec<&[u8]> = before.iter().copied().chain([mine.as_slice()]).collect();
-            assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &after, None), "{grown}");
+            assert_eq!(
+                std::fs::read(dir.join(FILE)).unwrap(),
+                file_of(TAG, &after, None),
+                "{grown}"
+            );
             let disk = disk.unwrap();
             assert!(disk.seed.is_none(), "{grown}: checked once");
             assert_eq!(disk.keys.len(), after.len(), "{grown}");
@@ -1767,13 +2049,22 @@ mod seed_tests {
                 }
                 "in-place" => {
                     let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                        .unwrap();
                     file.write_all(&replaced).unwrap();
-                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
+                    file.set_modified(then + std::time::Duration::from_secs(2))
+                        .unwrap();
                 }
                 "in-place-same-mtime" => {
                     let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                        .unwrap();
                     file.write_all(&replaced).unwrap();
                     file.set_modified(then).unwrap();
                     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
@@ -1781,18 +2072,38 @@ mod seed_tests {
                 _ => unreachable!(),
             }
             assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
-            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
+            assert!(
+                !disk.as_ref().unwrap().still_seeded(&dir),
+                "mode={mode}: replacement seen"
+            );
 
             let noted = Mutex::new(Some(Noted::default()));
             let mut record = Record::new(false);
             record.shader(&a);
             let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
-            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
-            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
+            noted
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .note(&key, &record, std::slice::from_ref(&a));
+            assert!(
+                matches!(
+                    save_to(&dir, &mut disk, &noted, append_shaders),
+                    Some(Ok((1, 1)))
+                ),
+                "mode={mode}"
+            );
 
             let mut stored = Vec::new();
-            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| {
+                stored.push(body.to_vec())
+            });
+            assert_eq!(
+                stored,
+                [b.container.clone(), a.container.clone()],
+                "mode={mode}: A written again"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -1828,7 +2139,10 @@ mod seed_tests {
         let dir = temp_dir("missing");
         assert_eq!(container_bytes_in(&dir).unwrap(), Vec::<u8>::new());
         assert_eq!(list_bytes_in(&dir).unwrap(), Vec::<u8>::new());
-        assert_eq!(visit_listed(&list_bytes_in(&dir).unwrap(), |_| panic!("no record")), 0);
+        assert_eq!(
+            visit_listed(&list_bytes_in(&dir).unwrap(), |_| panic!("no record")),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

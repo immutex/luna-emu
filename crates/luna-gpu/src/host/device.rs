@@ -17,7 +17,6 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             require_shader_caps(&host.device);
@@ -44,7 +43,9 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
             size_of_val(&options) as u32,
         )
     };
-    asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
+    asked
+        .is_ok()
+        .then_some(options.BarycentricsSupported.as_bool())
 }
 
 /// Whether the device runs mesh shaders at shader model 6.6
@@ -75,7 +76,9 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
             size_of_val(&model) as u32,
         )
     };
-    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+    asked
+        .is_ok()
+        .then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
 }
 
 /// What a host device's non-optional D3D12 shader capabilities
@@ -96,7 +99,10 @@ pub(super) enum RequiredShaderCaps {
 /// The verdict for a device's `SV_Barycentrics` and SM 6.6 mesh shader probes
 /// (`None`: the query failed). Any confirmed `Some(false)` refuses startup even
 /// if the other query returned `None`.
-pub(super) fn required_shader_caps(barycentrics: Option<bool>, mesh_shaders: Option<bool>) -> RequiredShaderCaps {
+pub(super) fn required_shader_caps(
+    barycentrics: Option<bool>,
+    mesh_shaders: Option<bool>,
+) -> RequiredShaderCaps {
     let missing_barycentrics = barycentrics == Some(false);
     let missing_mesh_shaders = mesh_shaders == Some(false);
     if missing_barycentrics || missing_mesh_shaders {
@@ -132,7 +138,11 @@ pub(super) const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities
 
 /// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
 /// shaders stops with. There is no software fallback for either capability.
-pub(super) fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
+pub(super) fn shader_caps_refusal(
+    missing_barycentrics: bool,
+    missing_mesh_shaders: bool,
+    wine: bool,
+) -> String {
     let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
     format!(
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
@@ -181,7 +191,10 @@ pub(super) fn require_shader_caps(device: &ID3D12Device) {
 #[cfg(test)]
 #[test]
 pub(super) fn required_shader_caps_covers_all_probe_combinations() {
-    assert_eq!(required_shader_caps(Some(true), Some(true)), RequiredShaderCaps::Supported);
+    assert_eq!(
+        required_shader_caps(Some(true), Some(true)),
+        RequiredShaderCaps::Supported
+    );
 
     assert_eq!(
         required_shader_caps(Some(false), Some(true)),
@@ -321,7 +334,11 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
     };
     asked.is_ok().then_some(options.RaytracingTier.0)
 }
@@ -332,7 +349,8 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs larp supports are listed.
-pub(super) const SUPPORTED_GPUS: &str = "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
+pub(super) const SUPPORTED_GPUS: &str =
+    "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -374,7 +392,9 @@ pub(super) fn require_ray_queries(device: &ID3D12Device) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
-            tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
+            tracing::warn!(
+                "host device: the ray-tracing tier could not be read; host ray tracing stays off"
+            )
         }
         RayQueries::AllowedWithout => tracing::warn!(
             tier = %tier_text(tier.unwrap_or(0)),
@@ -404,9 +424,18 @@ pub(super) fn only_a_device_without_ray_tracing_is_refused() {
     assert_eq!(ray_queries(none, false), RayQueries::Refused);
     assert_eq!(ray_queries(none, true), RayQueries::AllowedWithout);
     for allow in [false, true] {
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow), RayQueries::Partial);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow), RayQueries::Supported);
+        assert_eq!(
+            ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow),
+            RayQueries::Partial
+        );
+        assert_eq!(
+            ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow),
+            RayQueries::Supported
+        );
+        assert_eq!(
+            ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow),
+            RayQueries::Supported
+        );
         assert_eq!(ray_queries(None, allow), RayQueries::Unknown);
     }
 }
@@ -415,12 +444,22 @@ pub(super) fn only_a_device_without_ray_tracing_is_refused() {
 #[test]
 pub(super) fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LARP_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+    for part in [
+        "DXR tier 0.0",
+        "tier 1.1",
+        "RX 5000",
+        "LARP_ALLOW_NO_RT=1",
+        "not a lost device",
+        SUPPORTED_GPUS,
+    ] {
         assert!(native.contains(part), "{part:?} in {native}");
     }
     assert!(!native.contains("vkd3d"), "{native}");
     assert!(ray_queries_refusal(0, true).contains("nodxr"));
-    assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
+    assert!(
+        ray_queries_partial(true).contains("nodxr")
+            && !ray_queries_partial(false).contains("nodxr")
+    );
 }
 
 #[cfg(test)]
@@ -432,7 +471,10 @@ pub(super) fn tiers_are_written_as_their_version() {
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
-pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+pub(crate) fn windows_pipeline_identity(
+    adapter: &IDXGIAdapter3,
+    pix: bool,
+) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
     // The LUID addresses this adapter in the current boot. Windows returns a
@@ -471,7 +513,10 @@ pub(super) fn adapter_identity_name(
     display_path: Option<&[u16]>,
 ) -> (Vec<u16>, bool) {
     if let Some(path) = display_path
-        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
+        && let Some(end) = path
+            .iter()
+            .position(|&unit| unit == 0)
+            .filter(|&end| end != 0)
     {
         return (path[..=end].to_vec(), false);
     }
@@ -486,7 +531,12 @@ pub(super) fn adapter_identity_name(
     (name, true)
 }
 
-pub(super) fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+pub(super) fn adapter_identity(
+    desc: &DXGI_ADAPTER_DESC1,
+    name: &[u16],
+    driver: u64,
+    pix: bool,
+) -> Option<WindowsIdentity> {
     if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
         || desc.VendorId == 0
         || desc.DeviceId == 0
@@ -494,7 +544,10 @@ pub(super) fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: 
     {
         return None;
     }
-    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let end = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .filter(|&end| end != 0)?;
     let mut hash = blake3::Hasher::new();
     for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
         hash.update(&id.to_le_bytes());
@@ -503,13 +556,21 @@ pub(super) fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: 
         let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
         hash.update(&unit.to_le_bytes());
     }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+    Some(WindowsIdentity {
+        adapter: *hash.finalize().as_bytes(),
+        driver,
+        pix,
+    })
 }
 
 #[cfg(test)]
 #[test]
 pub(super) fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
-    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let mut desc = DXGI_ADAPTER_DESC1 {
+        VendorId: 1,
+        DeviceId: 2,
+        ..Default::default()
+    };
     let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
     desc.AdapterLuid.LowPart = 3;
     desc.AdapterLuid.HighPart = 4;
@@ -561,7 +622,11 @@ pub(super) fn headless_adapters_are_named_by_their_description() {
     let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
     assert_eq!(identity.adapter, recased.adapter);
 
-    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
+    let other = DXGI_ADAPTER_DESC1 {
+        VendorId: 0x10de,
+        DeviceId: 0x1f02,
+        ..desc
+    };
     let (other_name, _) = adapter_identity_name(&other, None);
     let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
     assert_ne!(identity.adapter, other_identity.adapter);
@@ -592,7 +657,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
                         "D3D12 debug layer: not available, no interface (LARP_D3D12_DEBUG)"
                     ),
                 },
-                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)")
+                }
             }
             // GPU-based validation (`LARP_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
@@ -625,9 +692,13 @@ pub(super) fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (LARP_D3D12_DRED): breadcrumbs and page faults");
+                tracing::info!(
+                    "device-removed data on (LARP_D3D12_DRED): breadcrumbs and page faults"
+                );
             } else {
-                tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
+                tracing::warn!(
+                    "device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it"
+                );
             }
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
@@ -635,7 +706,11 @@ pub(super) fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        tracing::info!(
+            build = build_name(),
+            "LarpCity (github.com/larpcity/larp): larp build {}",
+            build_name()
+        );
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -659,10 +734,18 @@ pub(super) fn create() -> windows::core::Result<Host> {
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+            tracing::info!(
+                min = o1.WaveLaneCountMin,
+                max = o1.WaveLaneCountMax,
+                "host device: wave lanes"
+            );
             luna_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
         let messages = debug
@@ -683,10 +766,11 @@ pub(super) fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
+        let copy_queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -708,8 +792,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
             );
         }
         let is_software = adapter.as_ref().is_some_and(|a| {
-            a.GetDesc1()
-                .is_ok_and(|d| d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0)
+            a.GetDesc1().is_ok_and(|d| {
+                d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+            })
         });
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_f16 = !is_software
@@ -724,7 +809,11 @@ pub(super) fn create() -> windows::core::Result<Host> {
         luna_shader::emit::set_host_uses_native_f16(native_f16);
         tracing::info!(native_f16, "host device: native 16-bit shader ops");
         if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+            set_windows_identity(
+                adapter
+                    .as_ref()
+                    .and_then(|adapter| windows_pipeline_identity(adapter, pix)),
+            );
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -760,10 +849,15 @@ pub(super) fn create() -> windows::core::Result<Host> {
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 pub(super) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+    if let Ok(factory) =
+        unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+    {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            )
         } {
             idx += 1;
             let desc = unsafe { adapter.GetDesc1() }.ok();
@@ -775,15 +869,20 @@ pub(super) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device>
             let name = desc
                 .as_ref()
                 .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            let created =
+                unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+                    .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
@@ -826,8 +925,10 @@ pub(super) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device>
         }
     }
     let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
-    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+        .map_err(|e| last_err.clone().unwrap_or(e))?;
+    let device =
+        device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
@@ -846,7 +947,11 @@ pub(super) fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {
         device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
             .is_ok()
     };
     if !ok || !options.EnhancedBarriersSupported.as_bool() {
@@ -918,17 +1023,20 @@ pub(super) fn dred_markers_on() -> bool {
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
-pub(super) static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(super) static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The indirect budget the lists spent since the last frame line (a run
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
 /// that spent all of it (their later records ran empty).
-pub(super) static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(super) static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What the clamp noted about the records it bounded (budget words 5 and
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
-pub(super) static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(super) static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// `LARP_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
@@ -1010,4 +1118,3 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
         let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
     }
 }
-

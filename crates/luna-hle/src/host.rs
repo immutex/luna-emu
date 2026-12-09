@@ -93,6 +93,7 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
 }
 
 mod imp {
+    use luna_core::LockOrPoison as _;
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::sync::{LazyLock, Mutex};
@@ -121,7 +122,7 @@ mod imp {
 
     fn module(dll: &str) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = MODULES.lock_or_poison();
         if let Some(&m) = cache.get(&key) {
             return Some(m);
         }

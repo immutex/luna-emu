@@ -44,6 +44,7 @@
 
 pub(crate) mod abi;
 
+use luna_core::LockOrPoison as _;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -100,11 +101,14 @@ pub(crate) fn draw_hudless(
         None => return,
     };
     let target = {
-        let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = HUDLESS.lock_or_poison();
         match held.as_ref().filter(|(_, s, f)| *s == size && *f == out.0) {
             Some((t, _, _)) => t.clone(),
             None => {
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: u64::from(size[0]),
@@ -112,7 +116,10 @@ pub(crate) fn draw_hudless(
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: out,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                     ..Default::default()
@@ -144,15 +151,32 @@ pub(crate) fn draw_hudless(
     // SAFETY: an open list of ours; our texture at rest; the copy at rest as
     // a copy's destination, or the scene readable as the caller says.
     unsafe {
-        let mut before = vec![t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+        let mut before = vec![t(
+            &target,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )];
         if copy.is_some() {
-            before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+            before.push(t(
+                &source,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            ));
         }
         list.ResourceBarrier(&before);
-        let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
-        let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+        let drawn =
+            crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
+        let mut after = vec![t(
+            &target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )];
         if copy.is_some() {
-            after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+            after.push(t(
+                &source,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ));
         }
         list.ResourceBarrier(&after);
         if !drawn {
@@ -197,7 +221,7 @@ fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
     if !HUDLESS_DRAWN.swap(false, AcqRel) {
         return None;
     }
-    let held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = HUDLESS.lock_or_poison();
     held.as_ref().map(|(t, s, _)| (t.clone(), *s))
 }
 
@@ -217,7 +241,9 @@ pub fn backend_streamline() -> bool {
     *ON.get_or_init(|| {
         let on = asks_streamline(luna_core::config::env_var_os("FG_BACKEND").as_deref());
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            tracing::info!(
+                "frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)"
+            );
         }
         on || PREFERRED.load(Acquire)
     })
@@ -329,7 +355,11 @@ pub(crate) fn reflex_ready() -> bool {
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        luna_core::config::env_var_result("SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+        luna_core::config::env_var_result("SL_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(4)
     })
 }
 
@@ -339,13 +369,18 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(v) = luna_core::config::env_var_os("STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
+    usual_dirs()
+        .into_iter()
+        .find(|d| d.join(INTERPOSER).is_file())
 }
 
 /// The usual places of Streamline's folder, in the order they are tried.
 fn usual_dirs() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
@@ -357,7 +392,12 @@ fn usual_dirs() -> Vec<PathBuf> {
 
 /// What Streamline loads from its folder for frame generation, besides the
 /// interposer: the plugins of the features [`init`] asks for.
-const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+const PLUGINS: [&str; 4] = [
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+];
 
 /// A file of Streamline's that is not there, and the folders it was looked
 /// for in.
@@ -372,14 +412,21 @@ pub struct MissingFile {
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match luna_core::config::env_var_os("STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-            Some(v) => vec![PathBuf::from(v)],
-            None => usual_dirs(),
-        };
-        return Err(MissingFile { file: INTERPOSER, searched });
+        let searched =
+            match luna_core::config::env_var_os("STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+                Some(v) => vec![PathBuf::from(v)],
+                None => usual_dirs(),
+            };
+        return Err(MissingFile {
+            file: INTERPOSER,
+            searched,
+        });
     };
     match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
-        Some(&file) => Err(MissingFile { file, searched: vec![dir] }),
+        Some(&file) => Err(MissingFile {
+            file,
+            searched: vec![dir],
+        }),
         None => Ok(dir),
     }
 }
@@ -413,24 +460,34 @@ fn load_and_init() -> Result<(), String> {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
     if luna_core::config::env_var_result("STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
-        tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
+        tracing::warn!(
+            "Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)"
+        );
     } else {
         verify_signature(&path)?;
     }
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    let dlss_dir = crate::dlss::model_folder()
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir());
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = luna_core::config::env_var_os("STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
+    let log_dir = luna_core::config::env_var_os("STREAMLINE_LOG")
+        .filter(|v| !v.is_empty() && v != "0")
+        .map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
-        log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
+        log_level: if log_dir.is_some() {
+            abi::LOG_VERBOSE
+        } else {
+            abi::LOG_DEFAULT
+        },
         paths_to_plugins: paths.as_ptr(),
         num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
@@ -454,7 +511,10 @@ fn load_and_init() -> Result<(), String> {
     // SAFETY: a filled preferences structure; the library copies what it keeps.
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
     if code != 0 {
-        return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
+        return Err(format!(
+            "slInit failed: {} ({code})",
+            abi::result_name(code)
+        ));
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
@@ -473,10 +533,17 @@ fn load_and_init() -> Result<(), String> {
         let code = unsafe { (sl.is_feature_supported)(feature, &info) };
         let needs = requirements(sl, feature);
         if code == abi::RESULT_OK {
-            tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
+            tracing::info!(
+                requirements = needs,
+                "Streamline: {name} is supported on this GPU"
+            );
             true
         } else {
-            tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
+            tracing::warn!(
+                requirements = needs,
+                "Streamline: {name} is not supported here: {} ({code})",
+                abi::result_name(code)
+            );
             false
         }
     };
@@ -490,7 +557,9 @@ fn load_and_init() -> Result<(), String> {
         "Streamline loaded (manual hooking, no downloads)"
     );
     if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+        return Err(
+            "DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into(),
+        );
     }
     SUPPORTED.store(true, Release);
     Ok(())
@@ -510,8 +579,16 @@ fn requirements(sl: &Sl, feature: u32) -> String {
         r.os_version_required,
         r.driver_version_detected,
         r.driver_version_required,
-        if r.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 { ", hardware GPU scheduling" } else { "" },
-        if r.flags & abi::REQUIRES_VSYNC_OFF != 0 { ", v-sync off" } else { "" },
+        if r.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 {
+            ", hardware GPU scheduling"
+        } else {
+            ""
+        },
+        if r.flags & abi::REQUIRES_VSYNC_OFF != 0 {
+            ", v-sync off"
+        } else {
+            ""
+        },
     )
 }
 
@@ -543,8 +620,15 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
                 .GetDesc1()
                 .ok()?,
         };
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        Some((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.AdapterLuid,
+        ))
     }
 }
 
@@ -598,7 +682,8 @@ fn wide(path: &Path) -> Vec<u16> {
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
 /// is duplicated into `<exe>\streamline` (issue #1080).
 fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
+    let primary =
+        std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
     let mut dirs = vec![primary.clone()];
     if let Some(dlss) = dlss_dir {
         let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
@@ -661,15 +746,24 @@ fn verify_signature(path: &Path) -> Result<(), String> {
 
 fn load(path: &Path) -> Result<Sl, String> {
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
     };
     let file = wide(path);
     // Its own folder and System32 only, never the current folder.
     // SAFETY: a NUL-terminated full path.
-    let module =
-        unsafe { LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let module = unsafe {
+        LoadLibraryExW(
+            file.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if module.is_null() {
-        return Err(format!("{INTERPOSER} did not load ({})", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{INTERPOSER} did not load ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     let library = Library(module);
     let find = |name: &CStr| {
@@ -796,7 +890,10 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
-        tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off",
+            abi::result_name(code)
+        );
         return None;
     }
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
@@ -804,7 +901,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
         if code != 0 || f.is_null() {
-            tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            tracing::warn!(
+                "Streamline: no {} ({}, {code})",
+                name.to_string_lossy(),
+                abi::result_name(code)
+            );
             return None;
         }
         Some(f)
@@ -816,22 +917,43 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         };
     }
     let functions = Functions {
-        dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
-        dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
-        reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        dlssg_set_options: f!(
+            abi::FEATURE_DLSS_G,
+            c"slDLSSGSetOptions",
+            abi::SlDlssgSetOptions
+        ),
+        dlssg_get_state: f!(
+            abi::FEATURE_DLSS_G,
+            c"slDLSSGGetState",
+            abi::SlDlssgGetState
+        ),
+        reflex_set_options: f!(
+            abi::FEATURE_REFLEX,
+            c"slReflexSetOptions",
+            abi::SlReflexSetOptions
+        ),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
-    let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
-    let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
+    let reflex = functions.reflex_set_options.is_some()
+        && functions.reflex_sleep.is_some()
+        && functions.pcl_set_marker.is_some();
+    let have =
+        reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
-    let queue = if have { proxied_queue(sl, device) } else { None };
+    let queue = if have {
+        proxied_queue(sl, device)
+    } else {
+        None
+    };
     FG_READY.store(queue.is_some(), Release);
     if queue.is_none() {
-        tracing::warn!("Streamline: DLSS Frame Generation stays off: the device hand-over did not complete");
+        tracing::warn!(
+            "Streamline: DLSS Frame Generation stays off: the device hand-over did not complete"
+        );
     }
     queue
 }
@@ -842,12 +964,18 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // that holds its own reference to the device.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == device.as_raw() {
-        tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: the device was not upgraded: {} ({code})",
+            abi::result_name(code)
+        );
         return None;
     }
     // SAFETY: the proxy's one reference, now ours.
     let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
     // SAFETY: plain queue creation through the proxy.
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
         Ok(q) => q,
@@ -860,19 +988,29 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: a proxy queue; the native one comes back with a reference.
     let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
     if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: no native queue behind the proxy: {} ({code})",
+            abi::result_name(code)
+        );
         return None;
     }
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    tracing::info!(
+        "Streamline: the direct queue was made through the device proxy (frame generation)"
+    );
+    let _ = PROXIES.set(Proxies {
+        _device: proxy_device,
+        queue: proxy_queue,
+    });
     Some(native)
 }
 
 /// Streamline's proxy of `factory` and its proxy of the direct queue, for
 /// the swap chain; `None` where frame generation through it is not ready.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+pub(crate) fn swap_chain_factory(
+    factory: &IDXGIFactory2,
+) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
     if !FG_READY.load(Acquire) {
         return None;
     }
@@ -882,7 +1020,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: the DXGI factory was not upgraded: {} ({code})",
+            abi::result_name(code)
+        );
         FG_READY.store(false, Release);
         return None;
     }
@@ -893,7 +1034,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
-        tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        tracing::info!(
+            buffers = buffers(),
+            "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents"
+        );
     } else {
         FG_READY.store(false, Release);
         tracing::warn!(
@@ -920,7 +1064,9 @@ fn index(frame: u64) -> u32 {
 
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
-    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
+    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
+        return -1;
+    };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
@@ -935,16 +1081,25 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
-    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
-    let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
+        return -1;
+    };
+    let Some(token) = frame_token(sl, index(frame)) else {
+        return -1;
+    };
     // SAFETY: a live frame token.
     unsafe { sleep(token) }
 }
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
-    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
-    let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker))
+    else {
+        return -1;
+    };
+    let Some(token) = frame_token(sl, index(frame)) else {
+        return -1;
+    };
     // SAFETY: a live frame token.
     unsafe { marker(kind, token) }
 }
@@ -984,17 +1139,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if !live() {
         return;
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
+        return;
+    };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock_or_poison();
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
-            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+            once!(
+                warn,
+                "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex"
+            );
         }
         switch(functions, state, false, wanted, size);
         return;
@@ -1051,10 +1211,29 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let tags = [
+            abi::BUFFER_DEPTH,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::BUFFER_HUDLESS_COLOR,
+        ]
+        .map(|kind| {
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                kind,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            )
+        });
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        unsafe {
+            (sl.set_tag_for_frame)(
+                token,
+                &viewport,
+                tags.as_ptr(),
+                tags.len() as u32,
+                std::ptr::null_mut(),
+            )
+        };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
@@ -1070,7 +1249,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
-    let Some(set_options) = functions.dlssg_set_options else { return };
+    let Some(set_options) = functions.dlssg_set_options else {
+        return;
+    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
@@ -1081,12 +1262,23 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.color_height = size[1];
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
-        let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+        let code = functions
+            .dlssg_get_state
+            .map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if code == 0 {
+            s.num_frames_to_generate_max.clamp(1, 5)
+        } else {
+            1
+        };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        tracing::info!(
+            most = state.most,
+            native_most,
+            code,
+            "Streamline: DLSS Frame Generation: most frames generated to each on this card"
+        );
     } else if on && state.native_most != 0 && !state.stepped_down {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {
@@ -1101,7 +1293,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         crate::mfg::try_unlock_loaded_providers();
     }
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        let mut options = abi::DlssgOptions::new(if enable {
+            abi::DLSSG_ON
+        } else {
+            abi::DLSSG_OFF
+        });
         options.num_frames_to_generate = gen_count.max(1);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
@@ -1113,7 +1309,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(
+        on,
+        times = if on { generated + 1 } else { 1 },
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation switched"
+    );
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
@@ -1122,10 +1324,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.generated = generated;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+            let unlocked =
+                crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
             if unlocked > state.most {
                 state.most = unlocked;
-                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+                tracing::info!(
+                    most = state.most,
+                    "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load"
+                );
             }
         }
         if !on {
@@ -1166,7 +1372,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
 unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
-    once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
+    once!(
+        warn,
+        hresult = format_args!("{:#x}", code as u32),
+        "Streamline: DLSS Frame Generation: a present failed"
+    );
 }
 
 /// After the present: what DLSS-G says it showed.
@@ -1174,8 +1384,10 @@ pub(crate) fn after_present() {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        return;
+    };
+    let on = STATE.lock_or_poison().as_ref().is_some_and(|s| s.on);
     if !on {
         return;
     }
@@ -1203,8 +1415,10 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else {
+        return;
+    };
+    let mut state = STATE.lock_or_poison();
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1234,10 +1448,15 @@ pub(crate) fn status() -> Option<String> {
     if !live() {
         return Some("Streamline: not in (see the log).".to_owned());
     }
-    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = STATE.lock_or_poison();
     let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on => format!(
+            "DLSS-G through Streamline: {}x (shown {}x).",
+            s.generated + 1,
+            FG_PER.load(Relaxed)
+        ),
+        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs)."
+            .to_owned(),
     };
     drop(state);
     if let Some(note) = crate::mfg::status_note() {

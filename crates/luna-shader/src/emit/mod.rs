@@ -101,11 +101,10 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+pub(crate) mod by_hash;
 #[cfg(test)]
 mod load_tests;
-pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
-pub mod sites;
 mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -116,6 +115,7 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+pub mod sites;
 mod threading;
 pub mod validator;
 mod wave;
@@ -124,17 +124,20 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::StaticSampler;
 pub use lower::{
     host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32, host_waves_of_64,
     set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
+pub use sampler::StaticSampler;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MAX_DIRECT_SLOTS, MEMORY_FAULTS,
+    MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    is_direct_constant_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
+    view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -363,7 +366,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     if let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(
+                by_hash::hash(&c),
+                &format!("translated with its walks: {e}"),
+            ),
         }
     }
     translate_built(&c, &native, &p)
@@ -398,7 +404,9 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let mut position = outputs
         .into_iter()
         .find(|e| e.kind == 3)
-        .ok_or(ShaderError::Malformed("a first stage that writes no position"))?;
+        .ok_or(ShaderError::Malformed(
+            "a first stage that writes no position",
+        ))?;
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
@@ -407,14 +415,26 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let h = s.user_data_handle();
     s.user_data = 1;
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let r = s.op(
+        b,
+        "cbufferLoadLegacy.i32",
+        bitcode::Attr::ReadOnly,
+        s.t.cbuf_ret,
+        59,
+        &[h, row],
+    );
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data: vec![UserData {
+            index: 0,
+            slot: 0,
+            root: RootType::Other(USER_QUAD_MASK),
+            dword: 0,
+        }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -456,13 +476,18 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted()
+        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_built(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -500,12 +525,18 @@ pub fn live_quads_lowered() -> [u32; 2] {
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
 pub fn live_quad_kills(container: &[u8]) -> usize {
-    let Ok(c) = Container::parse(container) else { return 0 };
-    let Ok(native) = translated_program(&c) else { return 0 };
+    let Ok(c) = Container::parse(container) else {
+        return 0;
+    };
+    let Ok(native) = translated_program(&c) else {
+        return 0;
+    };
     if native.stage != HwStage::Ps {
         return 0;
     }
-    let Ok(p) = crate::spill::build(&native) else { return 0 };
+    let Ok(p) = crate::spill::build(&native) else {
+        return 0;
+    };
     let sources = structure::live_quad_sources(&p);
     let read: std::collections::HashSet<_> = p
         .blocks
@@ -518,7 +549,11 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
         .iter()
         .flat_map(|b| &b.insts)
         .filter(|i| i.write(ir::Reg::Scc).is_some_and(|s| read.contains(&s)))
-        .filter(|i| i.writes.iter().any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v)))
+        .filter(|i| {
+            i.writes
+                .iter()
+                .any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v))
+        })
         .count()
 }
 
@@ -526,14 +561,24 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
 /// [pixel reads within a quad, compute samples with implicit derivatives, `ds_bpermute_b32` in a
 /// compute wave of 64] ([`lower::lane_reads`]). Zeros for a program that does not build.
 pub fn lane_reads(container: &[u8]) -> [usize; 3] {
-    let Ok(c) = Container::parse(container) else { return [0; 3] };
-    let Ok(native) = translated_program(&c) else { return [0; 3] };
-    let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
+    let Ok(c) = Container::parse(container) else {
+        return [0; 3];
+    };
+    let Ok(native) = translated_program(&c) else {
+        return [0; 3];
+    };
+    let Ok(p) = crate::spill::build(&native) else {
+        return [0; 3];
+    };
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
 /// [`translate_built`] of one structurisation.
-fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_structured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -661,8 +706,15 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        // (each made where it is first tried: a program the first form takes never makes the
+        // second; `form` reads nothing the lowering of the first changes)
+        let mut forms = [None, None];
+        for (n, f) in forms.iter_mut().enumerate() {
+            *f = form(if n == 0 {
+                ir::without_early_outs(p)
+            } else {
+                ir::without_skips(p, false)
+            });
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
@@ -729,12 +781,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
@@ -897,13 +947,19 @@ fn widen_with(
     };
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    // `io::raise` of `p` (no branch made wide changes it), raised where the first round
+    // without the caller's asks for it and kept for every round after.
+    let mut raised: Option<io::Io> = None;
     loop {
-        let (made_st, made_io, tracked);
+        let (made_st, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
                 made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
+                if raised.is_none() {
+                    raised = Some(io::raise(p, native)?);
+                }
+                let made_io = raised.as_ref().expect("raised above");
                 let res = match &per_lane {
                     Some(res) => res,
                     None => {
@@ -911,7 +967,7 @@ fn widen_with(
                         &tracked
                     }
                 };
-                (&made_st, &made_io, res)
+                (&made_st, made_io, res)
             }
         };
         lower::take_needs();
@@ -983,10 +1039,15 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
-fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
-    let wide: std::collections::HashSet<usize> =
-        (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
+    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
@@ -1137,7 +1198,9 @@ fn psv_interps(
     pos += 4;
     if res_cnt > 0 {
         let res_sz = u32_at(d, pos).ok()? as usize;
-        pos = pos.checked_add(4)?.checked_add(res_cnt.checked_mul(res_sz)?)?;
+        pos = pos
+            .checked_add(4)?
+            .checked_add(res_cnt.checked_mul(res_sz)?)?;
     }
     let str_len = u32_at(d, pos).ok()? as usize;
     pos = pos.checked_add(4)?.checked_add(str_len)?;

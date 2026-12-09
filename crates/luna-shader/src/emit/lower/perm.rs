@@ -272,9 +272,7 @@ mod tests {
         const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
             [
                 0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
-                (src0 as u32 & 0x1FF)
-                    | (src1 as u32 & 0x1FF) << 9
-                    | (src2 as u32 & 0x1FF) << 18,
+                (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
             ]
         }
 
@@ -300,8 +298,8 @@ mod tests {
 
         fn lower_ir_validated(native: NativeProgram, p: ir::Program) -> HostShader {
             let st = structure::structure(&p).expect("structure");
-            let res =
-                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
             let io = io::raise(&p, &native).expect("io::raise");
             let l = super::super::super::lower(&super::super::super::Parts {
                 native: &native,
@@ -404,7 +402,8 @@ mod tests {
                 let mut device: Option<ID3D12Device> = None;
                 if warp {
                     let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                        .map_err(err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                     if let Some(made) = &device
@@ -575,7 +574,9 @@ mod tests {
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                 );
                 let mut p = std::ptr::null_mut();
-                tables.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                tables
+                    .Map(0, None, Some(&mut p))
+                    .map_err(|e| e.to_string())?;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
                 tables.Unmap(0, None);
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -595,9 +596,8 @@ mod tests {
                     let param = 1 + k as u32;
                     match kind {
                         0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                        1 if slot == crate::emit::SLOT_STRIDES => {
-                            list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
-                        }
+                        1 if slot == crate::emit::SLOT_STRIDES => list
+                            .SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress()),
                         1 => list.SetComputeRootShaderResourceView(param, zero_va),
                         _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
                     }
@@ -847,7 +847,7 @@ mod tests {
                     vop1(0x01, 2, 255),
                     7777,
                     0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
-                    vop1(0x43, 3, vgpr(src_vgpr)),   // v_movrels_b32 v3, v[src_vgpr]
+                    vop1(0x43, 3, vgpr(src_vgpr)),    // v_movrels_b32 v3, v[src_vgpr]
                     vop2(0x1A, 1, 130, 0),
                     0xE070_1000,
                     0x8002_0000 | (3 << 8) | 1,

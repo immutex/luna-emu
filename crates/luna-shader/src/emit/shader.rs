@@ -166,7 +166,8 @@ const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
 /// The program and loop offset of a loop report entry, if it is whole
 /// ([`loop_report_entry`]).
 pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
-    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
+    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK)
+        .then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
@@ -405,7 +406,11 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() {
+            [t.iter().product(), 1, 1]
+        } else {
+            t
+        })
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -472,8 +477,16 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None)
+                if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() =>
+            {
+                g
+            }
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves without group memory",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -531,7 +544,11 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) {
+                    0x07ff_ffff
+                } else {
+                    0x7fff_ffc0
+                };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // (Byte offsets only: an element index wraps by other steps.)
@@ -539,7 +556,14 @@ impl Shader {
                         self.bound(block, args[at], most)
                     } else {
                         let last = self.m.i32(most);
-                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                        self.op(
+                            block,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            40,
+                            &[args[at], last],
+                        )
                     };
                     if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
@@ -803,8 +827,15 @@ impl Shader {
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+
+            self.op(
+                block,
+                "binary.i32",
+                Attr::ReadNone,
+                i32t,
+                40,
+                &[index, null],
+            )
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
@@ -813,8 +844,15 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+
+            self.op(
+                block,
+                "binary.i32",
+                Attr::ReadNone,
+                i32t,
+                40,
+                &[index, last],
+            )
         } else {
             index
         };
@@ -852,7 +890,14 @@ impl Shader {
         let (entry, d) = loop_report_entry(hash, offset);
         let slot = self.m.i32(loop_report_slot());
         let (s, n) = (self.m.bool(false), self.m.bool(false));
-        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            self.t.handle,
+            218,
+            &[slot, s, n],
+        );
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
@@ -861,7 +906,14 @@ impl Shader {
         let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
         let (all, align) = (self.m.i8(15), self.m.i32(4));
         let void = self.t.void;
-        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
+        self.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, at, undef, d0, d1, d2, d3, all, align],
+        );
     }
 
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
@@ -874,7 +926,12 @@ impl Shader {
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
-            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let args = [
+                s.m.i32(position as u32),
+                s.m.i32(0),
+                s.m.i8(col),
+                s.m.undef(s.t.i32),
+            ];
             let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
             let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
             s.m.bin(block, Bin::And, i, one)
@@ -995,7 +1052,10 @@ impl Shader {
                     // type (tag 0) i32 (4), as the HLSL compiler declares one.
                     let rtas = super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
-                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let ty = self.m.named_struct(
+                            "struct.RaytracingAccelerationStructure",
+                            vec![self.t.i32],
+                        );
                         let p = self.m.ptr(ty);
                         let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
                         (self.m.undef(p), 16, Some(self.m.md_node(extra)))
@@ -1389,7 +1449,10 @@ mod bound_tests {
             let (name, args) = s.m.call_of(v).expect("a call");
             assert_eq!(name, "dx.op.binary.i32");
             assert_eq!(s.m.int_value(args[0]), Some(40), "UMin");
-            (args[1], s.m.int_value(args[2]).expect("a constant bound") as u32)
+            (
+                args[1],
+                s.m.int_value(args[2]).expect("a constant bound") as u32,
+            )
         };
         match s.m.add_operands(v) {
             Some((m, add)) => {
@@ -1424,7 +1487,11 @@ mod bound_tests {
         for set in [0, 1] {
             let mut s = Shader::new(false);
             let base = opaque(&mut s);
-            if set == 0 { s.bounded.insert(base) } else { s.shifts.insert(base) };
+            if set == 0 {
+                s.bounded.insert(base)
+            } else {
+                s.shifts.insert(base)
+            };
             for k in [4, 0x5d0, 0xffc0] {
                 assert_eq!(hoisted(&mut s, base, k), Some((reach, k)), "k = {k:#x}");
             }
@@ -1488,7 +1555,8 @@ mod tests {
         params.extend(args.iter().map(|&a| s.m.type_of(a)));
         let fty = s.m.func_ty(ret, params);
         s.m.ptr(fty);
-        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let f =
+            s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
         let mut all = vec![s.m.i32(opcode)];
         all.extend(args);
         s.m.call(block, f, all)
@@ -1512,27 +1580,81 @@ mod tests {
         for step in 0..16u32 {
             let off = s.m.i32(step * 4);
             let loaded = if use_fast {
-                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+                s.op(
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[h_srv, off, undef, mask, four],
+                )
             } else {
                 let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                let clamped = slow_op(
+                    &mut s,
+                    b,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[off, last],
+                );
+                slow_op(
+                    &mut s,
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[h_srv, clamped, undef, mask, four],
+                )
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
                 s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
             } else {
-                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+                slow_op(
+                    &mut s,
+                    b,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[v0, acc],
+                )
             };
             acc = s.m.bin(b, Bin::Add, sum, one);
         }
         let store_off = s.m.i32(64);
         if use_fast {
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                voidt,
+                140,
+                &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four],
+            );
         } else {
             let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            let clamped = slow_op(
+                &mut s,
+                b,
+                "binary.i32",
+                Attr::ReadNone,
+                i32t,
+                40,
+                &[store_off, last],
+            );
+            slow_op(
+                &mut s,
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                voidt,
+                140,
+                &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four],
+            );
         }
         s.m.terminate(b, Term::Ret);
         s.finish()

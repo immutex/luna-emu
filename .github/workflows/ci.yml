@@ -109,10 +109,16 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
+      - name: Run Python tool tests
+        run: |
+          python3 -m unittest discover -s tools/measure/tests -v
+          python3 -m unittest discover -s tools/frame-report -v
+
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
     runs-on: windows-latest
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
@@ -146,6 +152,14 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Lint (lib/bins, warnings denied)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo clippy --workspace --lib --bins -- -D warnings
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'

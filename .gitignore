@@ -1,3 +1,9 @@
 /target
 **/*.rs.bk
-
+descriptor_locks.exe
+__pycache__/
+*.report.json
+*.summary.md
+*.log
+game-dir.txt
+.env

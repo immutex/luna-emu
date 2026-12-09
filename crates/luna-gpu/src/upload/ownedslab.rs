@@ -26,15 +26,15 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
+use luna_core::LockOrPoison as _;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -157,7 +157,10 @@ struct SlabsState<H> {
 
 impl<H> SlabsState<H> {
     const fn new(counts: &'static Counts) -> Self {
-        Self { counts, heaps: Vec::new() }
+        Self {
+            counts,
+            heaps: Vec::new(),
+        }
     }
 
     /// Finds the fullest existing heap that can fit `bytes`, returning
@@ -167,9 +170,7 @@ impl<H> SlabsState<H> {
         for (idx, slot) in self.heaps.iter().enumerate() {
             let Some(h) = slot.as_ref() else { continue };
             let remaining = HEAP - h.live_bytes;
-            if allow_reuse
-                && let Some((&at, _)) = h.free.iter().find(|&(_, &len)| len >= bytes)
-            {
+            if allow_reuse && let Some((&at, _)) = h.free.iter().find(|&(_, &len)| len >= bytes) {
                 if best.as_ref().is_none_or(|b| remaining < b.0) {
                     best = Some((remaining, idx, at, true));
                 }
@@ -196,7 +197,9 @@ impl<H> SlabsState<H> {
 
     fn install_and_take(&mut self, heap: H, bytes: u64) -> (usize, u64) {
         self.counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts: self.counts });
+        let book = Arc::new(Book {
+            counts: self.counts,
+        });
         self.counts.live.fetch_add(bytes, Relaxed);
         let made = SlabHeap {
             heap,
@@ -282,10 +285,7 @@ impl<H> SlabsState<H> {
 
 impl<H: Send> FreeSink for Mutex<SlabsState<H>> {
     fn release(&self, heap_id: usize, offset: u64, bytes: u64) {
-        let trimmed = self
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release_range(heap_id, offset, bytes);
+        let trimmed = self.lock_or_poison().release_range(heap_id, offset, bytes);
         // Drop trimmed heaps outside the slab lock.
         drop(trimmed);
     }
@@ -303,7 +303,7 @@ fn place_in<H: Clone + Send>(
     }
     let bytes = size.next_multiple_of(ALIGN);
     let counts = {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = state.lock_or_poison();
         let counts = s.counts;
         if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
             let heap = s.heaps[heap_id].as_ref()?.heap.clone();
@@ -311,7 +311,13 @@ fn place_in<H: Clone + Send>(
                 heap,
                 offset,
                 needs_zero,
-                Placed { counts, sink, heap_id, offset, bytes },
+                Placed {
+                    counts,
+                    sink,
+                    heap_id,
+                    offset,
+                    bytes,
+                },
             ));
         }
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
@@ -320,7 +326,7 @@ fn place_in<H: Clone + Send>(
         counts
     };
     let heap = make()?;
-    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = state.lock_or_poison();
     if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
         let existing = s.heaps[heap_id].as_ref()?.heap.clone();
         drop(s);
@@ -329,7 +335,13 @@ fn place_in<H: Clone + Send>(
             existing,
             offset,
             needs_zero,
-            Placed { counts, sink, heap_id, offset, bytes },
+            Placed {
+                counts,
+                sink,
+                heap_id,
+                offset,
+                bytes,
+            },
         ));
     }
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
@@ -338,7 +350,18 @@ fn place_in<H: Clone + Send>(
         return None;
     }
     let (heap_id, offset) = s.install_and_take(heap.clone(), bytes);
-    Some((heap, offset, false, Placed { counts, sink, heap_id, offset, bytes }))
+    Some((
+        heap,
+        offset,
+        false,
+        Placed {
+            counts,
+            sink,
+            heap_id,
+            offset,
+            bytes,
+        },
+    ))
 }
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
@@ -356,7 +379,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
 /// CPU-written copies (`taken` / `bufobj`) can write directly to VRAM without
 /// staging or copy-queue transfers. Reused ranges are zeroed by the CPU.
 pub(crate) fn place_gpu_upload(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
-    place_in(&MAPPED_SLABS, SinkRef::Static(&MAPPED_SLABS), size, true, make_gpu_upload)
+    place_in(
+        &MAPPED_SLABS,
+        SinkRef::Static(&MAPPED_SLABS),
+        size,
+        true,
+        make_gpu_upload,
+    )
 }
 
 #[repr(C)]
@@ -404,7 +433,10 @@ impl SlabTag {
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: live `SlabTag`.
-        unsafe { &*this.cast::<SlabTag>() }.refs.fetch_add(1, Relaxed) + 1
+        unsafe { &*this.cast::<SlabTag>() }
+            .refs
+            .fetch_add(1, Relaxed)
+            + 1
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
@@ -462,10 +494,7 @@ pub(crate) fn queue_zero_range(buffer: &ID3D12Resource, at: u64, len: u64) {
     if len == 0 {
         return;
     }
-    ZERO_QUEUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((buffer.clone(), at, len));
+    ZERO_QUEUE.lock_or_poison().push((buffer.clone(), at, len));
     HAS_ZEROS.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -480,7 +509,7 @@ pub(crate) fn take_zeros() -> Option<(&'static ID3D12Resource, Vec<(ID3D12Resour
         return None;
     }
     let items = {
-        let mut q = ZERO_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = ZERO_QUEUE.lock_or_poison();
         HAS_ZEROS.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *q)
     };
@@ -491,11 +520,17 @@ pub(crate) fn take_zeros() -> Option<(&'static ID3D12Resource, Vec<(ID3D12Resour
 }
 
 fn make() -> Option<ID3D12Heap> {
-    make_of(D3D12_HEAP_TYPE_DEFAULT, "host copies of memory the GPU owns")
+    make_of(
+        D3D12_HEAP_TYPE_DEFAULT,
+        "host copies of memory the GPU owns",
+    )
 }
 
 fn make_gpu_upload() -> Option<ID3D12Heap> {
-    make_of(D3D12_HEAP_TYPE_GPU_UPLOAD, "host copies of CPU-written GPU buffers (GPU_UPLOAD)")
+    make_of(
+        D3D12_HEAP_TYPE_GPU_UPLOAD,
+        "host copies of CPU-written GPU buffers (GPU_UPLOAD)",
+    )
 }
 
 fn make_of(heap_type: D3D12_HEAP_TYPE, label: &'static str) -> Option<ID3D12Heap> {
@@ -550,7 +585,11 @@ mod tests {
             }
         }
 
-        fn place(&self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, bool, Placed)> {
+        fn place(
+            &self,
+            size: u64,
+            make: impl FnOnce() -> Option<H>,
+        ) -> Option<(H, u64, bool, Placed)> {
             let sink = SinkRef::Shared(Arc::clone(&self.state) as Arc<dyn FreeSink>);
             place_in(&self.state, sink, size, true, make)
         }
@@ -587,7 +626,10 @@ mod tests {
         let slabs = TestSlabs::<u32>::new(c);
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, a.2, b.0, b.1, b.2), (1, 0, false, 1, ALIGN, false));
+        assert_eq!(
+            (a.0, a.1, a.2, b.0, b.1, b.2),
+            (1, 0, false, 1, ALIGN, false)
+        );
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)

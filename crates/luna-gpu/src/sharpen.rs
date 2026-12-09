@@ -47,6 +47,7 @@
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
 
+use luna_core::LockOrPoison as _;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -55,7 +56,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS,
+};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -63,7 +66,11 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let s = if strength.is_finite() {
+        strength.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     ASKED.store(s.to_bits(), Relaxed);
 }
 
@@ -101,7 +108,9 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!(
+            "sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}"
+        );
     }
 }
 
@@ -141,9 +150,16 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     let slider = sharpness.clamp(0.0, 1.0) - 0.5;
     // Different scales below and above the middle: 0 sharpens nothing, 1
     // not too much.
-    let (max_scale, min_scale, limit_scale) = if slider >= 0.0 { (1.25, 1.25, 1.25) } else { (1.75, 1.0, 1.0) };
-    let (detect_thres, min_contrast, max_contrast, start_y, end_y) =
-        if hdr { (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5) } else { (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9) };
+    let (max_scale, min_scale, limit_scale) = if slider >= 0.0 {
+        (1.25, 1.25, 1.25)
+    } else {
+        (1.75, 1.0, 1.0)
+    };
+    let (detect_thres, min_contrast, max_contrast, start_y, end_y) = if hdr {
+        (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5)
+    } else {
+        (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9)
+    };
     let (strength_min, strength_max, limit_min, limit_max) = if hdr {
         (
             (0.4 + slider * min_scale * 1.1f32).max(0.0),
@@ -216,15 +232,19 @@ unsafe impl Sync for Pass {}
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
-        .as_ref()
+    PASS.get_or_init(|| {
+        Pass::new(device)
+            .map_err(|e| give_up(format!("its heap or root signature ({e})")))
+            .ok()
+    })
+    .as_ref()
 }
 
 /// Drops the cached NIS copy texture so its VRAM is returned immediately on a
 /// frame reset or upscaler change (recreated lazily on the next DLSS pass).
 pub(crate) fn clear_copy() {
     if let Some(Some(pass)) = PASS.get() {
-        *pass.copy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *pass.copy.lock_or_poison() = None;
     }
 }
 
@@ -239,7 +259,10 @@ impl Pass {
             OffsetInDescriptorsFromTableStart: at,
         };
         // t0, then u0.
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1),
+        ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
@@ -280,14 +303,18 @@ impl Pass {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
+            let views: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -306,7 +333,8 @@ impl Pass {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
                 let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})")))
+                    .ok()
             })
             .as_ref()
     }
@@ -319,7 +347,10 @@ impl Pass {
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             })
         }
@@ -327,8 +358,13 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
-        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+    fn copy(
+        &self,
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+        hdr: bool,
+    ) -> Option<ID3D12Resource> {
+        let mut copy = self.copy.lock_or_poison();
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
@@ -336,12 +372,18 @@ impl Pass {
                 return Some(c.clone());
             }
         }
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+        {
             give_up(format!("the output is no plain 2D texture ({desc:?})"));
             return None;
         }
         if !usable(device, desc.Format) {
-            give_up(format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0));
+            give_up(format!(
+                "the output's format {} cannot be sampled and stored by shaders on this host",
+                desc.Format.0
+            ));
             return None;
         }
         let made_desc = D3D12_RESOURCE_DESC {
@@ -351,7 +393,10 @@ impl Pass {
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..*desc
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a texture; the common state is the
         // common layout.
@@ -368,7 +413,10 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                give_up(format!(
+                    "a copy of the output ({}x{}, format {}: {result:?})",
+                    desc.Width, desc.Height, desc.Format.0
+                ));
                 return None;
             }
         };
@@ -390,10 +438,17 @@ impl Pass {
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
 fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
     };
     asked.is_ok()
         && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 != 0
@@ -406,7 +461,12 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -415,50 +475,91 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     }
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(pass) = pass(&host.device) else {
+        return;
+    };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr) else {
+        return;
+    };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, hdr) else {
+        return;
+    };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: pass.cpu + ((slot + at) * pass.step) as usize,
+    };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
         },
     };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: desc.Format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
     };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [output_there, output_back] =
+        crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+    let [copy_there, copy_back] =
+        crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| {
+        "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned()
+    });
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+        host.device
+            .CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        crate::shows::wrote(
+            cpu(0),
+            Some(&copy),
+            "as NIS's view of its copy of the upscaled picture",
+        );
+        host.device.CreateUnorderedAccessView(
+            output,
+            None::<&ID3D12Resource>,
+            Some(&write),
+            cpu(1),
+        );
+        crate::shows::wrote(
+            cpu(1),
+            Some(output),
+            "as NIS's view of the upscaled picture",
+        );
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
@@ -466,7 +567,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.SetComputeRootDescriptorTable(
+            1,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.gpu + u64::from(slot * pass.step),
+            },
+        );
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
@@ -509,7 +615,9 @@ pub(crate) fn report(frames: f64) {
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
-        GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
+        GIVEN_UP
+            .get()
+            .map_or(String::new(), |why| format!("; given up: {why}")),
     );
 }
 
@@ -532,11 +640,19 @@ mod tests {
     }
 
     fn sanitize_finite_non_neg(v: f32) -> f32 {
-        if v.is_finite() { v.clamp(0.0, FP16_MAX) } else { 0.0 }
+        if v.is_finite() {
+            v.clamp(0.0, FP16_MAX)
+        } else {
+            0.0
+        }
     }
 
     fn sanitize_finite_linear(v: f32) -> f32 {
-        if v.is_finite() { v.clamp(-FP16_MAX, FP16_MAX) } else { 0.0 }
+        if v.is_finite() {
+            v.clamp(-FP16_MAX, FP16_MAX)
+        } else {
+            0.0
+        }
     }
 
     fn sanitize_finite_gain(v: f32) -> f32 {
@@ -580,8 +696,12 @@ mod tests {
     }
 
     fn section_between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
-        let (_, tail) = text.split_once(start).unwrap_or_else(|| panic!("missing start: {start}"));
-        let (body, _) = tail.split_once(end).unwrap_or_else(|| panic!("missing end: {end}"));
+        let (_, tail) = text
+            .split_once(start)
+            .unwrap_or_else(|| panic!("missing start: {start}"));
+        let (body, _) = tail
+            .split_once(end)
+            .unwrap_or_else(|| panic!("missing end: {end}"));
         body
     }
 
@@ -652,12 +772,19 @@ mod tests {
             "#define NIS_SCALER 0\n#define NIS_HDR_MODE 1\n#define NIS_CLAMP_OUTPUT 0\n"
         ));
 
-        let is_finite = section_between(NIS_SCALER, "NVB isFiniteNVF(NVF v)", "NVF sanitizeFiniteNonNeg");
+        let is_finite = section_between(
+            NIS_SCALER,
+            "NVB isFiniteNVF(NVF v)",
+            "NVF sanitizeFiniteNonNeg",
+        );
         assert!(is_finite.contains("0x7f800000u"));
         assert!(is_finite.contains("!isnan(v) && !isinf(v)"));
 
-        let sanitize_linear =
-            section_between(NIS_SCALER, "NVF sanitizeFiniteLinear(NVF v)", "NVF sanitizeFiniteGain");
+        let sanitize_linear = section_between(
+            NIS_SCALER,
+            "NVF sanitizeFiniteLinear(NVF v)",
+            "NVF sanitizeFiniteGain",
+        );
         assert!(sanitize_linear.contains("isFiniteNVF(v)"));
         assert!(sanitize_linear.contains("-65504.0f"));
         assert!(sanitize_linear.contains("65504.0f"));
@@ -678,8 +805,13 @@ mod tests {
         assert!(scale_clamp.contains("sanitizeLinearRGB(rgba * sanitizeFiniteGain(corr))"));
         assert!(!scale_clamp.contains("NVF3(0.0f, 0.0f, 0.0f)"));
 
-        let get_y = section_between(NIS_SCALER, "NVF getY(NVF3 rgba)", "NVF getYLinear(NVF3 rgba)");
-        let get_y_hdr = section_between(get_y, "#elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
+        let get_y = section_between(
+            NIS_SCALER,
+            "NVF getY(NVF3 rgba)",
+            "NVF getYLinear(NVF3 rgba)",
+        );
+        let get_y_hdr =
+            section_between(get_y, "#elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
         assert!(get_y_hdr.contains("rgba = sanitizeLinearRGB(rgba);"));
         assert!(get_y_hdr.contains("sqrt(max("));
 
@@ -690,9 +822,14 @@ mod tests {
         assert!(nvscaler_hdr.contains("scaleAndClampLinearRGB(op.xyz, corr);"));
         assert!(!nvscaler_hdr.contains("4.0f"));
 
-        let (_, nvsharpen) = NIS_SCALER.split_once("void NVSharpen(").expect("NVSharpen present");
-        let nvsharpen_hdr =
-            section_between(nvsharpen, "#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
+        let (_, nvsharpen) = NIS_SCALER
+            .split_once("void NVSharpen(")
+            .expect("NVSharpen present");
+        let nvsharpen_hdr = section_between(
+            nvsharpen,
+            "#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR",
+            "#else",
+        );
         assert!(nvsharpen_hdr.contains("op.xyz = sanitizeLinearRGB(op.xyz);"));
         assert!(nvsharpen_hdr.contains("scaleAndClampLinearRGB(op.xyz, corr);"));
         assert!(!nvsharpen_hdr.contains("4.0f"));
@@ -703,8 +840,8 @@ mod tests {
         // Negative wide-gamut / TAA ringing channels retain their sign in RGB and luma weighting.
         let negative_channel = [-0.25, 0.5, 0.1];
         assert_eq!(sanitize_linear_rgb(negative_channel), negative_channel);
-        let expected_y = (0.2126 * -0.25_f32 + 0.7152 * 0.5 + 0.0722 * 0.1).sqrt()
-            * HDR_COMPRESSION_FACTOR;
+        let expected_y =
+            (0.2126 * -0.25_f32 + 0.7152 * 0.5 + 0.0722 * 0.1).sqrt() * HDR_COMPRESSION_FACTOR;
         assert!((get_y_linear_hdr(negative_channel) - expected_y).abs() < 1e-6);
 
         // Net-negative luminance clamps only inside sqrt() without zeroing the RGB channels.
@@ -712,23 +849,45 @@ mod tests {
         assert_eq!(sanitize_linear_rgb(net_negative), net_negative);
         assert_eq!(get_y_linear_hdr(net_negative), 0.0);
         let (scaled_neg, _) = nvsharpen_linear_hdr(net_negative, 0.0, 0.25);
-        assert!(scaled_neg[0] < -0.5, "negative channel lost its sign: {scaled_neg:?}");
-        assert!(scaled_neg.iter().all(|c| c.is_finite() && (-FP16_MAX..=FP16_MAX).contains(c)));
+        assert!(
+            scaled_neg[0] < -0.5,
+            "negative channel lost its sign: {scaled_neg:?}"
+        );
+        assert!(
+            scaled_neg
+                .iter()
+                .all(|c| c.is_finite() && (-FP16_MAX..=FP16_MAX).contains(c))
+        );
 
         // Dim pixel next to bright edge legitimately needs corr > 4.0.
         let dim_rgb = [0.001, 0.001, 0.001];
         let old_y = get_y_linear_hdr(dim_rgb);
         let target_y = get_y_linear_hdr([1.0, 1.0, 1.0]);
         let (sharpened, sharpen_corr) = nvsharpen_linear_hdr(dim_rgb, old_y, target_y - old_y);
-        assert!(sharpen_corr > 4.0, "expected corr > 4.0, got {sharpen_corr}");
-        assert!(sharpened[0] > 0.5, "expected unclipped HDR boost, got {sharpened:?}");
+        assert!(
+            sharpen_corr > 4.0,
+            "expected corr > 4.0, got {sharpen_corr}"
+        );
+        assert!(
+            sharpened[0] > 0.5,
+            "expected unclipped HDR boost, got {sharpened:?}"
+        );
 
         let (scaled, scaler_corr) = nvscaler_linear_hdr(dim_rgb, target_y);
-        assert!(scaler_corr > 4.0, "expected scaler corr > 4.0, got {scaler_corr}");
-        assert!(scaled[0] > 0.5, "expected unclipped NVScaler boost, got {scaled:?}");
+        assert!(
+            scaler_corr > 4.0,
+            "expected scaler corr > 4.0, got {scaler_corr}"
+        );
+        assert!(
+            scaled[0] > 0.5,
+            "expected unclipped NVScaler boost, got {scaled:?}"
+        );
 
         // Non-finite inputs become 0.0, and huge finite values clamp within [-65504, 65504].
-        assert_eq!(sanitize_linear_rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), [0.0; 3]);
+        assert_eq!(
+            sanitize_linear_rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            [0.0; 3]
+        );
         assert_eq!(
             sanitize_linear_rgb([100_000.0, -100_000.0, 12.5]),
             [FP16_MAX, -FP16_MAX, 12.5]
@@ -738,8 +897,11 @@ mod tests {
         assert_eq!(clamped[1], -FP16_MAX);
         assert!((clamped[2] - sharpen_corr).abs() < 1e-2);
 
-        let (nonfinite_sharpen, _) =
-            nvsharpen_linear_hdr([f32::NAN, -0.25, f32::INFINITY], f32::NAN, f32::NEG_INFINITY);
+        let (nonfinite_sharpen, _) = nvsharpen_linear_hdr(
+            [f32::NAN, -0.25, f32::INFINITY],
+            f32::NAN,
+            f32::NEG_INFINITY,
+        );
         assert_eq!(nonfinite_sharpen, [0.0, -0.25, 0.0]);
         let (nonfinite_scaler, _) =
             nvscaler_linear_hdr([f32::NEG_INFINITY, 0.5, f32::NAN], f32::NAN);
@@ -754,7 +916,11 @@ mod tests {
         let exp = ((bits >> 23) & 0xFF) as i32;
         let mant = bits & 0x007F_FFFF;
         if exp == 0xFF {
-            return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
+            return if mant == 0 {
+                sign | 0x7C00
+            } else {
+                sign | 0x7E00
+            };
         }
         let unbiased = exp - 127;
         if unbiased > 15 {
@@ -785,7 +951,11 @@ mod tests {
                 he += 1;
             }
         }
-        if he >= 31 { sign | 0x7C00 } else { sign | (he << 10) | hm }
+        if he >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | (he << 10) | hm
+        }
     }
 
     fn f16_to_f32(bits: u16) -> f32 {
@@ -868,7 +1038,8 @@ mod tests {
         // SAFETY: self-contained D3D12 test setup, sync wait, and mapped readback within footprint bounds.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12GetDebugInterface (enable Windows Graphics Tools)");
+            D3D12GetDebugInterface(&mut debug)
+                .expect("D3D12GetDebugInterface (enable Windows Graphics Tools)");
             let debug = debug.expect("ID3D12Debug");
             debug.EnableDebugLayer();
             let debug1: ID3D12Debug1 = debug.cast().expect("ID3D12Debug1 for GBV");
@@ -879,9 +1050,10 @@ mod tests {
             let mut device: Option<ID3D12Device> = None;
             let mut selected_name = String::new();
             let mut idx = 0u32;
-            while let Ok(adapter) =
-                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-            {
+            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
                 idx += 1;
                 let desc = adapter.GetDesc1().expect("adapter GetDesc1");
                 if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
@@ -891,7 +1063,11 @@ mod tests {
                 if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate).is_ok()
                     && let Some(dev) = candidate
                 {
-                    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    let end = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
                     selected_name = String::from_utf16_lossy(&desc.Description[..end]);
                     eprintln!(
                         "D3D12 hardware adapter: {selected_name} (vendor={:#06x}, device={:#06x}, vram={} MiB)",
@@ -910,7 +1086,9 @@ mod tests {
             info_queue.ClearStoredMessages();
 
             let pass = Pass::new(&device).expect("sharpen Pass::new");
-            let pso = pass.make(&device, true).expect("sharpen NIS linear HDR PSO");
+            let pso = pass
+                .make(&device, true)
+                .expect("sharpen NIS linear HDR PSO");
 
             let tex_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -919,7 +1097,10 @@ mod tests {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                 Flags: D3D12_RESOURCE_FLAG_NONE,
                 ..Default::default()
@@ -928,9 +1109,18 @@ mod tests {
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..tex_desc
             };
-            let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-            let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let default_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let upload_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let readback_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
 
             let mut input_tex: Option<ID3D12Resource> = None;
             device
@@ -981,7 +1171,10 @@ mod tests {
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 Flags: D3D12_RESOURCE_FLAG_NONE,
                 ..Default::default()
@@ -989,7 +1182,14 @@ mod tests {
             let make_buf = |heap: &D3D12_HEAP_PROPERTIES, state| {
                 let mut buf: Option<ID3D12Resource> = None;
                 device
-                    .CreateCommittedResource(heap, D3D12_HEAP_FLAG_NONE, &buf_desc, state, None, &mut buf)
+                    .CreateCommittedResource(
+                        heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &buf_desc,
+                        state,
+                        None,
+                        &mut buf,
+                    )
                     .expect("create staging buffer");
                 buf.unwrap()
             };
@@ -1058,32 +1258,64 @@ mod tests {
                     set_px(&mut pixels, x, y, encode([0.2, 0.4, 0.6, 1.0]));
                 }
             }
-            set_px(&mut pixels, 5, 25, [0x7E00, f32_to_f16(-0.25), 0x7C00, 0x3C00]);
-            set_px(&mut pixels, 6, 25, [0xFC00, 0x7E00, f32_to_f16(0.5), 0x3C00]);
+            set_px(
+                &mut pixels,
+                5,
+                25,
+                [0x7E00, f32_to_f16(-0.25), 0x7C00, 0x3C00],
+            );
+            set_px(
+                &mut pixels,
+                6,
+                25,
+                [0xFC00, 0x7E00, f32_to_f16(0.5), 0x3C00],
+            );
             set_px(&mut pixels, 7, 25, [0x7C00, 0xFC00, 0x7E00, 0x3C00]);
 
             // 3b. FP16-max peak [65504, 65504, -65504] sharpened upward -> must clamp to [-65504, 65504].
             for y in 23..=27 {
                 for x in 13..=14 {
-                    set_px(&mut pixels, x, y, encode([30_000.0, 30_000.0, -30_000.0, 1.0]));
+                    set_px(
+                        &mut pixels,
+                        x,
+                        y,
+                        encode([30_000.0, 30_000.0, -30_000.0, 1.0]),
+                    );
                 }
-                set_px(&mut pixels, 15, y, encode([65_504.0, 65_504.0, -65_504.0, 1.0]));
+                set_px(
+                    &mut pixels,
+                    15,
+                    y,
+                    encode([65_504.0, 65_504.0, -65_504.0, 1.0]),
+                );
                 for x in 16..=17 {
-                    set_px(&mut pixels, x, y, encode([40_000.0, 40_000.0, -40_000.0, 1.0]));
+                    set_px(
+                        &mut pixels,
+                        x,
+                        y,
+                        encode([40_000.0, 40_000.0, -40_000.0, 1.0]),
+                    );
                 }
             }
 
             let mut upload_ptr = std::ptr::null_mut();
-            upload_buf.Map(0, None, Some(&mut upload_ptr)).expect("map upload");
+            upload_buf
+                .Map(0, None, Some(&mut upload_ptr))
+                .expect("map upload");
             let row_pitch = footprint.Footprint.RowPitch as usize;
             for y in 0..H as usize {
-                let dst = upload_ptr.cast::<u8>().add(footprint.Offset as usize + y * row_pitch).cast::<[u16; 4]>();
+                let dst = upload_ptr
+                    .cast::<u8>()
+                    .add(footprint.Offset as usize + y * row_pitch)
+                    .cast::<[u16; 4]>();
                 std::ptr::copy_nonoverlapping(pixels.as_ptr().add(y * W as usize), dst, W as usize);
             }
             upload_buf.Unmap(0, None);
 
             // Create SRV (slot 0) and UAV (slot 1) on Pass's shader-visible descriptor heap.
-            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (at * pass.step) as usize };
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: pass.cpu + (at * pass.step) as usize,
+            };
             device.CreateShaderResourceView(
                 &input_tex,
                 Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1091,7 +1323,11 @@ mod tests {
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
                     },
                 }),
                 cpu(0),
@@ -1103,7 +1339,10 @@ mod tests {
                     Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                        Texture2D: D3D12_TEX2D_UAV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
                     },
                 }),
                 cpu(1),
@@ -1115,27 +1354,36 @@ mod tests {
                     ..Default::default()
                 })
                 .expect("CreateCommandQueue");
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso)
                 .expect("CreateCommandList");
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("CreateFence");
 
             let upload_loc = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: ManuallyDrop::new(Some(upload_buf.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
             };
             let tex_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: ManuallyDrop::new(Some(res.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             let readback_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: ManuallyDrop::new(Some(res.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
             };
 
             let in_loc = tex_loc(&input_tex);
@@ -1151,7 +1399,11 @@ mod tests {
             )]);
 
             let prod_cfg = config(1.0, W, H, true);
-            let unclamped_cfg = Config { sharp_limit_min: 0.5, sharp_limit_scale: 1.5, ..prod_cfg };
+            let unclamped_cfg = Config {
+                sharp_limit_min: 0.5,
+                sharp_limit_scale: 1.5,
+                ..prod_cfg
+            };
 
             // Dispatch 1: exact production sharpen::config(1.0, 32, 32, true)
             list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -1194,11 +1446,15 @@ mod tests {
             queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
             queue.Signal(&fence, 1).expect("Signal fence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
-            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            fence
+                .SetEventOnCompletion(1, event)
+                .expect("SetEventOnCompletion");
             let wait = WaitForSingleObject(event, 10_000);
             CloseHandle(event).expect("CloseHandle");
             assert_eq!(wait, WAIT_OBJECT_0, "GPU execution fence wait");
-            device.GetDeviceRemovedReason().expect("D3D12 device must not be removed");
+            device
+                .GetDeviceRemovedReason()
+                .expect("D3D12 device must not be removed");
 
             let mut serious_msgs = Vec::new();
             let total_msgs = info_queue.GetNumStoredMessages();
@@ -1212,8 +1468,13 @@ mod tests {
                 if info_queue.GetMessage(i, Some(msg_ptr), &mut size).is_ok() {
                     let m = &*msg_ptr;
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
-                    let text = String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
-                    eprintln!("D3D12 InfoQueue[{i}] sev={} id={}: {text}", m.Severity.0, m.ID.0);
+                    let text = String::from_utf8_lossy(text)
+                        .trim_end_matches('\0')
+                        .to_owned();
+                    eprintln!(
+                        "D3D12 InfoQueue[{i}] sev={} id={}: {text}",
+                        m.Severity.0, m.ID.0
+                    );
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
                         serious_msgs.push(format!("sev={} id={}: {text}", m.Severity.0, m.ID.0));
                     }
@@ -1228,13 +1489,19 @@ mod tests {
                 let mut ptr = std::ptr::null_mut();
                 buf.Map(
                     0,
-                    Some(&D3D12_RANGE { Begin: 0, End: total_bytes as usize }),
+                    Some(&D3D12_RANGE {
+                        Begin: 0,
+                        End: total_bytes as usize,
+                    }),
                     Some(&mut ptr),
                 )
                 .expect("map readback");
                 let mut out = Vec::with_capacity((W * H) as usize);
                 for y in 0..H as usize {
-                    let row = ptr.cast::<u8>().add(footprint.Offset as usize + y * row_pitch).cast::<[u16; 4]>();
+                    let row = ptr
+                        .cast::<u8>()
+                        .add(footprint.Offset as usize + y * row_pitch)
+                        .cast::<[u16; 4]>();
                     for x in 0..W as usize {
                         out.push(row.add(x).read_unaligned().map(f16_to_f32));
                     }
@@ -1257,7 +1524,9 @@ mod tests {
                         i as u32 / W
                     );
                     assert!(
-                        rgba[..3].iter().all(|&c| (-FP16_MAX..=FP16_MAX).contains(&c)),
+                        rgba[..3]
+                            .iter()
+                            .all(|&c| (-FP16_MAX..=FP16_MAX).contains(&c)),
                         "{label} pixel ({}, {}) exceeded FP16 bounds: {rgba:?}",
                         i as u32 % W,
                         i as u32 / W
@@ -1286,7 +1555,9 @@ mod tests {
             eprintln!("GPU readback (prod config(1.0)):");
             eprintln!("  dark beside bright edge (5,6) [in=0.02]:   {dark_adj:?}");
             eprintln!("  bright edge beside dark (6,6) [in=20.0]:   {bright_adj:?}");
-            eprintln!("  dim peak (14,15) [in=0.02]:                {dim_peak_prod:?} (gain={dim_gain_prod:.3}x)");
+            eprintln!(
+                "  dim peak (14,15) [in=0.02]:                {dim_peak_prod:?} (gain={dim_gain_prod:.3}x)"
+            );
             eprintln!("  neg uniform (23,6) [in=-0.25,1.0,0.5]:     {neg_uniform:?}");
             eprintln!("  neg sharpened (23,15) [in=-0.25,1.0,0.5]:  {neg_sharpened:?}");
             eprintln!("  neg luma (23,25) [in=-0.5,0.05,0.0]:       {neg_luma:?}");
@@ -1296,25 +1567,67 @@ mod tests {
             eprintln!("  clean neighbor (4,25) [in=0.2,0.4,0.6]:    {nan_neighbor:?}");
             eprintln!("  FP16-max peak (15,25) [in=+-65504]:        {fp16_peak:?}");
             eprintln!("GPU readback (unclamped sharp_limit=2.0 on exact NVSharpen HDR PSO):");
-            eprintln!("  dim peak (14,15) [in=0.02]:                {dim_peak_unclamped:?} (gain={dim_gain_unclamped:.3}x)");
+            eprintln!(
+                "  dim peak (14,15) [in=0.02]:                {dim_peak_unclamped:?} (gain={dim_gain_unclamped:.3}x)"
+            );
 
             // Assertions:
-            assert!(dim_gain_prod > 3.5 && dim_gain_prod <= 4.0, "expected prod NVSharpen dim peak gain near 3.9x, got {dim_gain_prod:.3}x");
-            assert!(dim_gain_unclamped > 4.0, "expected unclamped corr > 4.0x gain on GPU, got {dim_gain_unclamped:.3}x");
-            assert!(neg_uniform[0] < -0.20, "uniform negative channel lost sign: {neg_uniform:?}");
-            assert!(neg_sharpened[0] < -0.25, "sharpened negative channel lost sign/gain: {neg_sharpened:?}");
-            assert!(neg_luma[0] < -0.45, "net-negative luminance zeroed negative channel: {neg_luma:?}");
-            assert_eq!(nan_px_a[0], 0.0, "NaN red channel did not sanitize to 0.0: {nan_px_a:?}");
-            assert!(nan_px_a[1] < 0.0, "valid negative green beside NaN/Inf lost sign: {nan_px_a:?}");
-            assert_eq!(nan_px_a[2], 0.0, "+Inf blue channel did not sanitize to 0.0: {nan_px_a:?}");
-            assert_eq!(&nan_px_b[..2], &[0.0, 0.0], "-Inf/NaN did not sanitize to 0.0: {nan_px_b:?}");
-            assert_eq!(&nan_px_c[..3], &[0.0, 0.0, 0.0], "all non-finite pixel did not sanitize to 0.0: {nan_px_c:?}");
             assert!(
-                (nan_neighbor[0] - 0.2).abs() < 0.05 && (nan_neighbor[1] - 0.4).abs() < 0.05 && (nan_neighbor[2] - 0.6).abs() < 0.05,
+                dim_gain_prod > 3.5 && dim_gain_prod <= 4.0,
+                "expected prod NVSharpen dim peak gain near 3.9x, got {dim_gain_prod:.3}x"
+            );
+            assert!(
+                dim_gain_unclamped > 4.0,
+                "expected unclamped corr > 4.0x gain on GPU, got {dim_gain_unclamped:.3}x"
+            );
+            assert!(
+                neg_uniform[0] < -0.20,
+                "uniform negative channel lost sign: {neg_uniform:?}"
+            );
+            assert!(
+                neg_sharpened[0] < -0.25,
+                "sharpened negative channel lost sign/gain: {neg_sharpened:?}"
+            );
+            assert!(
+                neg_luma[0] < -0.45,
+                "net-negative luminance zeroed negative channel: {neg_luma:?}"
+            );
+            assert_eq!(
+                nan_px_a[0], 0.0,
+                "NaN red channel did not sanitize to 0.0: {nan_px_a:?}"
+            );
+            assert!(
+                nan_px_a[1] < 0.0,
+                "valid negative green beside NaN/Inf lost sign: {nan_px_a:?}"
+            );
+            assert_eq!(
+                nan_px_a[2], 0.0,
+                "+Inf blue channel did not sanitize to 0.0: {nan_px_a:?}"
+            );
+            assert_eq!(
+                &nan_px_b[..2],
+                &[0.0, 0.0],
+                "-Inf/NaN did not sanitize to 0.0: {nan_px_b:?}"
+            );
+            assert_eq!(
+                &nan_px_c[..3],
+                &[0.0, 0.0, 0.0],
+                "all non-finite pixel did not sanitize to 0.0: {nan_px_c:?}"
+            );
+            assert!(
+                (nan_neighbor[0] - 0.2).abs() < 0.05
+                    && (nan_neighbor[1] - 0.4).abs() < 0.05
+                    && (nan_neighbor[2] - 0.6).abs() < 0.05,
                 "non-finite neighbor bled into clean pixel: {nan_neighbor:?}"
             );
-            assert_eq!(fp16_peak[0], FP16_MAX, "FP16 max positive clamp mismatch: {fp16_peak:?}");
-            assert_eq!(fp16_peak[2], -FP16_MAX, "FP16 max negative clamp mismatch: {fp16_peak:?}");
+            assert_eq!(
+                fp16_peak[0], FP16_MAX,
+                "FP16 max positive clamp mismatch: {fp16_peak:?}"
+            );
+            assert_eq!(
+                fp16_peak[2], -FP16_MAX,
+                "FP16 max negative clamp mismatch: {fp16_peak:?}"
+            );
         }
     }
 }

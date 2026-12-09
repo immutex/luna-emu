@@ -363,8 +363,11 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272
+        )
+        .then_some((4, 480)),
     }
 }
 
@@ -463,7 +466,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
+        let Code {
+            len,
+            fnv,
+            from,
+            to,
+            words,
+            every_host,
+        } = rule;
         f.u64(1);
         f.usize(*len);
         f.u64(*fnv);
@@ -476,7 +486,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules {
+            swizzle_exec,
+            unread,
+        } = r;
         f.u64(2);
         f.bool(swizzle_exec);
         f.list(unread, |f, u| {
@@ -503,7 +516,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -535,7 +556,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    if any {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -626,6 +651,35 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
 }

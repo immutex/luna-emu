@@ -26,6 +26,7 @@
 //! CuteBooty/victory-8gb and lobomfz/VIctory-xmem (0a4aadf, 25b1a09);
 //! the `VICTORY_` switches renamed `LARP_` for this tree.
 
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -123,7 +124,9 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let mut mode = parse_mode(luna_core::config::env_var_os("SKIP_BINK").as_deref());
-        if mode == Mode::Off && luna_core::config::env_var_result("SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+        if mode == Mode::Off
+            && luna_core::config::env_var_result("SKIP_INTRO").is_ok_and(|v| v.trim() == "1")
+        {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {
@@ -165,7 +168,7 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
 }
 
 fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
-    MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+    MOVIES.lock_or_poison()
 }
 
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie

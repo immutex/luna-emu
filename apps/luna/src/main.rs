@@ -15,10 +15,13 @@ mod inspect;
 mod mips;
 mod mods;
 #[cfg(windows)]
+#[cfg(windows)]
+mod nvheap_auto;
 mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod startup_report;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -171,6 +174,12 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Report startup timings from the latest play.log without starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking in the usual logs folders.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -247,10 +256,20 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(luna_core::config::env_var_result("VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = view_limit_from_env(
+                luna_core::config::env_var_result("VIEW_LIMIT")
+                    .ok()
+                    .as_deref(),
+            ) {
                 luna_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(
+                paths,
+                validate,
+                pipelines,
+                list,
+                jobs.map(std::num::NonZeroUsize::get),
+            )
         }
         Command::Run {
             exe,
@@ -275,6 +294,20 @@ fn main() -> Result<()> {
             let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
             let heap = None;
+            // Below 1024 MiB: ask Windows once to raise it, then read it again
+            // before the device is made (`nvheap_auto.rs`).
+            #[cfg(windows)]
+            let mut heap = heap;
+            #[cfg(windows)]
+            if execute
+                && nvheap_auto::apply(
+                    nvprofile::startup_heap(),
+                    std::env::current_exe().ok().as_deref(),
+                    &exe,
+                )
+            {
+                heap = nvprofile::query_heap_mb(&own).or(heap);
+            }
             luna_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
@@ -296,6 +329,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
@@ -312,7 +346,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{Cli, describe_game_dir, parse_budget_mb};
     use clap::Parser;
 
     #[test]
@@ -332,16 +366,18 @@ mod tests {
                 assert!(parsed.is_err(), "{option} {value} should be rejected");
             }
         }
-        assert!(Cli::try_parse_from([
-            "larp",
-            "run",
-            "game.exe",
-            "--stream-budget",
-            "1048576",
-            "--card-budget",
-            "1"
-        ])
-        .is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "larp",
+                "run",
+                "game.exe",
+                "--stream-budget",
+                "1048576",
+                "--card-budget",
+                "1"
+            ])
+            .is_ok()
+        );
     }
 
     #[cfg(windows)]
@@ -399,7 +435,10 @@ fn show_config() -> Result<()> {
 #[test]
 fn translate_requires_a_positive_worker_count() {
     let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
-    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+    assert_eq!(
+        zero.err().unwrap().kind(),
+        clap::error::ErrorKind::ValueValidation
+    );
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
@@ -409,7 +448,11 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
     let paths = if paths.is_empty() {
-        vec![luna_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
+        vec![
+            luna_core::Config::load()?
+                .game_dir
+                .context("no paths given and LARP_GAME_DIR is not set")?,
+        ]
     } else {
         paths
     };

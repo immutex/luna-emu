@@ -740,9 +740,13 @@ pub(super) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
         _ => {
             let mut parts = name.split('_');
-            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-            {
+            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
                 return (type_dwords(dst), [type_dwords(src); 3]);
             }
             let n = type_dwords(name.rsplit('_').next().unwrap_or(""));

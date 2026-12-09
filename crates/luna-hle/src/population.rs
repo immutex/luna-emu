@@ -69,9 +69,12 @@ impl PopulationState {
 
     fn sync_targets(&self) {
         if let Some(t) = self.targets.get() {
-            t.crowd_cap.store(self.effective_crowd_cap().to_bits(), Ordering::Release);
-            t.crowd.store(self.effective_crowd().to_bits(), Ordering::Release);
-            t.traffic.store(self.effective_traffic().to_bits(), Ordering::Release);
+            t.crowd_cap
+                .store(self.effective_crowd_cap().to_bits(), Ordering::Release);
+            t.crowd
+                .store(self.effective_crowd().to_bits(), Ordering::Release);
+            t.traffic
+                .store(self.effective_traffic().to_bits(), Ordering::Release);
         }
     }
 
@@ -303,7 +306,10 @@ mod tests {
         assert_eq!(bits(&TEST_TRAFFIC), 1.0);
         assert!(!state.crowd_status().is_empty());
         assert!(!state.traffic_status().is_empty());
-        assert_eq!(state.status(), "Population density hooks are unavailable for this build.");
+        assert_eq!(
+            state.status(),
+            "Population density hooks are unavailable for this build."
+        );
 
         // Partial failure in crowd (e.g. 1 of 3 crowd detours failed) with traffic healthy:
         // crowd atomics stay locked at 1.0 while traffic scales cleanly and reports ready.
@@ -316,9 +322,15 @@ mod tests {
         assert_eq!(state.effective_crowd(), 1.0);
         assert_eq!(state.effective_crowd_cap(), 1.0);
         assert!((state.effective_traffic() - 0.6).abs() < 1e-6);
-        assert_eq!(state.crowd_status(), "Crowd density hooks are unavailable for this build.");
+        assert_eq!(
+            state.crowd_status(),
+            "Crowd density hooks are unavailable for this build."
+        );
         assert_eq!(state.traffic_status(), "");
-        assert_eq!(state.status(), "Crowd density hooks are unavailable for this build.");
+        assert_eq!(
+            state.status(),
+            "Crowd density hooks are unavailable for this build."
+        );
 
         // Subsequent live updates keep failed crowd group locked at 1.0 while updating traffic.
         state.set_crowd(Some(0.25));
@@ -336,8 +348,14 @@ mod tests {
         assert!((bits(&TEST_CROWD) - 0.25).abs() < 1e-6);
         assert_eq!(bits(&TEST_TRAFFIC), 1.0);
         assert_eq!(state.crowd_status(), "");
-        assert_eq!(state.traffic_status(), "Traffic density hooks are unavailable for this build.");
-        assert_eq!(state.status(), "Traffic density hooks are unavailable for this build.");
+        assert_eq!(
+            state.traffic_status(),
+            "Traffic density hooks are unavailable for this build."
+        );
+        assert_eq!(
+            state.status(),
+            "Traffic density hooks are unavailable for this build."
+        );
 
         // Both groups ready: elevated crowd clamps cap <= 1.0 while scaling crowd & traffic.
         state.set_crowd(Some(1.5));

@@ -46,7 +46,12 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match luna_core::config::env_var_result("PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+    let start = match luna_core::config::env_var_result("PERF_OVERLAY")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
         _ => Size::Medium,
@@ -76,7 +81,11 @@ pub fn key(held: bool) {
 fn poll_key() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
     let last = LAST.load(Ordering::Relaxed);
     if last != 0 && now - last < POLL_EVERY_MS {
         return;
@@ -88,7 +97,9 @@ fn poll_key() {
     // SAFETY: plain queries of the foreground window and the key's state.
     let ours = unsafe {
         let window = GetForegroundWindow();
-        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+        !window.is_invalid()
+            && GetWindowThreadProcessId(window, Some(&mut pid)) != 0
+            && pid == std::process::id()
     };
     if ours {
         // SAFETY: as above.
@@ -140,13 +151,20 @@ fn session(t: u32) -> u32 {
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+        return if n > 1 {
+            (n, "DLSS", false, true)
+        } else {
+            (0, "", false, true)
+        };
     }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,
             g.name(),
-            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
+            matches!(
+                g,
+                crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto
+            ),
             false,
         ),
         None => (0, "", false, false),
@@ -193,7 +211,11 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     samples.select_nth_unstable_by(one - 1, descending);
     let tail = &mut samples[..one];
     tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+    Some([
+        tail.iter().sum::<f32>() / one as f32,
+        tail[..tenth].iter().sum::<f32>() / tenth as f32,
+        tail[0],
+    ])
 }
 
 #[cfg(test)]
@@ -208,18 +230,22 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         }
         times.sort_by(|a, b| b.total_cmp(a));
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
-        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+        assert_eq!(
+            got,
+            Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]])
+        );
     }
 }
 
 mod sampler {
+    use luna_core::LockOrPoison as _;
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
-    use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use crate::hostmem::{Place, Pool};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -263,7 +289,7 @@ mod sampler {
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
-        SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+        SAMPLER.lock_or_poison()
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -311,11 +337,14 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if s.refreshed
+            .is_some_and(|at| now.duration_since(at) < REFRESH)
+        {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents
+            .push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -335,7 +364,11 @@ mod sampler {
     /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(luna_core::i18n::display_width(&text) as u16), text, tone)
+        span(
+            COLUMNS.saturating_sub(luna_core::i18n::display_width(&text) as u16),
+            text,
+            tone,
+        )
     }
 
     /// A row of a label at the left and its value at the right.
@@ -350,7 +383,11 @@ mod sampler {
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
     fn rate_and_time(ms: f32) -> String {
-        let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
+        let time = if ms < 99.95 {
+            format!("{ms:.1}")
+        } else {
+            format!("{ms:.0}")
+        };
         format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
     }
 
@@ -361,7 +398,11 @@ mod sampler {
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
     /// else MB.
     fn size(bytes: u64) -> String {
-        if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+        if bytes >= 1 << 30 {
+            format!("{:.1} GB", gb(bytes))
+        } else {
+            format!("{} MB", bytes >> 20)
+        }
     }
 
     /// A pool's colour, distinct from the others' on the panel's dark
@@ -403,18 +444,34 @@ mod sampler {
             rows.push(line("VRAM", format!("{:.1} GiB", gb(used)), Tone::Value));
             return;
         }
-        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
-        rows.push(line("VRAM", format!("{:.1} / {:.1} GiB", gb(used), gb(budget)), tone));
+        let tone = if used > budget {
+            Tone::Fixed
+        } else {
+            Tone::Value
+        };
+        rows.push(line(
+            "VRAM",
+            format!("{:.1} / {:.1} GiB", gb(used), gb(budget)),
+            tone,
+        ));
         if let Some(target) = target {
             rows.push(line(
                 luna_core::i18n::text("perf.vram_target"),
                 format!("{:.1} GiB", gb(target)),
-                if used > target { Tone::Fixed } else { Tone::Value },
+                if used > target {
+                    Tone::Fixed
+                } else {
+                    Tone::Value
+                },
             ));
         }
         // Round down to whole MiB so even a small overrun stays negative.
         let left = (i128::from(budget) - i128::from(used)) >> 20;
-        rows.push(line(luna_core::i18n::text("perf.budget_left"), format!("{left} MiB"), tone));
+        rows.push(line(
+            luna_core::i18n::text("perf.budget_left"),
+            format!("{left} MiB"),
+            tone,
+        ));
     }
 
     #[test]
@@ -427,7 +484,10 @@ mod sampler {
         assert_eq!(rows[2].spans[1].text, "1024 MiB");
         assert_eq!(rows[2].spans[1].tone, Tone::Value);
 
-        for (used, left, tone) in [(1 << 30, "0 MiB", Tone::Value), ((1 << 30) + 1, "-1 MiB", Tone::Fixed)] {
+        for (used, left, tone) in [
+            (1 << 30, "0 MiB", Tone::Value),
+            ((1 << 30) + 1, "-1 MiB", Tone::Fixed),
+        ] {
             rows.clear();
             vram(&mut rows, 1 << 30, used, None);
             assert_eq!(rows.len(), 2);
@@ -450,25 +510,43 @@ mod sampler {
     /// under it; the smaller ones, whatever they are, in one row.
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> =
-            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
+        let mut parts: Vec<(&str, u64, [u8; 3])> = a
+            .largest(Place::Card)
+            .into_iter()
+            .map(|(p, bytes)| (p.name(), bytes, colour(p)))
+            .collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push((luna_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
+            parts.push((
+                luna_core::i18n::text("perf.heaps_free"),
+                a.free[Place::Card as usize],
+                FREE,
+            ));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
         let unnamed = used.saturating_sub(named);
         let scale = budget.max(used).max(named).max(1);
-        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+        let share =
+            |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
         let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
             band: Band::Meter { parts, mark, thick },
             spans: Vec::new(),
         };
-        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
+        let stacked = parts
+            .iter()
+            .map(|&(_, bytes, c)| (share(bytes), c))
+            .chain([(share(unnamed), UNNAMED)])
+            .collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
-            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, (luna_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+            let at = parts
+                .iter()
+                .position(|p| p.1 < unnamed)
+                .unwrap_or(parts.len());
+            parts.insert(
+                at,
+                (luna_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED),
+            );
         }
         let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= ROW_LEAST);
@@ -478,9 +556,16 @@ mod sampler {
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
             // dimmer, as its bar's place is.
-            let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
+            let tone = if c == UNNAMED {
+                Tone::Dim
+            } else {
+                Tone::Rgb(c)
+            };
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
-            rows.push(Row { band: Band::Plain, spans });
+            rows.push(Row {
+                band: Band::Plain,
+                spans,
+            });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
     }
@@ -500,7 +585,8 @@ mod sampler {
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+                (each > 1 && n > 0)
+                    .then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {
                     (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
@@ -527,7 +613,10 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = vec![Row {
+                band: Band::Head,
+                spans: head,
+            }];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -539,7 +628,11 @@ mod sampler {
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 1.5 * median {
+                        Tone::Fixed
+                    } else {
+                        Tone::Value
+                    };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -551,9 +644,21 @@ mod sampler {
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
-                rows.push(line(luna_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
-                rows.push(line(luna_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
-                rows.push(line(luna_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
+                rows.push(line(
+                    luna_core::i18n::text("perf.1pct_low"),
+                    rate_and_time(one),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    luna_core::i18n::text("perf.01pct_low"),
+                    rate_and_time(tenth),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    luna_core::i18n::text("perf.longest"),
+                    rate_and_time(longest),
+                    Tone::Dim,
+                ));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(luna_core::i18n::text(key), "-", Tone::Dim));
@@ -583,10 +688,25 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            rows.push(line(
+                "Commit",
+                format!("{:.1} GB", gb(crate::host::private_bytes())),
+                Tone::Value,
+            ));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                vram(&mut rows, g[0][0], g[0][1], crate::cardmem::figures().map(|f| f.target()));
+                let over = |group: [u64; 4]| {
+                    if group[1] > group[0] {
+                        Tone::Fixed
+                    } else {
+                        Tone::Value
+                    }
+                };
+                vram(
+                    &mut rows,
+                    g[0][0],
+                    g[0][1],
+                    crate::cardmem::figures().map(|f| f.target()),
+                );
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
@@ -600,7 +720,11 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(luna_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            rows.push(line(
+                luna_core::i18n::text("perf.pipelines"),
+                format!("{}", made + loaded),
+                Tone::Value,
+            ));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
@@ -609,7 +733,10 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
-            Panel { columns: COLUMNS, rows }
+            Panel {
+                columns: COLUMNS,
+                rows,
+            }
         }
     }
 }

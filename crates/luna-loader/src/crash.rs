@@ -10,6 +10,7 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
+use luna_core::LockOrPoison as _;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
@@ -52,8 +53,11 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!(
+        "{text}
+{}",
+        title_output()
+    );
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -64,9 +68,16 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = write!(
+            f,
+            "unix time {now}, process {}\n{text}\n",
+            std::process::id()
+        );
     }
 }
 
@@ -80,7 +91,7 @@ pub fn note_title_output(line: &str) {
     if line.is_empty() {
         return;
     }
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock_or_poison();
     if said.len() == SAID_LINES {
         said.pop_front();
     }
@@ -93,7 +104,9 @@ fn title_output() -> String {
     let Ok(said) = SAID.try_lock() else {
         return String::new();
     };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    said.iter()
+        .map(|l| format!("  title said: {l}\n"))
+        .collect()
 }
 
 /// Installs the handlers; call once before running title code.
@@ -326,12 +339,20 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         ((b(at + 3), b(at + 4)), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
+        let f = if prefix == 0x66 {
+            xmm[src].Low
+        } else {
+            xmm[src].High as u64
+        };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
-    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
     if prefix == 0x66 {
         // extrq: register form takes its fields from src, works on dst.
         if immediate && (modrm >> 3) & 7 != 0 {
@@ -607,22 +628,34 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
     if code as u32 == 0x8000_0003
-        && let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
-            }
+        && let Some(index) = crate::tls::title_tls_index()
+    {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer, a plain load.
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+        };
+        // SAFETY: the array has the title's slot; its block, if the
+        // thread has one, is larger than the words read.
+        let block = if array == 0 {
+            0
+        } else {
+            unsafe { ((array + index as usize * 8) as *const usize).read() }
+        };
+        if block != 0 {
+            // SAFETY: as above.
+            let words: Vec<String> = (0x180..0x1D0)
+                .step_by(8)
+                .map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() }))
+                .collect();
+            line(format!(
+                "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
+                words.join(" ")
+            ));
+            #[cfg(feature = "diagnostics")]
+            line(crate::tls_watch::at_assertion(block));
         }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -749,7 +782,11 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
     let moved = |x: u64| -> u64 {
         let x = x as usize;
-        (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
+        (if x >= real_lo && x < real_hi {
+            x - real_lo + buf_lo
+        } else {
+            x
+        }) as u64
     };
     let move_all = |c: &mut CONTEXT| {
         for r in [
@@ -972,7 +1009,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod handler_tests {
     use super::*;
@@ -985,7 +1021,6 @@ mod handler_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod handler_record_tests {
@@ -1004,17 +1039,11 @@ mod handler_record_tests {
             ExceptionRecord: &mut record,
             ContextRecord: std::ptr::null_mut(),
         };
-        assert_eq!(
-            unsafe { handler(&mut pointers) },
-            EXCEPTION_CONTINUE_SEARCH
-        );
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
 
         pointers.ExceptionRecord = std::ptr::null_mut();
         pointers.ContextRecord = &mut context;
-        assert_eq!(
-            unsafe { handler(&mut pointers) },
-            EXCEPTION_CONTINUE_SEARCH
-        );
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
     }
 }
 

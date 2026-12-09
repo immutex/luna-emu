@@ -86,7 +86,10 @@ fn kind(inst: &Inst) -> Option<Kind> {
         return None;
     }
     // (EXEC as an operand is a lane mask read as a number)
-    if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1) || *o == Operand::Const(252)) {
+    if v.src.iter().any(|o| {
+        matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+            || *o == Operand::Const(252)
+    }) {
         return None;
     }
     if name.starts_with("v_cmp_") {
@@ -132,7 +135,11 @@ pub(super) fn partial(name: &str) -> bool {
     }
     // the first type in the name is the result's (`v_cvt_f32_f16`: 32 bits)
     name.split('_')
-        .find(|t| t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()) && matches!(&t[..1], "f" | "i" | "u" | "b"))
+        .find(|t| {
+            t.len() > 1
+                && t[1..].chars().all(|c| c.is_ascii_digit())
+                && matches!(&t[..1], "f" | "i" | "u" | "b")
+        })
         .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
 }
 
@@ -143,7 +150,10 @@ pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
     let mut regs = crate::ir::operand_reads(p, inst);
     let name = inst.name();
     let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
-    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, .. }) = v.dst {
+    if accumulates
+        && let Fields::Valu(v) = &inst.fields
+        && let Some(Operand::Vector { reg, .. }) = v.dst
+    {
         regs.push(Reg::V(reg));
     }
     regs
@@ -188,10 +198,12 @@ fn copied_from(
     x: Value,
 ) -> Option<(usize, Vec<(Bool, usize)>, bool)> {
     let join = |e: Bool| match st.bools.node(e) {
-        Some((Atom::Phi(z), Bool::FALSE, Bool::TRUE)) if st.masks.get(&z) == Some(&e) => match def.get(&z) {
-            Some(&(block, None)) => Some((z, block)),
-            _ => None,
-        },
+        Some((Atom::Phi(z), Bool::FALSE, Bool::TRUE)) if st.masks.get(&z) == Some(&e) => {
+            match def.get(&z) {
+                Some(&(block, None)) => Some((z, block)),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let (_, head) = join(*st.masks.get(&x)?)?;
@@ -205,7 +217,9 @@ fn copied_from(
         }
         for (&e, &q) in edges.iter().zip(preds) {
             match join(e) {
-                Some((z, zb)) if st.phi_masks.contains_key(&z) && dominates(head, zb) && dominates(zb, q) => {
+                Some((z, zb))
+                    if st.phi_masks.contains_key(&z) && dominates(head, zb) && dominates(zb, q) =>
+                {
                     handed_round = true;
                     if !inside.contains(&z) {
                         inside.push(z);
@@ -260,7 +274,10 @@ fn implied(
     // whether a lane bit `e` is built from may have been written again under one of `blocks`
     let stale = |e: Bool, blocks: &[usize]| {
         st.bools.support(e).iter().any(|a| {
-            a.values().any(|v| def.get(&v).is_some_and(|&(d, _)| blocks.iter().any(|&j| dominates(j, d))))
+            a.values().any(|v| {
+                def.get(&v)
+                    .is_some_and(|&(d, _)| blocks.iter().any(|&j| dominates(j, d)))
+            })
         })
     };
     if let Some((Atom::Phi(x), Bool::FALSE, Bool::TRUE)) = st.bools.node(t)
@@ -271,7 +288,17 @@ fn implied(
         let mut through = through.to_vec();
         through.push(head);
         if outside.iter().all(|&(e, _)| {
-            !stale(e, &through) && implied(p, st, def, dominates, (seen, steps), (facts, at, &through), e, depth - 1)
+            !stale(e, &through)
+                && implied(
+                    p,
+                    st,
+                    def,
+                    dominates,
+                    (seen, steps),
+                    (facts, at, &through),
+                    e,
+                    depth - 1,
+                )
         }) {
             return true;
         }
@@ -304,10 +331,22 @@ fn implied(
         let with = |more: &[(Bool, bool)], at: usize| {
             let mut f = facts.to_vec();
             f.extend_from_slice(more);
-            implied(p, st, def, dominates, (seen, steps), (&f, at, &through), t, depth - 1)
+            implied(
+                p,
+                st,
+                def,
+                dominates,
+                (seen, steps),
+                (&f, at, &through),
+                t,
+                depth - 1,
+            )
         };
         // (with the bit clear nothing new is known: only what already followed)
-        with(&[(bit, false)], at) && outside.iter().all(|&(e, q)| with(&[(bit, true), (e, true)], q))
+        with(&[(bit, false)], at)
+            && outside
+                .iter()
+                .all(|&(e, q)| with(&[(bit, true), (e, true)], q))
     })
 }
 
@@ -364,18 +403,31 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     // whether the lane bits `t` is built from are all written before block `b` is entered,
     // every time it is (their writers dominate it)
     let settled = |t: Bool, b: usize| {
-        st.bools.support(t).iter().all(|a| a.values().all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && dominates(d, b))))
+        st.bools.support(t).iter().all(|a| {
+            a.values()
+                .all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && dominates(d, b)))
+        })
     };
     // whether `t` holds in every lane that is in block `at` with all of `facts` holding
     // (asked again and again while the set settles: each question is answered once)
-    let asked: std::cell::RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>> = Default::default();
+    let asked: std::cell::RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>> =
+        Default::default();
     let implies = |facts: &[(Bool, bool)], at: usize, t: Bool| {
         let key = (facts.to_vec(), at, t);
         if let Some(&known) = asked.borrow().get(&key) {
             return known;
         }
         let steps = std::cell::Cell::new(STEPS);
-        let r = implied(p, st, &def, &dominates, (&seen, &steps), (facts, at, &[]), t, DEPTH);
+        let r = implied(
+            p,
+            st,
+            &def,
+            &dominates,
+            (&seen, &steps),
+            (facts, at, &[]),
+            t,
+            DEPTH,
+        );
         asked.borrow_mut().insert(key, r);
         r
     };
@@ -458,7 +510,11 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
                     Reg::S(_) => inst.read(reg).is_none_or(|x| !is_mask(x)),
-                    Reg::V(_) => held(&facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
+                    Reg::V(_) => held(
+                        &facts,
+                        b,
+                        inst.read(reg).and_then(|x| tags.get(&x).copied()),
+                    ),
                     _ => false,
                 });
                 // a select: the lanes that run it ran the compare, whose answer is one for
@@ -489,11 +545,15 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             if inst.name() != "v_readfirstlane_b32" {
                 continue;
             }
-            let Fields::Valu(v) = &inst.fields else { continue };
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
             let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
                 continue;
             };
-            let Some(w) = inst.read(Reg::V(reg)) else { continue };
+            let Some(w) = inst.read(Reg::V(reg)) else {
+                continue;
+            };
             let guard = st.guards[b][i];
             let mut facts = vec![(st.reach[b], true)];
             facts.extend(guard.map(|g| (g, true)));
@@ -505,7 +565,12 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             if let Some(g) = guard {
                 let some_lane = all.get(b).copied().unwrap_or(false)
                     && st.wide.iter().any(|&q| {
-                        let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
+                        let LaneExit::Branch {
+                            when,
+                            taken,
+                            not_taken,
+                        } = st.exits[q]
+                        else {
                             return false;
                         };
                         let Some(any) = st.wave_any.get(q).copied().flatten() else {
@@ -525,13 +590,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
-                Ok((needed, compares)) => {
-                    made.reads.insert((b, i));
-                    made.needed.extend(needed);
-                    made.compares.extend(compares);
-                }
-                Err(_) => {}
+            if let Ok((needed, compares)) = alike(p, &def, &regions, w, b) {
+                made.reads.insert((b, i));
+                made.needed.extend(needed);
+                made.compares.extend(compares);
             }
         }
     }
@@ -560,7 +622,9 @@ fn alike(
     let apart = |d: usize, u: usize| regions.iter().any(|(_, r)| r[d] && !r[u]);
     // a join some of whose ways in a per-lane branch chose
     let chosen = |b: usize| {
-        regions.iter().any(|(x, r)| !r[b] && p.blocks[b].preds.iter().any(|&q| q == *x || r[q]))
+        regions
+            .iter()
+            .any(|(x, r)| !r[b] && p.blocks[b].preds.iter().any(|&q| q == *x || r[q]))
     };
     let vectors = |b: usize, i: usize| {
         let inst = &p.blocks[b].insts[i];

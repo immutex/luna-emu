@@ -1,9 +1,11 @@
+use luna_core::LockOrPoison as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -14,9 +16,9 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
-    use std::sync::Arc;
     use luna_hle::{HleResolver, HostPolicy};
     use luna_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     // A title that relaunched itself: the old process must be gone first.
     luna_hle::modules::lifecycle::wait_for_previous();
@@ -36,15 +38,25 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = luna_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let settings = cfg
+        .data_dir
+        .join(format!("{:08X}", title.id))
+        .join("settings.ini");
     let keep = luna_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = luna_core::config::env_var_os("KEEP_GRAPHICS_PIPELINES");
     luna_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    let threads = luna_hle::settings::layer_value(&settings, "preload_threads");
+    luna_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(
+        threads.as_deref(),
+    ));
     let images = cfg.cache_subdir("images")?;
-    luna_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    luna_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        pipelines_dir(&cfg, &settings)?,
+    );
     // Our replacement shaders, before the title starts.
     luna_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -92,7 +104,11 @@ pub fn run(
     // (kept beside the settings file), else Series X.
     let chosen = luna_hle::settings::chosen_console(&luna_hle::runtime::title().settings_file());
     luna_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = console.unwrap_or(if chosen == Some(true) {
+        Console::SeriesS
+    } else {
+        Console::SeriesX
+    });
     luna_hle::console::set(match console {
         Console::SeriesX => luna_hle::console::Console::SeriesX,
         Console::SeriesS => luna_hle::console::Console::SeriesS,
@@ -159,7 +175,7 @@ pub fn run(
                 luna_game::prompts::Style::PlayStation => "PlayStation symbols",
                 luna_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
-            
+
             if style == luna_game::prompts::Style::KeyCaps
                 && luna_hle::modules::gameinput::mouse::mnk_enabled()
             {
@@ -167,7 +183,7 @@ pub fn run(
                     luna_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
                 match unsafe { luna_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
@@ -193,7 +209,9 @@ pub fn run(
     // Which processors title threads run on, before anything starts one.
     luna_hle::modules::placement::start();
     let title_adapter = luna_game::DefaultTitleAdapter::new();
-    luna_hle::settings::register_catalog(luna_core::title::TitleAdapter::settings_catalog(&title_adapter));
+    luna_hle::settings::register_catalog(luna_core::title::TitleAdapter::settings_catalog(
+        &title_adapter,
+    ));
     // The settings file before the hooks that read it.
     luna_hle::settings::load(luna_hle::runtime::title().settings_file());
     if let Some(res) = luna_hle::settings::requested_resolution() {
@@ -231,12 +249,14 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20))
+        .map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -292,8 +312,11 @@ pub fn run(
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
-    let main =
-        unsafe { image.clone().spawn_main(dlls, luna_hle::modules::placement::title_thread)? };
+    let main = unsafe {
+        image
+            .clone()
+            .spawn_main(dlls, luna_hle::modules::placement::title_thread)?
+    };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -318,11 +341,16 @@ fn pipelines_dir(cfg: &luna_core::Config, settings: &Path) -> Result<std::path::
         };
         match cache_dir_at(&dir) {
             Ok(dir) => {
-                let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
+                let fixed = from == PipelinesFrom::Env
+                    && pipelines_override(None, setting.as_deref()).is_some();
                 println!(
                     "pipelines      kept in {} (from {by}){}",
                     dir.display(),
-                    if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
+                    if fixed {
+                        "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)"
+                    } else {
+                        ""
+                    }
                 );
                 return Ok(dir);
             }
@@ -357,6 +385,16 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
     }
 }
 
+/// The pipeline worker count `preload_threads` in settings.ini asks for:
+/// its trimmed value, or none where it is empty or `default` (the count by
+/// processors and memory). Read here, before the title starts, as
+/// `keep_graphics_pipelines` is; `LARP_PRELOAD_THREADS` (else
+/// `LARP_PRELOAD_CPU`) still wins over it in `luna_gpu`.
+fn preload_threads_setting(setting: Option<&str>) -> Option<String> {
+    let value = setting?.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then(|| value.to_owned())
+}
+
 #[cfg(test)]
 mod pipeline_residency_tests {
     use super::keep_graphics_pipelines;
@@ -370,17 +408,38 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(None, Some("on")));
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+        assert!(!keep_graphics_pipelines(
+            Some(OsStr::new("invalid")),
+            Some("on")
+        ));
     }
 
     #[test]
     fn the_environment_value_is_read_trimmed() {
         // cmd's `set NAME=1 && larp ...` keeps the space before `&&`.
         assert!(keep_graphics_pipelines(Some(OsStr::new("1 ")), None));
-        assert!(keep_graphics_pipelines(Some(OsStr::new(" 1\t")), Some("off")));
+        assert!(keep_graphics_pipelines(
+            Some(OsStr::new(" 1\t")),
+            Some("off")
+        ));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
+    }
+}
+
+#[cfg(test)]
+mod preload_threads_tests {
+    use super::preload_threads_setting;
+
+    #[test]
+    fn the_settings_value_is_asked_for_unless_it_is_default() {
+        assert_eq!(preload_threads_setting(None), None);
+        assert_eq!(preload_threads_setting(Some("default")), None);
+        assert_eq!(preload_threads_setting(Some(" DEFAULT ")), None);
+        assert_eq!(preload_threads_setting(Some("")), None);
+        assert_eq!(preload_threads_setting(Some("low")), Some("low".to_owned()));
+        assert_eq!(preload_threads_setting(Some(" 3 ")), Some("3".to_owned()));
     }
 }
 
@@ -397,19 +456,36 @@ fn bvh_builder(image: &luna_loader::LoadedImage, hash: &str) -> Result<()> {
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::build as *const () as usize,
+        ),
+        (
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::rehydrate as *const () as usize,
+        ),
+        (
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
+            bvh::copy as *const () as usize,
+        ),
     ];
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    let bound = |symbol: &str| {
+        image
+            .bound_import(DLL, symbol)
+            .is_some_and(|(_, at)| at != 0)
+    };
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: no bound import {missing}"
+        );
         return Ok(());
     }
     if !crate::hooks::bvh_memory(hash, image.base()) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured"
+        );
         return Ok(());
     }
     let mut console_prebuild = 0;
@@ -453,12 +529,21 @@ fn dlss(hash: &str, image: &luna_loader::LoadedImage) -> Result<()> {
         return Ok(());
     };
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        (
+            "ffxCreateContext",
+            dlss::create_context as *const () as usize,
+        ),
+        (
+            "ffxDestroyContext",
+            dlss::destroy_context as *const () as usize,
+        ),
         ("ffxDispatch", dlss::dispatch as *const () as usize),
         ("ffxQuery", dlss::query as *const () as usize),
     ];
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+    if let Some((missing, _)) = imports
+        .iter()
+        .find(|(symbol, _)| image.bound_import(DLL, symbol).is_none())
+    {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
@@ -546,14 +631,10 @@ impl LateDlls {
                 return Ok(Some(base));
             }
             let new = {
-                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mapped = self.mapped.lock_or_poison();
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = luna_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
+                let new =
+                    luna_loader::load_title_dll(file, &self.title_dir, &self.cache_dir, &wanted)?;
                 let hle = luna_hle::HleResolver::new(self.host.clone());
                 let old = luna_loader::WithTitleDlls {
                     inner: &hle,
@@ -591,8 +672,7 @@ impl LateDlls {
             // load attached (the failed one too) and unmap all of it.
             let bases: Vec<_> = new.iter().map(|(_, d)| d.base()).collect();
             self.mapped
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .retain(|(_, d)| !bases.contains(&d.base()));
             for (_, done) in new[..=i].iter().rev() {
                 // SAFETY: attached (or failing to) on this thread just now.
@@ -619,7 +699,7 @@ struct LoaderLock {
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = || self.owner.lock_or_poison();
         {
             let mut owner = lock();
             while owner.0.is_some_and(|o| o != me) {
@@ -633,7 +713,7 @@ impl LoaderLock {
         struct Release<'a>(&'a LoaderLock);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
-                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut owner = self.0.owner.lock_or_poison();
                 owner.1 -= 1;
                 if owner.1 == 0 {
                     owner.0 = None;
@@ -665,7 +745,9 @@ mod loader_lock_tests {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
             let result = std::thread::spawn(move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    lock.hold(|| panic!("dll load failed"))
+                }))
             })
             .join()
             .expect("the worker thread itself must not panic");
@@ -808,24 +890,42 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Mnk, || true, || true),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || true, || false),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || true, || false),
+            Some(Style::PlayStation)
+        );
     }
 
     #[test]
     fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || false, || true),
+            None
+        );
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || false, || false),
+            None
+        );
     }
 
     #[test]
     fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || false, || false),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
@@ -843,12 +943,21 @@ mod prompt_style_tests {
 /// title's settings file, `luna_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Ok(cfg) = luna_core::Config::load() else { return (stream, card) };
+pub fn menu_choices(
+    exe: &Path,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let Ok(cfg) = luna_core::Config::load() else {
+        return (stream, card);
+    };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = luna_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else {
+        return (stream, card);
+    };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| luna_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
@@ -868,12 +977,16 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "1" => Some("1"),
             _ => None,
         }),
-        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
-            "medium" => Some("medium"),
-            "weak" => Some("weak"),
-            "off" => Some("off"),
-            _ => None,
-        }),
+        (
+            "ds_trigger_strength",
+            "LARP_DS_TRIGGER_STRENGTH",
+            |v| match v {
+                "medium" => Some("medium"),
+                "weak" => Some("weak"),
+                "off" => Some("off"),
+                _ => None,
+            },
+        ),
         ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
             "off" => Some("off"),
             "blue" => Some("blue"),
@@ -898,8 +1011,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| {
+            (v == "1").then_some("1")
+        }),
+        ("fg_backend", "LARP_FG_BACKEND", |v| {
+            (v == "streamline").then_some("streamline")
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -907,7 +1024,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("display_mode", "LARP_DISPLAY_MODE", |v| {
+            (v == "borderless").then_some("borderless")
+        }),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
@@ -921,7 +1040,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "100" => Some("100"),
             _ => None,
         }),
-        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| {
+            (v == "0").then_some("0")
+        }),
         ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),
@@ -960,7 +1081,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    (
+        stream.or_else(|| budget("stream_budget")),
+        card.or_else(|| budget("card_budget")),
+    )
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,

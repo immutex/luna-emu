@@ -24,7 +24,11 @@ mod tests {
             Op::Bin(op, a, b) => {
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
-                let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+                let (a, b) = if commutes && b < a {
+                    (*b, *a)
+                } else {
+                    (*a, *b)
+                };
                 RefKey::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => RefKey::Cast(*op as u8, inst.ty, *v),
@@ -50,21 +54,40 @@ mod tests {
         // (including commutative int vs non-commutative float Bin, duplicate Calls/Geps)
         // plus unkeyable Phi/Store.
         let mut insts = Vec::new();
-        let vals = [V::Const(0), V::Const(1), V::Const(2), V::Const(3), V::Const(4), V::Const(5)];
+        let vals = [
+            V::Const(0),
+            V::Const(1),
+            V::Const(2),
+            V::Const(3),
+            V::Const(4),
+            V::Const(5),
+        ];
         for round in 0..3 {
             for &a in &vals {
                 for &b in &vals {
                     // Commutative int Add (reversed on round 1 -> must collide!)
                     let (x, y) = if round == 1 { (b, a) } else { (a, b) };
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Add, x, y),
+                    });
                     // Non-commutative float Add (reversed -> must NOT collide when a != b!)
-                    insts.push(Inst { ty: f32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst {
+                        ty: f32t,
+                        op: Op::Bin(Bin::Add, x, y),
+                    });
                     // Non-commutative int Sub
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Sub, x, y) });
+                    insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Sub, x, y),
+                    });
                 }
             }
             for k in 0..16u32 {
-                insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
+                insts.push(Inst {
+                    ty: f32t,
+                    op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]),
+                });
                 let a = vals[(k % 6) as usize];
                 let b = vals[((k + 1) % 6) as usize];
                 let (pred, x, y) = match k % 4 {
@@ -73,15 +96,50 @@ mod tests {
                     2 => (pred::OGT, b, a),
                     _ => (pred::IULT, a, b),
                 };
-                insts.push(Inst { ty: i1t, op: Op::Cmp(pred, x, y) });
-                insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
-                insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Load(vals[(k % 6) as usize]) });
+                insts.push(Inst {
+                    ty: i1t,
+                    op: Op::Cmp(pred, x, y),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Select(
+                        vals[0],
+                        vals[(k % 6) as usize],
+                        vals[((k + 2) % 6) as usize],
+                    ),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Extract(vals[(k % 6) as usize], k % 4),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Call(
+                        k % 3,
+                        vec![
+                            vals[0],
+                            vals[(k % 6) as usize],
+                            vals[((k + 3) % 6) as usize],
+                        ],
+                    ),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Load(vals[(k % 6) as usize]),
+                });
             }
-            insts.push(Inst { ty: i32t, op: Op::Phi(vec![(vals[0], 0)]) });
-            insts.push(Inst { ty: i32t, op: Op::Store(vals[0], vals[1]) });
+            insts.push(Inst {
+                ty: i32t,
+                op: Op::Phi(vec![(vals[0], 0)]),
+            });
+            insts.push(Inst {
+                ty: i32t,
+                op: Op::Store(vals[0], vals[1]),
+            });
         }
 
         let mut set = InstSet::default();
@@ -163,19 +221,44 @@ mod tests {
 
         let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
         m.ptr(f_bind_ty);
-        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_bind = m.function(
+            "dx.op.createHandleFromBinding",
+            f_bind_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
 
         let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
         m.ptr(f_ann_ty);
-        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function(
+            "dx.op.annotateHandle",
+            f_ann_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
 
         let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
         m.ptr(f_load_ty);
-        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_load = m.function(
+            "dx.op.rawBufferLoad.i32",
+            f_load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
 
-        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let f_store_ty = m.func_ty(
+            void,
+            vec![
+                i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t,
+            ],
+        );
         m.ptr(f_store_ty);
-        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_store = m.function(
+            "dx.op.rawBufferStore.i32",
+            f_store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
 
         let f_bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
         m.ptr(f_bin_ty);
@@ -183,7 +266,12 @@ mod tests {
 
         let f_wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(f_wave_ty);
-        let f_wave = m.function("dx.op.waveReadLaneFirst.i32", f_wave_ty, Some(Attr::ReadOnly), false);
+        let f_wave = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            f_wave_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
 
         // Unused function + unused constant table to exercise DEAD cleanup.
         let f_dead_ty = m.func_ty(i32t, vec![i32t]);
@@ -235,7 +323,11 @@ mod tests {
         // Entry: fixed loads, ALU, branch facts (And / Cmp).
         for k in 0..8 {
             let off = m.i32(((next() % 4) as u32) * 4);
-            let r = m.call(b_entry, f_load, vec![op_load, h_srv, off, undef, mask15, four]);
+            let r = m.call(
+                b_entry,
+                f_load,
+                vec![op_load, h_srv, off, undef, mask15, four],
+            );
             let v = m.extract(b_entry, r, (k % 4) as u32);
             pool.push(v);
         }
@@ -304,7 +396,11 @@ mod tests {
 
         // Loop with induction phi + invariant table read.
         let l_phi = m.phi(b_loop, i32t);
-        let inv_r = m.call(b_loop, f_load, vec![op_load, h_srv, c0, undef, mask15, four]);
+        let inv_r = m.call(
+            b_loop,
+            f_load,
+            vec![op_load, h_srv, c0, undef, mask15, four],
+        );
         let inv_v = m.extract(b_loop, inv_r, 0);
         let l_next = m.bin(b_loop, Bin::Add, l_phi, inv_v);
         let l_cmp = m.cmp(b_loop, pred::IULT, l_next, c16);
@@ -320,7 +416,9 @@ mod tests {
         m.call(
             b_exit,
             f_store,
-            vec![op_store, h_uav, c0, undef, exit_phi, exit_phi, exit_phi, exit_phi, mask15, four],
+            vec![
+                op_store, h_uav, c0, undef, exit_phi, exit_phi, exit_phi, exit_phi, mask15, four,
+            ],
         );
         m.terminate(b_exit, Term::Ret);
         m
@@ -356,7 +454,12 @@ mod tests {
             let src = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
             let sink_ty = m.func_ty(void, vec![i32t]);
             m.ptr(sink_ty);
-            let sink = m.function("dx.op.storeOutput.i32", sink_ty, Some(Attr::NoUnwind), false);
+            let sink = m.function(
+                "dx.op.storeOutput.i32",
+                sink_ty,
+                Some(Attr::NoUnwind),
+                false,
+            );
             let main_ty = m.func_ty(void, vec![]);
             m.ptr(main_ty);
             m.function("main", main_ty, None, true);
@@ -481,21 +584,50 @@ mod tests {
             (i64_insts, i32_cmps, m.usage().int64)
         };
 
-        assert_eq!(run(FOLD | DEAD, 0), (0, 2, false), "packed i64 eq must split into 2 i32 cmps + 0 i64 ops");
-        assert_eq!(run(FOLD | DEAD, 1), (0, 2, false), "packed i64 ne const must split into 2 i32 cmps + 0 i64 ops");
-        assert_eq!(run(FOLD | DEAD, 2), (0, 1, false), "zext-only i64 eq must collapse to 1 i32 cmp + 0 i64 ops");
-        assert_eq!(run(FOLD | DEAD, 3), (0, 1, false), "shl32-only i64 ne must collapse to 1 i32 cmp + 0 i64 ops");
-        assert_eq!(run(FOLD | DEAD, 4), (0, 2, false), "half-constant packed eq must split into 2 i32 cmps + 0 i64 ops");
-        assert!(run(FOLD | DEAD, 5).0 > 0, "relational icmp ult i64 must stay i64");
-        assert!(run(FOLD | DEAD, 6).0 > 0, "true i64 mul comparison must stay i64");
+        assert_eq!(
+            run(FOLD | DEAD, 0),
+            (0, 2, false),
+            "packed i64 eq must split into 2 i32 cmps + 0 i64 ops"
+        );
+        assert_eq!(
+            run(FOLD | DEAD, 1),
+            (0, 2, false),
+            "packed i64 ne const must split into 2 i32 cmps + 0 i64 ops"
+        );
+        assert_eq!(
+            run(FOLD | DEAD, 2),
+            (0, 1, false),
+            "zext-only i64 eq must collapse to 1 i32 cmp + 0 i64 ops"
+        );
+        assert_eq!(
+            run(FOLD | DEAD, 3),
+            (0, 1, false),
+            "shl32-only i64 ne must collapse to 1 i32 cmp + 0 i64 ops"
+        );
+        assert_eq!(
+            run(FOLD | DEAD, 4),
+            (0, 2, false),
+            "half-constant packed eq must split into 2 i32 cmps + 0 i64 ops"
+        );
+        assert!(
+            run(FOLD | DEAD, 5).0 > 0,
+            "relational icmp ult i64 must stay i64"
+        );
+        assert!(
+            run(FOLD | DEAD, 6).0 > 0,
+            "true i64 mul comparison must stay i64"
+        );
         assert!(run(FOLD | DEAD, 7).0 > 0, "carry-capable add must stay i64");
         assert!(run(FOLD | DEAD, 8).0 > 0, "sext i32 -> i64 must stay i64");
         assert!(run(FOLD | DEAD, 9).0 > 0, "non-32 shift must stay i64");
-        assert!(run(DEAD, 0).0 > 0, "optimise without FOLD must leave i64 eq untouched");
+        assert!(
+            run(DEAD, 0).0 > 0,
+            "optimise without FOLD must leave i64 eq untouched"
+        );
     }
 
     #[test]
-    fn elide_masked_selects_and_strict_purity_guards() {
+    fn predicated_select_elision_guards_hold() {
         use crate::emit::shader::Shader;
 
         // Build a shader with predicate `c` (and optional sub-condition `c2 = c & p`)
@@ -659,34 +791,73 @@ mod tests {
             );
             s.m.terminate(b, Term::Ret);
             s.m.optimise(passes);
-            s.m
-                .blocks
+            s.m.blocks
                 .iter()
                 .flat_map(|blk| &blk.body)
                 .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
                 .count()
         };
 
-        assert_eq!(run_case(FOLD | DEAD, 0), 1, "3-step chain must drop 2 inner masked selects");
-        assert_eq!(run_case(FOLD | DEAD, 1), 1, "conjunction sub-condition c2 = c & p must drop inner select");
+        assert_eq!(
+            run_case(FOLD | DEAD, 0),
+            1,
+            "3-step chain must drop 2 inner masked selects"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 1),
+            1,
+            "conjunction sub-condition c2 = c & p must drop inner select"
+        );
         assert_eq!(
             run_case(FOLD | DEAD, 2),
             1,
             "poison-free fmul under boolean and(c, cmp(s1)) safely unwraps via guarded_facts"
         );
-        assert_eq!(run_case(FOLD | DEAD, 3), 2, "DerivCoarseX (quad cross-lane) must preserve inner select");
+        assert_eq!(
+            run_case(FOLD | DEAD, 3),
+            2,
+            "DerivCoarseX (quad cross-lane) must preserve inner select"
+        );
         assert_eq!(
             run_case(FOLD | DEAD, 4),
             1,
             "Phi across blocks with strictly dominating guard safely unwraps via guarded_facts"
         );
-        assert_eq!(run_case(FOLD | DEAD, 5), 2, "WaveReadLaneFirst must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 6), 2, "rawBufferLoad address must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 7), 2, "false-arm escape must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 8), 2, "integer UDiv must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 9), 2, "dynamic shift must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 10), 2, "FpToSi must preserve inner select");
-        assert_eq!(run_case(DEAD, 0), 3, "optimise without FOLD must leave masked selects untouched");
+        assert_eq!(
+            run_case(FOLD | DEAD, 5),
+            2,
+            "WaveReadLaneFirst must preserve inner select"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 6),
+            2,
+            "rawBufferLoad address must preserve inner select"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 7),
+            2,
+            "false-arm escape must preserve inner select"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 8),
+            2,
+            "integer UDiv must preserve inner select"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 9),
+            2,
+            "dynamic shift must preserve inner select"
+        );
+        assert_eq!(
+            run_case(FOLD | DEAD, 10),
+            2,
+            "FpToSi must preserve inner select"
+        );
+        assert_eq!(
+            run_case(DEAD, 0),
+            3,
+            "optimise without FOLD must leave masked selects untouched"
+        );
     }
 
     #[test]
@@ -705,10 +876,23 @@ mod tests {
         let _main = m.function("main", main_ty, None, true);
         let f_load_ty = m.func_ty(r_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
         m.ptr(f_load_ty);
-        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
-        let f_store_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let f_load = m.function(
+            "dx.op.rawBufferLoad.i32",
+            f_load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let f_store_ty = m.func_ty(
+            void,
+            vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
         m.ptr(f_store_ty);
-        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_store = m.function(
+            "dx.op.rawBufferStore.i32",
+            f_store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
         let b = m.new_block();
         let undef_h = m.undef(h_ty);
         let undef32 = m.undef(i32t);
@@ -750,7 +934,13 @@ mod tests {
         let k_half = m.cast(b, Cast::Bitcast, k_i16, f16t);
         let k_back = m.cast(b, Cast::Bitcast, k_half, i16t);
         let k_out = m.cast(b, Cast::ZExt, k_back, i32t);
-        m.call(b, f_store, vec![op_store, undef_h, c0, undef32, out_lo, out_hi, k_out, c0, mask15, four]);
+        m.call(
+            b,
+            f_store,
+            vec![
+                op_store, undef_h, c0, undef32, out_lo, out_hi, k_out, c0, mask15, four,
+            ],
+        );
         m.terminate(b, Term::Ret);
 
         m.optimise(ALL);
@@ -758,13 +948,24 @@ mod tests {
         assert!(u.native_low_precision);
 
         // The intermediate Shl/Or/LShr pack-unpack round-trip must be completely eliminated.
-        let ops: Vec<&Op> = m.blocks[b].body.iter().map(|&idx| &m.insts[idx as usize].op).collect();
-        assert!(!ops.iter().any(|op| matches!(op, Op::Bin(Bin::Shl | Bin::Or | Bin::LShr, _, _))), "pack/unpack not eliminated: {ops:?}");
+        let ops: Vec<&Op> = m.blocks[b]
+            .body
+            .iter()
+            .map(|&idx| &m.insts[idx as usize].op)
+            .collect();
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, Op::Bin(Bin::Shl | Bin::Or | Bin::LShr, _, _))),
+            "pack/unpack not eliminated: {ops:?}"
+        );
         // Constant i16 -> half -> i16 must fold to constant 0x3C00.
-        let store_args = ops.iter().find_map(|op| match op {
-            Op::Call(f, args) if f_store == V::Func(*f) => Some(args),
-            _ => None,
-        }).expect("store present");
+        let store_args = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Call(f, args) if f_store == V::Func(*f) => Some(args),
+                _ => None,
+            })
+            .expect("store present");
         assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
     }
 
@@ -787,13 +988,31 @@ mod tests {
         let _main = m.function("main", main_ty, None, true);
         let f_load_ty = m.func_ty(r_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
         m.ptr(f_load_ty);
-        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
-        let f_store_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let f_load = m.function(
+            "dx.op.rawBufferLoad.i32",
+            f_load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let f_store_ty = m.func_ty(
+            void,
+            vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
         m.ptr(f_store_ty);
-        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_store = m.function(
+            "dx.op.rawBufferStore.i32",
+            f_store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
         let f_leg_ty = m.func_ty(i32t, vec![i32t, f32t]);
         m.ptr(f_leg_ty);
-        let f_legacy = m.function("dx.op.legacyF32ToF16", f_leg_ty, Some(Attr::ReadNone), false);
+        let f_legacy = m.function(
+            "dx.op.legacyF32ToF16",
+            f_leg_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
         let b = m.new_block();
 
         let undef_h = m.undef(h_ty);
@@ -853,15 +1072,77 @@ mod tests {
         let leg = m.call(b, f_legacy, vec![op_legacy, f_in]);
         let leg_masked = m.bin(b, Bin::And, leg, mask_lo);
 
-        m.call(b, f_store, vec![op_store, undef_h, c0, undef32, out_lo, out_hi, leg_masked, c0, mask15, four]);
+        m.call(
+            b,
+            f_store,
+            vec![
+                op_store, undef_h, c0, undef32, out_lo, out_hi, leg_masked, c0, mask15, four,
+            ],
+        );
         m.terminate(b, Term::Ret);
 
         m.optimise(ALL);
-        let ops: Vec<&Op> = m.blocks[b].body.iter().map(|&idx| &m.insts[idx as usize].op).collect();
+        let ops: Vec<&Op> = m.blocks[b]
+            .body
+            .iter()
+            .map(|&idx| &m.insts[idx as usize].op)
+            .collect();
         assert!(
-            !ops.iter().any(|op| matches!(op, Op::Bin(Bin::And | Bin::Or | Bin::Shl | Bin::LShr, _, _))),
+            !ops.iter()
+                .any(|op| matches!(op, Op::Bin(Bin::And | Bin::Or | Bin::Shl | Bin::LShr, _, _))),
             "write_half preserve chains or legacyF32ToF16 mask not eliminated: {ops:?}"
         );
+    }
+
+    /// The dominator tree `optimise` keeps across `merge` rounds (until `prune` makes a branch
+    /// go one way) writes the module a tree made anew for every round writes (upstream #5017,
+    /// mirroring this fork's `optimise` loop, extra passes included).
+    #[test]
+    fn a_tree_kept_across_rounds_writes_what_a_fresh_tree_writes() {
+        for seed in 0..60u64 {
+            let mut kept = tests::build_random_module(seed);
+            kept.optimise(ALL);
+            let mut fresh = tests::build_random_module(seed);
+            let effects = fresh.effects();
+            let mut dead_clean = false;
+            for _ in 0..4 {
+                let mut changed = fresh.merge(ALL, &effects, &mut None);
+                changed |= fresh.split_i64_pair_eq();
+                changed |= fresh.retype_float_phis();
+                changed |= fresh.simplify_guarded_uses();
+                let pruned = fresh.prune();
+                changed |= pruned;
+                if changed {
+                    dead_clean = false;
+                }
+                let reached = if !dead_clean {
+                    dead_clean = true;
+                    Some(fresh.drop_dead_insts(&effects))
+                } else {
+                    None
+                };
+                let simplified = fresh.simplify_cfg(reached);
+                if simplified {
+                    dead_clean = false;
+                }
+                changed |= simplified;
+                if !changed {
+                    break;
+                }
+            }
+            if fresh.coalesce_raw_loads() {
+                dead_clean = false;
+                fresh.merge(ALL, &effects, &mut None);
+            }
+            if !dead_clean {
+                fresh.drop_dead_insts(&effects);
+            }
+            fresh.drop_unused_functions();
+            fresh.drop_unused_tables();
+            kept.single_latches();
+            fresh.single_latches();
+            assert_eq!(kept.write(), fresh.write(), "seed {seed}");
+        }
     }
 
     #[test]
@@ -919,7 +1200,14 @@ mod tests {
             let mut acc = s.m.i32(k);
             for step in 0..400u32 {
                 let off = s.m.i32((step % 32) * 4);
-                let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, off, undef, mask, four]);
+                let r = s.op(
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[h_srv, off, undef, mask, four],
+                );
                 let v0 = s.m.extract(b, r, 0);
                 let v1 = s.m.extract(b, r, 1);
                 let m0 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[v0, v1]);
@@ -928,7 +1216,14 @@ mod tests {
                 acc = s.m.bin(b, Bin::Xor, acc, sum);
             }
             let out_off = s.m.i32(0);
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, out_off, undef, acc, acc, acc, acc, mask, four]);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, out_off, undef, acc, acc, acc, acc, mask, four],
+            );
             s.m.terminate(b, Term::Ret);
             let dxil = black_box(s.finish());
             if k < 4 {
@@ -981,8 +1276,12 @@ mod tests {
         let handle = m.call(b, mk_h_fn, vec![]);
 
         let raw_load_ty = m.func_ty(res_ret_ty, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
-        let raw_load_fn =
-            m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+        let raw_load_fn = m.function(
+            "dx.op.rawBufferLoad.f32",
+            raw_load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
 
         let bin_i32_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
         let bin_i32_fn = m.function("dx.op.binary.i32", bin_i32_ty, Some(Attr::ReadNone), false);
@@ -1298,8 +1597,16 @@ mod legacy_mul_fold_tests {
         let eval_mleg = |a_bits: u32, b_bits: u32, single: bool, ftz: bool| -> u32 {
             let a = f32::from_bits(flush(a_bits, ftz));
             let b = f32::from_bits(flush(b_bits, ftz));
-            let zero = if single { a == 0.0 } else { a == 0.0 || b == 0.0 };
-            if zero { 0u32 } else { eval_mul(a_bits, b_bits, ftz) }
+            let zero = if single {
+                a == 0.0
+            } else {
+                a == 0.0 || b == 0.0
+            };
+            if zero {
+                0u32
+            } else {
+                eval_mul(a_bits, b_bits, ftz)
+            }
         };
         let sample_bits: &[u32] = &[
             0x0000_0000, // +0.0
@@ -1442,7 +1749,11 @@ mod legacy_mul_fold_tests {
         };
 
         for kind in 0..=10u8 {
-            assert_eq!(run_case(kind), 0, "positive case {kind} must fold away select");
+            assert_eq!(
+                run_case(kind),
+                0,
+                "positive case {kind} must fold away select"
+            );
         }
     }
 
@@ -2409,8 +2720,10 @@ mod fold_tests {
             k.store(e);
         });
         let by_32_or_more = |n: Bin| {
-            count(&m, |op| matches!(op, Op::Bin(b, _, s) if *b == n
-                && m.int_k(*s).is_some_and(|(_, s)| s >= 32)))
+            count(&m, |op| {
+                matches!(op, Op::Bin(b, _, s) if *b == n
+                && m.int_k(*s).is_some_and(|(_, s)| s >= 32))
+            })
         };
         assert_eq!((by_32_or_more(Bin::Shl), by_32_or_more(Bin::LShr)), (2, 3));
         assert!(stored(&m).iter().all(|&v| m.int_k(v).is_none()));
@@ -2588,13 +2901,23 @@ mod fold_tests {
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
             .copied()
             .collect();
-        assert_eq!(selects.len(), 2, "expected 2 selects, got {}", selects.len());
+        assert_eq!(
+            selects.len(),
+            2,
+            "expected 2 selects, got {}",
+            selects.len()
+        );
         m.write();
     }
 
     #[test]
     fn canonical_reuse_dedups_flipped_int_and_float_compares() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
@@ -2621,7 +2944,12 @@ mod fold_tests {
 
         m.optimise(REUSE | DEAD);
         let body = &m.blocks[b].body;
-        assert_eq!(body.iter().filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..))).count(), 4);
+        assert_eq!(
+            body.iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..)))
+                .count(),
+            4
+        );
         let cmp_conds: Vec<V> = body
             .iter()
             .filter_map(|&id| match m.insts[id as usize].op {
@@ -2677,7 +3005,11 @@ mod fold_tests {
             for (vx, vy) in [(V::Inst(0), V::Inst(1)), (V::Inst(1), V::Inst(0))] {
                 let (cp, cx, cy) = canonical_cmp(p, vx, vy);
                 let (cp2, cx2, cy2) = canonical_cmp(cp, cx, cy);
-                assert_eq!((cp, cx, cy), (cp2, cx2, cy2), "idempotence failed for fcmp {p}");
+                assert_eq!(
+                    (cp, cx, cy),
+                    (cp2, cx2, cy2),
+                    "idempotence failed for fcmp {p}"
+                );
                 for &x in &float_vals {
                     for &y in &float_vals {
                         let (rx, ry) = if vx == V::Inst(0) { (x, y) } else { (y, x) };
@@ -2696,7 +3028,11 @@ mod fold_tests {
             for (vx, vy) in [(V::Inst(0), V::Inst(1)), (V::Inst(1), V::Inst(0))] {
                 let (cp, cx, cy) = canonical_cmp(p, vx, vy);
                 let (cp2, cx2, cy2) = canonical_cmp(cp, cx, cy);
-                assert_eq!((cp, cx, cy), (cp2, cx2, cy2), "idempotence failed for icmp {p}");
+                assert_eq!(
+                    (cp, cx, cy),
+                    (cp2, cx2, cy2),
+                    "idempotence failed for icmp {p}"
+                );
                 for &x in &int_vals {
                     for &y in &int_vals {
                         let (rx, ry) = if vx == V::Inst(0) { (x, y) } else { (y, x) };
@@ -2753,7 +3089,9 @@ mod fold_tests {
 
     #[test]
     fn inst_key_hash_eq_contract_all_cmp_preds() {
-        let Kit { mut m, b, reads, .. } = kit();
+        let Kit {
+            mut m, b, reads, ..
+        } = kit();
         let (one, two) = (m.i32(1), m.i32(2));
         let a = m.call(b, reads, vec![one, one]);
         let c = m.call(b, reads, vec![two, two]);
@@ -2761,7 +3099,9 @@ mod fold_tests {
         let mut ids = Vec::new();
         for &p in &preds {
             for (x, y) in [(a, c), (c, a), (a, a)] {
-                let V::Inst(id) = m.cmp(b, p, x, y) else { unreachable!() };
+                let V::Inst(id) = m.cmp(b, p, x, y) else {
+                    unreachable!()
+                };
                 ids.push(id);
             }
         }
@@ -2783,7 +3123,12 @@ mod fold_tests {
 
     #[test]
     fn facts_float_else_arm_keeps_ordered_ge() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
@@ -2821,7 +3166,9 @@ mod fold_tests {
         m.optimise(FOLD | FACTS | DEAD);
         assert_eq!(stores(&m, then), [[x, y]]);
         assert_eq!(stores(&m, other), [[s_keep, x], [x, y]]);
-        let V::Inst(oge_id) = o_oge else { unreachable!() };
+        let V::Inst(oge_id) = o_oge else {
+            unreachable!()
+        };
         assert!(m.blocks[other].body.contains(&oge_id));
         m.write();
     }
@@ -2829,7 +3176,12 @@ mod fold_tests {
     #[test]
     fn facts_symmetric_eq_ord_flipped() {
         // Integer `EQ` / `NE` and float `OEQ` / `UNE` plus `ORD` / `UNO`.
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
@@ -2888,26 +3240,45 @@ mod fold_tests {
 
         m.optimise(FOLD | FACTS | DEAD);
         for blk in [t1, e1, t2, e2, t3, e3] {
-            assert_eq!(stores(&m, blk), [[x, y]], "block {blk} failed symmetric facts");
+            assert_eq!(
+                stores(&m, blk),
+                [[x, y]],
+                "block {blk} failed symmetric facts"
+            );
         }
         m.write();
     }
 
     #[test]
     fn facts_signed_unsigned_not_conflated() {
-        let Diamond { k: Kit { mut m, writes, .. }, x, y, then, other } = diamond();
+        let Diamond {
+            k: Kit { mut m, writes, .. },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
         let sgt = m.cmp(then, pred::SGT, y, x);
         let s = m.select(then, sgt, x, y);
         m.call(then, writes, vec![s, x]);
         m.optimise(FOLD | FACTS | DEAD);
-        assert_eq!(stores(&m, then), [[s, x]], "unsigned branch must not fold signed SGT");
+        assert_eq!(
+            stores(&m, then),
+            [[s, x]],
+            "unsigned branch must not fold signed SGT"
+        );
         let _ = other;
         m.write();
     }
 
     #[test]
     fn facts_through_and_or_xor_flipped() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
@@ -2976,7 +3347,12 @@ mod fold_tests {
 
     #[test]
     fn facts_learn_resolves_replaced_operands() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
         let x_dup = m.call(b, reads, vec![one, one]);
@@ -3002,7 +3378,12 @@ mod fold_tests {
 
     #[test]
     fn reuse_rejects_wrong_flips() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let x = m.call(b, reads, vec![one, one]);
@@ -3037,7 +3418,12 @@ mod fold_tests {
 
     #[test]
     fn reuse_symmetric_const_operand_order() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let one = m.i32(1);
         let k42 = m.i32(42);
@@ -3063,13 +3449,21 @@ mod fold_tests {
             .iter()
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..)))
             .count();
-        assert_eq!(cmp_count, 2, "symmetric const/inst EQ and OEQ pairs must merge");
+        assert_eq!(
+            cmp_count, 2,
+            "symmetric const/inst EQ and OEQ pairs must merge"
+        );
         m.write();
     }
 
     #[test]
     fn fold_float_self_cmp_untouched() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let f32t = m.float();
         let (one, two) = (m.i32(1), m.i32(2));
         let a = m.call(b, reads, vec![one, one]);
@@ -3130,7 +3524,10 @@ mod fold_tests {
             .iter()
             .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Load(_)))
             .count();
-        assert_eq!(load_count, 2, "cross-block duplicate LDS load after store must reuse");
+        assert_eq!(
+            load_count, 2,
+            "cross-block duplicate LDS load after store must reuse"
+        );
         k.m.write();
 
         // 2. Empty dead diamond collapses completely into a single straight-line block.
@@ -3169,8 +3566,12 @@ mod fold_tests {
         let mut k = kit();
         let i32t = k.m.int(32);
         let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
-        let (head, pre, dead_cyc, exit) =
-            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        let (head, pre, dead_cyc, exit) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
         k.m.terminate(k.b, Term::Br(head));
         let iv = k.m.phi(head, i32t);
         let next = k.m.bin(head, Bin::Add, iv, k1);
@@ -3269,7 +3670,10 @@ mod fold_tests {
         assert!(k.m.prune());
         assert!(k.m.simplify_cfg(None));
         let reached = k.m.reached();
-        assert!(!reached[j] && !reached[o], "j must coalesce into entry after prune");
+        assert!(
+            !reached[j] && !reached[o],
+            "j must coalesce into entry after prune"
+        );
         let Some(Term::CondBr(term_c, _, _)) = k.m.blocks[k.b].term else {
             panic!("expected CondBr in entry");
         };
@@ -3282,7 +3686,11 @@ mod fold_tests {
             panic!("expected cmp op");
         };
         assert_eq!(ca, v1, "cmp operand must resolve through repl to v1");
-        assert_eq!(stores(&k.m, alt), [[v1, k2]], "store operand must resolve to v1");
+        assert_eq!(
+            stores(&k.m, alt),
+            [[v1, k2]],
+            "store operand must resolve to v1"
+        );
         let Op::Phi(inc) = &k.m.insts[match succ_phi {
             V::Inst(id) => id as usize,
             _ => panic!("expected phi inst"),
@@ -3291,7 +3699,11 @@ mod fold_tests {
         else {
             panic!("expected phi");
         };
-        assert_eq!(inc, &[(v1, k.b), (k0, alt)], "successor phi must rewrite operand and block");
+        assert_eq!(
+            inc,
+            &[(v1, k.b), (k0, alt)],
+            "successor phi must rewrite operand and block"
+        );
         k.m.write();
     }
 
@@ -3373,7 +3785,10 @@ mod fold_tests {
 
         k.m.optimise(ALL);
         let reached = k.m.reached();
-        assert!(reached[k.b] && reached[b], "loop entry k.b and self-loop b remain distinct");
+        assert!(
+            reached[k.b] && reached[b],
+            "loop entry k.b and self-loop b remain distinct"
+        );
         assert!(matches!(k.m.blocks[b].term, Some(Term::Br(dst)) if dst == b));
         k.m.write();
     }
@@ -3419,7 +3834,10 @@ mod fold_tests {
 
         k.m.optimise(ALL);
         let reached = k.m.reached();
-        assert!(reached[e] && reached[t], "empty edge block e must stay for t's phi");
+        assert!(
+            reached[e] && reached[t],
+            "empty edge block e must stay for t's phi"
+        );
         assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, b)) if a == e && b == t));
         let Op::Phi(inc) = &k.m.insts[match p {
             V::Inst(id) => id as usize,
@@ -3451,7 +3869,11 @@ mod fold_tests {
         k.m.optimise(ALL);
         let reached = k.m.reached();
         let live_empty: Vec<usize> = [e1, e2].into_iter().filter(|&b| reached[b]).collect();
-        assert_eq!(live_empty.len(), 1, "cycle collapses to a single self-loop block");
+        assert_eq!(
+            live_empty.len(),
+            1,
+            "cycle collapses to a single self-loop block"
+        );
         let rep = live_empty[0];
         assert!(matches!(k.m.blocks[rep].term, Some(Term::Br(dst)) if dst == rep));
         k.m.write();
@@ -3598,8 +4020,13 @@ mod fold_tests {
 
         k.m.optimise(ALL);
         let reached = k.m.reached();
-        assert!(reached[exit_edge], "dedicated loop exit edge must be preserved");
-        assert!(matches!(k.m.blocks[h].term, Some(Term::CondBr(_, back, ex)) if back == h && ex == exit_edge));
+        assert!(
+            reached[exit_edge],
+            "dedicated loop exit edge must be preserved"
+        );
+        assert!(
+            matches!(k.m.blocks[h].term, Some(Term::CondBr(_, back, ex)) if back == h && ex == exit_edge)
+        );
         k.m.write();
     }
 
@@ -3641,7 +4068,12 @@ mod fold_tests {
         k.m.terminate(head, Term::CondBr(more, head, exit));
         k.m.set_phi(
             idx,
-            vec![(k0, br_nan), (k0, br_denorm), (k0, br_nzero), (next_idx, head)],
+            vec![
+                (k0, br_nan),
+                (k0, br_denorm),
+                (k0, br_nzero),
+                (next_idx, head),
+            ],
         );
         k.m.set_phi(
             f_phi,
@@ -3662,9 +4094,17 @@ mod fold_tests {
 
         k.m.optimise(FOLD | DEAD);
         let V::Inst(idx_id) = idx else { unreachable!() };
-        let V::Inst(f_phi_id) = f_phi else { unreachable!() };
-        assert_eq!(k.m.insts[idx_id as usize].ty, i32t, "integer induction phi stays i32");
-        assert_eq!(k.m.insts[f_phi_id as usize].ty, f32t, "float loop phi must retype to f32");
+        let V::Inst(f_phi_id) = f_phi else {
+            unreachable!()
+        };
+        assert_eq!(
+            k.m.insts[idx_id as usize].ty, i32t,
+            "integer induction phi stays i32"
+        );
+        assert_eq!(
+            k.m.insts[f_phi_id as usize].ty, f32t,
+            "float loop phi must retype to f32"
+        );
         let Op::Phi(inc) = &k.m.insts[f_phi_id as usize].op else {
             panic!()
         };
@@ -3674,10 +4114,19 @@ mod fold_tests {
                 _ => false,
             })
         };
-        assert!(has_bits(0x7fc0_0001), "qNaN payload bit pattern must be preserved");
-        assert!(has_bits(0x0000_0001), "denormal bit pattern must be preserved");
+        assert!(
+            has_bits(0x7fc0_0001),
+            "qNaN payload bit pattern must be preserved"
+        );
+        assert!(
+            has_bits(0x0000_0001),
+            "denormal bit pattern must be preserved"
+        );
         assert!(has_bits(0x8000_0000), "-0.0 bit pattern must be preserved");
-        assert!(inc.iter().any(|&(v, _)| v == f_next), "backedge must take f_next directly");
+        assert!(
+            inc.iter().any(|&(v, _)| v == f_next),
+            "backedge must take f_next directly"
+        );
 
         // 2. Real Shader container validated by dxil.dll.
         let mut s = crate::emit::shader::Shader::new(false);
@@ -3687,7 +4136,14 @@ mod fold_tests {
         let (e, si32, sf32) = (s.entry, s.t.i32, s.t.f32);
         let cbuf_ret = s.m.named_struct("dx.types.CBufRet.f32", vec![sf32; 4]);
         let (sk0, sk1, sk4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
-        let seed_cb = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, cbuf_ret, 59, &[ud, sk0]);
+        let seed_cb = s.op(
+            e,
+            "cbufferLoadLegacy.f32",
+            Attr::ReadOnly,
+            cbuf_ret,
+            59,
+            &[ud, sk0],
+        );
         let seed_f = s.m.extract(e, seed_cb, 0);
         let seed_f_i = s.m.cast(e, Cast::Bitcast, seed_f, si32);
         let head_b = s.m.new_block();
@@ -3715,11 +4171,15 @@ mod fold_tests {
             Attr::NoUnwind,
             s.t.void,
             140,
-            &[uav, sk0, undef, final_f, undef_f, undef_f, undef_f, mask1, sk4],
+            &[
+                uav, sk0, undef, final_f, undef_f, undef_f, undef_f, mask1, sk4,
+            ],
         );
         s.m.terminate(exit_b, Term::Ret);
 
-        let V::Inst(acc_phi_id) = acc_i_phi else { unreachable!() };
+        let V::Inst(acc_phi_id) = acc_i_phi else {
+            unreachable!()
+        };
         s.m.optimise(ALL);
         assert_eq!(s.m.insts[acc_phi_id as usize].ty, sf32);
         let mut dxil = s.finish();
@@ -3788,10 +4248,20 @@ mod fold_tests {
         k.m.terminate(exit, Term::Ret);
 
         k.m.optimise(FOLD | DEAD);
-        let V::Inst(snan_id) = snan_phi else { unreachable!() };
-        let V::Inst(inf_id) = inf_phi else { unreachable!() };
-        assert_eq!(k.m.insts[snan_id as usize].ty, i32t, "sNaN incoming phi must remain i32");
-        assert_eq!(k.m.insts[inf_id as usize].ty, f32t, "Inf incoming phi may retype to f32");
+        let V::Inst(snan_id) = snan_phi else {
+            unreachable!()
+        };
+        let V::Inst(inf_id) = inf_phi else {
+            unreachable!()
+        };
+        assert_eq!(
+            k.m.insts[snan_id as usize].ty, i32t,
+            "sNaN incoming phi must remain i32"
+        );
+        assert_eq!(
+            k.m.insts[inf_id as usize].ty, f32t,
+            "Inf incoming phi may retype to f32"
+        );
         k.m.write();
     }
 
@@ -3979,10 +4449,26 @@ mod fold_tests {
 
         assert!(k.m.retype_float_phis());
         let ty_of = |v: V| -> Ty { k.m.type_of(v) };
-        assert_eq!(ty_of(p_nsnan), i32t, "negative sNaN 0xff80_0001 must stay i32");
-        assert_eq!(ty_of(p_msnan), i32t, "max-payload sNaN 0x7fbf_ffff must stay i32");
-        assert_eq!(ty_of(p_ok), f32t, "0xffc0_0001 / 0xff80_0000 must retype to f32");
-        assert_eq!(ty_of(p_nd), f32t, "0x8000_0001 / 0xffc0_0001 must retype to f32");
+        assert_eq!(
+            ty_of(p_nsnan),
+            i32t,
+            "negative sNaN 0xff80_0001 must stay i32"
+        );
+        assert_eq!(
+            ty_of(p_msnan),
+            i32t,
+            "max-payload sNaN 0x7fbf_ffff must stay i32"
+        );
+        assert_eq!(
+            ty_of(p_ok),
+            f32t,
+            "0xffc0_0001 / 0xff80_0000 must retype to f32"
+        );
+        assert_eq!(
+            ty_of(p_nd),
+            f32t,
+            "0x8000_0001 / 0xffc0_0001 must retype to f32"
+        );
 
         let float_bits_in_phi = |phi: V| -> Vec<u32> {
             let V::Inst(id) = phi else { unreachable!() };
@@ -4053,12 +4539,16 @@ mod fold_tests {
             .iter()
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
             .count();
-        assert_eq!(selects, 2, "monotone demand must unwrap inner select, leaving 2");
+        assert_eq!(
+            selects, 2,
+            "monotone demand must unwrap inner select, leaving 2"
+        );
         assert!(select_operands(&m, inner).is_some());
     }
 
     #[test]
-    fn guarded_demand_negative_controls_preserve_traps_lanes_reads_derivatives_and_narrowed_false_arm() {
+    fn guarded_demand_negative_controls_preserve_traps_lanes_reads_derivatives_and_narrowed_false_arm()
+     {
         let Kit {
             mut m,
             b,
@@ -4068,7 +4558,12 @@ mod fold_tests {
         let (i32t, f32t) = (m.int(32), m.float());
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(fty);
-        let wave_sum = m.function("dx.op.waveActiveAllOp.i32", fty, Some(Attr::NoUnwind), false);
+        let wave_sum = m.function(
+            "dx.op.waveActiveAllOp.i32",
+            fty,
+            Some(Attr::NoUnwind),
+            false,
+        );
         let unary_fty = m.func_ty(f32t, vec![i32t, f32t]);
         m.ptr(unary_fty);
         let unary_f32 = m.function("dx.op.unary.f32", unary_fty, Some(Attr::ReadNone), false);
@@ -4159,11 +4654,16 @@ mod fold_tests {
                 "derivative call {dv:?} must keep its guarded Select operand"
             );
         }
-        let V::Inst(fabs_call_id) = fabs_v else { unreachable!() };
+        let V::Inst(fabs_call_id) = fabs_v else {
+            unreachable!()
+        };
         let Op::Call(_, fabs_args) = &m.insts[fabs_call_id as usize].op else {
             panic!()
         };
-        assert_eq!(fabs_args[1], d_f, "pure per-lane unary opcode 6 (FAbs) must unwrap to d_f");
+        assert_eq!(
+            fabs_args[1], d_f,
+            "pure per-lane unary opcode 6 (FAbs) must unwrap to d_f"
+        );
         m.write();
     }
 
@@ -4241,7 +4741,9 @@ mod fold_tests {
                 selects.contains(&inner_overflow),
                 "true_arm={true_arm}: predicate past MAX_SET=8 must stay conservatively guarded"
             );
-            let V::Inst(leaf_id) = leaf else { panic!("leaf must be inst") };
+            let V::Inst(leaf_id) = leaf else {
+                panic!("leaf must be inst")
+            };
             assert!(
                 matches!(
                     m.insts[leaf_id as usize].op,
@@ -4273,7 +4775,8 @@ mod fold_tests {
             let i32t = k.m.int(32);
             let wty = k.m.func_ty(i1, vec![i32t, i1]);
             k.m.ptr(wty);
-            let wave = k.m.function("waveAnyTrue.i1", wty, Some(Attr::ReadOnly), false);
+            let wave =
+                k.m.function("waveAnyTrue.i1", wty, Some(Attr::ReadOnly), false);
             (k, wave)
         };
         let wave_calls = |m: &Module| -> usize {
@@ -4302,7 +4805,11 @@ mod fold_tests {
         k.m.call(b1, k.writes, vec![sum, k0]);
         k.m.terminate(b1, Term::Ret);
         k.m.optimise(ALL);
-        assert_eq!(wave_calls(&k.m), 1, "wave ops must reuse once b -> b1 coalesces");
+        assert_eq!(
+            wave_calls(&k.m),
+            1,
+            "wave ops must reuse once b -> b1 coalesces"
+        );
         k.m.write();
 
         // 2. Across a non-empty diamond join, `join` cannot reuse `b`'s wave op.
@@ -4324,7 +4831,11 @@ mod fold_tests {
         k.m.call(join, k.writes, vec![sum, k1]);
         k.m.terminate(join, Term::Ret);
         k.m.optimise(ALL);
-        assert_eq!(wave_calls(&k.m), 2, "wave op in join must not reuse pre-branch wave op");
+        assert_eq!(
+            wave_calls(&k.m),
+            2,
+            "wave op in join must not reuse pre-branch wave op"
+        );
         k.m.write();
     }
 
@@ -4411,7 +4922,10 @@ mod fold_tests {
                 panic!()
             };
             assert_eq!(inc.len(), 2);
-            assert_eq!(inc[0], inc[1], "duplicate pred entries must stay identical V");
+            assert_eq!(
+                inc[0], inc[1],
+                "duplicate pred entries must stay identical V"
+            );
         }
         k.m.write();
     }
@@ -4453,7 +4967,10 @@ mod fold_tests {
         k2.m.call(j, k2.writes, vec![k0, sum_i]);
         k2.m.terminate(j, Term::Ret);
         assert!(k2.m.retype_float_phis());
-        assert!(!k2.m.retype_float_phis(), "second retype call must return false");
+        assert!(
+            !k2.m.retype_float_phis(),
+            "second retype call must return false"
+        );
         k2.m.write();
     }
 
@@ -4474,7 +4991,9 @@ mod fold_tests {
         k.m.call(k.b, k.writes, vec![k0, out_i]);
         k.m.terminate(k.b, Term::Ret);
 
-        let V::Inst(sel_id) = bc_sel else { unreachable!() };
+        let V::Inst(sel_id) = bc_sel else {
+            unreachable!()
+        };
         k.m.optimise(FOLD | DEAD);
         assert!(matches!(
             k.m.insts[sel_id as usize].op,
@@ -4496,7 +5015,9 @@ mod fold_tests {
 
         let consts_before = k2.m.consts.len();
         let mut changed = false;
-        let V::Inst(bc_id) = bc_sel else { unreachable!() };
+        let V::Inst(bc_id) = bc_sel else {
+            unreachable!()
+        };
         assert_eq!(k2.m.simplify(bc_id, &mut changed), None);
         assert!(!changed, "sNaN second arm must not fold");
         assert_eq!(
@@ -4966,7 +5487,12 @@ mod fold_tests {
     #[test]
     fn guarded_demand_same_block_header_cond_not_used_on_backedge() {
         for use_header_phi in [false, true] {
-            let Kit { mut m, b, reads, writes } = kit();
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+            } = kit();
             let i32t = m.int(32);
             let i1t = m.int(1);
             let (z, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
@@ -5026,7 +5552,12 @@ mod fold_tests {
     #[test]
     fn guarded_demand_and_does_not_unwrap_into_poison_cone() {
         for use_shift in [false, true] {
-            let Kit { mut m, b, reads, writes } = kit();
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+            } = kit();
             let (i32t, f32t) = (m.int(32), m.float());
             let (z, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
             let r0 = m.call(b, reads, vec![z, k1]);
@@ -5065,7 +5596,12 @@ mod fold_tests {
         }
 
         // Direct `and(g, select(g, icmp(fptosi(x), 0), false))`: must keep select.
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let (i32t, f32t) = (m.int(32), m.float());
         let (z, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
         let r0 = m.call(b, reads, vec![z, k1]);
@@ -5086,7 +5622,10 @@ mod fold_tests {
 
         m.optimise(FOLD | DEAD);
         assert!(
-            m.blocks[b].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Select(..))),
+            m.blocks[b]
+                .body
+                .iter()
+                .any(|&i| matches!(m.insts[i as usize].op, Op::Select(..))),
             "direct and(g, select(g, icmp(fptosi(x), 0), false)) must keep select"
         );
         m.write();
@@ -5094,7 +5633,12 @@ mod fold_tests {
 
     #[test]
     fn guarded_demand_xor_true_and_or_false_arms() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let z = m.i32(0);
         let (k1, k2, k3, k4, k5) = (m.i32(1), m.i32(2), m.i32(3), m.i32(4), m.i32(5));
         let ra = m.call(b, reads, vec![z, k1]);
@@ -5166,7 +5710,12 @@ mod fold_tests {
 
     #[test]
     fn guarded_demand_sdiv_urem_divisor_kept_and_fdiv_unwrapped() {
-        let Kit { mut m, b, reads, writes } = kit();
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
         let (i32t, f32t) = (m.int(32), m.float());
         let (z, k1, k2, k3, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
         let cond_v = m.call(b, reads, vec![z, k1]);
@@ -5199,8 +5748,14 @@ mod fold_tests {
         m.terminate(b, Term::Ret);
 
         m.optimise(FOLD | REUSE | DEAD);
-        assert!(select_operands(&m, safe_sdiv).is_some(), "int SDiv divisor must stay guarded");
-        assert!(select_operands(&m, safe_urem).is_some(), "int URem divisor must stay guarded");
+        assert!(
+            select_operands(&m, safe_sdiv).is_some(),
+            "int SDiv divisor must stay guarded"
+        );
+        assert!(
+            select_operands(&m, safe_urem).is_some(),
+            "int URem divisor must stay guarded"
+        );
         let V::Inst(q_f_id) = q_f else { unreachable!() };
         assert!(matches!(
             m.insts[q_f_id as usize].op,

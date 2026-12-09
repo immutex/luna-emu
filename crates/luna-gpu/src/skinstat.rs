@@ -11,11 +11,13 @@
 //! write it through unordered access, per frame; when each began (by
 //! frame, to set beside saved frames); reads before any write.
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 };
 
 #[derive(Default)]
@@ -55,8 +57,13 @@ fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u
         return;
     }
     let frame = crate::frame::current();
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    f(seen.get_or_insert_with(HashMap::new).entry(resource).or_default(), frame);
+    let mut seen = SEEN.lock_or_poison();
+    f(
+        seen.get_or_insert_with(HashMap::new)
+            .entry(resource)
+            .or_default(),
+        frame,
+    );
 }
 
 /// A draw or dispatch reads texture `resource` (the title's object) through
@@ -105,7 +112,7 @@ pub(crate) fn written(resource: usize, desc: &D3D12_RESOURCE_DESC) {
 
 /// The lines, per frame: one per texture seen.
 pub(crate) fn line(frames: f64) {
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock_or_poison();
     let Some(seen) = seen.as_mut() else {
         return;
     };

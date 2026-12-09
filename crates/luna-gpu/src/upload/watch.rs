@@ -16,6 +16,10 @@
 //!
 //! A system call writing into a guarded block fails (none is known to).
 
+use luna_core::LockOrPoison as _;
+#[cfg(feature = "diagnostics")]
+use luna_core::LockOrPoison as _;
+use luna_core::RwLockOrPoison as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -225,7 +229,8 @@ fn ask_once_uncovered(
 /// heap's views ran long, 25-50 ms in the others. These numbers say
 /// whether a few askings wait for something or all of them are slow.
 #[cfg(feature = "diagnostics")]
-static SLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static SLOW: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 #[cfg(feature = "diagnostics")]
 fn slow(us: u64) {
@@ -387,7 +392,13 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
                 &mut granularity,
             )
         },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+        |r| {
+            if *r == 0 {
+                crate::vmcalls::Vm::Watch
+            } else {
+                crate::vmcalls::Vm::WatchFailed
+            }
+        },
     ) != 0;
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
@@ -419,7 +430,11 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// pages written since tracking began and the asking that last found each
 /// Like [`asked`], but scans the covered journal range in place with zero heap
 /// allocation and short-circuits on the first matching page.
-pub(crate) fn asked_any(start: usize, end: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    mut pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
@@ -432,8 +447,15 @@ pub(crate) fn asked_any(start: usize, end: usize, mut pred: impl FnMut(usize, u6
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_covers(&j.ahead, first, last).then(|| {
+        (
+            j.ahead_asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        )
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -482,19 +504,26 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
         crate::vmcalls::spared();
     }
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
+    let failed = view
+        || crate::vmcalls::timed(
+            || unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    j.found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            },
+            |r| {
+                if *r == 0 {
+                    crate::vmcalls::Vm::Watch
+                } else {
+                    crate::vmcalls::Vm::WatchFailed
+                }
+            },
+        ) != 0;
     #[cfg(feature = "diagnostics")]
     if !view {
         calls::note(1, first, last, failed);
@@ -506,7 +535,10 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
         let guarding = std::time::Instant::now();
         let written = guard(first * PAGE, last * PAGE);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
+        crate::copystat::add(
+            crate::copystat::C::GuardUs,
+            guarding.elapsed().as_micros() as u64,
+        );
         written?
     } else {
         Vec::new()
@@ -583,14 +615,20 @@ struct Guards {
 fn hot() -> Option<std::time::Duration> {
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
-        let given = luna_core::config::env_var_result("GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        let given = luna_core::config::env_var_result("GUARD_HOT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok());
         let ms = match given {
             Some(ms) => ms,
             None if crate::host::on_wine() => 20.0,
             None => 0.0,
         };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
-        tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
+        let keep = (ms > 0.0 && ms.is_finite())
+            .then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
+        tracing::info!(
+            ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+            "guards: hot blocks rest unguarded"
+        );
         keep
     })
 }
@@ -628,7 +666,8 @@ pub(crate) const MANY_VIEWS: usize = 64;
 /// noted written because a view of their bytes was mapped
 /// ([`views_mapped`]), and pages left to one view because they have more
 /// than [`MANY_VIEWS`].
-pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether block `block` is known view memory: memory found to be a view
 /// stays known as one until the runtime changes its mapping.
@@ -668,7 +707,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+            let g = JOURNAL.read_or_poison();
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
@@ -689,7 +728,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+            let g = JOURNAL.write_or_poison();
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
@@ -705,7 +744,8 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// Diagnostics, since the last frame-rate line: the time threads waited
 /// for the guards' lock and the journal's (microseconds), and the waits of
 /// 100 us or more.
-pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
@@ -715,9 +755,13 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
+            let what = if which == 0 {
+                crate::stall::Doing::GuardsLock
+            } else {
+                crate::stall::Doing::JournalLock
+            };
             let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let g = lock.lock_or_poison();
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
@@ -736,7 +780,10 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
 pub(crate) fn locks_state() -> (bool, bool, String) {
     let mut text = String::new();
     let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-    let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
+    let journal_held = matches!(
+        JOURNAL.try_write(),
+        Err(std::sync::TryLockError::WouldBlock)
+    );
     match SPANS.try_lock() {
         Ok(s) => {
             text += &format!(
@@ -961,7 +1008,12 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         // SAFETY: title view memory; only its protection changes.
         crate::vmcalls::timed(
             || unsafe {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old)
+                VirtualProtect(
+                    (from * BLOCK) as *const _,
+                    (to - from) * BLOCK,
+                    PAGE_READONLY,
+                    &mut old,
+                )
             },
             |_| crate::vmcalls::Vm::Protect,
         ) != 0
@@ -1051,9 +1103,17 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         return 0;
     }
     let known = |b: &usize| {
-        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(b) || g.alias_of.contains_key(b)
+        g.protected.contains(b)
+            || g.absent.contains(b)
+            || g.views.contains(b)
+            || g.alias.contains_key(b)
+            || g.alias_of.contains_key(b)
     };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    if (first..last).all(|b| known(&b)) {
+        2
+    } else {
+        3
+    }
 }
 
 /// Sets one block's protection; true if it was set.
@@ -1104,7 +1164,9 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     let mut opened = 0;
     for a in g.alias_of.remove(&block).unwrap_or_default() {
-        let Some(shown) = g.alias.get_mut(&a) else { continue };
+        let Some(shown) = g.alias.get_mut(&a) else {
+            continue;
+        };
         shown.remove(&block);
         if shown.is_empty() {
             g.alias.remove(&a);
@@ -1218,7 +1280,10 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     let shown: Vec<usize> = if g.alias.is_empty() {
         Vec::new()
     } else {
-        g.alias.range(range).flat_map(|(_, s)| s.iter().copied()).collect()
+        g.alias
+            .range(range)
+            .flat_map(|(_, s)| s.iter().copied())
+            .collect()
     };
     let mut opened = false;
     for block in blocks.into_iter().chain(shown) {
@@ -1270,7 +1335,14 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     crate::vmcalls::timed(
-        || unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) },
+        || unsafe {
+            VirtualProtect(
+                (from * BLOCK) as *const _,
+                (to - from) * BLOCK,
+                protection,
+                &mut old,
+            )
+        },
         |_| crate::vmcalls::Vm::Protect,
     ) != 0
 }
@@ -1421,7 +1493,7 @@ static SPANS: Mutex<Spans> = Mutex::new(Spans {
 static SPANS_LEFT: std::sync::Condvar = std::sync::Condvar::new();
 
 fn spans() -> std::sync::MutexGuard<'static, Spans> {
-    SPANS.lock().unwrap_or_else(|e| e.into_inner())
+    SPANS.lock_or_poison()
 }
 
 /// Waits until a read or a change ends (`what`: a read waiting, or a
@@ -1472,7 +1544,8 @@ impl Drop for Span {
 /// Since the last frame-rate line: changes of title memory's mapping, the
 /// microseconds they waited for reads in place, and those they were under
 /// way.
-pub(crate) static REMAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static REMAPS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line: views of title memory mapped and the
 /// pages they show, views taken away and their pages, of those the views
@@ -1484,11 +1557,14 @@ pub(crate) static REMAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync
 /// the next place of the same section, and the pages mapped one by one
 /// for lying over placeholders that could not be joined; then the views
 /// taken away to be mapped again as part of a longer one.
-pub(crate) static VIEW_CALLS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) static VIEW_CALLS: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 /// The lowest and the end of the highest address a change of mapping ever
 /// held: a fault outside is not a gap's.
-static CHANGED: [std::sync::atomic::AtomicUsize; 2] =
-    [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
+static CHANGED: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
 
 /// Why a view of title memory ended short of the pages asked for
 /// ([`title_memory_view_short`]).
@@ -1556,7 +1632,8 @@ thread_local! {
 fn install_gap() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_gap(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
@@ -1572,7 +1649,10 @@ fn install_gap() {
         let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
         const READ: usize = 0;
         const WRITE: usize = 1;
-        if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
+        if (what != READ && what != WRITE)
+            || at < CHANGED[0].load(Relaxed)
+            || at >= CHANGED[1].load(Relaxed)
+        {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
@@ -1611,7 +1691,10 @@ pub struct Remapping {
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        REMAPS[2].fetch_add(
+            self.since.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         CHANGING.set(CHANGING.get().saturating_sub(1));
     }
 }
@@ -1721,7 +1804,9 @@ fn unguarded(at: usize, len: usize) {
     // Other bytes now, with their own protection.
     #[cfg(feature = "diagnostics")]
     if crate::writers::observing() {
-        OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
+        OBSERVED
+            .lock_or_poison()
+            .retain(|block, _| !range.contains(block));
     }
     let mut g = guards();
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
@@ -1849,7 +1934,7 @@ fn install() {
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             #[cfg(feature = "diagnostics")]
             {
-                *FAULTED.lock().unwrap_or_else(|e| e.into_inner()).entry(at / BLOCK).or_insert(0) += 1;
+                *FAULTED.lock_or_poison().entry(at / BLOCK).or_insert(0) += 1;
                 // SAFETY: the system passes the faulting thread's context.
                 crate::writers::fault(unsafe { (*info).ContextRecord }, at);
             }
@@ -1898,14 +1983,20 @@ pub(crate) fn observe(start: usize, end: usize) {
         return;
     }
     let g = guards();
-    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut observed = OBSERVED.lock_or_poison();
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(&block)
+            || g.absent.contains(&block)
+            || g.views.contains(&block)
+            || observed.contains_key(&block)
+        {
             continue;
         }
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
-        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } == 0 {
+        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) }
+            == 0
+        {
             continue;
         }
         if old == PAGE_READWRITE {
@@ -1926,8 +2017,11 @@ fn unobserve(start: usize, end: usize) -> bool {
     if !crate::writers::observing() {
         return false;
     }
-    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let blocks: Vec<(usize, u32)> = observed.range(start / BLOCK..end.div_ceil(BLOCK)).map(|(&b, &p)| (b, p)).collect();
+    let mut observed = OBSERVED.lock_or_poison();
+    let blocks: Vec<(usize, u32)> = observed
+        .range(start / BLOCK..end.div_ceil(BLOCK))
+        .map(|(&b, &p)| (b, p))
+        .collect();
     for &(block, protection) in &blocks {
         observed.remove(&block);
         let mut old = 0;
@@ -1939,14 +2033,15 @@ fn unobserve(start: usize, end: usize) -> bool {
 
 /// Diagnostics: guard faults taken per block since the start.
 #[cfg(feature = "diagnostics")]
-static FAULTED: Mutex<std::collections::BTreeMap<usize, u64>> = Mutex::new(std::collections::BTreeMap::new());
+static FAULTED: Mutex<std::collections::BTreeMap<usize, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Whether `at` is committed memory that can be read now, or written with
 /// `write` (read-only memory is another handler's: a guard's).
 fn accessible(at: usize, write: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
-        VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1977,6 +2072,8 @@ fn writable(at: usize) -> bool {
 /// host copies' spans asked in it and the creation each lies in.
 #[cfg(feature = "diagnostics")]
 pub(crate) mod calls {
+    #[cfg(feature = "diagnostics")]
+    use luna_core::LockOrPoison as _;
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Mutex;
 
@@ -1995,15 +2092,20 @@ pub(crate) mod calls {
     const SPANS: usize = 4;
 
     pub(super) fn note(site: u8, first: usize, last: usize, failed: bool) {
-        let mut map = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(HashMap::new).entry((site, first, last, failed)).or_insert(0) += 1;
+        let mut map = CALLS.lock_or_poison();
+        *map.get_or_insert_with(HashMap::new)
+            .entry((site, first, last, failed))
+            .or_insert(0) += 1;
     }
 
     /// A host copy's span `[start, end)` was asked about in the kernel call
     /// over pages `[first, last)`.
     pub(super) fn covered(first: usize, last: usize, start: usize, end: usize) {
-        let mut map = COVERED.lock().unwrap_or_else(|e| e.into_inner());
-        let (spans, more) = map.get_or_insert_with(HashMap::new).entry((first, last)).or_default();
+        let mut map = COVERED.lock_or_poison();
+        let (spans, more) = map
+            .get_or_insert_with(HashMap::new)
+            .entry((first, last))
+            .or_default();
         if spans.len() < SPANS || spans.contains(&(start, end)) {
             spans.insert((start, end));
         } else {
@@ -2031,7 +2133,9 @@ pub(crate) mod calls {
     fn span_words(start: usize, end: usize) -> String {
         let at = format!("{start:#x}+{:#x}", end - start);
         match crate::bufobj::seen::holding(start) {
-            Some(d) if d.start == start && d.len == end - start => format!("{at}, the creation of {}", d.words()),
+            Some(d) if d.start == start && d.len == end - start => {
+                format!("{at}, the creation of {}", d.words())
+            }
             Some(d) => format!("{at}, in the creation of {}", d.words()),
             None => format!("{at}, in no creation"),
         }
@@ -2040,8 +2144,10 @@ pub(crate) mod calls {
     /// The ranges asked most since the last report, with where they lie and
     /// the copies asked about in them.
     pub(crate) fn report(frames: f64) {
-        let Some(map) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let covered = COVERED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let Some(map) = CALLS.lock_or_poison().take() else {
+            return;
+        };
+        let covered = COVERED.lock_or_poison().take().unwrap_or_default();
         let total: u64 = map.values().sum();
         let mut rows: Vec<_> = map.into_iter().collect();
         rows.sort_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
@@ -2054,7 +2160,11 @@ pub(crate) mod calls {
                 let copies = match covered.get(&(first, last)) {
                     Some((spans, more)) if !spans.is_empty() => format!(
                         "copies {}{}",
-                        spans.iter().map(|&(a, b)| span_words(a, b)).collect::<Vec<_>>().join(" | "),
+                        spans
+                            .iter()
+                            .map(|&(a, b)| span_words(a, b))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
                         if *more { " | and others" } else { "" },
                     ),
                     _ => "no copy named".to_owned(),
@@ -2062,9 +2172,17 @@ pub(crate) mod calls {
                 format!(
                     "{:.2} a frame {start:#x}+{len:#x} {} ({}{}; {copies})",
                     n as f64 / frames,
-                    if site == 0 { "in the submission's one asking" } else { "by a refresh alone" },
+                    if site == 0 {
+                        "in the submission's one asking"
+                    } else {
+                        "by a refresh alone"
+                    },
                     crate::regions::describe(crate::regions::base_of(start)),
-                    if failed { ", refused by the kernel" } else { "" },
+                    if failed {
+                        ", refused by the kernel"
+                    } else {
+                        ""
+                    },
                 )
             })
             .collect();
@@ -2151,7 +2269,10 @@ mod tests {
         assert_eq!(missing_runs(&hi_set, max - 4, max), Vec::new());
         hi_set.remove(&(max - 2));
         assert_eq!(first_missing(&hi_set, max - 4, max), max - 2);
-        assert_eq!(missing_runs(&hi_set, max - 4, max), vec![(max - 2, max - 1)]);
+        assert_eq!(
+            missing_runs(&hi_set, max - 4, max),
+            vec![(max - 2, max - 1)]
+        );
         assert_eq!(first_missing(&hi_set, max, max), max);
         assert_eq!(missing_runs(&hi_set, max, max), Vec::new());
 
@@ -2190,7 +2311,11 @@ mod tests {
                 let a = (next() % 128) as usize;
                 let b = (a + 1 + (next() % 20) as usize).min(128);
                 let expected = covered[a..b].iter().all(|&c| c);
-                assert_eq!(ahead_covers(&norm, a, b), expected, "norm={norm:?} query=({a},{b})");
+                assert_eq!(
+                    ahead_covers(&norm, a, b),
+                    expected,
+                    "norm={norm:?} query=({a},{b})"
+                );
             }
         }
     }
@@ -2238,16 +2363,16 @@ mod tests {
         let added = ask_once_uncovered(
             &mut ahead,
             &[
-                (p(50), p(50)),       // empty -> ignored
-                (p(60), p(55)),       // reversed -> ignored
-                (p(102), p(108)),     // nested inside pre-existing ahead -> 0 asks
-                (p(40), p(50)),       // out-of-order disjoint -> ask #1
-                (p(42), p(48)),       // nested inside newly added (40, 50) -> 0 asks
-                (p(10), p(20)),       // out-of-order before (40, 50) -> ask #2
-                (p(70), p(75)),       // known view -> skipped without ask
-                (p(110), p(120)),     // adjacent to pre-existing (100, 110) -> ask #3, merges to (100, 120)
-                (p(105), p(115)),     // spans pre-existing + newly added -> covered, 0 asks
-                (p(200), p(210)),     // failed kernel ask -> not added
+                (p(50), p(50)),   // empty -> ignored
+                (p(60), p(55)),   // reversed -> ignored
+                (p(102), p(108)), // nested inside pre-existing ahead -> 0 asks
+                (p(40), p(50)),   // out-of-order disjoint -> ask #1
+                (p(42), p(48)),   // nested inside newly added (40, 50) -> 0 asks
+                (p(10), p(20)),   // out-of-order before (40, 50) -> ask #2
+                (p(70), p(75)),   // known view -> skipped without ask
+                (p(110), p(120)), // adjacent to pre-existing (100, 110) -> ask #3, merges to (100, 120)
+                (p(105), p(115)), // spans pre-existing + newly added -> covered, 0 asks
+                (p(200), p(210)), // failed kernel ask -> not added
             ],
             |first| {
                 if first == 70 {
@@ -2351,7 +2476,12 @@ mod tests {
         // Single-block hit (no aliases).
         g.protected.extend([4, 5, 6]);
         g.clean.extend([4, 5, 6]);
-        assert!(open_into(&mut g, 5 * BLOCK + 128, 5 * BLOCK + 129, &mut to_open));
+        assert!(open_into(
+            &mut g,
+            5 * BLOCK + 128,
+            5 * BLOCK + 129,
+            &mut to_open
+        ));
         assert_eq!(to_open, vec![5]);
         assert!(!g.protected.contains(&5));
         assert!(!g.clean.contains(&5));
@@ -2383,7 +2513,7 @@ mod tests {
     #[test]
     fn asked_any_and_writes_into_match_reference_journal() {
         static LOCK: Mutex<()> = Mutex::new(());
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = LOCK.lock_or_poison();
         let saved = {
             let mut j = journal_write();
             let prev = (

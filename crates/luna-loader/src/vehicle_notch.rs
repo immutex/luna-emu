@@ -307,9 +307,6 @@ mod tests {
     fn expected_call_targets_producer() {
         assert_eq!(EXPECTED_CALL[0], 0xE8);
         let rel = i32::from_le_bytes(EXPECTED_CALL[1..5].try_into().unwrap());
-        assert_eq!(
-            (CALL_SITE + 5).wrapping_add_signed(rel as isize),
-            PRODUCER
-        );
+        assert_eq!((CALL_SITE + 5).wrapping_add_signed(rel as isize), PRODUCER);
     }
 }

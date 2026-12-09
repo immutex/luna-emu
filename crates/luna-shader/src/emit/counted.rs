@@ -20,7 +20,7 @@
 //! (`structure::Structured::guards`), so every thread makes the same
 //! passes.
 
-use std::collections::HashMap;
+use super::bitcode::FxHashMap;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value};
@@ -40,7 +40,11 @@ enum Rel {
 }
 
 fn holds(rel: Rel, signed: bool, a: u32, b: u32) -> bool {
-    let order = if signed { (a as i32).cmp(&(b as i32)) } else { a.cmp(&b) };
+    let order = if signed {
+        (a as i32).cmp(&(b as i32))
+    } else {
+        a.cmp(&b)
+    };
     match rel {
         Rel::Eq => order.is_eq(),
         Rel::Ne => order.is_ne(),
@@ -83,7 +87,9 @@ fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
         "le" => Rel::Le,
         _ => return None,
     };
-    let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
+    let Fields::Sop { src, imm, .. } = &inst.fields else {
+        return None;
+    };
     let k = match (immediate_form, src.as_slice(), imm) {
         (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => {
             if signed {
@@ -95,18 +101,26 @@ fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
         (false, [Operand::Scalar { dwords: 1, .. }, k], _) => immediate(*k)?,
         _ => return None,
     };
-    let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
+    let [(Reg::S(_), v)] = inst.reads.as_slice() else {
+        return None;
+    };
     Some((rel, signed, k, *v))
 }
 
 /// A register stepped by a constant: the value stepped and the step.
 fn stepped(inst: &Inst) -> Option<(Value, u32)> {
-    let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-    let [(Reg::S(_), from)] = inst.reads.as_slice() else { return None };
+    let Fields::Sop { src, imm, .. } = &inst.fields else {
+        return None;
+    };
+    let [(Reg::S(_), from)] = inst.reads.as_slice() else {
+        return None;
+    };
     let step = match (inst.name(), src.as_slice(), imm) {
         ("s_add_i32" | "s_add_u32", [Operand::Scalar { dwords: 1, .. }, k], _)
         | ("s_add_i32" | "s_add_u32", [k, Operand::Scalar { dwords: 1, .. }], _) => immediate(*k)?,
-        ("s_sub_i32" | "s_sub_u32", [Operand::Scalar { dwords: 1, .. }, k], _) => immediate(*k)?.wrapping_neg(),
+        ("s_sub_i32" | "s_sub_u32", [Operand::Scalar { dwords: 1, .. }, k], _) => {
+            immediate(*k)?.wrapping_neg()
+        }
         ("s_addk_i32", [], Some(k)) => *k as i16 as i32 as u32,
         _ => return None,
     };
@@ -116,12 +130,12 @@ fn stepped(inst: &Inst) -> Option<(Value, u32)> {
 /// A program's values by the instruction that makes each.
 pub(super) struct Counted<'a> {
     p: &'a Program,
-    made: HashMap<Value, (usize, usize)>,
+    made: FxHashMap<Value, (usize, usize)>,
 }
 
 impl<'a> Counted<'a> {
     pub(super) fn new(p: &'a Program) -> Self {
-        let mut made = HashMap::new();
+        let mut made = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
@@ -141,7 +155,9 @@ impl<'a> Counted<'a> {
     fn source(&self, mut v: Value) -> Value {
         for _ in 0..8 {
             let Some(inst) = self.inst(v) else { break };
-            let Fields::Sop { src, .. } = &inst.fields else { break };
+            let Fields::Sop { src, .. } = &inst.fields else {
+                break;
+            };
             let ("s_mov_b32", [Operand::Scalar { dwords: 1, .. }], [(Reg::S(_), from)]) =
                 (inst.name(), src.as_slice(), inst.reads.as_slice())
             else {
@@ -157,7 +173,9 @@ impl<'a> Counted<'a> {
     fn plus(&self, v: Value) -> (Value, u32) {
         let (mut v, mut by) = (self.source(v), 0u32);
         for _ in 0..64 {
-            let Some((from, step)) = self.inst(v).and_then(stepped) else { break };
+            let Some((from, step)) = self.inst(v).and_then(stepped) else {
+                break;
+            };
             by = by.wrapping_add(step);
             v = self.source(from);
         }
@@ -167,7 +185,9 @@ impl<'a> Counted<'a> {
     /// The constant `v` is, where one instruction says so.
     fn constant(&self, v: Value) -> Option<u32> {
         let inst = self.inst(self.source(v))?;
-        let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
+        let Fields::Sop { src, imm, .. } = &inst.fields else {
+            return None;
+        };
         match (inst.name(), src.as_slice(), imm) {
             ("s_mov_b32", [k], _) => immediate(*k),
             ("s_movk_i32", [], Some(k)) => Some(*k as i16 as i32 as u32),
@@ -186,7 +206,9 @@ impl<'a> Counted<'a> {
             return None;
         }
         let l = &self.p.blocks[latch];
-        let Exit::Branch { taken, not_taken } = l.exit else { return None };
+        let Exit::Branch { taken, not_taken } = l.exit else {
+            return None;
+        };
         if (taken == header) == (not_taken == header) {
             return None;
         }

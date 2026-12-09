@@ -7,6 +7,7 @@ pub mod tablefill;
 pub use heap::*;
 pub(crate) use heap::{host, stage};
 
+use luna_core::LockOrPoison as _;
 use std::sync::Mutex;
 
 /// Listeners notified whenever a title [`Heap`]'s backing [`host::HostHeap`]
@@ -15,16 +16,14 @@ use std::sync::Mutex;
 static HEAP_DROP_HOOKS: Mutex<Vec<fn(usize)>> = Mutex::new(Vec::new());
 
 pub(crate) fn register_heap_drop_hook(hook: fn(usize)) {
-    let mut hooks = HEAP_DROP_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hooks = HEAP_DROP_HOOKS.lock_or_poison();
     if !hooks.iter().any(|&h| std::ptr::fn_addr_eq(h, hook)) {
         hooks.push(hook);
     }
 }
 
 pub(crate) fn notify_heap_destroyed(host_ptr: usize) {
-    let snapshot: Vec<fn(usize)> = {
-        HEAP_DROP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    };
+    let snapshot: Vec<fn(usize)> = { HEAP_DROP_HOOKS.lock_or_poison().clone() };
     for hook in snapshot {
         hook(host_ptr);
     }

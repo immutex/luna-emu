@@ -289,7 +289,9 @@ impl LoadedImage {
             .iter()
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
-            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+            .find(
+                |e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)),
+            )?;
         let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
         // SAFETY: the parser only yields slots inside the image, which are
         // readable once mapped.

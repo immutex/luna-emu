@@ -13,6 +13,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use luna_core::RwLockOrPoison as _;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -47,11 +48,11 @@ static DRIVES: RwLock<[Option<Vec<u16>>; 26]> = RwLock::new([const { None }; 26]
 static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
 fn drives_read() -> RwLockReadGuard<'static, [Option<Vec<u16>>; 26]> {
-    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+    DRIVES.read_or_poison()
 }
 
 fn drives_write() -> RwLockWriteGuard<'static, [Option<Vec<u16>>; 26]> {
-    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+    DRIVES.write_or_poison()
 }
 
 #[inline]
@@ -605,6 +606,12 @@ pub extern "system" fn ReadFile(
     done
 }
 
+/// The bytes a `fread` of `count` items of `size` asks for, or `None`
+/// where the product overflows `usize`.
+fn fread_total(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -614,7 +621,13 @@ pub extern "system" fn ReadFile(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
+    // An overflowing request goes to the CRT as-is, like the null-buffer
+    // case below, never through the chunked copy with a saturated total:
+    // saturating to `usize::MAX` would stream the whole file past the
+    // caller's buffer where the CRT's own arithmetic wraps instead.
+    let Some(total) = fread_total(size, count) else {
+        return read(buffer, size, count, stream);
+    };
     if buffer.is_null() || total == 0 {
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
@@ -1059,5 +1072,13 @@ mod tests {
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn an_overflowing_fread_request_has_no_total() {
+        assert_eq!(super::fread_total(4, 1024), Some(4096));
+        assert_eq!(super::fread_total(0, usize::MAX), Some(0));
+        assert_eq!(super::fread_total(usize::MAX, 2), None);
+        assert_eq!(super::fread_total(usize::MAX / 2 + 1, 2), None);
     }
 }

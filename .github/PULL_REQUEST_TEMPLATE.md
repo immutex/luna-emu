@@ -14,14 +14,14 @@
 
 ## Shader / Pipeline Cache Impact
 <!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
+- [ ] **NONE** — does not modify `crates/luna-shader/`, `shaders/`, `crates/luna-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
 - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
 - [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
 
 ## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
 <!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
-- **Measured impact:** *(e.g., `larp translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
-- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
+- **Measured impact:** *(e.g., `luna translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
+- **Shader / GPU spec check:** *(for `larp-shader/` or `luna-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
 
 ## Target Track & Risk Scope
 - [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
@@ -33,7 +33,7 @@
 - [ ] New regression / unit test added covering the fixed edge case or invariant
 - [ ] `cargo test --workspace` passes (`0` failed)
 - [ ] `cargo check --workspace --features diagnostics` passes
-- [ ] `cargo build --release -p larp` succeeds
+- [ ] `cargo build --release -p luna` succeeds
 - [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or explicitly state "unit-tested only")*
 
 ## PR Quality & Hygiene Checklist
@@ -41,4 +41,4 @@
 - [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
 - [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
 - [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
-- [ ] Preserves native Windows PSO blob scoping in `crates/larp-gpu/src/pipeline/blobs.rs` (PR #376)
+- [ ] Preserves native Windows PSO blob scoping in `crates/luna-gpu/src/pipeline/blobs.rs` (PR #376)

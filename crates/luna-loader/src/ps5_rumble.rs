@@ -120,7 +120,9 @@ pub unsafe fn install(base: usize, size: usize, active: bool) {
             "PS5 rumble curve: single-strength rumble is split between the motors as on the PS5"
         );
     } else {
-        tracing::debug!("PS5 rumble curve: hook placed in standby until a PlayStation pad connects");
+        tracing::debug!(
+            "PS5 rumble curve: hook placed in standby until a PlayStation pad connects"
+        );
     }
 }
 

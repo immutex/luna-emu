@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `luna.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -12,7 +12,7 @@ To run the game, you need **two things**:
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
-> Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
+> Running `luna.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
 > Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
 
@@ -28,7 +28,7 @@ Larp\
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
 └── bin\
-    ├── larp.exe          <-- replace this with the LarpCity release binary
+    ├── luna.exe          <-- replace this with the LarpCity release binary
     ├── launch.ps1
     ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
@@ -48,23 +48,23 @@ Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpa
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
+With LarpCity's `luna.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\luna.exe` path):
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
+  & "C:\path\to\Larp\bin\luna.exe" nv-profile --mb 2048
   ```
 - **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
   ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
+  & "C:\path\to\Larp\bin\luna.exe" nv-profile --mb 1024
   ```
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
+*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\luna.exe" nv-profile`.)*
 
 ### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
-Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
+Since **v1.1.8 (#852)**, `luna.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `luna.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
 1. Open **Windows Settings > System > Display > Graphics**.
-2. Click **Add desktop app** and select `Larp\bin\larp.exe`.
+2. Click **Add desktop app** and select `Larp\bin\luna.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
@@ -78,7 +78,7 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `luna.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
@@ -93,7 +93,7 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 ---
 
-## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
+## 3. Updating GPU Drivers, Moving the Cache, or Updating `luna.exe`
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
@@ -113,7 +113,7 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
 4. Paste both folders into the active data directory's `7952987A` folder:
    - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
-   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `luna.exe config` in the same environment to see it.
 
 
 
@@ -140,9 +140,9 @@ Larp does not require an external launcher, but if you want to build and launch 
        { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
      ],
      "buildCommands": [
-       "cargo build --release -p larp"
+       "cargo build --release -p luna"
      ],
-     "exe": "target\\release\\larp.exe",
+     "exe": "target\\release\\luna.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
      "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
      "recommended": {}
@@ -157,7 +157,7 @@ Larp does not require an external launcher, but if you want to build and launch 
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
+Set this in `Larp\bin\launch.ps1` (or in the shell before `luna.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
 
 ```powershell
 $env:LARP_MFG_UNLOCKER = '1'
@@ -170,13 +170,13 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-i
 1. **Unlocker DLL (external).** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
    - `<exe dir>\mfg\` (for example `Larp\bin\mfg\`)
    - `<exe dir>\..\mfg\` (for example `Larp\mfg\`)
-   - `%LOCALAPPDATA%\larp\mfg\`
-   - `%LOCALAPPDATA%\larp\mfg-unlocker\`
+   - `%LOCALAPPDATA%\luna\mfg\`
+   - `%LOCALAPPDATA%\luna\mfg-unlocker\`
    - `%LOCALAPPDATA%\darner\mfg\`
    - `%LOCALAPPDATA%\darner\mfg-unlocker\`
-   - then `<exe dir>\winmm.dll` (beside `larp.exe`)
+   - then `<exe dir>\winmm.dll` (beside `luna.exe`)
 
-   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
+   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `luna.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
 
 2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.

@@ -19,6 +19,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -58,7 +59,11 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(luna_core::config::env_var_result("DSP_REVERB").ok().as_deref());
+        let enabled = reverb_enabled_value(
+            luna_core::config::env_var_result("DSP_REVERB")
+                .ok()
+                .as_deref(),
+        );
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }
@@ -124,8 +129,13 @@ static LATE: AtomicU64 = AtomicU64::new(0);
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !cfg!(test) && luna_core::config::env_var_result("AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, threads = threads(), "audio DSP: convolution on our own threads (LARP_AUDIO_ASYNC)");
+        let on = !cfg!(test)
+            && luna_core::config::env_var_result("AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            threads = threads(),
+            "audio DSP: convolution on our own threads (LARP_AUDIO_ASYNC)"
+        );
         on
     })
 }
@@ -268,7 +278,7 @@ pub extern "system" fn XDspActivate(
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = dsp.active.lock_or_poison();
         if *active >= dsp.max_streams {
             return E_OUTOFMEMORY;
         }
@@ -310,7 +320,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let since = std::time::Instant::now();
     while in_flight.load(Ordering::Acquire) != 0 {
         if since.elapsed() > std::time::Duration::from_secs(5) {
-            tracing::warn!("audio DSP: a stream's blocks still running after 5 s; the stream is left in place");
+            tracing::warn!(
+                "audio DSP: a stream's blocks still running after 5 s; the stream is left in place"
+            );
             return S_OK;
         }
         std::thread::yield_now();
@@ -319,7 +331,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    *dsp.active.lock_or_poison() -= 1;
     S_OK
 }
 
@@ -341,15 +353,23 @@ pub extern "system" fn XDspSubmitCommand(
     let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
     // The input is copied now: the title may reuse its buffer (or it may be
     // the output) once this returns.
-    let input = (s.asynchronous && !command.output.is_null() && !command.input.is_null()).then(|| {
-        // SAFETY: a convolution stream's input is one `BLOCK_SIZE` block.
-        let raw = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
-        let mut block = s.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
-        block.clear();
-        block.extend_from_slice(raw);
-        block
-    });
-    let job = Job { stream: s, input, title_input: command.input, gains: command.gains, output: command.output, ticket: next };
+    let input =
+        (s.asynchronous && !command.output.is_null() && !command.input.is_null()).then(|| {
+            // SAFETY: a convolution stream's input is one `BLOCK_SIZE` block.
+            let raw = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
+            let mut block = s.spare.lock_or_poison().pop().unwrap_or_default();
+            block.clear();
+            block.extend_from_slice(raw);
+            block
+        });
+    let job = Job {
+        stream: s,
+        input,
+        title_input: command.input,
+        gains: command.gains,
+        output: command.output,
+        ticket: next,
+    };
     // SAFETY: the status block is read by title code on other threads.
     unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
     if !ticket.is_null() {
@@ -367,7 +387,9 @@ pub extern "system" fn XDspSubmitCommand(
             }
         }
         let workers = workers();
-        let sent = workers[s.id as usize % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job);
+        let sent = workers[s.id as usize % workers.len()]
+            .lock_or_poison()
+            .send(job);
         if let Err(back) = sent {
             run(back.0);
         }
@@ -379,15 +401,24 @@ pub extern "system" fn XDspSubmitCommand(
 
 /// Runs one block and publishes its completion.
 fn run(job: Job) {
-    let Job { stream, input, title_input, gains, output, ticket } = job;
+    let Job {
+        stream,
+        input,
+        title_input,
+        gains,
+        output,
+        ticket,
+    } = job;
     // SAFETY: the stream outlives its blocks (deactivation waits).
     let s = unsafe { &*stream };
     if !output.is_null() {
-        let mut convolution = s.convolution.lock().unwrap_or_else(|e| e.into_inner());
+        let mut convolution = s.convolution.lock_or_poison();
         let given = match input.as_deref() {
             Some(copied) => Some(copied),
             // SAFETY: on the title's thread, its input block, still in place.
-            None if !title_input.is_null() && convolution.is_some() => Some(unsafe { std::slice::from_raw_parts(title_input, BLOCK_SIZE) }),
+            None if !title_input.is_null() && convolution.is_some() => {
+                Some(unsafe { std::slice::from_raw_parts(title_input, BLOCK_SIZE) })
+            }
             None => None,
         };
         match (convolution.as_mut(), given) {
@@ -409,7 +440,7 @@ fn run(job: Job) {
         }
     }
     if let Some(block) = input {
-        s.spare.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+        s.spare.lock_or_poison().push(block);
     }
     let status = s.status.get();
     // SAFETY: the status block is read by title code on other threads; the
@@ -598,7 +629,17 @@ mod tests {
     fn convolves_on_our_threads_as_at_once() {
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
-        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 8, 2, &mut dsp), S_OK);
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                8,
+                2,
+                &mut dsp
+            ),
+            S_OK
+        );
         // Eight partitions of a decaying, noisy response.
         let ir: Vec<f32> = (0..8 * FFT_SIZE)
             .map(|i| ((i * 37 % 101) as f32 / 101.0 - 0.5) * (-(i as f32) / 4000.0).exp())
@@ -611,12 +652,18 @@ mod tests {
             assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
             // SAFETY: just activated, nothing submitted.
             unsafe { (*stream).asynchronous = on_threads };
-            assert!(unsafe { &(*stream).convolution }.lock().unwrap().is_some(), "not convolved");
+            assert!(
+                unsafe { &(*stream).convolution }.lock().unwrap().is_some(),
+                "not convolved"
+            );
             let mut all = Vec::new();
             for b in 0..blocks {
                 // The output over the input, as the title can pass it.
                 let mut block: Vec<f32> = (0..BLOCK_SIZE)
-                    .map(|i| (((i + 13 * b) * 7919 % 211) as f32 / 211.0 - 0.5) * if b % 9 == 4 { 0.0 } else { 1.0 })
+                    .map(|i| {
+                        (((i + 13 * b) * 7919 % 211) as f32 / 211.0 - 0.5)
+                            * if b % 9 == 4 { 0.0 } else { 1.0 }
+                    })
                     .collect();
                 let command = Command {
                     gains: [(b % 3) as f32 / 2.0, ((b + 1) % 3) as f32 / 2.0],
@@ -641,7 +688,10 @@ mod tests {
             outputs.push(all);
         }
         assert!(
-            outputs[0].iter().map(|v| v.to_bits()).eq(outputs[1].iter().map(|v| v.to_bits())),
+            outputs[0]
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(outputs[1].iter().map(|v| v.to_bits())),
             "differs on our threads"
         );
         assert_eq!(XDspDisconnect(dsp), S_OK);

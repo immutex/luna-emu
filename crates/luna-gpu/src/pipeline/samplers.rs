@@ -28,12 +28,15 @@
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
 
+use luna_core::LockOrPoison as _;
 use std::sync::{Mutex, OnceLock};
 
 use luna_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -62,9 +65,13 @@ const TITLE: [Words; 27] = [
     [0x14, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x55, 0x3, 0x3, 0x3, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
     [0x55, 0x3, 0x3, 0x3, 0x0, 0x8, 0x1, 0x0, 0x0, 0x41400000],
-    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000],
+    [
+        0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000,
+    ],
     [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
-    [0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [
+        0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000,
+    ],
     [0x15, 0x3, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -110,13 +117,25 @@ pub(crate) fn prime(device: &ID3D12Device) {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made {
+                    samplers: Vec::new(),
+                    _roots: roots,
+                }));
                 return;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    if MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots })).is_ok() {
+    tracing::info!(
+        samplers = roots.len(),
+        "static samplers: made first, in a fixed order (NVIDIA)"
+    );
+    if MADE
+        .set(Mutex::new(Made {
+            samplers: TITLE.to_vec(),
+            _roots: roots,
+        }))
+        .is_ok()
+    {
         PRIMED_TITLE_OK.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -147,8 +166,11 @@ fn places_locked(
     {
         return name;
     }
-    let mut made = made_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
+    let mut made = made_lock.lock_or_poison();
+    let Made {
+        samplers: list,
+        _roots: roots,
+    } = &mut *made;
     places_in(
         list,
         samplers,
@@ -214,11 +236,13 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
-    places_locked(&PRIMED_TITLE_OK, made, samplers, |w| match root_with(device, w) {
-        Ok(root) => Some(root),
-        Err(e) => {
-            tracing::warn!(error = %e, "static samplers: refused");
-            None
+    places_locked(&PRIMED_TITLE_OK, made, samplers, |w| {
+        match root_with(device, w) {
+            Ok(root) => Some(root),
+            Err(e) => {
+                tracing::warn!(error = %e, "static samplers: refused");
+                None
+            }
         }
     })
 }
@@ -247,7 +271,7 @@ pub(crate) fn identity() -> &'static [u8] {
     if PRIMED_TITLE_OK.load(std::sync::atomic::Ordering::Acquire) {
         return b"title places";
     }
-    let made = made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = made.lock_or_poison();
     if made.samplers.starts_with(&TITLE) {
         b"title places"
     } else {
@@ -258,7 +282,10 @@ pub(crate) fn identity() -> &'static [u8] {
 /// A number of this run's own.
 fn run() -> u128 {
     static RUN: OnceLock<u128> = OnceLock::new();
-    *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
+    *RUN.get_or_init(|| {
+        std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos())
+            ^ u128::from(std::process::id()) << 96
+    })
 }
 
 fn nvidia(device: &ID3D12Device) -> bool {
@@ -304,14 +331,19 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
-    let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        ..Default::default()
+    };
     // SAFETY: the description points at `sampler`, which lives through the
     // call; the blob is read before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
     }
 }
@@ -414,19 +446,40 @@ mod tests {
     #[test]
     fn generation_passes_over_earlier_blobs() {
         let root = b"a serialized root signature".as_slice();
-        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let named = |places: &[u8]| {
+            super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "")
+        };
         for place in [0u32, 1, 7, 24] {
             let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
             let now = encode(&[(place, None)]);
-            assert_eq!(now, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat());
+            assert_eq!(
+                now,
+                [
+                    b"sampler places".as_slice(),
+                    &GENERATION.to_le_bytes(),
+                    &place.to_le_bytes()
+                ]
+                .concat()
+            );
             assert_ne!(now, before);
             assert_ne!(named(&now), named(&before));
         }
         let two = encode(&[(3, None), (5, None)]);
-        assert_ne!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
+        assert_ne!(
+            two,
+            [
+                b"sampler places".as_slice(),
+                &3u32.to_le_bytes(),
+                &5u32.to_le_bytes()
+            ]
+            .concat()
+        );
         assert_eq!(encode(&[(3, Some(9))]).len(), 14 + 4 + 4 + 16);
         assert!(encode(&[]).is_empty());
-        assert_eq!(named(&encode(&[])), super::super::blobs::name("compute", root, &[b"code"], ""));
+        assert_eq!(
+            named(&encode(&[])),
+            super::super::blobs::name("compute", root, &[b"code"], "")
+        );
     }
 
     /// [`places`] without a device, on the list [`prime`] makes: every
@@ -437,7 +490,9 @@ mod tests {
     fn places_lookup_encodes_title_and_unlisted_with_generation() {
         use std::cell::Cell;
         let root = b"a serialized root signature".as_slice();
-        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let named = |places: &[u8]| {
+            super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "")
+        };
         let tag = |places: &[u32]| {
             let mut bytes = b"sampler places".to_vec();
             bytes.extend(GENERATION.to_le_bytes());
@@ -454,35 +509,71 @@ mod tests {
         let mut made = TITLE.to_vec();
 
         for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let now = places_in(&mut made, &[sampler(w)], run, |_| {
+                made_now.set(made_now.get() + 1)
+            });
             let before = [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat();
             assert_eq!(now, tag(&[i as u32]));
             assert_ne!(now, before);
             assert_ne!(named(&now), named(&before));
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in(
+            &mut made,
+            &[sampler(&TITLE[3]), sampler(&TITLE[5])],
+            run,
+            |_| unreachable!(),
+        );
         assert_eq!(two, tag(&[3, 5]));
-        assert_ne!(named(&two), named(&[b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()));
-        assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
+        assert_ne!(
+            named(&two),
+            named(
+                &[
+                    b"sampler places".as_slice(),
+                    &3u32.to_le_bytes(),
+                    &5u32.to_le_bytes()
+                ]
+                .concat()
+            )
+        );
+        assert_eq!(
+            (runs.get(), made_now.get(), made.len()),
+            (0, 0, TITLE.len())
+        );
 
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
-            assert_eq!(*w, other);
-            made_now.set(made_now.get() + 1);
-        });
+        let first = places_in(
+            &mut made,
+            &[sampler(&TITLE[2]), sampler(&other)],
+            run,
+            |w| {
+                assert_eq!(*w, other);
+                made_now.set(made_now.get() + 1);
+            },
+        );
         let mut own = tag(&[2, TITLE.len() as u32]);
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
-        assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        let again = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |_| unreachable!());
+        assert_eq!(
+            (runs.get(), made_now.get(), made.len(), made[TITLE.len()]),
+            (1, 1, TITLE.len() + 1, other)
+        );
+        let again = places_in(
+            &mut made,
+            &[sampler(&TITLE[2]), sampler(&other)],
+            run,
+            |_| unreachable!(),
+        );
         assert_eq!(again, first);
         assert_eq!((runs.get(), made.len()), (2, TITLE.len() + 1));
 
         let none = places_in(&mut made, &[], run, |_| unreachable!());
         assert!(none.is_empty());
         assert_eq!(runs.get(), 2);
-        assert_eq!(named(&none), super::super::blobs::name("compute", root, &[b"code"], ""));
+        assert_eq!(
+            named(&none),
+            super::super::blobs::name("compute", root, &[b"code"], "")
+        );
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
@@ -503,7 +594,12 @@ mod tests {
             let name = places(device, &[sampler(w)]);
             assert_eq!(
                 name,
-                [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
+                [
+                    b"sampler places".as_slice(),
+                    &GENERATION.to_le_bytes(),
+                    &(i as u32).to_le_bytes()
+                ]
+                .concat()
             );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
@@ -527,9 +623,15 @@ mod tests {
         let _ = take_run_own();
 
         let title_ok = AtomicBool::new(true);
-        let made_fast = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let made_fast = Mutex::new(Made {
+            samplers: TITLE.to_vec(),
+            _roots: Vec::new(),
+        });
         let slow_flag = AtomicBool::new(false);
-        let made_slow = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let made_slow = Mutex::new(Made {
+            samplers: TITLE.to_vec(),
+            _roots: Vec::new(),
+        });
 
         let batch = [sampler(&TITLE[0]), sampler(&TITLE[12]), sampler(&TITLE[24])];
         let expected = places_locked(&slow_flag, &made_slow, &batch, |_| None);
@@ -537,10 +639,17 @@ mod tests {
 
         // Hold `made_fast` across the call to prove TITLE lookups never touch the mutex.
         let held = made_fast.lock().unwrap();
-        let actual = places_locked(&title_ok, &made_fast, &batch, |_| panic!("TITLE lookup should not make root"));
+        let actual = places_locked(&title_ok, &made_fast, &batch, |_| {
+            panic!("TITLE lookup should not make root")
+        });
         assert_eq!(actual, expected);
         assert!(!take_run_own());
-        assert!(places_locked(&title_ok, &made_fast, &[], |_| panic!("empty should not make root")).is_empty());
+        assert!(
+            places_locked(&title_ok, &made_fast, &[], |_| panic!(
+                "empty should not make root"
+            ))
+            .is_empty()
+        );
         drop(held);
 
         // Non-TITLE sampler falls back to the slow path and marks RUN_OWN.
@@ -554,7 +663,10 @@ mod tests {
         assert_eq!(mixed_fast, mixed_slow);
 
         // When prime failed (`title_ok == false`), TITLE samplers still use the locked path.
-        let failed_made = Mutex::new(Made { samplers: Vec::new(), _roots: Vec::new() });
+        let failed_made = Mutex::new(Made {
+            samplers: Vec::new(),
+            _roots: Vec::new(),
+        });
         let failed_name = places_locked(&slow_flag, &failed_made, &[sampler(&TITLE[1])], |_| None);
         assert_eq!(failed_name.len(), 14 + 4 + 4 + 16);
         assert!(take_run_own());

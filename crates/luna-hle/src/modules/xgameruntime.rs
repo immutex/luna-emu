@@ -20,6 +20,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,7 +202,13 @@ pub extern "system" fn InitializeApiImplEx2(
     flags: u64,
     options: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(version, build, flags, ?options, "InitializeApiImplEx2: called");
+    tracing::debug!(
+        version,
+        build,
+        flags,
+        ?options,
+        "InitializeApiImplEx2: called"
+    );
     S_OK
 }
 
@@ -227,7 +234,7 @@ pub extern "system" fn QueryApiImpl(
         // Each runtime call site once: which title code uses which area, when.
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let from = super::kernel::callers();
-        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut calls = CALLS.lock_or_poison();
         if !calls.contains(&from) {
             tracing::debug!(%provider, %iid, %from, "runtime: QueryApiImpl from a new call site");
             calls.push(from);
@@ -244,7 +251,7 @@ pub extern "system" fn QueryApiImpl(
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;
     }
-    let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queried = QUERIED.lock_or_poison();
     if !queried.contains(&(provider, iid)) {
         queried.push((provider, iid));
         tracing::warn!(%provider, %iid, "runtime: API area not implemented");

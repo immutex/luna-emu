@@ -80,9 +80,12 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
+#[cfg(feature = "diagnostics")]
+use luna_core::LockOrPoison as _;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -127,11 +130,24 @@ const LAYOUT_DISPLAYED: u32 = 31;
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+const SYNC_IMAGE: u32 =
+    0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
-const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
+const ACCESS_IMAGE: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x10
+    | 0x20
+    | 0x40
+    | 0x80
+    | 0x200
+    | 0x400
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x10000;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -140,7 +156,13 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_READ, RESOLVE_SOURCE, SHADING_RATE_SOURCE), RENDER_TARGET,
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
-const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+const LAYOUTS: [u32; 5] = [
+    0x80 | 0x400 | 0x800 | 0x10,
+    0x80 | 0x800 | 0x40 | 0x2000 | 0x10000,
+    0x8,
+    0x20 | 0x40,
+    0x1000,
+];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -232,7 +254,13 @@ fn written_layout(layout: u32) -> bool {
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || sync == SYNC_NONE {
+            sync
+        } else {
+            sync | SYNC_COPY
+        }
+    };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
@@ -243,7 +271,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+            let layout = if layout == LAYOUT_SHADER_RESOURCE {
+                LAYOUT_GENERIC_READ
+            } else {
+                layout
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -336,7 +368,10 @@ fn holds(layout: u32, access: u32) -> bool {
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
-pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+pub(crate) fn bracket(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
@@ -355,7 +390,12 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
-pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+pub(crate) fn around(
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
@@ -364,10 +404,28 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     };
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = if layout == LAYOUT_UNDEFINED {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
     [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
-        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+        Texture {
+            sync: [sync, used],
+            access: [held, access],
+            layout: [layout, to],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [used, sync],
+            access: [access, held],
+            layout: [to, layout],
+            resource,
+            sub,
+            flags: 0,
+        },
     ]
 }
 
@@ -391,7 +449,12 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
         _ => return None,
     };
-    Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+    Some(around(
+        texture,
+        [0, 0, 0, 0, 0, 0],
+        layout,
+        ACCESS_COPY_SOURCE,
+    ))
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -402,13 +465,18 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
-        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+        Err(e) => crate::host::fail(format_args!(
+            "a host list is no ID3D12GraphicsCommandList7 ({e})"
+        )),
     }
 }
 
 /// Builds enhanced discard transitions (`LAYOUT_UNDEFINED -> layout`) for `resource`
 /// over each `(subresource_range, layout)` pair, skipping `LAYOUT_UNDEFINED` entries.
-fn discard_texture_barriers(resource: *mut core::ffi::c_void, subs: &[([u32; 6], u32)]) -> Vec<Texture> {
+fn discard_texture_barriers(
+    resource: *mut core::ffi::c_void,
+    subs: &[([u32; 6], u32)],
+) -> Vec<Texture> {
     subs.iter()
         .filter(|&&(_, layout)| layout != LAYOUT_UNDEFINED)
         .map(|&(sub, layout)| Texture {
@@ -443,7 +511,10 @@ mod discard_tests {
     #[test]
     fn discard_texture_barriers_skips_undefined_and_emits_subresource_ranges() {
         let dummy = 0x1234usize as *mut core::ffi::c_void;
-        assert!(discard_texture_barriers(dummy, &[([u32::MAX, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED)]).is_empty());
+        assert!(
+            discard_texture_barriers(dummy, &[([u32::MAX, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED)])
+                .is_empty()
+        );
         let barriers = discard_texture_barriers(
             dummy,
             &[
@@ -453,11 +524,17 @@ mod discard_tests {
             ],
         );
         assert_eq!(barriers.len(), 2);
-        assert_eq!(barriers[0].layout, [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(
+            barriers[0].layout,
+            [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE]
+        );
         assert_eq!(barriers[0].access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]);
         assert_eq!(barriers[0].sync, [SYNC_NONE, SYNC_ALL]);
         assert_eq!(barriers[0].sub, [1, 0, 0, 0, 0, 0]);
-        assert_eq!(barriers[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_READ]);
+        assert_eq!(
+            barriers[1].layout,
+            [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_READ]
+        );
         assert_eq!(barriers[1].sub, [2, 0, 0, 0, 0, 0]);
     }
 }
@@ -501,7 +578,10 @@ pub(crate) struct Global {
 
 /// What a group of an unknown type or an entry with a value outside the
 /// title's mappings becomes: everything before, everything after.
-pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
+pub(crate) const FULL: Global = Global {
+    sync: [SYNC_ALL, SYNC_ALL],
+    access: [ACCESS_COMMON, ACCESS_COMMON],
+};
 
 impl Global {
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
@@ -547,7 +627,8 @@ impl Global {
     /// [`Read::host_access`] has normalized access pairs).
     fn subsumes(self, other: Global) -> bool {
         let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
-        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        let access_covers =
+            |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
         sync_covers(self.sync[0], other.sync[0])
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
@@ -650,7 +731,11 @@ fn access_name(access: u32) -> String {
 
 #[cfg(feature = "diagnostics")]
 fn layout_name(layout: u32) -> String {
-    if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
+    if layout == u32::MAX {
+        "UNDEFINED".to_owned()
+    } else {
+        layout.to_string()
+    }
 }
 
 /// What a title call states, read.
@@ -724,11 +809,11 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
         #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pairs = stats::PAIRS.lock_or_poison();
         #[cfg(feature = "diagnostics")]
         let pairs = pairs.get_or_insert_with(Default::default);
         #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut objects = stats::OBJECTS.lock_or_poison();
         #[cfg(feature = "diagnostics")]
         let objects = objects.get_or_insert_with(Default::default);
         for group in groups {
@@ -742,12 +827,18 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 GROUP_BUFFER => {
                     // SAFETY: the group holds `count` buffer barriers.
                     let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
+                        std::slice::from_raw_parts(
+                            group.records.cast::<BufferRecord>(),
+                            group.count as usize,
+                        )
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     for r in records {
-                        let g = Global { sync: r.sync, access: r.access };
+                        let g = Global {
+                            sync: r.sync,
+                            access: r.access,
+                        };
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(g).or_insert(0) += 1;
@@ -759,17 +850,26 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 GROUP_TEXTURE => {
                     // SAFETY: the group holds `count` texture barriers.
                     let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                        std::slice::from_raw_parts(
+                            group.records.cast::<TextureRecord>(),
+                            group.count as usize,
+                        )
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
                     for r in records {
                         #[cfg(feature = "diagnostics")]
                         {
-                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
+                            *pairs
+                                .entry(Global {
+                                    sync: r.sync,
+                                    access: r.access,
+                                })
+                                .or_insert(0) += 1;
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
-                            } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
+                            } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource)
+                            {
                                 t.1 = r.layout[1];
                             } else {
                                 read.told.push((r.resource, r.layout[1]));
@@ -892,7 +992,11 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
+        let at = match self
+            .copies
+            .iter()
+            .position(|c| std::sync::Arc::ptr_eq(c, copy))
+        {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
@@ -904,13 +1008,20 @@ impl Read {
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            self.take(Global {
+                sync: r.sync,
+                access: r.access,
+            });
         }
         if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+            {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if from == LAYOUT_UNORDERED_ACCESS
+                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+            {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
@@ -966,12 +1077,18 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
             };
             match group.kind {
                 _ if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS => {
-                    entry(format!("group of type {} with {} records: not read", group.kind, group.count))
+                    entry(format!(
+                        "group of type {} with {} records: not read",
+                        group.kind, group.count
+                    ))
                 }
                 GROUP_BUFFER => {
                     // SAFETY: as in `read`.
                     let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
+                        std::slice::from_raw_parts(
+                            group.records.cast::<BufferRecord>(),
+                            group.count as usize,
+                        )
                     };
                     for r in records {
                         let range = if (r.offset, r.size) == (0, u64::MAX) {
@@ -982,14 +1099,21 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
                         entry(format!(
                             "buffer {:#x}{range} {}",
                             r.resource,
-                            Global { sync: r.sync, access: r.access }.text()
+                            Global {
+                                sync: r.sync,
+                                access: r.access
+                            }
+                            .text()
                         ));
                     }
                 }
                 GROUP_TEXTURE => {
                     // SAFETY: as in `read`.
                     let records = unsafe {
-                        std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                        std::slice::from_raw_parts(
+                            group.records.cast::<TextureRecord>(),
+                            group.count as usize,
+                        )
                     };
                     for r in records {
                         let s = r.sub;
@@ -1002,24 +1126,37 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
                             s[3],
                             s[4],
                             s[5],
-                            Global { sync: r.sync, access: r.access }.text(),
+                            Global {
+                                sync: r.sync,
+                                access: r.access
+                            }
+                            .text(),
                             layout_name(r.layout[0]),
                             layout_name(r.layout[1]),
                             r.flags
                         ));
                     }
                 }
-                kind => entry(format!("group of unknown type {kind} with {} records", group.count)),
+                kind => entry(format!(
+                    "group of unknown type {kind} with {} records",
+                    group.count
+                )),
             }
         }
     }
     let widened = if read.widened > 0 {
-        format!(" ({} given COMPUTE_SHADING / SHADER_RESOURCE for the clamp's read)", read.widened)
+        format!(
+            " ({} given COMPUTE_SHADING / SHADER_RESOURCE for the clamp's read)",
+            read.widened
+        )
     } else {
         String::new()
     };
     let widened = if read.any_access > 0 {
-        format!("{widened} ({} given any access: pairs no global barrier takes)", read.any_access)
+        format!(
+            "{widened} ({} given any access: pairs no global barrier takes)",
+            read.any_access
+        )
     } else {
         widened
     };
@@ -1029,7 +1166,11 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
         read.dropped[0] + read.dropped[1],
         read.dropped[0],
         read.dropped[1],
-        if read.orders_indirect { ", orders execute-indirect" } else { "" },
+        if read.orders_indirect {
+            ", orders execute-indirect"
+        } else {
+            ""
+        },
     ));
     text
 }
@@ -1072,11 +1213,23 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
-            Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::CopyBefore => Global {
+                sync: [SYNC_ALL, SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
+            Wait::CopyBetween => Global {
+                sync: [SYNC_COPY, SYNC_COPY],
+                access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST],
+            },
+            Wait::CopyAfter => Global {
+                sync: [SYNC_COPY, SYNC_ALL],
+                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON],
+            },
             #[cfg(feature = "diagnostics")]
-            Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::Dump => Global {
+                sync: [SYNC_ALL, SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
         }
     }
 
@@ -1109,7 +1262,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || {
+            format!(
+                "wait (ours, {}): global {}",
+                wait.name(),
+                wait.global().text()
+            )
+        };
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1126,13 +1285,18 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    let mut groups = [
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+    ];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: globals.as_ptr().cast(),
+            },
         };
         count += 1;
     }
@@ -1140,7 +1304,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: textures.as_ptr().cast(),
+            },
         };
         count += 1;
     }
@@ -1217,7 +1383,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+pub(crate) fn title_transition(
+    list: &HostList,
+    resource: usize,
+    subresource: u32,
+    before: u32,
+    after: u32,
+) {
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
@@ -1227,7 +1399,11 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         flags: 0,
         _pad: 0,
     };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    let group = Group {
+        kind: GROUP_TEXTURE,
+        count: 1,
+        records: std::ptr::from_ref(&record).cast(),
+    };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
@@ -1283,7 +1459,10 @@ fn marks(list: &HostList) -> std::sync::MutexGuard<'_, Marks> {
     let mut marks = list.barrier_marks();
     let id = list.id();
     if marks.id != id {
-        *marks = Marks { id, ..Default::default() };
+        *marks = Marks {
+            id,
+            ..Default::default()
+        };
     }
     marks
 }
@@ -1360,7 +1539,12 @@ fn layout_holds(layout: u32) -> u32 {
 /// recorded when the lists are submitted and submitted ahead of them
 /// (`gctx_barrier_record_transition`'s first uses).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static std::panic::Location<'static>) {
+pub(crate) fn used(
+    list: &HostList,
+    resource: usize,
+    wanted: u32,
+    at: &'static std::panic::Location<'static>,
+) {
     use stats::Moved;
     let site = (at.file(), at.line());
     let said = {
@@ -1371,7 +1555,12 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
         };
         said
     };
-    count_move(said, wanted, site, [Moved::Stated, Moved::Other, Moved::Ranged]);
+    count_move(
+        said,
+        wanted,
+        site,
+        [Moved::Stated, Moved::Other, Moved::Ranged],
+    );
 }
 
 /// Diagnostics: `list` is submitted, in the title's order. Its uses of
@@ -1383,14 +1572,15 @@ pub(crate) fn submitted(list: &HostList) {
     use stats::Moved;
     let (pending, stated) = {
         let mut marks = marks(list);
-        let stated: Vec<(usize, Option<u32>)> = marks.stated.iter().map(|(&r, &s)| (r, s)).collect();
+        let stated: Vec<(usize, Option<u32>)> =
+            marks.stated.iter().map(|(&r, &s)| (r, s)).collect();
         (std::mem::take(&mut marks.pending), stated)
     };
     if pending.is_empty() && stated.is_empty() {
         return;
     }
     let said: Vec<Option<Option<u32>>> = {
-        let mut named = stats::NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut named = stats::NAMED.lock_or_poison();
         let named = named.get_or_insert_with(Default::default);
         let said = pending.iter().map(|p| named.get(&p.0).copied()).collect();
         named.extend(stated);
@@ -1398,7 +1588,16 @@ pub(crate) fn submitted(list: &HostList) {
     };
     for (&(_, wanted, site), said) in pending.iter().zip(said) {
         match said {
-            Some(said) => count_move(said, wanted, site, [Moved::EarlierStated, Moved::EarlierOther, Moved::EarlierRanged]),
+            Some(said) => count_move(
+                said,
+                wanted,
+                site,
+                [
+                    Moved::EarlierStated,
+                    Moved::EarlierOther,
+                    Moved::EarlierRanged,
+                ],
+            ),
             None => count_move(None, wanted, site, [Moved::Never; 3]),
         }
     }
@@ -1408,22 +1607,37 @@ pub(crate) fn submitted(list: &HostList) {
 /// the title's last barrier left the whole texture in (none: it named a
 /// range), holds host state `wanted`, does not, or is none, as `classes`.
 #[cfg(feature = "diagnostics")]
-fn count_move(said: Option<u32>, wanted: u32, site: (&'static str, u32), classes: [stats::Moved; 3]) {
+fn count_move(
+    said: Option<u32>,
+    wanted: u32,
+    site: (&'static str, u32),
+    classes: [stats::Moved; 3],
+) {
     // (The common state, no bit: held by the common layouts alone.)
     let holds = |layout: u32| {
-        if wanted == 0 { matches!(layout, 0 | 18) } else { layout_holds(layout) & wanted == wanted }
+        if wanted == 0 {
+            matches!(layout, 0 | 18)
+        } else {
+            layout_holds(layout) & wanted == wanted
+        }
     };
     let class = match said {
         Some(layout) if holds(layout) => classes[0],
         Some(layout) => {
-            let mut other = stats::MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner());
-            *other.get_or_insert_with(Default::default).entry((layout, wanted)).or_insert(0) += 1;
+            let mut other = stats::MOVED_OTHER.lock_or_poison();
+            *other
+                .get_or_insert_with(Default::default)
+                .entry((layout, wanted))
+                .or_insert(0) += 1;
             classes[1]
         }
         None => classes[2],
     };
-    let mut moved = stats::MOVED.lock().unwrap_or_else(|e| e.into_inner());
-    moved.get_or_insert_with(Default::default).entry(site).or_insert([0; 7])[class as usize] += 1;
+    let mut moved = stats::MOVED.lock_or_poison();
+    moved
+        .get_or_insert_with(Default::default)
+        .entry(site)
+        .or_insert([0; 7])[class as usize] += 1;
 }
 
 /// A host barrier call of site `site` was recorded into `list`.
@@ -1509,18 +1723,36 @@ pub(crate) fn execution(e: Execution, first: bool) {
 /// (`indirect`: an indirect execution), counted.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn unordered(indirect: bool) {
-    stats::add(if indirect { stats::UNORDERED_INDIRECT } else { stats::UNORDERED_OTHER }, 1);
+    stats::add(
+        if indirect {
+            stats::UNORDERED_INDIRECT
+        } else {
+            stats::UNORDERED_OTHER
+        },
+        1,
+    );
 }
 
 /// A pipeline sync of the title's: vt+0x418 (`cache`, a cache write-back
 /// or invalidate) or vt+0x420 (a wait for earlier work), counted and noted.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, recorded: &str) {
-    stats::add(if cache { stats::SYNC_418 } else { stats::SYNC_420 }, 1);
+    stats::add(
+        if cache {
+            stats::SYNC_418
+        } else {
+            stats::SYNC_420
+        },
+        1,
+    );
     list.note_op(|| {
         format!(
             "pipeline sync {} flags {flags:#x} control {control:#x}: {recorded}",
-            if cache { "0x418 (caches)" } else { "0x420 (wait for earlier work)" }
+            if cache {
+                "0x418 (caches)"
+            } else {
+                "0x420 (wait for earlier work)"
+            }
         )
     });
 }
@@ -1539,7 +1771,10 @@ mod coalesce_tests {
             sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
         };
-        let mut read = Read { kept: vec![g; 32], ..Default::default() };
+        let mut read = Read {
+            kept: vec![g; 32],
+            ..Default::default()
+        };
         read.coalesce_globals();
         assert_eq!(read.kept, vec![g]);
     }
@@ -1550,7 +1785,10 @@ mod coalesce_tests {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
         };
-        let mut read = Read { kept: vec![narrow, FULL, narrow], ..Default::default() };
+        let mut read = Read {
+            kept: vec![narrow, FULL, narrow],
+            ..Default::default()
+        };
         read.coalesce_globals();
         assert_eq!(read.kept, vec![FULL]);
     }
@@ -1566,11 +1804,17 @@ mod coalesce_tests {
             access: [ACCESS_COMMON, ACCESS_COMMON],
         };
 
-        let mut forward = Read { kept: vec![broad, narrow], ..Default::default() };
+        let mut forward = Read {
+            kept: vec![broad, narrow],
+            ..Default::default()
+        };
         forward.coalesce_globals();
         assert_eq!(forward.kept, vec![broad]);
 
-        let mut reverse = Read { kept: vec![narrow, broad], ..Default::default() };
+        let mut reverse = Read {
+            kept: vec![narrow, broad],
+            ..Default::default()
+        };
         reverse.coalesce_globals();
         assert_eq!(reverse.kept, vec![broad]);
     }
@@ -1585,7 +1829,10 @@ mod coalesce_tests {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
         };
-        let mut read = Read { kept: vec![a, b, a, b], ..Default::default() };
+        let mut read = Read {
+            kept: vec![a, b, a, b],
+            ..Default::default()
+        };
         read.coalesce_globals();
         assert_eq!(read.kept, vec![a, b]);
     }
@@ -1593,11 +1840,17 @@ mod coalesce_tests {
     #[test]
     fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
         let specific = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            sync: [
+                SYNC_COMPUTE_SHADING,
+                SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT,
+            ],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
         };
         let common = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            sync: [
+                SYNC_COMPUTE_SHADING,
+                SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT,
+            ],
             access: [ACCESS_COMMON, ACCESS_COMMON],
         };
         assert!(!specific.subsumes(common));
@@ -1609,10 +1862,19 @@ mod coalesce_tests {
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
         };
         let pre_widened = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
-            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            sync: [
+                SYNC_COMPUTE_SHADING,
+                SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING,
+            ],
+            access: [
+                ACCESS_UNORDERED_ACCESS,
+                ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE,
+            ],
         };
-        let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
+        let mut read = Read {
+            kept: vec![raw_indirect, pre_widened],
+            ..Default::default()
+        };
         read.widen();
         read.host_access();
         read.coalesce_globals();
@@ -1622,6 +1884,8 @@ mod coalesce_tests {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
+    #[cfg(feature = "diagnostics")]
+    use luna_core::LockOrPoison as _;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1692,7 +1956,8 @@ pub(crate) mod stats {
         Never = 6,
     }
     /// The uses by their place in the code and [`Moved`].
-    pub(crate) static MOVED: Mutex<Option<HashMap<(&'static str, u32), [u64; 7]>>> = Mutex::new(None);
+    pub(crate) static MOVED: Mutex<Option<HashMap<(&'static str, u32), [u64; 7]>>> =
+        Mutex::new(None);
     /// Those of [`Moved::Other`] and [`Moved::EarlierOther`] by the
     /// title's layout and the host state the use needs.
     pub(crate) static MOVED_OTHER: Mutex<Option<HashMap<(u32, u32), u64>>> = Mutex::new(None);
@@ -1705,17 +1970,26 @@ pub(crate) mod stats {
 
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
-        let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
-        let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let c: Vec<f64> = COUNT
+            .iter()
+            .map(|a| a.swap(0, Relaxed) as f64 / frames)
+            .collect();
+        let pairs = PAIRS.lock_or_poison().take().unwrap_or_default();
+        let objects = OBJECTS.lock_or_poison().take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let most = objects.first().map_or_else(
             || "none".to_owned(),
             |&(object, n)| {
                 let size = crate::resource::buffer_bytes(object as crate::object::This)
-                    .map_or_else(|| "not a title buffer now".to_owned(), |(_, size)| format!("{size:#x} bytes"));
-                format!("{:.1} name the most-named object {object:#x} ({size})", n as f64 / frames)
+                    .map_or_else(
+                        || "not a title buffer now".to_owned(),
+                        |(_, size)| format!("{size:#x} bytes"),
+                    );
+                format!(
+                    "{:.1} name the most-named object {object:#x} ({size})",
+                    n as f64 / frames
+                )
             },
         );
         let others: u64 = objects.iter().skip(1).map(|&(_, n)| n).sum();
@@ -1755,8 +2029,8 @@ pub(crate) mod stats {
             c[TWINS_NOT],
         );
         {
-            let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-            let other = MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            let moved = MOVED.lock_or_poison().take().unwrap_or_default();
+            let other = MOVED_OTHER.lock_or_poison().take().unwrap_or_default();
             let mut sites: Vec<((&'static str, u32), [u64; 7])> = moved.into_iter().collect();
             sites.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
             let mut all = [0u64; 7];
@@ -1773,7 +2047,13 @@ pub(crate) mod stats {
             let by_site: Vec<String> = sites
                 .iter()
                 .take(16)
-                .map(|((file, line), n)| format!("{}:{line} {}", file.rsplit(['/', '\\']).next().unwrap_or(file), row(n)))
+                .map(|((file, line), n)| {
+                    format!(
+                        "{}:{line} {}",
+                        file.rsplit(['/', '\\']).next().unwrap_or(file),
+                        row(n)
+                    )
+                })
                 .collect();
             let mut other: Vec<((u32, u32), u64)> = other.into_iter().collect();
             other.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -1781,7 +2061,11 @@ pub(crate) mod stats {
                 .iter()
                 .take(8)
                 .map(|((layout, wanted), n)| {
-                    format!("layout {} for state {wanted:#x} {:.1}", super::layout_name(*layout), per(*n))
+                    format!(
+                        "layout {} for state {wanted:#x} {:.1}",
+                        super::layout_name(*layout),
+                        per(*n)
+                    )
                 })
                 .collect();
             tracing::debug!(
@@ -1794,14 +2078,21 @@ pub(crate) mod stats {
                  in a layout that does not hold the use (must be none): {}",
                 row(&all),
                 by_site.join("; "),
-                if other.is_empty() { "none".to_owned() } else { other.join(", ") },
+                if other.is_empty() {
+                    "none".to_owned()
+                } else {
+                    other.join(", ")
+                },
             );
         }
         let mut pairs: Vec<(Global, u64)> = pairs.into_iter().collect();
         pairs.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let all = pairs.len();
-        let top: Vec<String> =
-            pairs.iter().take(10).map(|(g, n)| format!("{} {:.1}", g.text(), *n as f64 / frames)).collect();
+        let top: Vec<String> = pairs
+            .iter()
+            .take(10)
+            .map(|(g, n)| format!("{} {:.1}", g.text(), *n as f64 / frames))
+            .collect();
         tracing::debug!(
             "  title barrier entries per frame by their values, the ten most frequent of {all}: {}",
             top.join(", ")
@@ -1889,7 +2180,11 @@ mod tests {
     #[test]
     fn after_side_widens_sync_none_for_non_undefined_layouts() {
         let cases = [
-            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+            (
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                false,
+                LAYOUT_DEPTH_STENCIL_WRITE,
+            ),
             (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
             (LAYOUT_COMMON, false, LAYOUT_COMMON),
             (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
@@ -1916,7 +2211,11 @@ mod tests {
                 SYNC_DEPTH_STENCIL,
                 false,
             ),
-            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL),
+            (
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                ACCESS_DEPTH_STENCIL_WRITE,
+                SYNC_DEPTH_STENCIL
+            ),
         );
     }
 }

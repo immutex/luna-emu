@@ -1,5 +1,6 @@
 //! Process-wide state the implementations need.
 
+use luna_core::LockOrPoison as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,19 +38,19 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 /// cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.lock_or_poison();
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));
 }
 
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.lock_or_poison();
     paths.retain(|(b, _)| *b != base);
 }
 
 pub fn image_path(base: usize) -> Option<PathBuf> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.lock_or_poison();
     paths
         .iter()
         .find(|(b, _)| *b == base)
@@ -58,7 +59,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.lock_or_poison();
     paths
         .iter()
         .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
@@ -165,9 +166,15 @@ fn elements(text: &str) -> Vec<(String, String)> {
             .unwrap_or("");
         path.push(name);
         let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
+        let body = [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&amp;", "&"),
+        ]
+        .iter()
+        .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
         out.push((path.join("/"), body));
         if closed {
             path.pop();
@@ -179,16 +186,12 @@ fn elements(text: &str) -> Vec<(String, String)> {
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
-    *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
+    *TITLE.lock_or_poison() = Some(title);
 }
 
 /// The running title; the default (id 0, no storage) until set.
 pub fn title() -> Title {
-    TITLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_default()
+    TITLE.lock_or_poison().clone().unwrap_or_default()
 }
 
 /// Gives the process the console's millisecond timers. Titles pace

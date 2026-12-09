@@ -10,6 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::LockOrPoison as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,10 +34,14 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// Frames begun: origin waits that ended, by tick or by time-out (the title
+/// polls the origin with token-on-time-out and may never block to a tick, so
+/// this must count polls too — retirement, mip trim and slot recycling all
+/// read it as their clock; freezing it froze recycling entirely).
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+    CLOCK.lock_or_poison()
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -79,7 +84,7 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// Frames begun so far (frame waits that ended).
+/// Frames begun so far (origin waits that ended, by tick or by time-out).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
@@ -167,7 +172,9 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        // Tokens count frames (consecutive), not ticks.
+        // Tokens count frames begun (consecutive), polls included: the
+        // title's own frame loop is poll-driven, and `current()` is the
+        // frame clock slot recycling and eviction ages read.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         luna_tracy::frame_mark_named!("title frame (origin event)");
@@ -206,4 +213,49 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The title polls the origin with token-on-time-out and may never block
+    /// to a tick: polls hand out consecutive tokens *and* advance the frame
+    /// clock `current()` reads (slot recycling, mip trim and eviction ages
+    /// all key on it — a tick-only clock froze at 0 and starved recycling).
+    #[test]
+    fn timeout_tokens_advance_the_frame_clock() {
+        let before = current();
+        let mut tokens = Vec::new();
+        for _ in 0..3 {
+            let mut token = 0u64;
+            assert_eq!(
+                wait(
+                    std::ptr::null(),
+                    ORIGIN,
+                    0,
+                    std::ptr::null(),
+                    TOKEN_ON_TIMEOUT,
+                    &mut token
+                ),
+                TIMEOUT
+            );
+            tokens.push(token);
+        }
+        assert!(tokens.windows(2).all(|w| w[1] == w[0] + 1), "{tokens:?}");
+        assert_eq!(current(), before + 3, "each poll begins a frame");
+        let mut token = 0u64;
+        assert_eq!(
+            wait(
+                std::ptr::null(),
+                ORIGIN,
+                5_000,
+                std::ptr::null(),
+                0,
+                &mut token
+            ),
+            S_OK
+        );
+        assert_eq!(current(), before + 4);
+    }
 }

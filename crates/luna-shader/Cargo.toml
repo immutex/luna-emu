@@ -22,6 +22,12 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+[build-dependencies]
+blake3.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+
 # The tests that run translations on the host GPU (`emit::buffer_tests`),
 # through `emit::host`.
 [target.'cfg(windows)'.dev-dependencies]

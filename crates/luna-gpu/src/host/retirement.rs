@@ -13,7 +13,8 @@ pub(super) static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> 
 /// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
 /// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
 /// when truly idle.
-pub(super) static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static RETIRED_QUEUED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 /// Submissions started and finished (waited for).
 pub(super) static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -102,7 +103,12 @@ pub(super) fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
         #[cfg(test)]
         run_retire_after_zero_reg_hook();
         if REGISTERING
-            .compare_exchange(cur, cur + RETIRE_GATE_ONE, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                cur,
+                cur + RETIRE_GATE_ONE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .is_ok()
         {
             break IdleRetireGateGuard;
@@ -195,10 +201,13 @@ pub(super) struct ActiveGuard {
 
 impl ActiveGuard {
     pub(super) fn advance_started(mut self) -> u64 {
-        let token = self.token.take().expect("active submit guard already consumed");
+        let token = self
+            .token
+            .take()
+            .expect("active submit guard already consumed");
         let _disarm = DisarmRegisteringOnDrop;
         let (number, ready_retired, ready_release) = {
-            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let mut win = SUBMIT_WINDOW.lock_or_poison();
             let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
             win.complete_token(token);
             let (ready_retired, ready_release) = win.drain_ready();
@@ -216,7 +225,7 @@ impl Drop for ActiveGuard {
         };
         let _disarm = DisarmRegisteringOnDrop;
         let (stamp, ready_retired, ready_release) = {
-            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let mut win = SUBMIT_WINDOW.lock_or_poison();
             win.complete_token(token);
             let stamp = STARTED.load(Ordering::SeqCst);
             let (ready_retired, ready_release) = win.drain_ready();
@@ -296,7 +305,10 @@ pub(super) fn enter_submit_guard() -> ActiveGuard {
             }
             continue;
         }
-        assert!((cur & REG_TOKEN_MASK) < REG_TOKEN_MASK, "REGISTERING token overflow");
+        assert!(
+            (cur & REG_TOKEN_MASK) < REG_TOKEN_MASK,
+            "REGISTERING token overflow"
+        );
         if REGISTERING
             .compare_exchange(cur, cur + REG_ONE + 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
@@ -308,7 +320,7 @@ pub(super) fn enter_submit_guard() -> ActiveGuard {
     let guard = ActiveGuard { token: Some(token) };
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::BeforeLock);
-    let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut win = SUBMIT_WINDOW.lock_or_poison();
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::AfterLock);
     win.active.push(token);
@@ -325,7 +337,7 @@ pub(super) fn stamp_ready_retirements(
 ) {
     if !ready_retired.is_empty() {
         let drop_now = {
-            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = RETIRED.lock_or_poison();
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_retired
             } else {
@@ -339,13 +351,15 @@ pub(super) fn stamp_ready_retirements(
     }
     if !ready_release.is_empty() {
         let drop_now = {
-            let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = RETIRED_RELEASE.lock_or_poison();
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_release
             } else {
                 let count = ready_release.len();
                 retired.entry(stamp).or_default().extend(
-                    ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)),
+                    ready_release
+                        .into_iter()
+                        .map(|(_, bytes, obj)| (stamp, bytes, obj)),
                 );
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
@@ -359,7 +373,10 @@ pub(super) fn stamp_ready_retirements(
 /// finished: what is noted at the first is read by no list the card may
 /// still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
-    (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+    (
+        STARTED.load(Ordering::Acquire),
+        FINISHED.load(Ordering::Acquire),
+    )
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -375,7 +392,10 @@ unsafe impl Send for Retired {}
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// [`now_ms`] as it was last moved ([`tick`]): at every submission, at
@@ -472,7 +492,13 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// out.
 pub(super) fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(luna_core::config::env_var_result("HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        host_ram_floor_from(
+            luna_core::config::env_var_result("HOST_RAM_FLOOR_MB")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
@@ -620,7 +646,12 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     }
     // SAFETY: a plain query of a buffer.
     let at = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+    tracing::debug!(
+        what,
+        size,
+        at = format_args!("{at:#x}"),
+        "noted host objects: a buffer made"
+    );
     Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
 }
 
@@ -636,7 +667,12 @@ pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
     // SAFETY: plain queries of a live texture and the device.
     let (desc, size) = unsafe {
         let desc = texture.GetDesc();
-        (desc, host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes)
+        (
+            desc,
+            host.device
+                .GetResourceAllocationInfo(0, &[desc])
+                .SizeInBytes,
+        )
     };
     if size < (1 << 20) {
         return;
@@ -667,15 +703,24 @@ pub(super) struct Gone {
 
 #[repr(C)]
 pub(super) struct GoneMethods {
-    pub(super) query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    pub(super) query: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const windows::core::GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT,
     pub(super) add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     pub(super) release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
 }
 
 /// The key of [`Gone`] in an object's private data.
-pub(super) const GONE_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f14);
+pub(super) const GONE_KEY: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f14);
 
-pub(super) static GONE_METHODS: GoneMethods = GoneMethods { query: Gone::query, add_ref: Gone::add_ref, release: Gone::release };
+pub(super) static GONE_METHODS: GoneMethods = GoneMethods {
+    query: Gone::query,
+    add_ref: Gone::add_ref,
+    release: Gone::release,
+};
 
 impl Gone {
     /// Gives `object` a [`Gone`] that logs `what` and `shape` when the host
@@ -685,7 +730,12 @@ impl Gone {
     }
 
     /// [`Gone::attach`] under `key`: an object has one `Gone` for each key.
-    pub(super) fn attach_as(object: &ID3D12Resource, key: &windows::core::GUID, what: &'static str, shape: String) {
+    pub(super) fn attach_as(
+        object: &ID3D12Resource,
+        key: &windows::core::GUID,
+        what: &'static str,
+        shape: String,
+    ) {
         let gone = Box::into_raw(Box::new(Gone {
             methods: &GONE_METHODS,
             refs: AtomicU32::new(1),
@@ -726,12 +776,18 @@ impl Gone {
 
     unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
-        unsafe { &*this.cast::<Gone>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        unsafe { &*this.cast::<Gone>() }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
     }
 
     unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
-        let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        let left = unsafe { &*this.cast::<Gone>() }
+            .refs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1;
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
             let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
@@ -740,10 +796,14 @@ impl Gone {
                 crate::shows::gone(gone.object, &gone.shape);
                 return left;
             }
-            tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
+            tracing::debug!(
+                what = gone.what,
+                "noted host objects: one gone, {}",
+                gone.shape
+            );
             #[cfg(feature = "diagnostics")]
             if gone.what == LET_GO_WHAT {
-                let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+                let mut let_go = LET_GO.lock_or_poison();
                 if let Some(map) = let_go.as_mut() {
                     map.remove(&gone.object);
                     LET_GO_N.store(map.len(), Ordering::Relaxed);
@@ -756,7 +816,8 @@ impl Gone {
 
 /// The key of `crate::shows`'s [`Gone`] in an object's private data.
 #[cfg(feature = "diagnostics")]
-pub(super) const SHOWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
+pub(super) const SHOWN_KEY: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
 
 /// Diagnostics (`crate::shows`): `object`, written into a descriptor for
 /// the first time, tells that record its end, with `shape`.
@@ -784,7 +845,8 @@ pub(super) static LET_GO_N: std::sync::atomic::AtomicUsize = std::sync::atomic::
 pub(super) const LET_GO_WHAT: &str = "a texture let go at a held slot's null";
 /// The key of [`LET_GO`]'s [`Gone`] in a texture's private data.
 #[cfg(feature = "diagnostics")]
-pub(super) const LET_GO_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
+pub(super) const LET_GO_KEY: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
 
 /// Diagnostics ([`LET_GO`]): the host slot `slot` of the title slot at
 /// `handle` is made null while the title's pool has not the slot back, and
@@ -794,7 +856,13 @@ pub(super) const LET_GO_KEY: windows::core::GUID = windows::core::GUID::from_u12
 /// only when something beside the slot holds it, and at most
 /// [`LET_GO_LOOKS`] times a frame (it walks the heap's slots).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, showed: &str, others: impl FnOnce() -> (usize, Vec<u32>)) {
+pub(crate) fn let_go_at_null(
+    texture: &ID3D12Resource,
+    slot: u32,
+    handle: u64,
+    showed: &str,
+    others: impl FnOnce() -> (usize, Vec<u32>),
+) {
     /// The walks of the heap a frame, and the lines since the start.
     const LET_GO_LOOKS: u64 = 8;
     const LET_GO_SAID: u64 = 4000;
@@ -814,7 +882,7 @@ pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, s
         "none looked for".to_string()
     } else {
         let look = {
-            let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut looks = LOOKS.lock_or_poison();
             if looks.0 != frame {
                 *looks = (frame, 0);
             }
@@ -832,17 +900,26 @@ pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, s
         "slot {slot} at {handle:#x}, frame {frame}, {shape}, object {raw:#x}; it showed {showed}; references beside the slot's {beside} (other slots of the heap, lists, staged views, the texture's owner); other slots that keep it: {slots}"
     );
     let first = {
-        let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+        let mut let_go = LET_GO.lock_or_poison();
         let map = let_go.get_or_insert_with(Default::default);
         let first = map.insert(raw, said.clone()).is_none();
         LET_GO_N.store(map.len(), Ordering::Relaxed);
         first
     };
     if SAID.fetch_add(1, Ordering::Relaxed) < LET_GO_SAID {
-        tracing::trace!("freed view slots: a held slot's null lets go of a host texture{}: {said}", if first { "" } else { " (let go by another such null before)" });
+        tracing::trace!(
+            "freed view slots: a held slot's null lets go of a host texture{}: {said}",
+            if first {
+                ""
+            } else {
+                " (let go by another such null before)"
+            }
+        );
     }
     if first {
-        name(texture, || format!("let go at null: slot {slot} frame {frame} {shape}"));
+        name(texture, || {
+            format!("let go at null: slot {slot} frame {frame} {shape}")
+        });
         Gone::attach_as(texture, &LET_GO_KEY, LET_GO_WHAT, said);
     }
 }
@@ -856,8 +933,10 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
         return;
     }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(said) = let_go.as_ref().and_then(|map| map.get(&(texture.as_raw() as usize)))
+    let let_go = LET_GO.lock_or_poison();
+    if let Some(said) = let_go
+        .as_ref()
+        .and_then(|map| map.get(&(texture.as_raw() as usize)))
         && SAID.fetch_add(1, Ordering::Relaxed) < 400
     {
         tracing::debug!(
@@ -878,11 +957,12 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut win = SUBMIT_WINDOW.lock_or_poison();
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_retired.push((last_token, Retired(Box::new(object))));
+            win.pending_retired
+                .push((last_token, Retired(Box::new(object))));
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -893,12 +973,15 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED.lock_or_poison();
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.entry(started).or_default().push(Retired(Box::new(object)));
+            retired
+                .entry(started)
+                .or_default()
+                .push(Retired(Box::new(object)));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -917,7 +1000,8 @@ pub(super) static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<Rel
     Mutex::new(std::collections::BTreeMap::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
-pub(super) static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static REAPER_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub(super) const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
@@ -929,11 +1013,12 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut win = SUBMIT_WINDOW.lock_or_poison();
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
+            win.pending_release
+                .push((last_token, bytes, Box::new(object)));
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -944,12 +1029,15 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED_RELEASE.lock_or_poison();
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.entry(started).or_default().push((started, bytes, Box::new(object)));
+            retired
+                .entry(started)
+                .or_default()
+                .push((started, bytes, Box::new(object)));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -960,7 +1048,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
-pub(super) fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
+pub(super) fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>
+{
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
@@ -994,11 +1083,15 @@ fn take_settled<T>(
     map: &Mutex<std::collections::BTreeMap<u64, Vec<T>>>,
     finished: u64,
 ) -> std::collections::BTreeMap<u64, Vec<T>> {
-    let mut retired = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut retired = map.lock_or_poison();
     if retired.first_key_value().is_none_or(|(&k, _)| k > finished) {
         return std::collections::BTreeMap::new();
     }
-    let done = if finished == u64::MAX || retired.last_key_value().is_some_and(|(&k, _)| k <= finished) {
+    let done = if finished == u64::MAX
+        || retired
+            .last_key_value()
+            .is_some_and(|(&k, _)| k <= finished)
+    {
         std::mem::take(&mut *retired)
     } else {
         let keep = retired.split_off(&(finished + 1));
@@ -1081,7 +1174,8 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
-pub(super) static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(super) static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
@@ -1107,18 +1201,16 @@ pub(crate) fn retired_waiting() -> usize {
     {
         0
     } else {
-        let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let win = SUBMIT_WINDOW.lock_or_poison();
         win.pending_retired.len() + win.pending_release.len()
     };
     let retired = RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_poison()
         .values()
         .map(Vec::len)
         .sum::<usize>();
     let release = RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_poison()
         .values()
         .map(Vec::len)
         .sum::<usize>();
@@ -1174,13 +1266,13 @@ mod execute_own_retirement_tests {
         }
 
         fn enter(started: u64, finished: u64) -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = LOCK.lock_or_poison();
             Self::clear_thread_hooks();
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
             let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
             let prev_registering = REGISTERING.swap(0, Ordering::SeqCst);
             let retired_contiguous = {
-                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                let mut win = SUBMIT_WINDOW.lock_or_poison();
                 let prev = win.retired_contiguous;
                 win.retired_contiguous = 0;
                 win.retired_out_of_order.clear();
@@ -1190,8 +1282,8 @@ mod execute_own_retirement_tests {
                 prev
             };
             {
-                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-                let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = RETIRED.lock_or_poison();
+                let mut release = RETIRED_RELEASE.lock_or_poison();
                 retired.clear();
                 release.clear();
                 RETIRED_QUEUED.store(0, Ordering::SeqCst);
@@ -1210,14 +1302,14 @@ mod execute_own_retirement_tests {
         fn drop(&mut self) {
             Self::clear_thread_hooks();
             {
-                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-                let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = RETIRED.lock_or_poison();
+                let mut release = RETIRED_RELEASE.lock_or_poison();
                 retired.clear();
                 release.clear();
                 RETIRED_QUEUED.store(0, Ordering::SeqCst);
             }
             {
-                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                let mut win = SUBMIT_WINDOW.lock_or_poison();
                 win.active.clear();
                 win.retired_out_of_order.clear();
                 win.pending_retired.clear();
@@ -1625,8 +1717,10 @@ mod execute_own_retirement_tests {
                             slot.set(Some((
                                 stage,
                                 Box::new(move || {
-                                    early_observed
-                                        .store(current_slot.load(Ordering::SeqCst), Ordering::SeqCst);
+                                    early_observed.store(
+                                        current_slot.load(Ordering::SeqCst),
+                                        Ordering::SeqCst,
+                                    );
                                     std::thread::yield_now();
                                 }),
                             )));
@@ -1706,7 +1800,9 @@ mod execute_own_retirement_tests {
                             }
                         });
                     let Ok(idx) = claimed else {
-                        if done.load(Ordering::Relaxed) || current_slot.load(Ordering::Relaxed) >= MAX_RETIRES {
+                        if done.load(Ordering::Relaxed)
+                            || current_slot.load(Ordering::Relaxed) >= MAX_RETIRES
+                        {
                             break;
                         }
                         std::thread::yield_now();
@@ -1744,7 +1840,10 @@ mod execute_own_retirement_tests {
         let retired_total = current_slot.load(Ordering::SeqCst);
         assert!(retired_total >= 400);
         for flag in alive.iter().take(retired_total) {
-            assert!(wait_for_cleared(flag), "retired object remained stranded after final bury");
+            assert!(
+                wait_for_cleared(flag),
+                "retired object remained stranded after final bury"
+            );
         }
         assert!(alive[MAX_RETIRES].load(Ordering::SeqCst));
 
@@ -1962,8 +2061,7 @@ mod execute_own_retirement_tests {
             };
 
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !blocked_on_gate.load(Ordering::SeqCst)
-                && !submit_entered.load(Ordering::SeqCst)
+            while !blocked_on_gate.load(Ordering::SeqCst) && !submit_entered.load(Ordering::SeqCst)
             {
                 assert!(
                     Instant::now() < deadline,
@@ -1985,7 +2083,10 @@ mod execute_own_retirement_tests {
             submitter.join().unwrap();
 
             assert!(saw_blocked, "submitter did not observe active retire gate");
-            assert!(!entered_early, "submitter entered while retire gate was held");
+            assert!(
+                !entered_early,
+                "submitter entered while retire gate was held"
+            );
             assert!(!drop_finished_early);
             assert_eq!(mid_reg_count, 0);
             assert_eq!(mid_gate_depth, 1);
@@ -2159,8 +2260,16 @@ mod execute_own_retirement_tests {
         // Present-only or drained frames (`behind == false`) always sweep;
         // frames behind active flights sweep only after `SWEEP_SETTLE_MS`.
         assert!(should_sweep_before_submit(false, 100, 100));
-        assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
-        assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+        assert!(!should_sweep_before_submit(
+            true,
+            100 + SWEEP_SETTLE_MS,
+            100
+        ));
+        assert!(should_sweep_before_submit(
+            true,
+            100 + SWEEP_SETTLE_MS + 1,
+            100
+        ));
     }
 
     #[test]

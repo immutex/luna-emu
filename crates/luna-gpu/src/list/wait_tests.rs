@@ -1,3 +1,4 @@
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::mem::transmute;
 use std::ptr::null;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,9 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present};
+use crate::queue::{
+    Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present,
+};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
@@ -278,7 +281,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = QUEUE_TESTS.lock_or_poison();
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
@@ -336,7 +339,7 @@ fn wait32_mask_on_guest_queues() {
 
 #[test]
 fn present_x_keeps_other_fence_waits() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = QUEUE_TESTS.lock_or_poison();
     let observed = [(COMPUTE_KIND, "different kinds"), (DIRECT, "same kind")].map(|(consumer_kind, case)| {
         let producer = fence();
         let done = fence();
@@ -371,7 +374,7 @@ fn present_x_keeps_other_fence_waits() {
 
 #[test]
 fn present_x_overrides_only_its_own_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = QUEUE_TESTS.lock_or_poison();
     let producer = fence();
     let presenting_done = fence();
     let consumer_done = fence();
@@ -409,7 +412,7 @@ fn present_x_overrides_only_its_own_wait() {
 
 #[test]
 fn present_x_late_pass_runs_ready_producer_first() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = QUEUE_TESTS.lock_or_poison();
     let gate = fence();
     let ready = fence();
     let consumer = queue(DIRECT);
@@ -439,7 +442,7 @@ fn present_x_late_pass_runs_ready_producer_first() {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn present_x_keeps_other_address_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = QUEUE_TESTS.lock_or_poison();
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     static WORDS: GuestWords = GuestWords::new(0);

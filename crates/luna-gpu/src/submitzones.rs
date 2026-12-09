@@ -12,10 +12,10 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
+use luna_tracy::Zone;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use luna_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -243,13 +243,21 @@ pub(crate) fn enter(place: Place) -> Opened {
     } else {
         None
     };
-    Opened { zone, outer, outer_timed, track_timing }
+    Opened {
+        zone,
+        outer,
+        outer_timed,
+        track_timing,
+    }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     let (zone, outer) = if luna_tracy::ON {
-        (Some(luna_tracy::zone!("submission")), STAGE.with(|s| s.replace(Some(of(Place::Lock)))))
+        (
+            Some(luna_tracy::zone!("submission")),
+            STAGE.with(|s| s.replace(Some(of(Place::Lock)))),
+        )
     } else {
         (None, None)
     };
@@ -261,7 +269,12 @@ pub(crate) fn submission() -> Opened {
     } else {
         None
     };
-    Opened { zone, outer, outer_timed, track_timing }
+    Opened {
+        zone,
+        outer,
+        outer_timed,
+        track_timing,
+    }
 }
 
 impl Drop for Opened {
@@ -275,8 +288,8 @@ impl Drop for Opened {
         }
         // Its last stage, then itself, then the stage it interrupted
         // goes on: zones end in the order they began.
-        drop(STAGE.with(|s| s.take()));
-        drop(self.zone.take());
+        let _ended = STAGE.with(|s| s.take());
+        let _ended_zone = self.zone.take();
         let outer = self.outer.take();
         STAGE.with(|s| *s.borrow_mut() = outer);
     }
@@ -291,7 +304,7 @@ pub(crate) fn to(place: Place) {
     if !luna_tracy::ON {
         return;
     }
-    drop(STAGE.with(|s| s.take()));
+    let _ended = STAGE.with(|s| s.take());
     let next = of(place);
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
@@ -335,7 +348,10 @@ mod tests {
             };
             TIMED.with(|t| t.set(Some((Place::Most as usize, Instant::now()))));
         }
-        assert!(TIMED.with(|t| t.get()).is_none(), "TIMED must be cleared on guard drop");
+        assert!(
+            TIMED.with(|t| t.get()).is_none(),
+            "TIMED must be cleared on guard drop"
+        );
         assert_eq!(
             STAGE_CALLS[Place::Most as usize].load(Ordering::Relaxed),
             before + 1,

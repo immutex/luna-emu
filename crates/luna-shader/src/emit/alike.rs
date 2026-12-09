@@ -76,7 +76,9 @@ impl Alike {
     fn one_round(&self, v: Value, at: usize) -> bool {
         match self.def.get(&v) {
             None => true,
-            Some(&d) => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
+            Some(&d) => self.inside[d]
+                .iter()
+                .all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
         }
     }
 
@@ -279,7 +281,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
             LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => vec![taken, not_taken],
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
@@ -287,7 +291,12 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
     // ---- loops ----
     let mut loops: Vec<Loop> = Vec::new();
     for &h in &order {
-        let mut work: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| reached(q) && dominates(h, q)).collect();
+        let mut work: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| reached(q) && dominates(h, q))
+            .collect();
         if work.is_empty() {
             continue;
         }
@@ -300,11 +309,21 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             }
         }
         let exits = (0..n)
-            .filter(|&b| blocks[b] && matches!(st.exits[b], LaneExit::Branch { .. }) && succ(b).iter().any(|&t| !blocks[t]))
+            .filter(|&b| {
+                blocks[b]
+                    && matches!(st.exits[b], LaneExit::Branch { .. })
+                    && succ(b).iter().any(|&t| !blocks[t])
+            })
             .collect();
-        loops.push(Loop { header: h, blocks, exits });
+        loops.push(Loop {
+            header: h,
+            blocks,
+            exits,
+        });
     }
-    let inside: Vec<Vec<usize>> = (0..n).map(|b| (0..loops.len()).filter(|&l| loops[l].blocks[b]).collect()).collect();
+    let inside: Vec<Vec<usize>> = (0..n)
+        .map(|b| (0..loops.len()).filter(|&l| loops[l].blocks[b]).collect())
+        .collect();
     // ---- the blocks between a join and its dominator ----
     // (from the dominator on without passing the join, and from which the join is reached
     // without passing the dominator: where the lanes arriving at the join may have parted)
@@ -335,8 +354,10 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         }
         (0..n).filter(|&x| fwd[x] && back[x]).collect()
     };
-    let joins: HashMap<usize, Vec<usize>> =
-        (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
+    let joins: HashMap<usize, Vec<usize>> = (0..n)
+        .filter(|&b| reached(b) && !p.blocks[b].phis.is_empty())
+        .map(|b| (b, between(b)))
+        .collect();
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut def: HashMap<Value, usize> = HashMap::new();
@@ -347,11 +368,15 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             same.insert(v);
         }
     }
-    let sections: Vec<HashMap<usize, wave::Section>> = (0..n).map(|b| wave::sections(p, b)).collect();
+    let sections: Vec<HashMap<usize, wave::Section>> =
+        (0..n).map(|b| wave::sections(p, b)).collect();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             def.insert(phi.value, b);
-            if reached(b) && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) && !is_mask(phi.value) {
+            if reached(b)
+                && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                && !is_mask(phi.value)
+            {
                 same.insert(phi.value);
             }
         }
@@ -360,8 +385,13 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                 def.insert(w, b);
                 // A lane mask is no number. One a compare wrote stands for the lanes' own bits
                 // of the compare (`Atom::Lane`), alike when what it compares is.
-                let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
-                if reached(b) && (compare || !is_mask(w)) && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                let compare = matches!(inst.fields, Fields::Valu(_))
+                    && matches!(reg, Reg::S(_))
+                    && is_mask(w);
+                if reached(b)
+                    && (compare || !is_mask(w))
+                    && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                {
                     same.insert(w);
                 }
             }
@@ -393,7 +423,11 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             })
             .collect();
         a.together = together;
-        a.left_together = a.loops.iter().map(|l| l.exits.iter().all(|&e| a.together[e])).collect();
+        a.left_together = a
+            .loops
+            .iter()
+            .map(|l| l.exits.iter().all(|&e| a.together[e]))
+            .collect();
         let mut all = vec![true; n];
         for (d, region) in &a.regions {
             if !a.together[*d] {
@@ -409,14 +443,18 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             // joins: every lane arrives by the same edge, with a value alike on it
             if !block.phis.is_empty() {
                 let lp = a.loops.iter().position(|l| l.header == b);
-                let latches = block.preds.iter().filter(|&&q| reached(q) && dominates(b, q)).count();
+                let latches = block
+                    .preds
+                    .iter()
+                    .filter(|&&q| reached(q) && dominates(b, q))
+                    .count();
                 let arrive = match lp {
                     Some(l) => {
                         let lo = &a.loops[l];
                         let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
-                        let inner = latches <= 1
-                            || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
+                        let inner = latches <= 1 || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
+                        let outer = entries <= 1
+                            || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
                         inner && outer
                     }
                     None => joins[&b].iter().all(|&x| a.together[x]),
@@ -426,7 +464,11 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                         continue;
                     }
                     let ok = arrive
-                        && block.preds.iter().zip(&phi.args).all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
+                        && block
+                            .preds
+                            .iter()
+                            .zip(&phi.args)
+                            .all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
                     if !ok {
                         struck.push(phi.value);
                     }
@@ -454,7 +496,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                 }
                 let (numbers, bits) = rule(p, st, &a, b, i, inst, own_reads, &bool_alike);
                 for &(reg, w) in &inst.writes {
-                    let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
+                    let compare = matches!(inst.fields, Fields::Valu(_))
+                        && matches!(reg, Reg::S(_))
+                        && is_mask(w);
                     let ok = if compare { bits } else { numbers };
                     if !ok && a.same.contains(&w) {
                         struck.push(w);
@@ -496,10 +540,13 @@ fn rule(
     // old value of a VGPR it writes, which only lanes outside EXEC keep)
     let operands = || {
         let regs = crate::ir::operand_reads(p, inst);
-        inst.reads.iter().filter(|r| regs.contains(&r.0) && !exec(r.0)).all(|&(reg, x)| match reg {
-            Reg::S(_) if is_mask(x) => mask_alike(x),
-            _ => a.holds(x, b),
-        })
+        inst.reads
+            .iter()
+            .filter(|r| regs.contains(&r.0) && !exec(r.0))
+            .all(|&(reg, x)| match reg {
+                Reg::S(_) if is_mask(x) => mask_alike(x),
+                _ => a.holds(x, b),
+            })
     };
     // lanes outside EXEC keep the old value: alike only if every lane is outside or none is,
     // and the old value is alike too
@@ -507,12 +554,19 @@ fn rule(
         None => true,
         Some(g) => {
             bool_alike(a, g, b)
-                && inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| inst.read(w.0).is_none_or(|old| a.holds(old, b)))
+                && inst
+                    .writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::V(_)))
+                    .all(|w| inst.read(w.0).is_none_or(|old| a.holds(old, b)))
         }
     };
     match &inst.fields {
         Fields::Sop { .. } => {
-            let masky = inst.writes.iter().any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r)));
+            let masky = inst
+                .writes
+                .iter()
+                .any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r)));
             if masky {
                 // SCC of a mask operation as data is "some lane of the wave has it": the halves
                 // exchange it where both stand

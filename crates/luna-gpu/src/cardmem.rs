@@ -98,8 +98,54 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+        tracing::info!(
+            "card memory: budget {} MB (--card-budget); the lower of it and the system's holds",
+            b >> 20
+        );
     }
+    if trim_capped() {
+        tracing::info!(
+            "card memory: the kept textures' trim asks the heaps for no more free space than the reserve \
+             (LARP_TRIM_CAP=1; unset or 0 keeps the old ask, the whole overshoot)"
+        );
+    } else {
+        tracing::info!(
+            "card memory: the kept textures' trim asks for the whole overshoot past the target \
+             (the default; LARP_TRIM_CAP=1 caps it at the reserve)"
+        );
+    }
+    if trim_v2() {
+        tracing::info!(
+            "card memory: where the trim's ask is out of reach of the heaps' free space and every kept texture, \
+             the store is kept, dropped only to hold a floor of free space (LARP_TRIM_V2=1; unset or 0 keeps the v1 trim, \
+             which empties the store then)"
+        );
+    } else {
+        tracing::info!(
+            "card memory: the kept textures' trim empties the store where its ask is out of reach (the default; LARP_TRIM_V2=1 keeps a floor; \
+             the v1 trim)"
+        );
+    }
+}
+
+/// Whether the kept textures' trim asks for at most the reserve
+/// ([`Figures::trim_asked`]): `LARP_TRIM_CAP`, read once; off unless `1`,
+/// `on` or `true`.
+pub(crate) fn trim_capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_trim_cap(luna_core::config::env_var("TRIM_CAP").as_deref()))
+}
+
+/// Whether the kept textures' trim keeps the store where its ask is out of
+/// reach (`crate::mips` `trim_goal`): `LARP_TRIM_V2`, read once; off unless
+/// `1`, `on` or `true`.
+pub(crate) fn trim_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_trim_cap(luna_core::config::env_var("TRIM_V2").as_deref()))
+}
+
+fn parse_trim_cap(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on" | "true"))
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -117,7 +163,8 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget
+            .saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -126,6 +173,29 @@ impl Figures {
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+
+    /// The free space the kept textures' trim asks of the streamed
+    /// textures' heaps (`crate::mips` `Store::trim`): what the use is past
+    /// the target less the reserve. `capped` ([`trim_capped`]): no more than
+    /// the reserve. Uncapped, a use past the target by more than the heaps'
+    /// free space (memory of other pools, free space in partly used heaps)
+    /// asks for more than dropping kept textures can free, since a dropped
+    /// texture frees a piece inside its heap and the use falls only when a
+    /// whole heap empties: the trim then empties the store at every frame
+    /// (`Lumice/warp-linux` `bac18e5`, triage `cardmem-growth-20261208`).
+    /// Capped, the heaps are held at the reserve's free space, which the
+    /// next textures take, and the rest is kept.
+    pub(crate) fn trim_asked(&self, capped: bool) -> u64 {
+        let asked = self
+            .used
+            .saturating_add(self.reserve())
+            .saturating_sub(self.target());
+        if capped {
+            asked.min(self.reserve())
+        } else {
+            asked
+        }
     }
 }
 
@@ -147,7 +217,12 @@ struct Look {
     heaps: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -160,13 +235,21 @@ fn look() -> (Option<Figures>, u64) {
         return (None, 0);
     };
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    let mut l = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if l.at
+        .is_some_and(|at| l.frame == frame && at.elapsed() < HELD)
+    {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: if asked == 0 {
+            system
+        } else {
+            system.min(asked)
+        },
         system,
         used,
     });
@@ -241,7 +324,10 @@ fn auto_texture_drop_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = auto_flag_on(luna_core::config::env_var_os("AUTO_TEXTURE_DROP").as_deref());
-        tracing::info!(on, "card memory: automatic low-VRAM texture detail scaling (LARP_AUTO_TEXTURE_DROP)");
+        tracing::info!(
+            on,
+            "card memory: automatic low-VRAM texture detail scaling (LARP_AUTO_TEXTURE_DROP)"
+        );
         on
     })
 }
@@ -249,7 +335,11 @@ fn auto_texture_drop_enabled() -> bool {
 /// Baseline automatic texture-drop floor for a card of `physical` dedicated
 /// bytes (0 for unknown or ≥ 7 GiB cards; 1 for 6 GiB cards).
 const fn auto_drop_floor(physical: u64) -> u32 {
-    if physical > 0 && physical < ULTRA_LOW_VRAM_PHYSICAL { 1 } else { 0 }
+    if physical > 0 && physical < ULTRA_LOW_VRAM_PHYSICAL {
+        1
+    } else {
+        0
+    }
 }
 
 /// Whether a card with `physical` dedicated bytes and `card_budget` process
@@ -257,7 +347,8 @@ const fn auto_drop_floor(physical: u64) -> u32 {
 /// via [`ask`]; `--stream-budget` only configures `crate::pager` and never
 /// modifies `Figures::budget`) qualifies for automatic texture detail scaling.
 const fn is_low_vram_for_auto_drop(physical: u64, card_budget: u64) -> bool {
-    (physical > 0 && physical < LOW_VRAM_PHYSICAL) || (card_budget > 0 && card_budget < LOW_VRAM_BUDGET)
+    (physical > 0 && physical < LOW_VRAM_PHYSICAL)
+        || (card_budget > 0 && card_budget < LOW_VRAM_BUDGET)
 }
 
 #[derive(Debug, Default)]
@@ -282,8 +373,17 @@ impl AutoDrop {
 
     /// Evaluates one check window. Returns `Some((new_level, reason))` if the
     /// automatic drop level changed.
-    fn step(&mut self, now: Instant, f: Figures, physical: u64, refusals: u64) -> Option<(u32, &'static str)> {
-        if self.last_check.is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY) {
+    fn step(
+        &mut self,
+        now: Instant,
+        f: Figures,
+        physical: u64,
+        refusals: u64,
+    ) -> Option<(u32, &'static str)> {
+        if self
+            .last_check
+            .is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY)
+        {
             return None;
         }
         self.last_check = Some(now);
@@ -325,7 +425,9 @@ impl AutoDrop {
             self.calm_streak = 0;
         }
 
-        let cooldown_ok = self.last_change.is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
+        let cooldown_ok = self
+            .last_change
+            .is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
         if self.level < MOST_TEXTURE_DROP && cooldown_ok {
             // Level 1 (1 level down) reacts to stream refusals or sustained over-target use,
             // while Level 2 (visibly coarser textures) is reserved for actual WDDM budget
@@ -392,7 +494,9 @@ pub(crate) fn init_low_vram_texture_drop(physical: u64) {
         return;
     }
     let changed = {
-        let mut s = AUTO_DROP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = AUTO_DROP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.seed_floor(floor, Instant::now())
     };
     if changed {
@@ -419,8 +523,12 @@ fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
     }
     let now = Instant::now();
     let changed = {
-        let mut s = AUTO_DROP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if s.last_check.is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY) {
+        let mut s = AUTO_DROP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.last_check
+            .is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY)
+        {
             return;
         }
         let refusals = STREAM_REFUSALS.swap(0, Relaxed);
@@ -452,7 +560,8 @@ pub(crate) fn figures() -> Option<Figures> {
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
-static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
@@ -470,7 +579,10 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// setting and automatic low-VRAM scaling); read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    (TEXTURE_DROP.load(Relaxed).max(AUTO_TEXTURE_DROP.load(Relaxed)) as u32).min(MOST_TEXTURE_DROP)
+    (TEXTURE_DROP
+        .load(Relaxed)
+        .max(AUTO_TEXTURE_DROP.load(Relaxed)) as u32)
+        .min(MOST_TEXTURE_DROP)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -491,7 +603,9 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look) = look() else {
+        return true;
+    };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
@@ -517,12 +631,13 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match luna_core::config::env_var_result("ALIAS_SHARE").as_deref() {
+    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        match luna_core::config::env_var_result("ALIAS_SHARE").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
             _ => None,
-        });
+        }
+    });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -557,7 +672,23 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Changes of a named mip texture (`crate::mips` `Store::find`): answered
+/// from a kept texture; not in the store (made and uploaded); of those, a
+/// name the trim had dropped (among its last drops, `crate::mips`
+/// `Dropped`): made again. Counted in every build (the mip line's own counts
+/// are of diagnostics builds).
+pub(crate) const KEPT_FOUND: usize = 9;
+pub(crate) const NOT_FOUND: usize = 10;
+pub(crate) const MADE_AGAIN: usize = 11;
+/// Looks at which the trim dropped every kept texture and still had less
+/// free space than it went for: its ask, or with `LARP_TRIM_V2` where the
+/// ask is out of reach, the floor (`crate::mips` `trim_goal`).
+pub(crate) const TRIM_SHORT: usize = 12;
+/// Looks at which the trim's ask was more than the heaps' free space and
+/// every kept texture together (counted with the switch on or off; with it
+/// off each is also one of [`TRIM_SHORT`]).
+pub(crate) const OUT_OF_REACH: usize = 13;
+const COUNTS: usize = 14;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -573,7 +704,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else {
-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+        return "; the card's budget: the system reports no figures, so nothing is bounded"
+            .to_owned();
     };
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
@@ -586,7 +718,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
-    let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+    let classes = CLASSES
+        .iter()
+        .map(|&(class, name)| format!("{name} {}", mb(by[class as usize])))
+        .collect::<Vec<_>>()
+        .join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
@@ -604,10 +740,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{auto_drop_note}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; changes of named mip textures: {} from a kept texture, {} not \
+         kept ({} of them dropped by the trim before: made again); {} looks the trim emptied the store short of its \
+         ask of {} MB free (or of the floor, below) ({}); {} looks the ask was out of reach of the free space and \
+         every kept texture ({})",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.budget < f.system {
+            " (--card-budget)"
+        } else {
+            ""
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -619,6 +762,25 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[KEPT_FOUND],
+        c[NOT_FOUND],
+        c[MADE_AGAIN],
+        c[TRIM_SHORT],
+        mb(f.trim_asked(trim_capped())),
+        if trim_capped() {
+            "capped at the reserve"
+        } else {
+            "not capped: LARP_TRIM_CAP unset"
+        },
+        c[OUT_OF_REACH],
+        if trim_v2() {
+            format!(
+                "the store kept, held at a floor of {} MB free: LARP_TRIM_V2",
+                mb(crate::mips::trim_floor_now(&f))
+            )
+        } else {
+            "the store emptied: LARP_TRIM_V2 unset".to_owned()
+        },
     )
 }
 
@@ -628,13 +790,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AUTO_CALM_WINDOWS, AUTO_CHECK_EVERY, AUTO_ESCALATE_COOLDOWN, AUTO_OVER_WINDOWS, AUTO_REFUSAL_THRESHOLD,
-        AutoDrop, Figures, auto_drop_floor, auto_flag_on,
+        AUTO_CALM_WINDOWS, AUTO_CHECK_EVERY, AUTO_ESCALATE_COOLDOWN, AUTO_OVER_WINDOWS,
+        AUTO_REFUSAL_THRESHOLD, AutoDrop, Figures, auto_drop_floor, auto_flag_on,
     };
 
     fn figs(budget_gb: u64, used_mb: u64) -> Figures {
         let budget = budget_gb << 30;
-        Figures { budget, system: budget, used: used_mb << 20 }
+        Figures {
+            budget,
+            system: budget,
+            used: used_mb << 20,
+        }
     }
 
     #[test]
@@ -644,7 +810,10 @@ mod tests {
         assert!(auto_flag_on(Some(OsStr::new("1"))));
         assert!(auto_flag_on(Some(OsStr::new("on"))));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 "] {
-            assert!(!auto_flag_on(Some(OsStr::new(off))), "{off:?} should disable auto texture drop");
+            assert!(
+                !auto_flag_on(Some(OsStr::new(off))),
+                "{off:?} should disable auto texture drop"
+            );
         }
     }
 
@@ -686,7 +855,10 @@ mod tests {
         assert_eq!(s.level, 1);
         let over_budget = figs(7, 7_300);
         let t2b = t2 + AUTO_CHECK_EVERY;
-        assert_eq!(s.step(t2b, over_budget, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(
+            s.step(t2b, over_budget, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1),
+            None
+        );
         assert_eq!(s.level, 1);
         let t3 = t2b + AUTO_CHECK_EVERY;
         assert_eq!(
@@ -709,7 +881,10 @@ mod tests {
                 assert_eq!(s.step(t, calm, 8 << 30, 0), None);
             }
             t += AUTO_CHECK_EVERY;
-            assert_eq!(s.step(t, calm, 8 << 30, 0), Some((expected, "sustained VRAM headroom")));
+            assert_eq!(
+                s.step(t, calm, 8 << 30, 0),
+                Some((expected, "sustained VRAM headroom"))
+            );
             assert_eq!(s.level, expected);
         }
     }
@@ -724,7 +899,10 @@ mod tests {
             assert_eq!(s.step(t, over, 8 << 30, 0), None);
             t += AUTO_CHECK_EVERY;
         }
-        assert_eq!(s.step(t, over, 8 << 30, 0), Some((1, "sustained VRAM usage above target")));
+        assert_eq!(
+            s.step(t, over, 8 << 30, 0),
+            Some((1, "sustained VRAM usage above target"))
+        );
 
         // Calm below target - 10% budget (6720 - 716 = 6004 MiB).
         let calm = figs(7, 5_500);
@@ -733,7 +911,10 @@ mod tests {
             assert_eq!(s.step(t, calm, 8 << 30, 0), None);
         }
         t += AUTO_CHECK_EVERY;
-        assert_eq!(s.step(t, calm, 8 << 30, 0), Some((0, "sustained VRAM headroom")));
+        assert_eq!(
+            s.step(t, calm, 8 << 30, 0),
+            Some((0, "sustained VRAM headroom"))
+        );
         assert_eq!(s.level, 0);
     }
 
@@ -760,16 +941,27 @@ mod tests {
         // user sets an explicit low `--stream-budget 4096` in `pager`, which
         // never alters `cardmem::Figures::budget`): AutoDrop must stay off
         // despite stream-pool refusals.
-        let healthy = Figures { budget: 14 << 30, system: 14 << 30, used: 6 << 30 };
+        let healthy = Figures {
+            budget: 14 << 30,
+            system: 14 << 30,
+            used: 6 << 30,
+        };
         for _ in 0..5 {
-            assert_eq!(s.step(t, healthy, 16 << 30, AUTO_REFUSAL_THRESHOLD * 4), None);
+            assert_eq!(
+                s.step(t, healthy, 16 << 30, AUTO_REFUSAL_THRESHOLD * 4),
+                None
+            );
             t += AUTO_ESCALATE_COOLDOWN;
         }
         assert_eq!(s.level, 0);
 
         // Same 16 GiB GPU under an explicit `--card-budget` of 7 GiB
         // (`Figures::budget = min(system, --card-budget)`): AutoDrop activates.
-        let low_card_budget = Figures { budget: 7 << 30, system: 14 << 30, used: 6_900 << 20 };
+        let low_card_budget = Figures {
+            budget: 7 << 30,
+            system: 14 << 30,
+            used: 6_900 << 20,
+        };
         for _ in 0..(AUTO_OVER_WINDOWS - 1) {
             assert_eq!(s.step(t, low_card_budget, 16 << 30, 0), None);
             t += AUTO_CHECK_EVERY;
@@ -779,5 +971,82 @@ mod tests {
             Some((1, "sustained VRAM usage above target"))
         );
         assert_eq!(s.level, 1);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::{Figures, parse_trim_cap};
+
+    const MB: u64 = 1 << 20;
+
+    /// `--card-budget 8704` (target 8160, reserve 544) with the use 1.3 GB
+    /// past the target, as in the long play run.
+    fn over() -> Figures {
+        Figures {
+            budget: 8704 * MB,
+            system: 10000 * MB,
+            used: (8160 + 1300) * MB,
+        }
+    }
+
+    #[test]
+    fn over_the_target_the_capped_ask_is_at_most_the_reserve() {
+        let f = over();
+        assert_eq!(f.target(), 8160 * MB);
+        assert_eq!(f.reserve(), 544 * MB);
+        assert_eq!(f.trim_asked(true), 544 * MB);
+        // The switch off: the old ask, the whole overshoot and the reserve.
+        assert_eq!(f.trim_asked(false), (1300 + 544) * MB);
+    }
+
+    #[test]
+    fn under_the_target_both_asks_are_the_same() {
+        // Far under: nothing asked.
+        let f = Figures {
+            budget: 9216 * MB,
+            system: 10000 * MB,
+            used: 7000 * MB,
+        };
+        assert_eq!(f.trim_asked(true), 0);
+        assert_eq!(f.trim_asked(false), 0);
+        // Within the reserve of the target (the 1,000 s bench: 8,550 of 8,640).
+        let f = Figures {
+            budget: 9216 * MB,
+            system: 10000 * MB,
+            used: 8550 * MB,
+        };
+        assert_eq!(f.trim_asked(true), (8550 + 576 - 8640) * MB);
+        assert_eq!(f.trim_asked(true), f.trim_asked(false));
+        // At the target exactly: the reserve, either way.
+        let f = Figures {
+            budget: 9216 * MB,
+            system: 10000 * MB,
+            used: 8640 * MB,
+        };
+        assert_eq!(f.trim_asked(true), 576 * MB);
+        assert_eq!(f.trim_asked(false), 576 * MB);
+        // No overflow.
+        let f = Figures {
+            budget: 9216 * MB,
+            system: u64::MAX,
+            used: u64::MAX,
+        };
+        assert_eq!(f.trim_asked(true), 576 * MB);
+        assert_eq!(f.trim_asked(false), u64::MAX - 8640 * MB);
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_turned_on() {
+        assert!(!parse_trim_cap(None));
+        assert!(!parse_trim_cap(Some("")));
+        assert!(parse_trim_cap(Some("1")));
+        assert!(parse_trim_cap(Some(" 1 ")));
+        assert!(parse_trim_cap(Some("on")));
+        assert!(parse_trim_cap(Some("true")));
+        assert!(!parse_trim_cap(Some("0")));
+        assert!(!parse_trim_cap(Some(" 0 ")));
+        assert!(!parse_trim_cap(Some("off")));
+        assert!(!parse_trim_cap(Some("false")));
     }
 }

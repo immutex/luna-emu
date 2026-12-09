@@ -482,13 +482,18 @@ impl Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
-        let thick = d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
+        let thick =
+            d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
         let block = if thick {
             // ComputeThickBlockDimension
             let amp = (block_log2 - 10) / 3;
             let rest = (block_log2 - 10) % 3;
             let b = BLOCK_1K_3D[element_log2 as usize];
-            [b[0] << amp, b[1] << (amp + rest / 2), b[2] << (amp + u32::from(rest != 0))]
+            [
+                b[0] << amp,
+                b[1] << (amp + rest / 2),
+                b[2] << (amp + u32::from(rest != 0)),
+            ]
         } else {
             // ComputeThinBlockDimension
             let samples_log2 = d.samples.trailing_zeros();
@@ -504,7 +509,12 @@ impl Layout {
         let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
-        let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
+        let padded = |i| {
+            (
+                padded_dim(d.width, i, d.block),
+                padded_dim(d.height, i, d.block),
+            )
+        };
         let addressable = !d.swizzle.xor() && d.samples == 1;
         let table = addressable.then(|| {
             let kind = if thick {
@@ -629,7 +639,9 @@ impl Layout {
                         axes[0][tx as usize] | axes[1][ty as usize] | axes[2][tz as usize]
                     } else {
                         (0..6)
-                            .map(|b| (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b)))
+                            .map(|b| {
+                                (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b))
+                            })
                             .sum()
                     }
                 } else {
@@ -740,7 +752,8 @@ impl Layout {
         let y = y + m.tail.map_or(0, |t| t.y);
         let z = z + m.tail.map_or(0, |t| t.z);
         let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
-        (blocks << log2) + u64::from(axes[1][(y & ((1 << bh_l2) - 1)) as usize] | axes[2][z as usize])
+        (blocks << log2)
+            + u64::from(axes[1][(y & ((1 << bh_l2) - 1)) as usize] | axes[2][z as usize])
     }
 
     /// The part of an address that depends on the column.
@@ -776,7 +789,10 @@ impl Layout {
         let m = &self.mips[first as usize];
         let end = match m.tail {
             Some(_) => self.alignment,
-            None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+            None => {
+                m.offset
+                    + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes)
+            }
         };
         end.min(self.size)
     }
@@ -893,7 +909,16 @@ impl Layout {
                     z_off,
                     table,
                 };
-                copy_block::<DETILE>(src, dst, &block, tx, ty, m.width as usize, m.height as usize, block_log2);
+                copy_block::<DETILE>(
+                    src,
+                    dst,
+                    &block,
+                    tx,
+                    ty,
+                    m.width as usize,
+                    m.height as usize,
+                    block_log2,
+                );
             }
             return Ok(());
         }
@@ -979,7 +1004,11 @@ fn copy_block<const DETILE: bool>(
     block_log2: u32,
 ) {
     let table = block.table;
-    assert!(tx.is_multiple_of(table.run_elems), "tail x ({tx}) must align to run_elems ({})", table.run_elems);
+    assert!(
+        tx.is_multiple_of(table.run_elems),
+        "tail x ({tx}) must align to run_elems ({})",
+        table.run_elems
+    );
     let col_start = tx / table.run_elems;
     let full_cols = tile_w / table.run_elems;
     let rem_start = full_cols * table.run_elems;
@@ -993,9 +1022,15 @@ fn copy_block<const DETILE: bool>(
             table.col_runs.len()
         );
         let strip_ok = match table.strip {
-            StripKind::Rows4x16 => tile_h >= 4 && ty.is_multiple_of(4) && block.z_off.is_multiple_of(64),
-            StripKind::Rows2x32 => tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(64),
-            StripKind::Rows2x16 => tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(32),
+            StripKind::Rows4x16 => {
+                tile_h >= 4 && ty.is_multiple_of(4) && block.z_off.is_multiple_of(64)
+            }
+            StripKind::Rows2x32 => {
+                tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(64)
+            }
+            StripKind::Rows2x16 => {
+                tile_h >= 2 && ty.is_multiple_of(2) && block.z_off.is_multiple_of(32)
+            }
             StripKind::SingleRow => false,
         };
         if strip_ok {
@@ -1456,7 +1491,14 @@ impl Texture {
             1
         };
         let mips = match desc.mips {
-            0 => 32 - desc.width.max(desc.height).max(depth3d).max(1).leading_zeros(),
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
             n => n,
         };
         let plane = |bytes| Desc {
@@ -1657,7 +1699,12 @@ mod tests {
         }
         ranges.sort_by_key(|r| r.0);
         for w in ranges.windows(2) {
-            assert!(w[0].1 <= w[1].0, "overlapping mips: {:?} vs {:?}", w[0], w[1]);
+            assert!(
+                w[0].1 <= w[1].0,
+                "overlapping mips: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
         }
         assert!(ranges.iter().all(|&(start, _)| start >= l.alignment));
     }
@@ -1691,9 +1738,13 @@ mod tests {
                 .map(|i| ((i * 31 + 7) & 0xff) as u8)
                 .collect();
             let mut tiled = vec![0u8; layout.size as usize];
-            layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+            layout
+                .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
+                .unwrap();
             let mut round = vec![0u8; linear.len()];
-            layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
+            layout
+                .detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch)
+                .unwrap();
             assert_eq!(round, linear);
         }
     }
@@ -2167,7 +2218,10 @@ mod tests {
             .iter()
             .map(|m| match m.tail {
                 Some(_) => l.alignment,
-                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(l.desc.element_bytes),
+                None => {
+                    m.offset
+                        + u64::from(m.pitch) * u64::from(m.rows) * u64::from(l.desc.element_bytes)
+                }
             })
             .max()
             .unwrap_or(l.size)
@@ -2190,7 +2244,12 @@ mod tests {
                 .map_or((1, 1, 1), |m| (m.width, m.height, m.depth));
             let bytes = width as usize * n;
             let from_u64 = l.bytes_from(mip);
-            assert_eq!(from_u64, reference_bytes_from(l, mip), "{:?} mip={mip}", l.desc);
+            assert_eq!(
+                from_u64,
+                reference_bytes_from(l, mip),
+                "{:?} mip={mip}",
+                l.desc
+            );
             let from = from_u64 as usize;
             for trial in 0..2 {
                 let row_pitch = bytes + rng.pick(&[0, 3, 256]);
@@ -2363,6 +2422,9 @@ mod tests {
         }
         // Keep lower bound tolerant of stacked validation PRs (e.g. #2037 1D BC checks).
         assert!(checked >= 350, "only {checked} layouts checked");
-        assert!(checked_tails >= 350, "only {checked_tails} tail mips checked");
+        assert!(
+            checked_tails >= 350,
+            "only {checked_tails} tail mips checked"
+        );
     }
 }

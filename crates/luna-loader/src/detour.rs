@@ -16,20 +16,26 @@
 //! title's caller). The copy itself has no unwind data: a walk of a thread
 //! caught in those few instructions reads it as a leaf.
 //!
-//! shortcut: there is no instruction decoder here. The caller names the
-//! displaced bytes (whole instructions, five bytes or more, from the
-//! disassembly of the one build the hook is for), and they are compared
-//! with the image before anything is written, so another build is refused
-//! and not broken. A moved instruction needs one thing changed, a
-//! RIP-relative displacement, and the caller says where those lie.
+//! The caller names the displaced bytes (whole instructions, five bytes or
+//! more, from the disassembly of the one build the hook is for), and they
+//! are compared with the image before anything is written, so another build
+//! is refused and not broken. A moved instruction needs one thing changed,
+//! a RIP-relative displacement, and the caller says where those lie; the
+//! end of the instruction holding each displacement (its RIP once executed,
+//! trailing immediate bytes included) is found by decoding the displaced
+//! bytes here, so a store-with-immediate relocates from its last byte and
+//! not from the displacement's end.
 //! Relative branches and calls cannot be displaced, nor can instructions
 //! another branch of the function jumps to.
 
+use luna_core::LockOrPoison as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// `jmp [rip+0]`, followed by the address.
@@ -52,7 +58,9 @@ static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, thiserror::Error)]
 pub enum DetourError {
-    #[error("a detour displaces 5 to {MAX_DISPLACED} bytes and a patch as many as it replaces, not {0}")]
+    #[error(
+        "a detour displaces 5 to {MAX_DISPLACED} bytes and a patch as many as it replaces, not {0}"
+    )]
     Length(usize),
     #[error("a displacement at {0} is not inside the displaced bytes")]
     Displacement(usize),
@@ -105,12 +113,32 @@ unsafe fn detour_in(
     if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
         return Err(DetourError::Displacement(at));
     }
+    // RIP after the instruction holding each displacement: its end offset,
+    // trailing immediate bytes included (decoding the displaced bytes).
+    let mut ends: Vec<usize> = Vec::with_capacity(rip_relative.len());
+    for &at in rip_relative {
+        let mut decoder =
+            iced_x86::Decoder::with_ip(64, displaced, 0, iced_x86::DecoderOptions::NONE);
+        let mut upto = 0;
+        let end = loop {
+            let ins = decoder.decode();
+            if ins.is_invalid() || upto >= len {
+                return Err(DetourError::Displacement(at));
+            }
+            if at >= upto && at < upto + ins.len() {
+                break upto + ins.len();
+            }
+            upto += ins.len();
+        };
+        ends.push(end);
+    }
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
     }
-    let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
-    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+    let mut pages = pages_pool.lock_or_poison();
+    let serves =
+        |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
     let index = match pages.iter().position(serves) {
         Some(index) => index,
         None => {
@@ -127,30 +155,43 @@ unsafe fn detour_in(
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&(hook as u64).to_le_bytes());
     code.extend_from_slice(displaced);
-    for &at in rip_relative {
-        // The operand is where it was; the instruction is not.
+    for (&at, &end) in rip_relative.iter().zip(&ends) {
+        // The operand is where it was; the instruction is not. RIP after the
+        // instruction is its end offset, immediate bytes included.
         let field = JUMP_LEN + at;
         let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
-        let aimed = (target + at + 4).wrapping_add_signed(old as isize);
-        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64)
+        let aimed = (target + end).wrapping_add_signed(old as isize);
+        let new = i32::try_from(aimed as i64 - (copy + end) as i64)
             .map_err(|_| DetourError::Reach(aimed))?;
         code[field..field + 4].copy_from_slice(&new.to_le_bytes());
     }
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&((target + len) as u64).to_le_bytes());
-    let jump = i32::try_from(relay as i64 - (target + 5) as i64)
-        .map_err(|_| DetourError::Reach(relay))?;
+    let jump =
+        i32::try_from(relay as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(relay))?;
 
     // SAFETY: our page, executable whenever a detour in it can run (other
     // slots of it may be running now); then the function's first bytes, by
     // contract, made writable for the jump and given their protection back.
     unsafe {
         let mut target_old = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut target_old) == 0 {
+        if VirtualProtect(
+            target as *const _,
+            len,
+            PAGE_EXECUTE_READWRITE,
+            &mut target_old,
+        ) == 0
+        {
             return Err(DetourError::Protect(target));
         }
         let mut page_old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut page_old) == 0 {
+        if VirtualProtect(
+            page as *const _,
+            PAGE,
+            PAGE_EXECUTE_READWRITE,
+            &mut page_old,
+        ) == 0
+        {
             VirtualProtect(target as *const _, len, target_old, &mut target_old);
             return Err(DetourError::Protect(page));
         }
@@ -188,8 +229,9 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     if let Some(jump) = aim(hook) {
         return Ok(jump);
     }
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+    let mut pages = PAGES.lock_or_poison();
+    let serves =
+        |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
     let index = match pages.iter().position(serves) {
         Some(index) => index,
         None => {
@@ -301,7 +343,9 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
 /// image ([`patch`] then aims the instructions that address it). Never
 /// freed.
 pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
-    crate::tls::near_block(target, 0, len).map(|p| p as usize).map_err(|_| DetourError::NoRoom(target))
+    crate::tls::near_block(target, 0, len)
+        .map(|p| p as usize)
+        .map_err(|_| DetourError::NoRoom(target))
 }
 
 /// Writes `new` over the bytes `old` of title code at `target` (whole
@@ -352,8 +396,9 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
         return Err(DetourError::Length(stub.len()));
     }
     let at = {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let mut pages = PAGES.lock_or_poison();
+        let serves =
+            |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -446,8 +491,7 @@ mod tests {
                 "original must not be mutated when VirtualProtect(target) fails"
             );
             let used_after: usize = local_pages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .iter()
                 .map(|&(_, used)| used)
                 .sum();
@@ -503,10 +547,85 @@ mod tests {
             assert_eq!(func(5), 47);
 
             ORIG.store(0, Ordering::Release);
-            detour(mem as usize, &displaced, &[2], hook as *const () as usize, &ORIG)
-                .expect("detour must succeed on executable page");
+            detour(
+                mem as usize,
+                &displaced,
+                &[2],
+                hook as *const () as usize,
+                &ORIG,
+            )
+            .expect("detour must succeed on executable page");
             assert_ne!(ORIG.load(Ordering::Acquire), 0);
             assert_eq!(func(5), 147);
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn detour_relocates_rip_relative_store_with_trailing_immediate() {
+        static TRAIL_ORIG: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn hook(_x: u32) -> u32 {
+            // SAFETY: `TRAIL_ORIG` holds the trampoline matching `extern "system" fn(u32) -> u32`.
+            let orig: extern "system" fn(u32) -> u32 =
+                unsafe { std::mem::transmute(TRAIL_ORIG.load(Ordering::Acquire)) };
+            orig(0) + 100
+        }
+
+        //   0x00: c7 05 0e 00 00 00 07 00 00 00   mov dword ptr [rip+14], 7 (ends 0x0a; global at 0x18)
+        //   0x0a: 8b 05 08 00 00 00               mov eax, dword ptr [rip+8] (ends 0x10; global at 0x18)
+        //   0x10: c3                              ret
+        //   0x18: 2a 00 00 00                     u32 = 42
+        // Relocating from the displacement's end instead of the instruction's
+        // end aims the store four bytes early, into the second instruction.
+        let displaced = [0xc7, 0x05, 0x0e, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00];
+        let mut page_bytes = [0u8; 28];
+        page_bytes[0..10].copy_from_slice(&displaced);
+        page_bytes[10..16].copy_from_slice(&[0x8b, 0x05, 0x08, 0x00, 0x00, 0x00]);
+        page_bytes[16] = 0xc3;
+        page_bytes[24..28].copy_from_slice(&42u32.to_le_bytes());
+
+        // SAFETY: allocate private executable page, verify baseline, detour, free.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(page_bytes.as_ptr(), mem.cast::<u8>(), page_bytes.len());
+            let mut old = 0u32;
+            // Execute-write: the function under test stores to its global.
+            assert_ne!(
+                VirtualProtect(mem, PAGE, PAGE_EXECUTE_READWRITE, &mut old),
+                0
+            );
+            FlushInstructionCache(GetCurrentProcess(), mem, page_bytes.len());
+
+            let func: extern "system" fn(u32) -> u32 = std::mem::transmute(mem);
+            let global = mem.cast::<u8>().add(24).cast::<u32>();
+            assert_eq!(func(0), 7);
+            assert_eq!(global.read_unaligned(), 7);
+            global.write_unaligned(42);
+            assert_eq!(global.read_unaligned(), 42);
+
+            TRAIL_ORIG.store(0, Ordering::Release);
+            detour(
+                mem as usize,
+                &displaced,
+                &[2],
+                hook as *const () as usize,
+                &TRAIL_ORIG,
+            )
+            .expect("detour must succeed on executable page");
+            assert_ne!(TRAIL_ORIG.load(Ordering::Acquire), 0);
+            assert_eq!(
+                func(0),
+                107,
+                "trampoline must store through the relocated displacement"
+            );
+            assert_eq!(global.read_unaligned(), 7);
 
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }

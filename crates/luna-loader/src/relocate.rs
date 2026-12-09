@@ -86,10 +86,12 @@ struct Layout {
 }
 
 /// # Safety
-/// `base` is a mapped PE32+ image.
+/// `base` is a mapped PE32+ image with at least one 4 KiB page readable at `base`.
 unsafe fn layout(base: usize) -> Option<Layout> {
-    // SAFETY: the headers of a mapped image, each read inside its first
-    // page or where the headers say a directory lies.
+    const FIRST_PAGE: usize = 0x1000;
+    // SAFETY: bootstrap reads stay inside the first 4 KiB page; once
+    // `SizeOfImage` is read and validated, every subsequent read is bounded
+    // within `0..image_size`.
     unsafe {
         let u16_at = |at: usize| ((base + at) as *const u16).read_unaligned();
         let u32_at = |at: usize| ((base + at) as *const u32).read_unaligned();
@@ -97,45 +99,93 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             return None;
         }
         let pe = u32_at(0x3C) as usize;
+        // COFF header (24) + PE32+ optional header up to data directory 5 (112 + 8*6).
+        let min_headers_end = pe.checked_add(24 + 112 + 8 * 6)?;
+        if min_headers_end > FIRST_PAGE {
+            return None;
+        }
         if u32_at(pe) != 0x4550 || u16_at(pe + 24) != 0x20B {
             return None;
         }
         let sections = u16_at(pe + 6) as usize;
         let optional = pe + 24;
-        let first = optional + u16_at(pe + 20) as usize;
-        let directory = |i: usize| (u32_at(optional + 112 + 8 * i), u32_at(optional + 112 + 8 * i + 4));
+        let optional_size = u16_at(pe + 20) as usize;
+        let image_size = u32_at(optional + 56) as usize;
+        let first = optional.checked_add(optional_size)?;
+        let sections_end = sections
+            .checked_mul(40)
+            .and_then(|n| first.checked_add(n))?;
+        if image_size < min_headers_end || sections_end > image_size {
+            return None;
+        }
+        let in_image = |rva: u32, len: u32| -> Option<std::ops::Range<usize>> {
+            let start = rva as usize;
+            let end = start.checked_add(len as usize)?;
+            (end <= image_size).then_some(start..end)
+        };
+        let directory = |i: usize| {
+            (
+                u32_at(optional + 112 + 8 * i),
+                u32_at(optional + 112 + 8 * i + 4),
+            )
+        };
         let mut code = Vec::new();
         for s in 0..sections {
             let at = first + 40 * s;
             if u32_at(at + 36) & 0x2000_0000 != 0 {
-                code.push(u32_at(at + 12)..u32_at(at + 12) + u32_at(at + 8));
-            }
-        }
-        let (table, size) = directory(3);
-        let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
-            .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
-            .filter(|&(b, e)| b < e)
-            .collect();
-        functions.sort_unstable();
-        let (relocations, size) = directory(5);
-        let mut pointers = Vec::new();
-        let mut at = relocations as usize;
-        let end = at + size as usize;
-        while at + 8 <= end {
-            let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 || at + block > end {
-                break;
-            }
-            for e in (at + 8..at + block).step_by(2) {
-                let entry = u16_at(e);
-                // IMAGE_REL_BASED_DIR64
-                if entry >> 12 == 10 {
-                    pointers.push(page + (entry & 0xFFF) as u32);
+                let rva = u32_at(at + 12);
+                let len = u32_at(at + 8);
+                let span = in_image(rva, len)?;
+                let end = u32::try_from(span.end).ok()?;
+                if rva < end {
+                    code.push(rva..end);
                 }
             }
-            at += block;
         }
-        Some(Layout { code, functions, pointers })
+        let (table, pdata_size) = directory(3);
+        let mut functions = Vec::new();
+        if table != 0 && pdata_size != 0 {
+            let pdata = in_image(table, pdata_size)?;
+            let count = (pdata.end - pdata.start) / 12;
+            functions = (0..count)
+                .map(|i| {
+                    (
+                        u32_at(pdata.start + 12 * i),
+                        u32_at(pdata.start + 12 * i + 4),
+                    )
+                })
+                .filter(|&(b, e)| b < e && (e as usize) <= image_size)
+                .collect();
+            functions.sort_unstable();
+        }
+        let (relocations, reloc_size) = directory(5);
+        let mut pointers = Vec::new();
+        if relocations != 0 && reloc_size != 0 {
+            let reloc = in_image(relocations, reloc_size)?;
+            let mut at = reloc.start;
+            let end = reloc.end;
+            while at + 8 <= end {
+                let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
+                if block < 8 || block > end - at {
+                    break;
+                }
+                for e in (at + 8..at + block).step_by(2) {
+                    let entry = u16_at(e);
+                    // IMAGE_REL_BASED_DIR64
+                    if entry >> 12 == 10 {
+                        let slot = page.checked_add((entry & 0xFFF) as u32)?;
+                        in_image(slot, 8)?;
+                        pointers.push(slot);
+                    }
+                }
+                at += block;
+            }
+        }
+        Some(Layout {
+            code,
+            functions,
+            pointers,
+        })
     }
 }
 
@@ -162,9 +212,16 @@ pub struct Site {
 ///
 /// # Safety
 /// The range is mapped code of the image at `base`.
-unsafe fn decode(base: usize, begin: u32, end: u32, mut each: impl FnMut(&Instruction, &Decoder<'_>)) {
+unsafe fn decode(
+    base: usize,
+    begin: u32,
+    end: u32,
+    mut each: impl FnMut(&Instruction, &Decoder<'_>),
+) {
     // SAFETY: by contract.
-    let bytes = unsafe { std::slice::from_raw_parts((base + begin as usize) as *const u8, (end - begin) as usize) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts((base + begin as usize) as *const u8, (end - begin) as usize)
+    };
     let mut at = 0;
     let mut ins = Instruction::default();
     while at < bytes.len() {
@@ -172,7 +229,12 @@ unsafe fn decode(base: usize, begin: u32, end: u32, mut each: impl FnMut(&Instru
             at += 1;
             continue;
         }
-        let mut decoder = Decoder::with_ip(64, &bytes[at..], (base + begin as usize + at) as u64, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(
+            64,
+            &bytes[at..],
+            (base + begin as usize + at) as u64,
+            DecoderOptions::NONE,
+        );
         let mut good = 0;
         while decoder.can_decode() {
             decoder.decode_out(&mut ins);
@@ -192,10 +254,17 @@ unsafe fn decode(base: usize, begin: u32, end: u32, mut each: impl FnMut(&Instru
 ///
 /// # Safety
 /// `base` is a PE32+ image laid out as mapped.
-pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u32, Vec<Range<u32>>), MoveError> {
+pub unsafe fn search(
+    base: usize,
+    moved: &[Moved],
+) -> Result<(Vec<Site>, u32, u32, Vec<Range<u32>>), MoveError> {
     // SAFETY: a mapped image, by contract.
     let layout = unsafe { layout(base) }.ok_or(MoveError::Headers)?;
-    let mut ranges: Vec<(u32, u32, usize)> = moved.iter().enumerate().map(|(i, m)| (m.rva, m.len, i)).collect();
+    let mut ranges: Vec<(u32, u32, usize)> = moved
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.rva, m.len, i))
+        .collect();
     ranges.sort_unstable();
     let (lowest, highest) = match (ranges.first(), ranges.last()) {
         (Some(first), Some(last)) => (first.0, last.0 + last.1),
@@ -205,7 +274,10 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
     for &at in &layout.pointers {
         // SAFETY: a relocated pointer of the image.
         let to = unsafe { ((base + at as usize) as *const u64).read_unaligned() };
-        if let Some(range) = to.checked_sub(base as u64).and_then(|rva| holder(&ranges, u32::try_from(rva).ok()?)) {
+        if let Some(range) = to
+            .checked_sub(base as u64)
+            .and_then(|rva| holder(&ranges, u32::try_from(rva).ok()?))
+        {
             return Err(MoveError::Pointer(at, range));
         }
     }
@@ -216,15 +288,21 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
     let mut candidates: Vec<u32> = Vec::new();
     for section in &layout.code {
         // SAFETY: a section of the mapped image.
-        let code = unsafe { std::slice::from_raw_parts((base + section.start as usize) as *const u8, section.len()) };
+        let code = unsafe {
+            std::slice::from_raw_parts((base + section.start as usize) as *const u8, section.len())
+        };
         for (i, w) in code.windows(4).enumerate() {
             let value = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
             let next = section.start.wrapping_add(i as u32 + 4).wrapping_add(value);
             // One compare for the common case: nowhere near.
-            if next.wrapping_sub(lowest.wrapping_sub(4)) >= highest - lowest + 4 && value.wrapping_sub(lowest) >= highest - lowest {
+            if next.wrapping_sub(lowest.wrapping_sub(4)) >= highest - lowest + 4
+                && value.wrapping_sub(lowest) >= highest - lowest
+            {
                 continue;
             }
-            if [0u32, 1, 2, 4].iter().any(|&tail| holder(&ranges, next.wrapping_add(tail)).is_some())
+            if [0u32, 1, 2, 4]
+                .iter()
+                .any(|&tail| holder(&ranges, next.wrapping_add(tail)).is_some())
                 || holder(&ranges, value).is_some()
             {
                 candidates.push(section.start + i as u32);
@@ -252,7 +330,10 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
             Some((begin, end)) if at < end => (begin, end),
             before => (
                 before.map_or(section.start, |(_, end)| end.max(section.start)),
-                layout.functions.get(i).map_or(section.end, |&(begin, _)| begin.min(section.end)),
+                layout
+                    .functions
+                    .get(i)
+                    .map_or(section.end, |&(begin, _)| begin.min(section.end)),
             ),
         };
         let mut image_relative = None;
@@ -267,16 +348,23 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                 if ins.is_ip_rel_memory_operand() {
                     let to = ins.ip_rel_memory_address().wrapping_sub(base as u64);
                     if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to))
-                        && offsets.displacement_size() == 4 {
-                            sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
-                            counts[range] += 1;
-                        }
-                } else if ins.memory_base() != Register::None || ins.memory_index() != Register::None {
+                        && offsets.displacement_size() == 4
+                    {
+                        sites.push(Site {
+                            field: rva + offsets.displacement_offset() as u32,
+                            range,
+                        });
+                        counts[range] += 1;
+                    }
+                } else if ins.memory_base() != Register::None
+                    || ins.memory_index() != Register::None
+                {
                     let displacement = ins.memory_displacement64();
                     if offsets.displacement_size() == 4
-                        && let Some(range) = holder(&ranges, displacement as u32) {
-                            image_relative.get_or_insert((rva, range));
-                        }
+                        && let Some(range) = holder(&ranges, displacement as u32)
+                    {
+                        image_relative.get_or_insert((rva, range));
+                    }
                 }
             });
         }
@@ -302,14 +390,21 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
             // SAFETY: an instruction of the mapped image, by the table.
             unsafe {
                 let bytes = std::slice::from_raw_parts((base + at as usize) as *const u8, 15);
-                let mut decoder = Decoder::with_ip(64, bytes, (base + at as usize) as u64, DecoderOptions::NONE);
+                let mut decoder =
+                    Decoder::with_ip(64, bytes, (base + at as usize) as u64, DecoderOptions::NONE);
                 let ins = decoder.decode();
                 let offsets = decoder.get_constant_offsets(&ins);
-                if !ins.is_invalid() && ins.is_ip_rel_memory_operand() && offsets.displacement_size() == 4 {
+                if !ins.is_invalid()
+                    && ins.is_ip_rel_memory_operand()
+                    && offsets.displacement_size() == 4
+                {
                     field = Some(at + offsets.displacement_offset() as u32);
                 }
             }
-            outside.push(Site { field: field.ok_or(MoveError::Extra(at, range))?, range });
+            outside.push(Site {
+                field: field.ok_or(MoveError::Extra(at, range))?,
+                range,
+            });
         }
         for &(field, value) in m.fields {
             // SAFETY: four bytes of the mapped image, by the table.
@@ -343,9 +438,11 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     // The block: each range's bytes, zeroes behind them.
     // A range keeps its address modulo 64: the code stores to some of them
     // with instructions that fault on an address not aligned.
-    let span = |m: &Moved| ((m.rva & 63) as usize + m.room.max(m.len) as usize).next_multiple_of(64);
+    let span =
+        |m: &Moved| ((m.rva & 63) as usize + m.room.max(m.len) as usize).next_multiple_of(64);
     let total: usize = moved.iter().map(span).sum();
-    let block = crate::tls::near_block(base + lowest as usize, (highest - lowest) as usize, total).map_err(|_| MoveError::NoRoom(total))? as usize;
+    let block = crate::tls::near_block(base + lowest as usize, (highest - lowest) as usize, total)
+        .map_err(|_| MoveError::NoRoom(total))? as usize;
     let mut homes = Vec::with_capacity(moved.len());
     let mut next = block;
     for m in moved {
@@ -358,7 +455,9 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
             let delta = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
             // SAFETY: a displacement field of the image's code, found above.
             let old = unsafe { ((base + s.field as usize) as *const i32).read_unaligned() };
-            i32::try_from(old as i64 + delta).map(|new| (s.field, new)).map_err(|_| MoveError::Reach(s.field))
+            i32::try_from(old as i64 + delta)
+                .map(|new| (s.field, new))
+                .map_err(|_| MoveError::Reach(s.field))
         })
         .collect::<Result<_, _>>()?;
 
@@ -368,12 +467,22 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     // runs, by contract.
     unsafe {
         for (m, &home) in moved.iter().zip(&homes) {
-            std::ptr::copy_nonoverlapping((base + m.rva as usize) as *const u8, home as *mut u8, m.len as usize);
+            std::ptr::copy_nonoverlapping(
+                (base + m.rva as usize) as *const u8,
+                home as *mut u8,
+                m.len as usize,
+            );
         }
         for section in &code {
             let start = base + section.start as usize;
             let mut old = 0u32;
-            if VirtualProtect(start as *const _, section.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            if VirtualProtect(
+                start as *const _,
+                section.len(),
+                PAGE_EXECUTE_READWRITE,
+                &mut old,
+            ) == 0
+            {
                 return Err(MoveError::Protect(section.start));
             }
             for &(field, new) in aimed.iter().filter(|(field, _)| section.contains(field)) {
@@ -383,7 +492,13 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
             FlushInstructionCache(GetCurrentProcess(), start as *const _, section.len());
         }
     }
-    tracing::debug!(ranges = moved.len(), references = aimed.len(), block = format_args!("{block:#x}"), bytes = total, "title data: moved");
+    tracing::debug!(
+        ranges = moved.len(),
+        references = aimed.len(),
+        block = format_args!("{block:#x}"),
+        bytes = total,
+        "title data: moved"
+    );
     Ok(homes)
 }
 
@@ -395,31 +510,54 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
 /// `base` is a mapped PE32+ image.
 pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
     // SAFETY: by contract.
-    let Some(layout) = (unsafe { layout(base) }) else { return vec![None; starts.len()] };
+    let Some(layout) = (unsafe { layout(base) }) else {
+        return vec![None; starts.len()];
+    };
     starts
         .iter()
         .map(|&start| {
-            let i = layout.functions.partition_point(|&(begin, _)| begin < start);
-            layout.functions.get(i).filter(|&&(begin, _)| begin == start).map(|&(_, end)| end).or_else(|| {
-                // A leaf function has no entry: it ends with its first
-                // `ret`, if no function of the table lies in between.
-                let limit = layout.functions.get(i).map_or(u32::MAX, |&(begin, _)| begin).min(start.saturating_add(256));
-                layout.functions.get(i.wrapping_sub(1)).is_none_or(|&(_, end)| end <= start).then_some(())?;
-                // SAFETY: mapped code of the image, by the caller's word
-                // that a function starts here.
-                let bytes = unsafe { std::slice::from_raw_parts((base + start as usize) as *const u8, (limit - start) as usize) };
-                let mut decoder = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE);
-                while decoder.can_decode() {
-                    let ins = decoder.decode();
-                    if ins.is_invalid() {
-                        return None;
+            let i = layout
+                .functions
+                .partition_point(|&(begin, _)| begin < start);
+            layout
+                .functions
+                .get(i)
+                .filter(|&&(begin, _)| begin == start)
+                .map(|&(_, end)| end)
+                .or_else(|| {
+                    // A leaf function has no entry: it ends with its first
+                    // `ret`, if no function of the table lies in between.
+                    let limit = layout
+                        .functions
+                        .get(i)
+                        .map_or(u32::MAX, |&(begin, _)| begin)
+                        .min(start.saturating_add(256));
+                    layout
+                        .functions
+                        .get(i.wrapping_sub(1))
+                        .is_none_or(|&(_, end)| end <= start)
+                        .then_some(())?;
+                    // SAFETY: mapped code of the image, by the caller's word
+                    // that a function starts here.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            (base + start as usize) as *const u8,
+                            (limit - start) as usize,
+                        )
+                    };
+                    let mut decoder =
+                        Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE);
+                    while decoder.can_decode() {
+                        let ins = decoder.decode();
+                        if ins.is_invalid() {
+                            return None;
+                        }
+                        if ins.mnemonic() == iced_x86::Mnemonic::Ret {
+                            return Some(ins.next_ip() as u32);
+                        }
                     }
-                    if ins.mnemonic() == iced_x86::Mnemonic::Ret {
-                        return Some(ins.next_ip() as u32);
-                    }
-                }
-                None
-            })
+                    None
+                })
         })
         .collect()
 }
@@ -452,13 +590,15 @@ mod tests {
         bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
+        bytes[optional + 56..optional + 60].copy_from_slice(&size.to_le_bytes()); // SizeOfImage
         // Data directory 5 (base relocations): RVA and size, at the end.
         let d = optional + 112 + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&reloc_rva.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes());
         // The relocation block: page 0, size 4096 — past the directory.
         bytes[reloc_rva as usize..reloc_rva as usize + 4].copy_from_slice(&0u32.to_le_bytes());
-        bytes[reloc_rva as usize + 4..reloc_rva as usize + 8].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[reloc_rva as usize + 4..reloc_rva as usize + 8]
+            .copy_from_slice(&4096u32.to_le_bytes());
         // Trailing bytes the walk must not read: entry>>12 == 10 (DIR64).
         for i in 0..(size as usize - reloc_rva as usize - 8) / 2 {
             let at = reloc_rva as usize + 8 + 2 * i;
@@ -496,6 +636,7 @@ mod tests {
         bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
+        bytes[optional + 56..optional + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
         let d = optional + 112 + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes()); // reloc RVA
         bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes()); // directory size
@@ -522,5 +663,68 @@ mod tests {
         // the phantom pointer at 0x2000, whose value lands in the moved
         // range: a spurious `MoveError::Pointer` rejection.
         assert!(result.is_ok(), "spurious rejection: {result:?}");
+    }
+
+    fn minimal_pe32plus(image_size: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; image_size.max(0x1000)];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // standard PE32+ optional size
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        bytes[optional + 56..optional + 60].copy_from_slice(&(image_size as u32).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn layout_rejects_e_lfanew_outside_first_page() {
+        let mut bytes = minimal_pe32plus(0x3000);
+        bytes[0x3C..0x40].copy_from_slice(&0x2000u32.to_le_bytes());
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_pdata_extending_past_image() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let d3 = 0x80 + 24 + 112 + 8 * 3;
+        bytes[d3..d3 + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[d3 + 4..d3 + 8].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_relocation_directory_past_image() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let d5 = 0x80 + 24 + 112 + 8 * 5;
+        bytes[d5..d5 + 4].copy_from_slice(&0x1FF8u32.to_le_bytes());
+        bytes[d5 + 4..d5 + 8].copy_from_slice(&0x100u32.to_le_bytes());
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_wrapping_executable_section() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let pe = 0x80usize;
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        let sec = pe + 24 + 240;
+        bytes[sec + 8..sec + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualSize
+        bytes[sec + 12..sec + 16].copy_from_slice(&0xFFFF_F000u32.to_le_bytes()); // VirtualAddress wraps u32
+        bytes[sec + 36..sec + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // IMAGE_SCN_MEM_EXECUTE
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_dir64_slot_past_image() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let d5 = 0x80 + 24 + 112 + 8 * 5;
+        bytes[d5..d5 + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[d5 + 4..d5 + 8].copy_from_slice(&12u32.to_le_bytes());
+        bytes[0x1000..0x1004].copy_from_slice(&0x1FFCu32.to_le_bytes()); // page + 0 -> 8-byte slot crosses 0x2000
+        bytes[0x1004..0x1008].copy_from_slice(&12u32.to_le_bytes());
+        bytes[0x1008..0x100A].copy_from_slice(&0xA000u16.to_le_bytes());
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
     }
 }

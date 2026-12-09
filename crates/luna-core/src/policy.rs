@@ -46,8 +46,10 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
+    // The compiled-from root is known at build time, marker or not: a copy
+    // that lost its root marker must not stop guarding the tree this binary
+    // was built from. (Other clones still need the marker, below.)
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && has_root_marker(&root)
         && resolved.starts_with(&root)
     {
         return Err(PolicyError::InsideRepo {
@@ -151,7 +153,10 @@ mod tests {
             .join("..")
             .join("inside");
         assert!(
-            matches!(ensure_outside_repo(&path), Err(PolicyError::InsideRepo { .. })),
+            matches!(
+                ensure_outside_repo(&path),
+                Err(PolicyError::InsideRepo { .. })
+            ),
             "expected non-existing path resolving inside repo to return InsideRepo: {path:?}"
         );
     }

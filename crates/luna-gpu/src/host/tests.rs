@@ -1,6 +1,7 @@
 //! Integration and regression tests for host execution, switches, PIX scopes, and fault diagnostics.
 
 use super::*;
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 
 #[cfg(test)]
 mod lazy_touch_and_submit_tests {
@@ -24,11 +25,19 @@ mod lazy_touch_and_submit_tests {
         };
         assert_eq!(
             operations(TileUpdate::Unmap),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
+            [
+                "wait for copies",
+                "order graphics after compute",
+                "update tile mappings"
+            ]
         );
         assert_eq!(
             operations(TileUpdate::MapGeometry),
-            ["wait for copies", "mark graphics send", "update tile mappings"]
+            [
+                "wait for copies",
+                "mark graphics send",
+                "update tile mappings"
+            ]
         );
         assert_eq!(
             operations(TileUpdate::Map),
@@ -36,7 +45,11 @@ mod lazy_touch_and_submit_tests {
         );
     }
 
-    fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
+    fn linear_push_declared(
+        out: &mut Vec<(usize, Vec<(usize, usize)>)>,
+        key: usize,
+        range: (usize, usize),
+    ) {
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some((_, ranges)) => {
                 if !ranges.contains(&range) {
@@ -93,7 +106,10 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn flight_touch_pending_materializes_lazily_and_caches() {
         let touch = FlightTouch::Pending {
-            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44] },
+            noted: PreludeNotes {
+                moves: vec![11, 22],
+                read: vec![33, 44],
+            },
             from: 42,
             built: std::sync::OnceLock::new(),
         };
@@ -108,8 +124,18 @@ mod lazy_touch_and_submit_tests {
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(first.from, 42);
-        assert!(first.textures.get(&11).is_some_and(|u| u.bracket && !u.write));
-        assert!(first.textures.get(&22).is_some_and(|u| u.bracket && !u.write));
+        assert!(
+            first
+                .textures
+                .get(&11)
+                .is_some_and(|u| u.bracket && !u.write)
+        );
+        assert!(
+            first
+                .textures
+                .get(&22)
+                .is_some_and(|u| u.bracket && !u.write)
+        );
         assert!(first.fills.contains(&33));
         assert!(first.fills.contains(&44));
 
@@ -120,7 +146,10 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn flight_touch_ready_returns_without_invoking_builder() {
-        let touch = FlightTouch::Ready(Box::new(Touch { from: 99, ..Touch::default() }));
+        let touch = FlightTouch::Ready(Box::new(Touch {
+            from: 99,
+            ..Touch::default()
+        }));
         let got = touch.get_or_build(|_, _| panic!("Ready touch must not invoke builder"));
         assert_eq!(got.from, 99);
     }
@@ -323,7 +352,7 @@ pub(crate) mod pix_test_support {
 
     impl MockListLog {
         pub(crate) fn assert_no_failures(&self) {
-            let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            let failures = self.failures.lock_or_poison();
             assert!(
                 failures.is_empty(),
                 "mock D3D12 command list failures: {failures:?}"
@@ -370,10 +399,7 @@ pub(crate) mod pix_test_support {
 
     unsafe extern "system" fn mock_close(this: *mut c_void) -> windows::core::HRESULT {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
-        obj.ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(MockListPixOp::Close);
+        obj.ops.lock_or_poison().push(MockListPixOp::Close);
         windows::core::HRESULT(0)
     }
 
@@ -396,13 +422,11 @@ pub(crate) mod pix_test_support {
         match decode_wide_arg(metadata, data, size) {
             Ok(text) => obj
                 .ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .push(MockListPixOp::SetMarker(text)),
             Err(err) => obj
                 .failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .push(format!("SetMarker: {err}")),
         }
     }
@@ -417,23 +441,18 @@ pub(crate) mod pix_test_support {
         match decode_wide_arg(metadata, data, size) {
             Ok(text) => obj
                 .ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .push(MockListPixOp::BeginEvent(text)),
             Err(err) => obj
                 .failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .push(format!("BeginEvent: {err}")),
         }
     }
 
     unsafe extern "system" fn mock_end_event(this: *mut c_void) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
-        obj.ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(MockListPixOp::EndEvent);
+        obj.ops.lock_or_poison().push(MockListPixOp::EndEvent);
     }
 
     unsafe extern "system" fn mock_unexpected(this: *mut c_void) -> usize {
@@ -441,8 +460,7 @@ pub(crate) mod pix_test_support {
         if !this.is_null() {
             let obj = unsafe { &*this.cast::<MockD3D12List>() };
             obj.failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_poison()
                 .push("unexpected D3D12 command list vtable call in unit test".to_owned());
         }
         0
@@ -663,9 +681,14 @@ pub(crate) mod pix_test_support {
         host_list.card_reads.lock().unwrap().reserve(16);
         let retained_cap = host_list.card_reads.lock().unwrap().capacity();
         host_list.card_reads.lock().unwrap().push((1, 2, 3));
-        host_list.sparse_flags.fetch_or(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
+        host_list
+            .sparse_flags
+            .fetch_or(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
         host_list.clear();
-        assert_eq!(host_list.card_reads.lock().unwrap().capacity(), retained_cap);
+        assert_eq!(
+            host_list.card_reads.lock().unwrap().capacity(),
+            retained_cap
+        );
         assert!(host_list.card_reads.lock().unwrap().is_empty());
 
         // Verify FastMap/BTreeSet `Reuse` threshold behavior directly as well.
@@ -816,13 +839,21 @@ mod fault_address_tests {
         let readback = host
             .read_back_buffer(crate::hostmem::Pool::ReadBack, 64)
             .expect("readback buffer");
-        let list = host.closed_list(crate::allocators::DIRECT).expect("direct list");
+        let list = host
+            .closed_list(crate::allocators::DIRECT)
+            .expect("direct list");
         let lease = crate::allocators::open(crate::allocators::DIRECT, &list).expect("open list");
         // SAFETY: valid open list and live buffers.
         let fence_val = unsafe {
-            list.CopyBufferRegion(&readback, 0, &alias, (1 << 16) + 0x100, sentinel.len() as u64);
+            list.CopyBufferRegion(
+                &readback,
+                0,
+                &alias,
+                (1 << 16) + 0x100,
+                sentinel.len() as u64,
+            );
             list.Close().expect("close list");
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = host.submitted.lock_or_poison();
             host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cast().ok()])
                 .expect("execute list")
         };
@@ -834,16 +865,24 @@ mod fault_address_tests {
             std::thread::yield_now();
         }
         let mut rb_ptr = std::ptr::null_mut();
-        let read_range = D3D12_RANGE { Begin: 0, End: sentinel.len() };
+        let read_range = D3D12_RANGE {
+            Begin: 0,
+            End: sentinel.len(),
+        };
         let empty = D3D12_RANGE { Begin: 0, End: 0 };
         let mut got = [0u8; 32];
         // SAFETY: GPU finished copying into `readback`; mapping and unmapping `read_range`.
         unsafe {
-            readback.Map(0, Some(&read_range), Some(&mut rb_ptr)).expect("map readback");
+            readback
+                .Map(0, Some(&read_range), Some(&mut rb_ptr))
+                .expect("map readback");
             std::ptr::copy_nonoverlapping(rb_ptr as *const u8, got.as_mut_ptr(), got.len());
             readback.Unmap(0, Some(&empty));
         }
-        assert_eq!(got, sentinel, "CPU write into GPU_UPLOAD fed heap must be visible via aliased placed UAV buffer");
+        assert_eq!(
+            got, sentinel,
+            "CPU write into GPU_UPLOAD fed heap must be visible via aliased placed UAV buffer"
+        );
         drop(lease);
         drop(list);
         drop(readback);
@@ -861,13 +900,14 @@ mod fault_address_tests {
             return;
         }
         const SIZE: u64 = 1 << 16;
-        let (heap, offset, _needs_zero, placed) =
-            crate::ownedslab::place_gpu_upload(SIZE).expect("place_gpu_upload must succeed on GPU_UPLOAD adapter");
+        let (heap, offset, _needs_zero, placed) = crate::ownedslab::place_gpu_upload(SIZE)
+            .expect("place_gpu_upload must succeed on GPU_UPLOAD adapter");
         let buf = host
             .uav_buffer_from(&heap, offset, SIZE)
             .expect("uav_buffer_from on GPU_UPLOAD ownedslab");
         assert!(crate::poolheap::hold(&buf, &heap));
-        let ptr = Host::map_write_only(&buf).expect("map_write_only on GPU_UPLOAD ownedslab buffer");
+        let ptr =
+            Host::map_write_only(&buf).expect("map_write_only on GPU_UPLOAD ownedslab buffer");
         crate::ownedslab::attach(&buf, placed);
 
         let sentinel: [u8; 32] = std::array::from_fn(|i| 0x5Au8 ^ (i as u8));
@@ -881,13 +921,15 @@ mod fault_address_tests {
         let readback = host
             .read_back_buffer(crate::hostmem::Pool::ReadBack, 64)
             .expect("readback buffer");
-        let list = host.closed_list(crate::allocators::DIRECT).expect("direct list");
+        let list = host
+            .closed_list(crate::allocators::DIRECT)
+            .expect("direct list");
         let lease = crate::allocators::open(crate::allocators::DIRECT, &list).expect("open list");
         // SAFETY: valid open list and live buffers.
         let fence_val = unsafe {
             list.CopyBufferRegion(&readback, 0, &buf, 0x40, sentinel.len() as u64);
             list.Close().expect("close list");
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = host.submitted.lock_or_poison();
             host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cast().ok()])
                 .expect("execute list")
         };
@@ -899,16 +941,24 @@ mod fault_address_tests {
             std::thread::yield_now();
         }
         let mut rb_ptr = std::ptr::null_mut();
-        let read_range = D3D12_RANGE { Begin: 0, End: sentinel.len() };
+        let read_range = D3D12_RANGE {
+            Begin: 0,
+            End: sentinel.len(),
+        };
         let empty = D3D12_RANGE { Begin: 0, End: 0 };
         let mut got = [0u8; 32];
         // SAFETY: GPU finished copying into `readback`.
         unsafe {
-            readback.Map(0, Some(&read_range), Some(&mut rb_ptr)).expect("map readback");
+            readback
+                .Map(0, Some(&read_range), Some(&mut rb_ptr))
+                .expect("map readback");
             std::ptr::copy_nonoverlapping(rb_ptr as *const u8, got.as_mut_ptr(), got.len());
             readback.Unmap(0, Some(&empty));
         }
-        assert_eq!(got, sentinel, "CPU write into GPU_UPLOAD ownedslab buffer must be visible to GPU");
+        assert_eq!(
+            got, sentinel,
+            "CPU write into GPU_UPLOAD ownedslab buffer must be visible to GPU"
+        );
         drop(lease);
         drop(list);
         drop(readback);
@@ -916,4 +966,3 @@ mod fault_address_tests {
         drop(heap);
     }
 }
-

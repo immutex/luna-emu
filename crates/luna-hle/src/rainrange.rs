@@ -42,7 +42,9 @@ pub fn hooked(range_at: usize) {
 /// # Safety
 /// `phase` is the rain collision phase object, whose prepare just ran.
 pub unsafe fn prepared(phase: usize) {
-    let Some(&range_at) = RANGE_AT.get() else { return };
+    let Some(&range_at) = RANGE_AT.get() else {
+        return;
+    };
     // SAFETY: two floats of the phase object (the caller); read as bits.
     let pair = unsafe { ((phase + range_at) as *const [u32; 2]).read_unaligned() };
     RANGE[0].store(pair[0], Relaxed);

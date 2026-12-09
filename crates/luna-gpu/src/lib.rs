@@ -15,53 +15,53 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-mod submitzones;
-pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod askwhy;
 mod barriers;
 mod byteviews;
-mod pix;
-mod made;
-mod heaps;
-mod sparse;
 pub mod cardmem;
+pub mod framewaits;
+mod heaps;
 mod hostmem;
+mod made;
+mod pix;
 mod poolheap;
+mod sparse;
+mod submitzones;
 pub mod upload;
 pub use upload::{heapfeed, pieces};
 pub(crate) use upload::{ownedslab, staging, watch};
-/// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
-mod passes;
-pub mod pager;
 mod bufobj;
-/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
-mod shows;
-/// Diagnostics: the slots a material's texture-index table names, by what each names.
-#[cfg(feature = "diagnostics")]
-pub mod tableslots;
 pub mod bvh;
+pub mod capture;
+pub mod console;
+#[cfg(feature = "diagnostics")]
+mod constcheck;
+pub mod copyback;
+#[cfg(feature = "diagnostics")]
+mod copystat;
 pub mod dlss;
 pub mod dlssfg;
-pub mod mfg;
-mod mip_bias;
-pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+pub mod mfg;
+mod mip_bias;
 mod mvfg;
-pub mod capture;
-pub mod console;
-pub mod copyback;
+pub mod pager;
+/// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
-mod constcheck;
+mod passes;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+mod shows;
+pub mod slfg;
+/// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
-mod copystat;
+pub mod tableslots;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
 #[cfg(feature = "diagnostics")]
@@ -69,27 +69,30 @@ pub use copystat::Counting;
 pub mod descriptors;
 pub use descriptors as descriptor;
 pub use descriptors::{slotfree, tablefill};
+pub mod cardzones;
 pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
-pub mod frame;
-mod finals;
-pub mod cardzones;
 mod fillclose;
+mod finals;
 mod formatviews;
+pub mod frame;
 mod halves;
 pub mod hdr;
-pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
+pub(crate) mod hudless;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+mod memory;
+#[cfg(feature = "diagnostics")]
+mod nullviews;
+pub mod nvapi;
 pub mod object;
-pub mod overlay;
 mod output_mode;
+pub mod overlay;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -102,42 +105,40 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod safecopy;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
-pub mod sharpen;
-mod memory;
 mod shadow;
-mod safecopy;
-#[cfg(feature = "diagnostics")]
-mod nullviews;
+pub mod sharpen;
+pub mod signature;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
-pub mod signature;
 pub mod textures;
-pub use textures::{events as texevents, mips, streamed};
 pub(crate) use textures::heap as texheap;
+pub use textures::{events as texevents, mips, streamed};
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
-#[cfg(feature = "diagnostics")]
-mod texlevels;
-mod tdr;
-mod texture;
-mod titleviews;
 pub mod planes;
 mod stall;
+mod tdr;
+#[cfg(feature = "diagnostics")]
+mod texlevels;
+mod texture;
+mod titleviews;
 mod vmcalls;
-pub mod wcheap;
 pub mod wcdemand;
+pub mod wcheap;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use fence::opt_fence_wait;
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
     on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`luna-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -148,7 +149,13 @@ pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
     } else {
         luna_tracy::zone!("title memory: map a view")
     };
-    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+    vmcalls::timed(f, |_| {
+        if unmap {
+            vmcalls::Vm::Unmap
+        } else {
+            vmcalls::Vm::Map
+        }
+    })
 }
 /// The runtime's memory-map calls other than mapping a view into a
 /// placeholder and taking one away ([`mapping_call`]).
@@ -161,7 +168,11 @@ pub enum MappingCall {
 /// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
 /// timed with our own memory-map calls in diagnostics builds; `ok` says
 /// whether it did what it was asked (a split that failed is counted apart).
-pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+pub fn mapping_call_of<T>(
+    kind: MappingCall,
+    f: impl FnOnce() -> T,
+    ok: impl FnOnce(&T) -> bool,
+) -> T {
     let _zone = match kind {
         MappingCall::Split => luna_tracy::zone!("title memory: split a placeholder"),
     };
@@ -201,8 +212,8 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
 }
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
-    title_memory_remapping,
-    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+    title_memory_remapping, title_memory_view_again, title_memory_view_call, title_memory_view_cut,
+    title_memory_view_short,
 };
 
 pub mod hud_layout;

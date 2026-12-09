@@ -1,3 +1,4 @@
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ impl Cache {
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = flight.lock().lock_or_poison();
         if path.is_file() {
             return Ok(path.clone());
         }
@@ -118,7 +119,7 @@ struct Flight<'a> {
 
 impl<'a> Flight<'a> {
     fn new(path: &'a Path) -> Self {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = flights().lock_or_poison();
         let lock = match active.get(path) {
             Some(lock) => Arc::clone(lock),
             None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
@@ -136,7 +137,7 @@ impl<'a> Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = flights().lock_or_poison();
         // Release our Arc under the registry lock, otherwise two departing callers
         // could both see a remaining caller and neither remove the entry.
         drop(self.lock.take());

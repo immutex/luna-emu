@@ -16,7 +16,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let _zone = luna_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
-    if title_dst && (crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64)) {
+    if title_dst
+        && (crate::pieces::holds(dst as u64, len as u64)
+            || crate::pieces::holds(src as u64, len as u64))
+    {
         crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
         return;
     }
@@ -61,7 +64,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // only into memory of ours).
     let whole = read_to(src, dst, len, !title_dst);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    crate::copystat::add(
+        crate::copystat::C::MoveUs,
+        moved.elapsed().as_micros() as u64,
+    );
     if whole {
         return;
     }
@@ -81,7 +87,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         read_pieces(src, dst, len, !title_dst);
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    crate::copystat::add(
+        crate::copystat::C::SparseUs,
+        sparse.elapsed().as_micros() as u64,
+    );
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -99,8 +108,10 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
-        let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
-            .saturating_sub(at as usize).min(remaining);
+        let n = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .saturating_sub(at as usize)
+            .min(remaining);
         if size != size_of_val(&info) || n == 0 {
             read_pieces(at, to, remaining, true);
             break;
@@ -108,14 +119,17 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         // Diagnostics: a guard page in a copy's range (a thread's stack
         // beside title memory), said once per region.
         #[cfg(feature = "diagnostics")]
-        if info.State == MEM_COMMIT && info.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0 {
+        if info.State == MEM_COMMIT
+            && info.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0
+        {
             static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = SAID.lock_or_poison();
             if said.len() < 64 && !said.contains(&(info.AllocationBase as usize)) {
                 said.push(info.AllocationBase as usize);
                 tracing::debug!(
                     copy = format_args!("{:#x}+{:#x}", src as usize, len),
-                    region = format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
+                    region =
+                        format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
                     allocation = format_args!("{:#x}", info.AllocationBase as usize),
                     "title memory copies: a copy spans a guard page, read as zeros (said once per region, the first 64)"
                 );
@@ -186,15 +200,20 @@ pub(super) fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: 
         };
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
-    say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
+    say!(
+        "{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}",
+        flights.len()
+    );
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else {
+                continue;
+            };
+            let pipelines = list.pipelines.lock_or_poison().clone();
             #[cfg(feature = "diagnostics")]
-            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let notes = list.notes.lock_or_poison();
             #[cfg(feature = "diagnostics")]
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
@@ -210,7 +229,11 @@ pub(super) fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: 
             #[cfg(feature = "diagnostics")]
             if i < noted {
                 for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+                    say!(
+                        "{what}, submission {}, list {n} command: {}",
+                        f.number,
+                        note.0.chars().take(6000).collect::<String>()
+                    );
                 }
             }
         }
@@ -249,7 +272,9 @@ pub(super) fn wait_long(event: HANDLE, what: &str) {
         if let Some(host) = host()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+            fail(format_args!(
+                "host GPU device removed while {what} waited for the card"
+            ));
         }
     }
 }
@@ -266,13 +291,18 @@ pub(super) fn wait_card(event: HANDLE, what: &'static str) {
     {
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT
+        {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
         wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+        tracing::warn!(
+            what,
+            ms = started.elapsed().as_millis() as u64,
+            "card wait: ended after all"
+        );
     }
     #[cfg(not(feature = "diagnostics"))]
     {
@@ -327,7 +357,9 @@ pub(super) fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) 
     // kernel checks the source.
     // (timed with `crate::vmcalls` in diagnostics builds)
     crate::vmcalls::timed(
-        || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
+        || unsafe {
+            ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done)
+        },
         |_| crate::vmcalls::Vm::Read,
     ) != 0
 }
@@ -390,10 +422,13 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // SAFETY: the source is our mapped host copy; the kernel checks the
         // destination and writes nothing it cannot (the caller opened its
         // guards: `crate::watch::writing`).
-        unsafe { NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0 }
+        unsafe {
+            NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0
+        }
     };
     // (timed with `crate::vmcalls` in diagnostics builds)
-    let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
+    let write =
+        |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
         return;
     }
@@ -401,7 +436,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
-                    crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
+                    crate::shadow::race(7, || {
+                        format!("our write into title memory at {at:#x}+{n:#x} failed")
+                    });
                 }
             });
         }
@@ -419,4 +456,3 @@ pub(super) fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMu
         at = next;
     }
 }
-

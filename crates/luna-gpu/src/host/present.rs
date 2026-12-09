@@ -23,9 +23,16 @@ pub(super) fn parse_swapchain_buffers(raw: Option<&str>) -> Option<u32> {
 pub(super) fn swapchain_buffers_override() -> Option<u32> {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let parsed = parse_swapchain_buffers(luna_core::config::env_var_result("SWAPCHAIN_BUFFERS").ok().as_deref());
+        let parsed = parse_swapchain_buffers(
+            luna_core::config::env_var_result("SWAPCHAIN_BUFFERS")
+                .ok()
+                .as_deref(),
+        );
         if let Some(buffers) = parsed {
-            tracing::info!(buffers, "swap chain: BufferCount overridden via LARP_SWAPCHAIN_BUFFERS");
+            tracing::info!(
+                buffers,
+                "swap chain: BufferCount overridden via LARP_SWAPCHAIN_BUFFERS"
+            );
         }
         parsed
     })
@@ -39,7 +46,9 @@ pub(super) const MAX_FRAME_LATENCY_CAP: usize = 2;
 
 pub(super) fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<usize> {
     match raw.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            None
+        }
         Some(v) if !v.is_empty() => v
             .parse::<usize>()
             .ok()
@@ -94,7 +103,10 @@ pub(super) fn resolve_swapchain_buffers(
     }
 }
 
-pub(super) fn prune_landed_present_flights(flights: &mut std::collections::VecDeque<u64>, finished: u64) {
+pub(super) fn prune_landed_present_flights(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+) {
     while flights.front().is_some_and(|&f| f <= finished) {
         flights.pop_front();
     }
@@ -109,7 +121,9 @@ pub(super) fn pop_excess_present_flight(
     if max_in_flight == 0 {
         return None;
     }
-    (flights.len() >= max_in_flight).then(|| flights.pop_front()).flatten()
+    (flights.len() >= max_in_flight)
+        .then(|| flights.pop_front())
+        .flatten()
 }
 
 /// The swap chain's back buffers: [`BUFFERS`], `3` when Reflex pre-tick sleep
@@ -122,7 +136,13 @@ pub(super) fn buffers() -> u32 {
     let dlssfg_asked = crate::dlssfg::asked_count();
     let reflex_unpaced = !crate::reflex::sleep_enabled();
     let asked = swapchain_buffers_override();
-    let buffers = resolve_swapchain_buffers(slfg_buffers, dlssfg_asked, asked, reflex_unpaced, max_frame_latency());
+    let buffers = resolve_swapchain_buffers(
+        slfg_buffers,
+        dlssfg_asked,
+        asked,
+        reflex_unpaced,
+        max_frame_latency(),
+    );
     if slfg_buffers.is_none()
         && dlssfg_asked == 0
         && let Some(asked) = asked
@@ -146,11 +166,14 @@ pub(super) fn buffers() -> u32 {
 /// screen when it is made, which a screen of variable refresh follows
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
-pub(super) static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(super) static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static TEARING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(super) static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
-pub(super) static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub(super) static PRESENT_WINDOW: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
 
 /// The swap chain's size now, `w << 32 | h`: set where it is made and at
 /// every resize.
@@ -178,7 +201,10 @@ pub(super) fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64,
 
 /// The warning for frame generation making `output`-sized frames shown in a
 /// `client`-sized window, if it scales them down (#2445).
-pub(super) fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
+pub(super) fn oversized_generation_warning(
+    output: (u32, u32),
+    client: (u32, u32),
+) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
     Some(format!(
         "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
@@ -252,12 +278,20 @@ pub(crate) fn frames_generated() {
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 pub(super) fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
 }
 
 pub(super) struct Presenter {
@@ -296,7 +330,10 @@ pub(super) const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     pub(super) fn new() -> Plots {
-        Plots { at: None, last: Plots::read() }
+        Plots {
+            at: None,
+            last: Plots::read(),
+        }
     }
 
     pub(super) fn read() -> [u64; PLOTTED] {
@@ -318,9 +355,17 @@ impl Plots {
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, count};
-            for (i, c) in [C::Copies, C::CopyBytes, C::Refreshes, C::RefreshBytes, C::RecordCalls, C::RecordNs, C::WatchUs]
-                .into_iter()
-                .enumerate()
+            for (i, c) in [
+                C::Copies,
+                C::CopyBytes,
+                C::Refreshes,
+                C::RefreshBytes,
+                C::RecordCalls,
+                C::RecordNs,
+                C::WatchUs,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 v[10 + i] = count(c);
             }
@@ -347,7 +392,7 @@ impl Plots {
         luna_tracy::plot!("submissions", d[3]);
         luna_tracy::plot!("submissions: preparing ms", d[4] / 1e3);
         luna_tracy::plot!("submissions: waiting for the card ms", d[5] / 1e3);
-        luna_tracy::plot!("copies ms", d[6] / 1e3);
+        luna_tracy::plot!("copies ms", d[6] / 1e6);
         luna_tracy::plot!("copies MB", d[7] / 1e6);
         luna_tracy::plot!("copying back ms", d[8] / 1e3);
         luna_tracy::plot!("copying back MB", d[9] / 1e6);
@@ -394,7 +439,13 @@ pub(super) const HEADLINE_FIGURES: usize = 9;
 impl Headline {
     /// A second `secs` long of `frames` frames, with these per-frame
     /// figures and the card's busy percent where it was counted.
-    pub(super) fn add(&mut self, secs: f64, frames: f64, per_frame: [f64; HEADLINE_FIGURES], busy: Option<f64>) {
+    pub(super) fn add(
+        &mut self,
+        secs: f64,
+        frames: f64,
+        per_frame: [f64; HEADLINE_FIGURES],
+        busy: Option<f64>,
+    ) {
         self.secs += secs;
         self.frames += frames;
         for (sum, figure) in self.sums.iter_mut().zip(per_frame) {
@@ -410,7 +461,11 @@ impl Headline {
     /// figures, the card's busy percent (if any second counted it).
     pub(super) fn figures(&self) -> (f64, f64, [f64; HEADLINE_FIGURES], Option<f64>) {
         let frames = self.frames.max(1.0);
-        let fps = if self.secs > 0.0 { self.frames / self.secs } else { 0.0 };
+        let fps = if self.secs > 0.0 {
+            self.frames / self.secs
+        } else {
+            0.0
+        };
         let ms = self.secs * 1000.0 / frames;
         let busy = (self.busy_secs > 0.0).then(|| self.busy / self.busy_secs);
         (fps, ms, self.sums.map(|sum| sum / frames), busy)
@@ -499,7 +554,8 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     pub(super) fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            self.intervals
+                .push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "luna_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -526,16 +582,12 @@ impl Meter {
         }
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
+        let [cpu, gpu] =
+            [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [copy_ms, copy_mb] =
+            [0, 1].map(|i| PREPARING[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+        let [back_ms, back_mb] =
+            [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -549,7 +601,9 @@ impl Meter {
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
         {
-            let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+            let n = CLAMP_NOTES
+                .each_ref()
+                .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::debug!(
                 "indirect records the clamp bounded per frame: for their own execution {:.1}, the counts of {:.2} of them \
                  changed (bounds or budget)",
@@ -571,7 +625,9 @@ impl Meter {
                 c(0),
                 c(1) >> 20
             );
-            let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            let r = crate::shadow::MAPPED_READ
+                .each_ref()
+                .map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
             tracing::debug!(
                 "  read by the CPU from copies mapped in the card's memory (write-combined, over the bus; each megabyte \
                  costs some tens of milliseconds), MB per frame: snapshots of declared ranges {:.3}, the compare after \
@@ -583,7 +639,9 @@ impl Meter {
             );
         }
         {
-            let r = crate::shadow::RACE.each_ref().map(|r| r.swap(0, Ordering::Relaxed));
+            let r = crate::shadow::RACE
+                .each_ref()
+                .map(|r| r.swap(0, Ordering::Relaxed));
             tracing::debug!(
                 "  shader-written bytes at risk since the last line (each kind warned the first 8 times): declared ranges \
                  released while a flight in the air still declared them {} (diagnostics builds), released twice by one \
@@ -624,7 +682,9 @@ impl Meter {
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
-            [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
+            [
+                cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect,
+            ],
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
@@ -634,7 +694,8 @@ impl Meter {
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares] =
+                [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
                 tracing::debug!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
@@ -646,11 +707,27 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::texture::unfed_line(frames);
             let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
-                crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
+                crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64
+                    / [1.0, 1e3, 1e3][i]
+                    / frames
             });
             if changes > 0.0 {
-                let [maps, mapped, unmaps, unmapped, cuts, again, faults, late, section, place, singly, joined] =
-                    crate::watch::VIEW_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                let [
+                    maps,
+                    mapped,
+                    unmaps,
+                    unmapped,
+                    cuts,
+                    again,
+                    faults,
+                    late,
+                    section,
+                    place,
+                    singly,
+                    joined,
+                ] = crate::watch::VIEW_CALLS
+                    .each_ref()
+                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::debug!(
                     "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
                      {under_way:.1} ms under way (each holds the bytes it changes); views mapped {maps:.1} showing {mapped:.1} \
@@ -675,8 +752,8 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        let [picked_views, picked_copies] =
-            [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let [picked_views, picked_copies] = [0, 1]
+            .map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -758,7 +835,8 @@ impl Meter {
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
-                    let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
+                    let found = [0, 1, 2, 3, 4]
+                        .map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
                     format!(
                         "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
                          whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
@@ -803,8 +881,22 @@ impl Meter {
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
-            let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
-                std::mem::take(&mut self.headline).figures();
+            let (
+                fps,
+                ms,
+                [
+                    cpu,
+                    gpu,
+                    copy_ms,
+                    copy_mb,
+                    back_ms,
+                    back_mb,
+                    draws,
+                    dropped,
+                    indirect,
+                ],
+                busy,
+            ) = std::mem::take(&mut self.headline).figures();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
@@ -827,7 +919,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(line_frames);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let reports = ON_REPORT.lock_or_poison().clone();
                 for report in reports {
                     report();
                 }
@@ -849,7 +941,10 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(
+            " | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
+            build_name()
+        );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -857,13 +952,13 @@ impl Meter {
         // presenting never waits; it takes the newest text when free.
         static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
         static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        *PENDING.lock_or_poison() = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
                     loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let next = PENDING.lock_or_poison().take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
@@ -905,9 +1000,19 @@ mod headline_tests {
         // "59.4 fps, 2 draws/frame" when it took the last second alone.
         let mut h = Headline::default();
         for _ in 0..4 {
-            h.add(1.0, 32.0, [5.0, 0.0, 0.0, 0.2, 0.0, 0.0, 8000.0, 0.0, 0.0], Some(98.0));
+            h.add(
+                1.0,
+                32.0,
+                [5.0, 0.0, 0.0, 0.2, 0.0, 0.0, 8000.0, 0.0, 0.0],
+                Some(98.0),
+            );
         }
-        h.add(1.0, 59.0, [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0], Some(10.0));
+        h.add(
+            1.0,
+            59.0,
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            Some(10.0),
+        );
         let (fps, ms, figures, busy) = h.figures();
         assert!((fps - 187.0 / 5.0).abs() < 1e-9);
         assert!((ms - 5000.0 / 187.0).abs() < 1e-9);
@@ -994,13 +1099,10 @@ mod meter_tests {
             }
             let mut text = Text(String::new());
             event.record(&mut text);
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Logged {
-                    level: *event.metadata().level(),
-                    text: text.0,
-                });
+            self.0.lock_or_poison().push(Logged {
+                level: *event.metadata().level(),
+                text: text.0,
+            });
         }
 
         fn enter(&self, _: &Id) {}
@@ -1205,7 +1307,7 @@ mod meter_tests {
     /// runs alone in a process of its own ([`alone`]).
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
-        let held = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let held = SERIAL.lock_or_poison();
         let _ = host();
         held
     }
@@ -1560,14 +1662,14 @@ pub(super) fn present_back_end_transitions(
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
 ) {
     if overlay_shown {
-        let to_overlay =
-            (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
+        let to_overlay = (state != D3D12_RESOURCE_STATE_COPY_DEST)
+            .then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
         // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
         let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
         (to_overlay, to_present)
     } else {
-        let to_present =
-            (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
+        let to_present = (state != D3D12_RESOURCE_STATE_PRESENT)
+            .then_some((state, D3D12_RESOURCE_STATE_PRESENT));
         (None, to_present)
     }
 }
@@ -1598,16 +1700,37 @@ mod present_back_transitions_tests {
                     let state = post_frame_back_state(whole, drawn, capture);
 
                     let hidden = present_back_end_transitions(state, false);
-                    assert_eq!(hidden.0, None, "whole={whole} drawn={drawn} capture={capture}");
+                    assert_eq!(
+                        hidden.0, None,
+                        "whole={whole} drawn={drawn} capture={capture}"
+                    );
                     match (whole, drawn, capture) {
                         (_, true, true) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(
+                                hidden.1,
+                                Some((
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_PRESENT
+                                ))
+                            );
                         }
                         (_, true, false) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(
+                                hidden.1,
+                                Some((
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_PRESENT
+                                ))
+                            );
                         }
                         (true, false, _) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(
+                                hidden.1,
+                                Some((
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PRESENT
+                                ))
+                            );
                         }
                         (false, false, _) => {
                             assert_eq!(hidden.1, None);
@@ -1619,7 +1742,10 @@ mod present_back_transitions_tests {
                         (true, false, _) => assert_eq!(shown.0, None),
                         _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
                     }
-                    assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                    assert_eq!(
+                        shown.1,
+                        Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT))
+                    );
                 }
             }
         }
@@ -1627,18 +1753,45 @@ mod present_back_transitions_tests {
 
     #[test]
     fn present_touch_orders_compute_writes_to_presented_textures() {
-        let mut present = Touch { from: 4, ..Touch::default() };
-        present.textures.insert(0x1000, TexUse { write: false, bracket: true });
-        present.textures.insert(0x2000, TexUse { write: false, bracket: true });
+        let mut present = Touch {
+            from: 4,
+            ..Touch::default()
+        };
+        present.textures.insert(
+            0x1000,
+            TexUse {
+                write: false,
+                bracket: true,
+            },
+        );
+        present.textures.insert(
+            0x2000,
+            TexUse {
+                write: false,
+                bracket: true,
+            },
+        );
 
         let mut compute_writes_shown = Touch::default();
-        compute_writes_shown.textures.insert(0x1000, TexUse { write: true, bracket: false });
+        compute_writes_shown.textures.insert(
+            0x1000,
+            TexUse {
+                write: true,
+                bracket: false,
+            },
+        );
         let shared = meet(&present, &compute_writes_shown);
         assert!(shared.order);
         assert!(shared.textures);
 
         let mut compute_writes_other = Touch::default();
-        compute_writes_other.textures.insert(0x3000, TexUse { write: true, bracket: false });
+        compute_writes_other.textures.insert(
+            0x3000,
+            TexUse {
+                write: true,
+                bracket: false,
+            },
+        );
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
@@ -1665,7 +1818,10 @@ impl Host {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
-            tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
+            tracing::warn!(
+                format = desc.Format.0,
+                "present: a picture of this format cannot be presented"
+            );
             return None;
         };
         // The planes laid over the first, each with the format it is read
@@ -1676,9 +1832,13 @@ impl Host {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
                 let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    static ONCE: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
+                        tracing::warn!(
+                            format = of.Format.0,
+                            "present: a plane of this format is not shown (said once)"
+                        );
                     }
                     return None;
                 };
@@ -1689,7 +1849,12 @@ impl Host {
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if luna_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+            FIRST.call_once(|| {
+                println!(
+                    "resolution     title presented a {}x{} primary plane",
+                    own.0, own.1
+                )
+            });
         }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
@@ -1708,7 +1873,7 @@ impl Host {
                 );
             }
         }
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut presenter = self.presenter.lock_or_poison();
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -1783,7 +1948,16 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -1800,13 +1974,20 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
-                    list.close();
-                    p.ahead.push((list, 0));
-                    Some(p.ahead.len() - 1)
-                })
+                air = p
+                    .ahead
+                    .iter()
+                    .filter(|(_, flown)| *flown > finished)
+                    .count() as u64;
+                p.ahead
+                    .iter()
+                    .position(|(_, flown)| *flown <= finished)
+                    .or_else(|| {
+                        let list = self.new_list().ok()?;
+                        list.close();
+                        p.ahead.push((list, 0));
+                        Some(p.ahead.len() - 1)
+                    })
             } else {
                 None
             };
@@ -1819,10 +2000,15 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            let reads = if whole {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                let (there, from) =
+                    crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
@@ -1842,10 +2028,28 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(
+                        self,
+                        list,
+                        &back,
+                        [width, height],
+                        format,
+                        texture,
+                        format,
+                        false,
+                    );
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(
+                        self,
+                        list,
+                        &back,
+                        [width, height],
+                        format,
+                        &plane.0.texture,
+                        plane.1,
+                        true,
+                    );
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -1865,10 +2069,17 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if overlay_shown {
+                crate::overlay::record(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() {
+                None
+            } else {
+                crate::capture::probe(&self.device, list, texture)
+            };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
@@ -1878,7 +2089,16 @@ impl Host {
             // interface out of what it generates. Taken every present.
             if streamline {
                 let copy = crate::hudless::presented(texture);
-                crate::slfg::draw_hudless(self, list, [width, height], format, texture, format, !whole && !over.is_empty(), copy);
+                crate::slfg::draw_hudless(
+                    self,
+                    list,
+                    [width, height],
+                    format,
+                    texture,
+                    format,
+                    !whole && !over.is_empty(),
+                    copy,
+                );
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
@@ -1888,8 +2108,10 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
-                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
+                    let textures = std::iter::once(std::ptr::from_ref(shown) as usize).chain(
+                        over.iter()
+                            .map(|plane| std::ptr::from_ref(plane.0) as usize),
+                    );
                     let flown = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
                     flown
@@ -1914,9 +2136,11 @@ impl Host {
                     if let Some(max_in_flight) = max_frame_latency() {
                         loop {
                             let finished = FINISHED.load(Ordering::Acquire);
-                            let Some(oldest) =
-                                pop_excess_present_flight(&mut p.present_flights, finished, max_in_flight)
-                            else {
+                            let Some(oldest) = pop_excess_present_flight(
+                                &mut p.present_flights,
+                                finished,
+                                max_in_flight,
+                            ) else {
                                 break;
                             };
                             relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
@@ -1975,15 +2199,16 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = luna_core::config::env_var("NO_TEARING")
-                .is_some_and(|v| {
-                    let v = v.trim();
-                    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-                });
+            let no_tearing = luna_core::config::env_var("NO_TEARING").is_some_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            });
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                use windows::Win32::Graphics::Gdi::{
+                    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+                };
                 #[link(name = "user32")]
                 unsafe extern "system" {
                     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
@@ -1993,9 +2218,14 @@ impl Host {
                 // The monitor in its own pixels, as the swap chain's are, whatever
                 // the process declared of itself (one that declared nothing is told
                 // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
                 let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+                let known =
+                    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi)
+                        .as_bool();
                 if was != 0 {
                     SetThreadDpiAwarenessContext(was);
                 }
@@ -2042,7 +2272,9 @@ impl Host {
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                proxy
+                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
@@ -2052,11 +2284,23 @@ impl Host {
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
                     factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .CreateSwapChainForHwnd(
+                            &self.queues[crate::queues::GRAPHICS],
+                            hwnd,
+                            &desc,
+                            None,
+                            None,
+                        )?
                         .cast::<IDXGISwapChain3>()?
                 }
                 None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(
+                        &self.queues[crate::queues::GRAPHICS],
+                        hwnd,
+                        &desc,
+                        None,
+                        None,
+                    )?
                     .cast::<IDXGISwapChain3>()?,
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
@@ -2082,7 +2326,11 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                "borderless"
+                | "borderless-fullscreen"
+                | "borderless_fullscreen"
+                | "fullscreen"
+                | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
@@ -2184,7 +2432,12 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
     #[link(name = "shcore")]
     unsafe extern "system" {
-        fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
+        fn GetDpiForMonitor(
+            monitor: *mut std::ffi::c_void,
+            kind: u32,
+            x: *mut u32,
+            y: *mut u32,
+        ) -> i32;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;
@@ -2199,13 +2452,19 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     unsafe {
         let was = SetThreadDpiAwarenessContext(PER_MONITOR);
         let (mut x, mut y) = (0u32, 0u32);
-        let asked = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0, EFFECTIVE, &mut x, &mut y);
+        let asked = GetDpiForMonitor(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0,
+            EFFECTIVE,
+            &mut x,
+            &mut y,
+        );
         let mut client = RECT::default();
         let sized = GetClientRect(hwnd, &mut client);
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
+        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top)
+            .then(|| (y, (client.bottom - client.top) as u32))
     }
 }
 
@@ -2218,7 +2477,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock_or_poison();
     if !said.contains(&result.0) {
         said.push(result.0);
         tracing::warn!(
@@ -2241,7 +2500,11 @@ pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
 /// (`HostList::uses`): the state for one that writes the texture,
 /// [`TEXTURE_READ`] for one that reads it.
 pub(crate) fn use_class(state: u32) -> u32 {
-    if state & WRITE_STATES != 0 { state } else { TEXTURE_READ }
+    if state & WRITE_STATES != 0 {
+        state
+    } else {
+        TEXTURE_READ
+    }
 }
 
 /// `state` without the bits a host texture's flags `flags` forbid: the
@@ -2302,9 +2565,7 @@ pub(super) fn decode_presenter_message_handler(raw: *mut ()) -> Option<WindowMes
 
 /// Atomically installs (or clears) the presenter window message handler,
 /// returning any previously installed handler.
-pub fn on_presenter_message(
-    handler: Option<WindowMessageHandler>,
-) -> Option<WindowMessageHandler> {
+pub fn on_presenter_message(handler: Option<WindowMessageHandler>) -> Option<WindowMessageHandler> {
     let next = handler.map_or(std::ptr::null_mut(), |f| f as *mut ());
     decode_presenter_message_handler(ON_PRESENTER_MESSAGE.swap(next, Ordering::AcqRel))
 }
@@ -2384,7 +2645,11 @@ pub fn set_borderless(on: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    let message = if on {
+        WM_APP_BORDERLESS
+    } else {
+        WM_APP_WINDOWED
+    };
     // SAFETY: a plain post to the window the swap chain was made for.
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -2399,21 +2664,20 @@ pub fn set_borderless(on: bool) -> bool {
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        if WINDOWED.lock_or_poison().is_none() {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
     if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if WINDOWED.lock_or_poison().is_some() {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_poison()
             .as_ref()
             .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
         if topmost {
@@ -2464,7 +2728,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
 /// made leaves `WINDOWED` as it was, so the mode reported is the unchanged
 /// one and nothing new is kept.
 pub(super) fn report_key_switch(switched: Option<&fn(bool)>) {
-    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let borderless = WINDOWED.lock_or_poison().is_some();
     if let Some(switched) = switched {
         switched(borderless);
     }
@@ -2512,9 +2776,11 @@ impl Borderless {
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 pub(super) fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let was = WINDOWED.lock_or_poison().take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
@@ -2523,26 +2789,45 @@ pub(super) fn switch_borderless(hwnd: HWND) {
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
             let (after, flags) = if was.topmost {
-                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+                (
+                    Some(HWND_NOTOPMOST),
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                )
             } else {
-                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+                (
+                    None,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                )
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || !GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
         {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+            tracing::warn!(
+                "Alt+Enter: the window's place or its monitor is not known; the window stays as it is"
+            );
             return;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
+        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0
+            as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
@@ -2585,7 +2870,7 @@ pub(super) fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+        *WINDOWED.lock_or_poison() = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
             ex_style,
@@ -2604,6 +2889,7 @@ pub(super) fn switch_borderless(hwnd: HWND) {
 
 #[cfg(test)]
 mod alt_enter_tests {
+    use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
@@ -2616,11 +2902,17 @@ mod alt_enter_tests {
     }
 
     fn set_windowed(was: Option<Windowed>) {
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = was;
+        *WINDOWED.lock_or_poison() = was;
     }
 
     fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+        Windowed {
+            hwnd: 1,
+            style: 0,
+            ex_style: 0,
+            placement: WINDOWPLACEMENT::default(),
+            topmost: false,
+        }
     }
 
     /// The callback gets the mode the window ended in: borderless after a
@@ -2648,13 +2940,17 @@ mod alt_enter_tests {
         set_windowed(None);
         assert_eq!(to_borderless, 2);
         assert_eq!(to_windowed, 1);
-        assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
+        assert_eq!(
+            after_failure, 1,
+            "a failed switch reports the unchanged (windowed) mode"
+        );
         assert_eq!(unregistered, 0);
     }
 }
 
 #[cfg(test)]
 mod presenter_window_proc_tests {
+    use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
     use std::ffi::c_void;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
@@ -2671,8 +2967,7 @@ mod presenter_window_proc_tests {
 
     fn test_handler(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> bool {
         RECORDED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_poison()
             .push((hwnd as usize, message, wparam, lparam));
         message == WM_LBUTTONDOWN
     }
@@ -2686,49 +2981,64 @@ mod presenter_window_proc_tests {
         fn drop(&mut self) {
             let _ = on_presenter_message(self.prev_handler);
             SHOWN_IN.store(self.prev_shown_in, Ordering::Release);
-            RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            RECORDED.lock_or_poison().clear();
         }
     }
 
     #[test]
     fn presenter_window_proc_routes_messages_to_registered_handler() {
-        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = PRESENTER_TEST_LOCK.lock_or_poison();
         let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
         let prev_handler = on_presenter_message(None);
         let _restore = RestoreGuard {
             prev_handler,
             prev_shown_in,
         };
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        RECORDED.lock_or_poison().clear();
 
         let fake_hwnd = 0x5050usize as *mut c_void;
 
         // With no handler installed, messages pass through unconsumed.
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
-        assert!(!handle_presenter_window_proc(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
+        assert!(!handle_presenter_window_proc(
+            fake_hwnd,
+            WM_LBUTTONDOWN,
+            1,
+            2
+        ));
 
         // Install handler and verify previous was None.
         assert!(on_presenter_message(Some(test_handler)).is_none());
 
         // Consumed message returns true / LRESULT(0) without touching DefWindowProcW.
-        assert!(dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 0x11, 0x22));
+        assert!(dispatch_presenter_message(
+            fake_hwnd,
+            WM_LBUTTONDOWN,
+            0x11,
+            0x22
+        ));
         assert_eq!(
             window_proc(HWND(fake_hwnd), WM_LBUTTONDOWN, WPARAM(0x33), LPARAM(0x44)),
             LRESULT(0)
         );
 
         // Unconsumed message passes through (returns false).
-        assert!(!handle_presenter_window_proc(fake_hwnd, WM_MOUSEMOVE, 0x55, 0x66));
+        assert!(!handle_presenter_window_proc(
+            fake_hwnd,
+            WM_MOUSEMOVE,
+            0x55,
+            0x66
+        ));
 
         assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            *RECORDED.lock_or_poison(),
             vec![
                 (0x5050, WM_LBUTTONDOWN, 0x11, 0x22),
                 (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
                 (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
             ]
         );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        RECORDED.lock_or_poison().clear();
 
         // SC_KEYMENU (including low-nibble modifiers) is suppressed before reaching the handler,
         // while other WM_SYSCOMMAND codes still reach the handler.
@@ -2741,7 +3051,7 @@ mod presenter_window_proc_tests {
             ),
             LRESULT(0)
         );
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(RECORDED.lock_or_poison().is_empty());
         assert!(!handle_presenter_window_proc(
             fake_hwnd,
             WM_SYSCOMMAND,
@@ -2749,10 +3059,10 @@ mod presenter_window_proc_tests {
             0,
         ));
         assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            *RECORDED.lock_or_poison(),
             vec![(0x5050, WM_SYSCOMMAND, SC_RESTORE as usize, 0)]
         );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        RECORDED.lock_or_poison().clear();
 
         // Alt+Enter on SHOWN_IN takes precedence over the presenter handler,
         // while F10 (WM_SYSKEYDOWN VK_F10) falls through to the presenter handler.
@@ -2766,7 +3076,7 @@ mod presenter_window_proc_tests {
             ),
             LRESULT(0)
         );
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(RECORDED.lock_or_poison().is_empty());
 
         assert!(!handle_presenter_window_proc(
             fake_hwnd,
@@ -2775,7 +3085,7 @@ mod presenter_window_proc_tests {
             1 << 29,
         ));
         assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            *RECORDED.lock_or_poison(),
             vec![(0x5050, WM_SYSKEYDOWN, 0x79, 1 << 29)]
         );
 
@@ -2784,9 +3094,9 @@ mod presenter_window_proc_tests {
         assert!(
             removed.is_some_and(|f| std::ptr::fn_addr_eq(f, test_handler as WindowMessageHandler))
         );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        RECORDED.lock_or_poison().clear();
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(RECORDED.lock_or_poison().is_empty());
     }
 }
 
@@ -2887,6 +3197,7 @@ mod borderless_tests {
 
 #[cfg(test)]
 mod present_pacer_tests {
+    use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
     use std::collections::VecDeque;
 
     use super::{
@@ -2906,18 +3217,39 @@ mod present_pacer_tests {
                 cap as u32 + 2,
                 "cap {cap}"
             );
-            assert_eq!(resolve_swapchain_buffers(None, 0, None, false, Some(cap)), cap as u32 + 2);
+            assert_eq!(
+                resolve_swapchain_buffers(None, 0, None, false, Some(cap)),
+                cap as u32 + 2
+            );
         }
         // An override below what the pacer needs is raised to it (cap + 2);
         // with the pacer off it is taken as given.
-        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)), 3);
-        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(2)), 4);
-        assert_eq!(resolve_swapchain_buffers(None, 0, Some(3), true, Some(2)), 4);
-        assert_eq!(resolve_swapchain_buffers(None, 0, Some(4), true, Some(1)), 4);
+        assert_eq!(
+            resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)),
+            3
+        );
+        assert_eq!(
+            resolve_swapchain_buffers(None, 0, Some(2), true, Some(2)),
+            4
+        );
+        assert_eq!(
+            resolve_swapchain_buffers(None, 0, Some(3), true, Some(2)),
+            4
+        );
+        assert_eq!(
+            resolve_swapchain_buffers(None, 0, Some(4), true, Some(1)),
+            4
+        );
         assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), false, None), 2);
         assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, None), 2);
-        assert_eq!(resolve_swapchain_buffers(None, 1, Some(2), true, Some(1)), 4);
-        assert_eq!(resolve_swapchain_buffers(Some(5), 1, Some(2), true, Some(1)), 5);
+        assert_eq!(
+            resolve_swapchain_buffers(None, 1, Some(2), true, Some(1)),
+            4
+        );
+        assert_eq!(
+            resolve_swapchain_buffers(Some(5), 1, Some(2), true, Some(1)),
+            5
+        );
         assert_eq!(parse_swapchain_buffers(Some("3")), Some(3));
         assert_eq!(parse_swapchain_buffers(Some("9")), Some(4));
         assert_eq!(parse_swapchain_buffers(Some("1")), Some(2));
@@ -2969,17 +3301,29 @@ mod present_pacer_tests {
         let kept_future = Arc::new(AtomicBool::new(false));
         let fin = super::finished();
         {
-            let mut rel = super::RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-            rel.entry(fin).or_default().push((fin, 1024, Box::new(Flag(Arc::clone(&dropped_now)))));
-            rel.entry(u64::MAX).or_default().push((u64::MAX, 1024, Box::new(Flag(Arc::clone(&kept_future)))));
+            let mut rel = super::RETIRED_RELEASE.lock_or_poison();
+            rel.entry(fin)
+                .or_default()
+                .push((fin, 1024, Box::new(Flag(Arc::clone(&dropped_now)))));
+            rel.entry(u64::MAX).or_default().push((
+                u64::MAX,
+                1024,
+                Box::new(Flag(Arc::clone(&kept_future))),
+            ));
             super::RETIRED_QUEUED.fetch_add(2, Ordering::SeqCst);
         }
 
         // Synchronous inline reclaim must drop settled entries immediately
         // (never deferring to `larp-reaper`), while keeping future entries.
         super::reclaim_for_frame_reset();
-        assert!(dropped_now.load(Ordering::SeqCst), "settled release entry must drop inline");
-        assert!(!kept_future.load(Ordering::SeqCst), "unsettled entry must stay queued");
+        assert!(
+            dropped_now.load(Ordering::SeqCst),
+            "settled release entry must drop inline"
+        );
+        assert!(
+            !kept_future.load(Ordering::SeqCst),
+            "unsettled entry must stay queued"
+        );
         assert_eq!(crate::mips::drop_kept_for_reset(), 0);
 
         // Clean up the future sentinel entry so no other test sees it.

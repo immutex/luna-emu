@@ -240,7 +240,10 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = luna_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    let (width, height) = luna_core::NATIVE_OUTPUT
+        .get()
+        .copied()
+        .unwrap_or((3840, 2160));
     let mode = Mode {
         width,
         height,

@@ -281,5 +281,8 @@ fn on_waves_of_32_loads_and_uniform_first_lane_apply_too() {
     let outside = helper_asks(&lower_program(HwStage::Ps, &first_lane_body(false)));
     super::lower::TEST_HOST_WAVE.set(prev);
     assert_eq!(masks, vec![0xF], "one 4-dword rawBufferLoad on Wave32");
-    assert_eq!(outside, 0, "no per-lane helper select outside a loop on Wave32");
+    assert_eq!(
+        outside, 0,
+        "no per-lane helper select outside a loop on Wave32"
+    );
 }

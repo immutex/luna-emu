@@ -673,7 +673,11 @@ fn redrawn(
             if let Some(&shape) = spare.next() {
                 bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
             }
-            bodies.extend(spare.map(|&shape| gfx::shape(shape, rgba, &[])).collect::<Option<Vec<_>>>()?);
+            bodies.extend(
+                spare
+                    .map(|&shape| gfx::shape(shape, rgba, &[]))
+                    .collect::<Option<Vec<_>>>()?,
+            );
             bodies
         }
         Redraw::Trigger(text) => {
@@ -700,7 +704,11 @@ fn redrawn(
                 Some(&body) => {
                     let body_rgba = look(movie, body).map_or(frame_rgba, |(_, rgba)| rgba);
                     let fill = tag_fill(left_rgba, &[body_rgba, frame_rgba]);
-                    let edge = if fill == frame_rgba { body_rgba } else { frame_rgba };
+                    let edge = if fill == frame_rgba {
+                        body_rgba
+                    } else {
+                        frame_rgba
+                    };
                     vec![
                         gfx::shape(back, edge, &rounded(&[tag]))?,
                         gfx::shape(body, fill, &rounded(&[shrunk]))?,
@@ -757,7 +765,11 @@ pub(crate) fn playstation(
             let redraw = redraw(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
+            let colour = |shape: Option<&u16>| {
+                shape
+                    .and_then(|&shape| look(&movie, shape))
+                    .map(|(_, rgba)| rgba)
+            };
             tracing::info!(
                 icon = number,
                 ?redraw,
@@ -784,8 +796,8 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
-        rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring, rounded,
+        rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -1175,8 +1187,14 @@ mod tests {
 
         // The silhouette keeps the frame's colour; View's lines become a band
         // in their own colour along its inside edge.
-        assert_eq!((silhouette.rgba, outline.rgba), (Some(WHITE), Some(LETTERS)));
-        assert_eq!((outline.low, outline.high), (silhouette.low, silhouette.high));
+        assert_eq!(
+            (silhouette.rgba, outline.rgba),
+            (Some(WHITE), Some(LETTERS))
+        );
+        assert_eq!(
+            (outline.low, outline.high),
+            (silhouette.low, silhouette.high)
+        );
     }
 
     /// The points a contour runs through, its start first and last.
@@ -1394,7 +1412,9 @@ mod tests {
         .map(|control| front(control) - 2)
         .to_vec();
         larger.push(front(PadControl::View));
-        larger.extend([PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1));
+        larger.extend(
+            [PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1),
+        );
         for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
             let after = after.unwrap();
             // A bumper's lettering grows with its tag.

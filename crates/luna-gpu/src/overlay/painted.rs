@@ -7,6 +7,7 @@ mod canvas;
 mod paint;
 mod small;
 
+use luna_core::LockOrPoison as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -45,7 +46,7 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while the small panel shows.
 pub(super) fn frame(presents: u64) {
-    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = RECORDER.lock_or_poison();
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record (and a thread) anew.
     if super::perf::size() != super::perf::Size::Small {
@@ -86,7 +87,7 @@ pub(super) fn frame(presents: u64) {
 pub(super) fn sized(size: super::perf::Size) {
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
     // the size left is not shown after this.
-    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = RECORDER.lock_or_poison();
     if size != super::perf::Size::Small {
         *held = None;
     }
@@ -151,7 +152,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
         while let Ok(newer) = from.try_recv() {
             s = newer;
         }
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        if RECORDER.lock_or_poison().is_none() {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
@@ -159,7 +160,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
-        let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let held = RECORDER.lock_or_poison();
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
             super::show_painted_in_corner(shows(strip));
         }

@@ -41,10 +41,12 @@
 //! title memory with what the layer last left there: a CPU write (the vfx
 //! triangle collection's seed) goes up whole to the card.
 
+#[cfg(feature = "diagnostics")]
+use luna_core::LockOrPoison as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -305,10 +307,19 @@ pub mod check {
         }
         // SAFETY: the title's query object, which the sampler reads.
         unsafe {
-            let count = (query as *const u8).add(12).cast::<u32>().read_unaligned().min(3) as usize;
+            let count = (query as *const u8)
+                .add(12)
+                .cast::<u32>()
+                .read_unaligned()
+                .min(3) as usize;
             for k in 0..count {
                 for at in [24 + 32 * k, 120 + 32 * k] {
-                    buffers::judge_read((query as *const u8).add(at).cast::<usize>().read_unaligned());
+                    buffers::judge_read(
+                        (query as *const u8)
+                            .add(at)
+                            .cast::<usize>()
+                            .read_unaligned(),
+                    );
                 }
             }
         }
@@ -349,7 +360,7 @@ pub(crate) fn report(frames: f64) {
     static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
     let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
     let d: [u64; N] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock_or_poison();
         let d = std::array::from_fn(|i| ever[i] - last[i]);
         *last = ever;
         d
@@ -385,7 +396,6 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS],
     );
 }
-
 
 #[cfg(test)]
 mod source_dedup_tests {

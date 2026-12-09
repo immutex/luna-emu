@@ -24,9 +24,10 @@ mod look;
 mod menu;
 mod share;
 
+use luna_core::LockOrPoison as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 use luna_game::settings::SETTINGS;
@@ -48,7 +49,10 @@ pub fn register_catalog(catalog: &'static SettingsCatalog) {
 pub(crate) fn catalog() -> &'static SettingsCatalog {
     #[cfg(test)]
     {
-        CATALOG.get().copied().unwrap_or_else(luna_game::settings::catalog)
+        CATALOG
+            .get()
+            .copied()
+            .unwrap_or_else(luna_game::settings::catalog)
     }
     #[cfg(not(test))]
     {
@@ -57,8 +61,8 @@ pub(crate) fn catalog() -> &'static SettingsCatalog {
 }
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE,
+    UP, from_pad, input_with_state, is_open,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -111,7 +115,10 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !luna_gpu::dlss::live() => {
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale)
+                    && !luna_gpu::dlss::live() =>
+            {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -223,7 +230,7 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    STATE.lock_or_poison()
 }
 
 /// Held by every test that installs [`STATE`] or reads or writes the LOD
@@ -232,7 +239,7 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 #[cfg(test)]
 pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
     static HELD: Mutex<()> = Mutex::new(());
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    HELD.lock_or_poison()
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -323,7 +330,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
@@ -335,7 +346,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -345,12 +360,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             "5" => Some(4.0),
             "6" => Some(5.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(key))
+                .map(|c| c.value)
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
@@ -358,7 +380,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value),
         },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
@@ -413,8 +439,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
+            const LANG_TAGS: [&str; 11] = [
+                "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it",
+            ];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -427,7 +454,9 @@ fn ours(target: Target, value: Option<f64>) {
 
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
-        return luna_core::i18n::language_name(text).unwrap_or(text).to_owned();
+        return luna_core::i18n::language_name(text)
+            .unwrap_or(text)
+            .to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -467,7 +496,11 @@ fn ours_status(target: Target) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::NvapiCvv => luna_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::DrawScale | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::DrawScale
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -511,7 +544,11 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &[
+    "pipeline_cache_dir",
+    "keep_graphics_pipelines",
+    "preload_threads",
+];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -551,7 +588,10 @@ mod lod_key_tests {
         // The hold reads the option of this key at every apply; a key no
         // option has (as `lod_scale` after its rename) leaves it idle.
         let def = SETTINGS.iter().find(|d| d.key == LOD_KEY);
-        assert!(def.is_some(), "no option has the LOD hold's key {LOD_KEY:?}");
+        assert!(
+            def.is_some(),
+            "no option has the LOD hold's key {LOD_KEY:?}"
+        );
     }
 }
 
@@ -562,13 +602,19 @@ mod layer_tests {
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
         let text = "[picture]\nresolution = default\n\n[layer]\npipeline_cache_dir = D:\\larp cache\\pipelines ; mine\n";
-        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some(r"D:\larp cache\pipelines"));
+        assert_eq!(
+            layer_value_in(text, "pipeline_cache_dir").as_deref(),
+            Some(r"D:\larp cache\pipelines")
+        );
     }
 
     #[test]
     fn the_last_line_of_a_layer_key_counts_and_a_missing_key_is_none() {
         let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
-        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
+        assert_eq!(
+            layer_value_in(text, "pipeline_cache_dir").as_deref(),
+            Some("default")
+        );
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
     }
 
@@ -594,7 +640,11 @@ mod layer_tests {
             layer_value(&settings, "pipeline_cache_dir"),
         );
 
-        std::fs::write(&settings, b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n").unwrap();
+        std::fs::write(
+            &settings,
+            b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n",
+        )
+        .unwrap();
         let beside_a_code_page_comment = layer_value(&settings, "pipeline_cache_dir");
 
         std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
@@ -604,7 +654,10 @@ mod layer_tests {
         let menu = menu_value(&settings, "console");
 
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
+        assert_eq!(
+            from_utf16,
+            (Some("0".to_owned()), Some(r"D:\cache".to_owned()))
+        );
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
@@ -614,8 +667,15 @@ mod layer_tests {
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
         for key in LAYER_KEYS {
-            assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
-            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+            assert!(
+                SETTINGS.iter().all(|s| s.key != *key),
+                "{key} is also an option"
+            );
+            assert_eq!(
+                layer_value_in(&text, key).as_deref(),
+                Some("default"),
+                "{key}"
+            );
         }
     }
 }
@@ -640,8 +700,20 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Per-process unique temp name: two processes saving the same file must
+    // not interleave write/rename on one shared `*.ini.new` path.
+    let new = path.with_extension(format!(
+        "tmp{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::File::create(&new)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&new, path)
 }
 
@@ -705,7 +777,8 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = catalog().settings
+    let mut opts: Vec<Opt> = catalog()
+        .settings
         .iter()
         .map(|def| Opt {
             def,
@@ -786,7 +859,10 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
-    for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+    for o in opts
+        .iter()
+        .filter(|o| matches!(o.def.target, Target::OutputSize { .. }))
+    {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             luna_gpu::set_present_size(width, height);
@@ -1037,7 +1113,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     unsafe {
         match target {
             Target::Field { at, kind } => Some(read(block, at, kind)),
-            Target::OutputSize { width_at, height_at } => Some(size(
+            Target::OutputSize {
+                width_at,
+                height_at,
+            } => Some(size(
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
@@ -1071,7 +1150,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     unsafe {
         match target {
             Target::Field { at, kind } => write(block, at, kind, v),
-            Target::OutputSize { width_at, height_at } => {
+            Target::OutputSize {
+                width_at,
+                height_at,
+            } => {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
@@ -1111,7 +1193,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 }
 
 fn is_draw_scale_controlled(key: &str) -> bool {
-    matches!(key, "object_detail_distance" | "grass_lod" | "small_cull_threshold")
+    matches!(
+        key,
+        "object_detail_distance" | "grass_lod" | "small_cull_threshold"
+    )
 }
 
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
@@ -1218,7 +1303,12 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
-                if o.def.env.is_some_and(|e| luna_core::brand::strip_prefix(e) == "FRAME_RATE") && o.env.is_some() && was != v {
+                if o.def
+                    .env
+                    .is_some_and(|e| luna_core::brand::strip_prefix(e) == "FRAME_RATE")
+                    && o.env.is_some()
+                    && was != v
+                {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
@@ -1412,9 +1502,9 @@ mod tests {
     use luna_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, apply_draw_scale, applying, asking,
-        env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, parse_scale_env, put, state,
-        test_globals,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, apply_draw_scale, applying,
+        asking, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, parse_scale_env,
+        put, state, test_globals,
     };
 
     #[test]
@@ -1474,11 +1564,18 @@ mod tests {
 
     /// The option the LOD hold follows, and the index of its choice `text`.
     fn lod_setting() -> &'static Setting {
-        SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("the LOD hold's option exists")
+        SETTINGS
+            .iter()
+            .find(|s| s.key == LOD_KEY)
+            .expect("the LOD hold's option exists")
     }
 
     fn lod_choice(text: &str) -> usize {
-        lod_setting().choices.iter().position(|c| c.text == text).expect("a choice of it")
+        lod_setting()
+            .choices
+            .iter()
+            .position(|c| c.text == text)
+            .expect("a choice of it")
     }
 
     fn lod_opt(pick: Pick) -> Opt {
@@ -1538,7 +1635,10 @@ mod tests {
         for text in ["0.5", "0.75", "1"] {
             let _ = lod_choice(text);
         }
-        assert!(SETTINGS.iter().all(|s| s.key != "lod_scale"), "the old key is back as an option");
+        assert!(
+            SETTINGS.iter().all(|s| s.key != "lod_scale"),
+            "the old key is back as an option"
+        );
     }
 
     /// The title's apply sets what the hold wants: the option's value when
@@ -1556,7 +1656,10 @@ mod tests {
             LOD_WANT.load(Ordering::Relaxed)
         };
         LOD_WANT.store(0, Ordering::Relaxed);
-        assert_eq!(want_after_apply(Some(lod_choice("0.75"))), 0.75f32.to_bits());
+        assert_eq!(
+            want_after_apply(Some(lod_choice("0.75"))),
+            0.75f32.to_bits()
+        );
         assert_eq!(want_after_apply(None), 0, "default asks for nothing");
         assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
     }
@@ -1582,7 +1685,11 @@ mod tests {
         use luna_game::hooks::{Function, SettingsManager};
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
         let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
             apply: NONE,
             update: NONE,
@@ -1603,8 +1710,9 @@ mod tests {
         // SAFETY: the pending flag's byte of our manager.
         let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
         // The title's global, leaked: the hold may write it from any frame.
-        let scale: &'static std::sync::atomic::AtomicU32 =
-            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        let scale: &'static std::sync::atomic::AtomicU32 = Box::leak(Box::new(
+            std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+        ));
         LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
         let held = || f32::from_bits(scale.load(Ordering::Relaxed));
         let want = || LOD_WANT.load(Ordering::Relaxed);
@@ -1707,7 +1815,12 @@ mod tests {
         };
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
-            assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+            assert_eq!(
+                apply(Some(i)),
+                (Some(c.value), Some(TITLE)),
+                "taa {}",
+                c.text
+            );
         }
     }
 
@@ -1776,10 +1889,38 @@ mod tests {
         assert!(half_pick.is_some() && boost_pick.is_some());
 
         let mut opts = vec![
-            Opt { def: draw_def, wanted: half_pick, running: half_pick, queued: None, title: None, env: None },
-            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(0.0), env: None },
+            Opt {
+                def: draw_def,
+                wanted: half_pick,
+                running: half_pick,
+                queued: None,
+                title: None,
+                env: None,
+            },
+            Opt {
+                def: lod_def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: Some(1.0),
+                env: None,
+            },
+            Opt {
+                def: grass_def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: Some(1.0),
+                env: None,
+            },
+            Opt {
+                def: cull_def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: Some(0.0),
+                env: None,
+            },
         ];
 
         let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
@@ -1808,7 +1949,10 @@ mod tests {
         }
 
         // Explicit object_detail_distance override wins over draw_scale while grass/cull still scale.
-        let lod_2x = lod_def.choices.iter().position(|c| (c.value - 2.0).abs() < 1e-6);
+        let lod_2x = lod_def
+            .choices
+            .iter()
+            .position(|c| (c.value - 2.0).abs() < 1e-6);
         opts[1].wanted = lod_2x;
         opts[1].running = lod_2x;
         unsafe {

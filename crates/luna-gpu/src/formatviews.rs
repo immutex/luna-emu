@@ -10,6 +10,8 @@
 //! the written one (`crate::texture::alias`).
 
 #[cfg(feature = "diagnostics")]
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -55,7 +57,11 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
     let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
-        CASTS.iter().filter(|c| c.0 == format).map(|c| c.1).collect()
+        CASTS
+            .iter()
+            .filter(|c| c.0 == format)
+            .map(|c| c.1)
+            .collect()
     } else {
         Vec::new()
     };
@@ -127,7 +133,7 @@ static SAME: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
 #[cfg(feature = "diagnostics")]
 pub(crate) fn both_ways(name: &str) {
     add(N::Both, 1);
-    let mut both = BOTH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut both = BOTH.lock_or_poison();
     if let Some(e) = both.iter_mut().find(|e| e.0 == name) {
         e.1 += 1;
     } else if both.len() < 16 {
@@ -139,7 +145,7 @@ pub(crate) fn both_ways(name: &str) {
 /// family, was given the texture's format (`fits`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn same_family(own: u32, view: u32) {
-    let mut same = SAME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut same = SAME.lock_or_poison();
     if let Some(e) = same.iter_mut().find(|e| e.0 == (own, view)) {
         e.1 += 1;
     } else if same.len() < 16 {
@@ -156,14 +162,12 @@ pub(crate) fn report(frames: f64) {
     let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
     let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
     let programs: Vec<String> = BOTH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_poison()
         .iter()
         .map(|(name, n)| format!("{name} ({n})"))
         .collect();
     let same: Vec<String> = SAME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_poison()
         .iter()
         .map(|((own, view), n)| format!("{own}->{view} ({n})"))
         .collect();
@@ -185,9 +189,17 @@ pub(crate) fn report(frames: f64) {
         at(N::LeftNotCastable),
         copies,
         both,
-        if programs.is_empty() { "none".into() } else { programs.join(", ") },
+        if programs.is_empty() {
+            "none".into()
+        } else {
+            programs.join(", ")
+        },
         at(N::OtherFamily),
-        if same.is_empty() { "none".into() } else { same.join(", ") },
+        if same.is_empty() {
+            "none".into()
+        } else {
+            same.join(", ")
+        },
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );

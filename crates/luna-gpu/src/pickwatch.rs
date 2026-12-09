@@ -29,6 +29,7 @@
 //! (its first kill is of the pixels of each 2 x 2 quad whose float, of the
 //! four at byte 16 of the buffer view at s1+0, is below 1).
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -56,7 +57,11 @@ fn parse(text: &str) -> Option<Watch> {
     let hash = parts.next().filter(|h| !h.is_empty())?.to_ascii_lowercase();
     let user = parts.next()?.strip_prefix('u')?.parse().ok()?;
     let heap_view = named(parts.next()?)?;
-    let offsets = parts.next()?.split(',').map(|o| o.parse().ok()).collect::<Option<Vec<u32>>>()?;
+    let offsets = parts
+        .next()?
+        .split(',')
+        .map(|o| o.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
     let constants = match parts.next() {
         Some(c) => {
             let (view, byte) = c.split_once('@')?;
@@ -64,7 +69,13 @@ fn parse(text: &str) -> Option<Watch> {
         }
         None => None,
     };
-    (!offsets.is_empty() && parts.next().is_none()).then_some(Watch { hash, user, heap_view, offsets, constants })
+    (!offsets.is_empty() && parts.next().is_none()).then_some(Watch {
+        hash,
+        user,
+        heap_view,
+        offsets,
+        constants,
+    })
 }
 
 /// The switch, if it is set and reads as one.
@@ -100,7 +111,8 @@ pub(crate) fn peek<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_title(at as *const u8, bytes).then_some(v)
 }
 
@@ -130,8 +142,11 @@ fn may_say() -> bool {
 /// which is `key` now: whether that is new or changed (it is then said,
 /// [`say_pick`]).
 pub(crate) fn pick_changed(table: u64, offset: u32, slot: u32, key: (u64, usize, u64, u8)) -> bool {
-    let mut picks = PICKS.lock().unwrap_or_else(|e| e.into_inner());
-    picks.get_or_insert_with(HashMap::new).insert((table, offset), (slot, key)) != Some((slot, key))
+    let mut picks = PICKS.lock_or_poison();
+    picks
+        .get_or_insert_with(HashMap::new)
+        .insert((table, offset), (slot, key))
+        != Some((slot, key))
 }
 
 /// A changed pick ([`pick_changed`]), with what its slot holds.
@@ -155,7 +170,7 @@ pub(crate) fn say_pick(program: &str, table: u64, offset: u32, slot: u32, holds:
 pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
     let bits = values.map(f32::to_bits);
     let below = values.iter().any(|v| !(*v >= 1.0));
-    let mut said = FLOATS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = FLOATS.lock_or_poison();
     let said = said.get_or_insert_with(HashMap::new);
     let changed = match (below, said.get(&table)) {
         (true, was) => was != Some(&bits),
@@ -176,7 +191,11 @@ pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
             program,
             table = format_args!("{table:#x}"),
             "picks watch: the draw's four floats are {values:?}{}",
-            if below { " (one below 1)" } else { " (all 1 or more again)" }
+            if below {
+                " (one below 1)"
+            } else {
+                " (all 1 or more again)"
+            }
         );
     }
 }

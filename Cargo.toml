@@ -34,6 +34,11 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
+# Fast non-cryptographic hasher for internal integer/pointer keys (the
+# sustained successor to the hand-rolled multiply-xorshift in luna-core).
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
@@ -73,13 +78,13 @@ debug = "line-tables-only"
 lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p larp --features diagnostics`),
+# feature (`cargo build --profile diag -p luna --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p larp --features tracy`), in its own
+# (`cargo build --profile tracy -p luna --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

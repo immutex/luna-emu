@@ -40,6 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+use luna_core::LockOrPoison as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -132,7 +133,13 @@ fn retained_cap(value: Option<&str>) -> u64 {
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(luna_core::config::env_var_result("PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+    *CAP.get_or_init(|| {
+        retained_cap(
+            luna_core::config::env_var_result("PIPELINE_BLOBS_MEMORY_MB")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
@@ -140,7 +147,13 @@ fn retained_cap_now() -> u64 {
 /// `name` (a refused blob replaced) leaves first, so each name is counted
 /// once. A blob larger than `cap` is not retained (and with `cap` 0 none
 /// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
+fn retain(
+    map: &mut HashMap<String, Arc<[u8]>>,
+    retained: &mut Retained,
+    name: &str,
+    blob: Arc<[u8]>,
+    cap: u64,
+) {
     if map.remove(name).is_some()
         && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
         && let Some((_, len)) = retained.order.remove(at)
@@ -155,7 +168,9 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     retained.order.push_back((name.to_owned(), len));
     retained.bytes += len as u64;
     while retained.bytes > cap {
-        let Some((oldest, len)) = retained.order.pop_front() else { break };
+        let Some((oldest, len)) = retained.order.pop_front() else {
+            break;
+        };
         map.remove(&oldest);
         retained.bytes -= len as u64;
     }
@@ -167,22 +182,37 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!(
+                    "blobs-windows-v1-{adapter}-{:016x}-{mode}",
+                    identity.driver
+                )))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+            Scope::Wine {
+                pix: false,
+                vkd3d: Some(host),
+            } => Some(root.join(format!("blobs-{host}"))),
+            Scope::Wine {
+                pix: false,
+                vkd3d: None,
+            } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            pending: Arc::default(),
+            retained: Mutex::default(),
+            retained_cap,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending.lock_or_poison().contains_key(name) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            std::fs::metadata(path_of(dir, name))
+                .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
         })
     }
 }
@@ -193,7 +223,11 @@ fn store() -> Option<&'static Store> {
     if !blobs_on() {
         return None;
     }
-    let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
+    let native = if crate::host::on_wine() {
+        None
+    } else {
+        Some(WINDOWS_IDENTITY.get()?)
+    };
     Some(STORE.get_or_init(|| {
         let scope = match native {
             Some(identity) => Scope::NativeWindows(*identity),
@@ -222,9 +256,15 @@ fn store() -> Option<&'static Store> {
 fn blobs_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = blobs_switch(luna_core::config::env_var_result("PIPELINE_BLOBS").ok().as_deref());
+        let on = blobs_switch(
+            luna_core::config::env_var_result("PIPELINE_BLOBS")
+                .ok()
+                .as_deref(),
+        );
         if !on {
-            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+            tracing::info!(
+                "pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew"
+            );
         }
         on
     })
@@ -233,7 +273,9 @@ fn blobs_on() -> bool {
 /// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
 /// other value keeps them.
 fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -299,11 +341,15 @@ pub(crate) fn save_created() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved")
+        }
         _ => {}
     }
     match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Ok(entries)) => {
+            tracing::debug!(entries, "pipeline warm manifest: saved for the next start")
+        }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
@@ -343,7 +389,11 @@ pub(crate) fn prepare_host() {
     if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
         return;
     }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
+    let config = if config.trim().is_empty() {
+        APP_CACHE.to_owned()
+    } else {
+        format!("{config},{APP_CACHE}")
+    };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while
     // other threads run; nothing holds a pointer into the environment.
@@ -389,8 +439,7 @@ fn call(what: &'static str, name: &str) -> Call {
     });
     zone.text(format_args!("{label}"));
     CALLS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_poison()
         .push((thread, what, format!("{name} {label}"), since));
     Call(thread, since, zone)
 }
@@ -398,8 +447,7 @@ fn call(what: &'static str, name: &str) -> Call {
 impl Drop for Call {
     fn drop(&mut self) {
         CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_poison()
             .retain(|c| (c.0, c.3) != (self.0, self.1));
     }
 }
@@ -410,7 +458,7 @@ pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = CALLS.lock_or_poison();
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -429,7 +477,11 @@ pub(crate) fn removal_note() -> String {
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+    for part in [kind.as_bytes(), root]
+        .into_iter()
+        .chain(code.iter().copied())
+        .chain([state.as_bytes()])
+    {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -548,10 +600,12 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    if let Some(blob) = store.pending.lock_or_poison().get(name) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = &store.entries else { return Found::Absent };
+    let Some(dir) = &store.entries else {
+        return Found::Absent;
+    };
     let _zone = luna_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -561,9 +615,14 @@ fn read(store: &Store, name: &str) -> Found {
         Ok(bytes) => {
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default())
+                    == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -664,7 +723,10 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
         total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
         longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
     };
-    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+    (
+        one(&COUNTS.in_play_from_blob),
+        one(&COUNTS.in_play_compiled),
+    )
 }
 
 /// Blobs the host refused at creation, by result code.
@@ -696,9 +758,14 @@ fn pipeline_in<T>(
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ABORT,
+        ));
     }
-    let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
@@ -725,7 +792,7 @@ fn pipeline_in<T>(
                 }
                 Err(e) => {
                     let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut refused = REFUSED.lock_or_poison();
                         let first = refused.is_empty();
                         *refused.entry(e.code().0).or_default() += 1;
                         first
@@ -803,7 +870,13 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -811,14 +884,16 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = store.pending.lock_or_poison();
     let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retained = store.retained.lock_or_poison();
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
     pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    COUNTS
+        .queue_peak
+        .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
@@ -844,8 +919,11 @@ pub(crate) fn queue_peak() -> u64 {
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+    let mut pending = pending.lock_or_poison();
+    if pending
+        .get(name)
+        .is_some_and(|entry| Arc::ptr_eq(entry, blob))
+    {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
@@ -886,7 +964,7 @@ fn send(job: Job) -> bool {
     });
     writer
         .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+        .is_some_and(|sender| sender.lock_or_poison().send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -913,7 +991,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     match written {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            COUNTS
+                .written_bytes
+                .fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -958,13 +1038,25 @@ pub(crate) fn end() {
 /// diagnostics report.
 fn say(at: &str) {
     let refused = {
-        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = REFUSED.lock_or_poison();
         let n: u64 = refused.values().sum();
-        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
-        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
+        let codes: Vec<String> = refused
+            .iter()
+            .map(|(code, n)| format!("{n} with {:#x}", *code as u32))
+            .collect();
+        if codes.is_empty() {
+            "0".to_owned()
+        } else {
+            format!("{n} ({})", codes.join(", "))
+        }
     };
     let by_kind = |timed: &[Timed; 3]| {
-        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
+        KINDS
+            .iter()
+            .zip(timed)
+            .map(|(kind, t)| format!("{kind} {}", t.text()))
+            .collect::<Vec<_>>()
+            .join("; ")
     };
     let blob_mb = KINDS
         .iter()

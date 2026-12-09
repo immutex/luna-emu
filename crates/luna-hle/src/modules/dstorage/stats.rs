@@ -69,6 +69,8 @@ mod off {
 
 #[cfg(feature = "diagnostics")]
 mod on {
+    use luna_core::LockOrPoison as _;
+
     use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -146,12 +148,11 @@ mod on {
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
-        SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+        SINCE.lock_or_poison().get_or_insert_with(Instant::now);
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
-        list.lock()
-            .unwrap_or_else(|e| e.into_inner())
+        list.lock_or_poison()
             .push(us.min(u128::from(u32::MAX)) as u32);
     }
 
@@ -170,7 +171,8 @@ mod on {
         let bytes = u64::from(request.destination_size);
         REQUESTS[kind].fetch_add(1, Relaxed);
         BYTES[kind].fetch_add(bytes, Relaxed);
-        let size = (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
+        let size =
+            (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
         BY_SIZE[size].fetch_add(1, Relaxed);
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
         let served = match served {
@@ -213,7 +215,7 @@ mod on {
 
     /// Median, 99th percentile and worst, in ms, and how many.
     fn spread(list: &Mutex<Vec<u32>>) -> String {
-        let mut us = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut us = std::mem::take(&mut *list.lock_or_poison());
         if us.is_empty() {
             return "none".into();
         }
@@ -232,7 +234,7 @@ mod on {
     /// starts at the first request after an idle one, else at the last
     /// report.
     pub(crate) fn report() {
-        let mut interval = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut interval = SINCE.lock_or_poison();
         let Some(since) = interval.take() else {
             return;
         };
@@ -268,7 +270,14 @@ mod on {
         tracing::debug!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
-            sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
+            sizes[0],
+            sizes[1],
+            sizes[2],
+            sizes[3],
+            sizes[4],
+            sizes[5],
+            sizes[6],
+            sizes[7]
         );
         let mut busy = 0;
         let served: Vec<String> = ["plain", "decoded", "from the store"]

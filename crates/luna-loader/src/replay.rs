@@ -86,7 +86,9 @@ struct Entry {
 fn block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
@@ -171,7 +173,10 @@ extern "C" fn end(entry: *const Entry) {
             // SAFETY: a dirty word of an added slot, in memory the caller
             // of `replay_dirty` keeps for good; its thread clears bits in
             // it meanwhile.
-            unsafe { (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
+            unsafe {
+                (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32))
+                    .fetch_or(dirty, Ordering::Relaxed)
+            };
         }
     }
 }
@@ -335,7 +340,10 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         if ins.is_invalid() {
             break;
         }
-        if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+        if matches!(
+            ins.flow_control(),
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ) {
             let to = ins.near_branch_target() as usize;
             if to > target && to < target + len {
                 return None;
@@ -351,7 +359,12 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
 ///
 /// # Safety
 /// As [`detour`]; `[target, end)` is a whole function of mapped code.
-pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &AtomicUsize) -> Result<(), DetourError> {
+pub unsafe fn detour_found(
+    target: usize,
+    end: usize,
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), DetourError> {
     // SAFETY: by contract.
     unsafe {
         match displaced(target, end) {
@@ -402,13 +415,31 @@ pub fn replayed() -> usize {
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
     const STUB: usize = 24;
-    let entries: &'static [Entry] = Vec::leak(functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect());
+    let entries: &'static [Entry] = Vec::leak(
+        functions
+            .iter()
+            .map(|&(.., dirty)| Entry {
+                original: AtomicUsize::new(0),
+                dirty,
+            })
+            .collect(),
+    );
     let bytes = (functions.len() * STUB).max(1);
     // SAFETY: a fresh allocation of ours.
-    let stubs = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    let stubs = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            bytes,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    } as usize;
     let mut failed = Vec::new();
     if stubs == 0 {
-        return functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect();
+        return functions
+            .iter()
+            .map(|&(target, ..)| (target, DetourError::NoRoom(target)))
+            .collect();
     }
     for (i, entry) in entries.iter().enumerate() {
         let mut code = [0xCCu8; STUB];
@@ -418,7 +449,9 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         code[12..20].copy_from_slice(&(larp_replay_thunk as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: inside the allocation above, still writable.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB)
+        };
     }
     let mut old = 0u32;
     // SAFETY: the allocation above.
@@ -432,7 +465,13 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         // into them, found by decoding.
         let placed = unsafe {
             match displaced(target, end) {
-                Some((bytes, relative)) => detour(target, &bytes, &relative, stubs + i * STUB, &entries[i].original),
+                Some((bytes, relative)) => detour(
+                    target,
+                    &bytes,
+                    &relative,
+                    stubs + i * STUB,
+                    &entries[i].original,
+                ),
                 None => Err(DetourError::OtherCode(target)),
             }
         };

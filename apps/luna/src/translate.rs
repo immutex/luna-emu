@@ -1,6 +1,7 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
+use luna_core::LockOrPoison as _;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -179,15 +180,23 @@ pub fn run(
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = host_max_wave_from_env(luna_core::config::env_var_result("HOST_MAX_WAVE").ok().as_deref()) {
+    if let Some(n) = host_max_wave_from_env(
+        luna_core::config::env_var_result("HOST_MAX_WAVE")
+            .ok()
+            .as_deref(),
+    ) {
         luna_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = luna_core::config::env_var_result("HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
+    let nvidia = luna_core::config::env_var_result("HOST_NVIDIA")
+        .ok()
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        });
     luna_shader::emit::set_host_nvidia(nvidia);
-    if luna_core::config::env_var_result("HOST_NATIVE_F16").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes")) {
+    if luna_core::config::env_var_result("HOST_NATIVE_F16")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    {
         luna_shader::emit::set_host_uses_native_f16(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
@@ -380,23 +389,36 @@ fn translate_programs(
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
-        let mut first = Tally { list: t.list, ..Tally::default() };
+        let mut first = Tally {
+            list: t.list,
+            ..Tally::default()
+        };
         let emitted = translate_program(container, hash, &p, example, &mut first, checks);
         let quads = || {
-            luna_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+            luna_shader::spill::build(&p)
+                .is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
         };
         if emitted || !quads() {
             t.merge(first);
             continue;
         }
-        let mut again = Tally { list: t.list, ..Tally::default() };
-        if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut again, checks)) {
+        let mut again = Tally {
+            list: t.list,
+            ..Tally::default()
+        };
+        if structure::without_live_quads(|| {
+            translate_program(container, hash, &p, example, &mut again, checks)
+        }) {
             again.live_quads_before += 1;
             if again.list {
                 // (the reason, and where: the example's offset)
-                let why = first.failed.iter().next().map_or(String::new(), |(why, (_, e))| {
-                    format!("{why}{}", e.rfind(" at 0x").map_or("", |at| &e[at..]))
-                });
+                let why = first
+                    .failed
+                    .iter()
+                    .next()
+                    .map_or(String::new(), |(why, (_, e))| {
+                        format!("{why}{}", e.rfind(" at 0x").map_or("", |at| &e[at..]))
+                    });
                 again.lines.push(format!(
                     "{} {:?}  killed lanes leave at the kill, as before (going on with their quad: {why})",
                     example(),
@@ -506,7 +528,10 @@ fn translate_program(
                             t.lds_meetings[0] += made as usize;
                             t.lds_meetings[1] += left as usize;
                             if t.list {
-                                t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
+                                t.lines.push(format!(
+                                    "{}  LDS meetings: {made} made, {left} left out",
+                                    label()
+                                ));
                             }
                         }
                         // As the layer does, our own code in place of
@@ -516,7 +541,11 @@ fn translate_program(
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {
-                                t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                                t.lines.push(format!(
+                                    "{}  replaced by {}",
+                                    label(),
+                                    file.display()
+                                ));
                             }
                         }
                         check(shader, t, checks, label);
@@ -539,15 +568,20 @@ fn translate_program(
     }
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
-        let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
-        });
+        let replaced =
+            shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
+                shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            });
         match replaced {
             Some((shader, file)) => {
                 t.replaced += 1;
                 let label = || format!("{} {:?}", example(), p.stage);
                 if t.list {
-                    t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+                    t.lines.push(format!(
+                        "{}  replaced without a translation by {}",
+                        label(),
+                        file.display()
+                    ));
                 }
                 check(shader, t, checks, label);
             }
@@ -580,7 +614,8 @@ fn check(
         ));
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
-        t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+        t.lines
+            .push(format!("{}  adds raw view shifts (t253)", label()));
     }
     // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
@@ -826,7 +861,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock_or_poison()
 }
 
 /// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,

@@ -51,10 +51,14 @@ impl File {
             lines: text
                 .trim_start_matches('\u{FEFF}')
                 .lines()
-                .map(|l| match entry(l).and_then(|(k, _)| (super::catalog().renamed_key)(k).map(|new| (k, new))) {
-                    // An option's old key is read, and saved again, as its current one.
-                    Some((old, new)) => l.replacen(old, new, 1),
-                    None => l.to_owned(),
+                .map(|l| {
+                    match entry(l)
+                        .and_then(|(k, _)| (super::catalog().renamed_key)(k).map(|new| (k, new)))
+                    {
+                        // An option's old key is read, and saved again, as its current one.
+                        Some((old, new)) => l.replacen(old, new, 1),
+                        None => l.to_owned(),
+                    }
                 })
                 .collect(),
         }
@@ -158,7 +162,9 @@ pub(super) fn values(setting: &Setting) -> String {
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
-        When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
+        When::Reset => {
+            "Takes effect at once: the title makes its renderer's resources again.".into()
+        }
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
 }
@@ -168,15 +174,23 @@ pub(super) fn when_localized(when: When) -> String {
     match when {
         When::Now => luna_core::i18n::text("menu.effect.now").to_owned(),
         When::Reset => luna_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => luna_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
+        When::Start(why) => {
+            luna_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)])
+        }
     }
 }
 
 fn localize_start_reason(why: &str) -> &str {
     let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "the title makes its window and back buffers at this size once, at start" => {
+            "setting.start_reason.resolution"
+        }
+        "no hook of the condition of the settings manager's update" => {
+            "setting.start_reason.no_update_hook"
+        }
+        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => {
+            "setting.start_reason.no_upscaler_or_reset"
+        }
         _ => return why,
     };
     luna_core::i18n::text(key)
@@ -231,7 +245,15 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Worker threads for background shader/pipeline compilation (the build at the menu,\n\
+         ; above all after an update). `low` compiles more slowly on fewer threads, for a cooler,\n\
+         ; quieter machine; a number sets the count.\n\
+         ; Values: default (by processors and memory), low, medium, high, max, or a number\n\
+         ; (1 to 32). Takes effect at the next start. LARP_PRELOAD_THREADS wins over it\n\
+         ; (LARP_PRELOAD_CPU when that is unset).\n\
+         preload_threads = default\n",
     );
     out
 }
@@ -255,10 +277,20 @@ mod tests {
 
     #[test]
     fn an_old_key_is_read_and_saved_as_the_current_one() {
-        let mut file = File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
-        let keys: Vec<(String, String)> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
-        assert_eq!(keys[0], ("texture_distance_buildings".to_owned(), "0.75".to_owned()));
-        assert_eq!(keys[1], ("object_detail_distance".to_owned(), "2".to_owned()));
+        let mut file =
+            File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
+        let keys: Vec<(String, String)> = file
+            .entries()
+            .map(|e| (e.key.to_owned(), e.value.to_owned()))
+            .collect();
+        assert_eq!(
+            keys[0],
+            ("texture_distance_buildings".to_owned(), "0.75".to_owned())
+        );
+        assert_eq!(
+            keys[1],
+            ("object_detail_distance".to_owned(), "2".to_owned())
+        );
         file.set("texture_distance_buildings", "1", Page::Untested);
         assert_eq!(
             file.text(),
@@ -268,7 +300,9 @@ mod tests {
 
     #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
-        let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
+        let mut file = File::parse(
+            "[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n",
+        );
         file.set("upscaler", "dlss", Page::Picture);
         file.set("reflex", "off", Page::Picture);
         file.set("sharpening", "0.2", Page::Picture);
@@ -277,6 +311,13 @@ mod tests {
             "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
         );
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
+        assert_eq!(
+            entries,
+            [
+                ("upscaler", "dlss"),
+                ("reflex", "off"),
+                ("sharpening", "0.2")
+            ]
+        );
     }
 }

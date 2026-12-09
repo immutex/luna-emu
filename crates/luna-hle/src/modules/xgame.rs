@@ -74,7 +74,10 @@ extern "system" fn launch_new_game(
     args: *const c_char,
     _user: *const c_void,
 ) {
-    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    let (exe, args) = (
+        text(exe).unwrap_or_default(),
+        text(args).unwrap_or_default(),
+    );
     tracing::info!(exe, args, "XLaunchNewGame: relaunching");
     let current = runtime::main_image()
         .and_then(runtime::image_path)

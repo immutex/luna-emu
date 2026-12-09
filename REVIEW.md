@@ -1,0 +1,1290 @@
+# REVIEW — full-codebase senior review: over-engineering, slop, and FPS
+
+Direct findings only. No code was changed for this review. Every number below was
+measured on this tree (commands in Appendix B); every claim carries a `file:line`
+or a grep count you can re-run.
+
+## 0. Snapshot, scope, method
+
+| | |
+|---|---|
+| Branch / HEAD | `luna/arch-reorg` @ `6fe43c06` (second pass; first pass was @ `a80899a0`) |
+| Working tree | Clean except this file (untracked). The concurrent agent landed during the review (`2931f07f` removed 1,156 lines of synthetic A/B bench fns across 15 gpu modules; `3d23f06b`/`6fe43c06` perf fixes). Line counts re-verified at `6fe43c06` in pass 2 (Appendix B); gpu counts moved <0.5%. |
+| Scope | 100% of tracked source: 611 tracked files, 61.1 MB. Rust 364 files / 319,313 lines; `shaders/replace/*.hlsl` 87 files / ~634k lines / 46.2 MB (75.6% of tracked bytes); vendored C++ 14.6k lines; locales 11×~510 lines; docs/tools/CI/root configs. |
+| Method | Per-file line/comment/unsafe/lock/env census (scripted), brace-matched function/impl lengths, 8-line-shingle duplication scan, `cargo check --workspace --all-targets` ✅, `cargo clippy --workspace --all-targets` (73 warning lines total), `cargo fmt -- --check` ❌ (250 files differ), targeted reads of every crate root, build scripts, cache/PSO/env machinery, CI, launchers, tools. Line = physical line (`splitlines`). "Comment lines" = lines whose first non-ws char is `/`. |
+| Not done | No runtime profiling (no game build run); FPS deltas are engineering estimates labelled as such. HLSL replacement shaders (634k lines) were inventoried, sampled, and structure-checked — not line-reviewed (see §8 for why, and what to do instead). |
+
+### Coverage ledger (every area accounted for)
+
+| Area | Files | Lines (Rust) | Reviewed |
+|---|---|---|---|
+| `crates/luna-gpu` | 148 | 159,960 | §4 (deep) |
+| `crates/luna-shader` | 71 | 64,291 | §5 |
+| `crates/luna-hle` | 64 | 51,057 | §6 |
+| `apps/luna` | 22 | 15,817 | §6, §9 |
+| `crates/luna-formats` | 8 | 9,102 | §6 |
+| `crates/luna-game` | 12 | 7,720 | §6 |
+| `crates/luna-loader` | 19 | 7,451 | §6 |
+| `crates/luna-core` | 11 | 1,959 | §6 (also §2/§3) |
+| `crates/luna-pe` | 4 | 879 | §6 |
+| `crates/luna-tracy` | 1 | 522 | §3, §6 |
+| `crates/luna-pipeline` | 2 | 360 | §3 (keeper, §11) |
+| `shaders/replace` | 89+sidecars | 634k HLSL | §8 |
+| vendored (`d3d12ma/`, NIS) | 4 | 14,651 C/C++ | §8 |
+| `tools/` | 12 | ~3,000 | §9 |
+| `locales/` | 11 | 5,613 | §9 (clean) |
+| `docs/`, `.github/`, root | ~30 | ~3,500 | §9 |
+
+## 1. Verdict
+
+This is not junior slop. The hard parts — PSO blob scoping (PR #376), the
+single-flight pipeline cache, shader-cache decode bounds, SEH/loader plumbing,
+blob key hygiene — are done properly, SAFETY comments are disciplined
+(1,420 in `luna-gpu` alone), clippy is nearly clean, and the test suite targets
+real invariants. **The problem is accretion:** every subsystem grew its own
+env parsing, locking idiom, hasher, copy of boilerplate, and diagnostics
+apparatus, and the rebrand (`larp`→`luna`) and the ADR decisions were only
+half-executed. 319k lines of Rust, 6 public traits in the entire workspace, ~300 static
+`Mutex` declarations in one crate, ~110 env vars read in `luna-gpu` alone through 4
+mechanisms, 250 files unformatted, and 12,065 lines implementing four competing
+frame-generation paths while the base rate sits at ~30 FPS.
+
+The code does not need a rewrite. It needs: **one env registry, one lock
+idiom, one hasher, digest-based (not source-text-based) cache keys, the god
+files split along the seams that already exist inside them, three of the four
+FG paths deleted or frozen, and the hygiene debt (fmt, stale paths, broken
+tools) paid in mechanical passes.** Estimated net: **−15,000 to −25,000 lines**
+(−5–8%) with zero behaviour change for most of it, plus the hot-path alloc
+fixes in §4 that are worth real FPS in streaming scenes.
+
+### The ten numbers that matter
+
+| # | Fact | Evidence |
+|---|---|---|
+| 1 | `cargo fmt --check` fails on **250 of 364** `.rs` files | §9, re-run: `cargo fmt --all -- --check` |
+| 2 | **~1,125** `.lock().unwrap_or_else(\|e\| e.into_inner())` poison-recovery sites workspace-wide (977 in luna-gpu) | §3 |
+| 3 | **221** distinct `LARP_*` literals in `.rs`; docs cover 156, ~100 code tokens undocumented | §3 |
+| 4 | Shader cache key embeds **2.48 MB of source text** (`include_str!` of 46 luna-shader files — 393 KB of it test-only code, e.g. editing `opt/tests.rs` busts every cache) and re-hashes it per process | §2, §5 |
+| 5 | Hand-written **279-line JSON parser** in `crates/luna-core/build.rs` | §2 |
+| 6 | **6 public traits** in 319k lines; longest impl block = 3,814 lines (`bitcode/opt.rs:554`) | §3, §5 |
+| 7 | Top 11 luna-gpu files = 59,200 lines (**37%** of the crate) | §4 |
+| 8 | **12,065 lines** of upscaler/FG/reflex across 11 modules, 4 FG implementations | §8 |
+| 9 | **Zero** benchmark harnesses in-tree (no `benches/`, no criterion) for a project selling "+12% FPS" | §3 |
+| 10 | `.gitattributes` LF rules point at **paths that no longer exist** (`crates/larp-shader/…`) — the shader-cache CRLF guard silently does nothing | §2 |
+| 11 | **Latent hang:** 9/10 shader `with_*` thread-local wrappers lack panic guards; workers don't catch panics → a lowering panic kills the worker and hangs the title thread (`Pending::make` never sets `done`) | §5 S1, §13.1 |
+
+## 2. P0 — broken or silently-wrong things (fix first, all cheap)
+
+1. **`.gitattributes` is dead.** It normalises LF only for
+   `crates/larp-shader/src/**/*.rs` and `crates/larp-gpu/src/shader_cache.rs`
+   — the crate dirs are `luna-shader`/`luna-gpu` since the rename. Consequence:
+   a CRLF checkout changes the bytes fed to `luna_shader::sources()`
+   (`crates/luna-gpu/src/shader_cache.rs:61`), i.e. **every user's shader cache
+   invalidates depending on their git settings**, exactly what the file exists
+   to prevent. Fix paths; long-term fix is §5's digest key (line endings then
+   don't matter because the key is computed at build time from normalised
+   content — or simply stops depending on text at all).
+2. **ADR‑0002 was decided, not implemented.** It mandates routing all env
+   lookups through `luna_core::config` and unifying bool parsing. Reality:
+   `luna-shader` re-implements the LUNA_/LARP_ fallback itself
+   (`crates/luna-shader/src/lib.rs:46-61`, allocating two `format!` strings per
+   call), `pipeline/manifest.rs:541` has a third copy of the prefix-strip, and
+   **≥5 bool dialects coexist** with different unknown-value semantics —
+   `switch::on` (unknown ⇒ on + warn, `crates/luna-core/src/switch.rs:15`),
+   `config::parse_bool_default_off` (unknown ⇒ off, silent, `config.rs:95`),
+   `config::parse_bool_default_on` (unknown ⇒ on, silent, `config.rs:107`),
+   `audio::env_switch_on`, `playstation::parse_flag` (raw `std::env::var`, so
+   `LUNA_` invisible), `mapmouse::var_is`, `mod::trainer_said` (§6.2) — plus
+   identical duplicated blocks at `cardmem.rs:227` ≈ `residency.rs:90`. `luna-shader` doesn't even depend on
+   `luna-core`. One registry (§10) closes this; until then every new switch is
+   a coin flip between dialects.
+3. **Rename (`larp`→`luna`) is half-done and user-visible.** Binary is
+   `luna.exe` (CI uploads `target/release/luna.exe`, `.github/workflows/ci.yml:175`),
+   but `cargo build -p larp` is still prescribed in **12 places / 9 files**
+   (`README.md:131,137`, `CONTRIBUTING.md:13`, PR template, even the workspace
+   profile comments `Cargo.toml:76,82`) — all fail "package not found"; CI is the
+   only correct `-p luna`. `docs/launchers/*.bat` exec `bin\larp.exe` (6 files —
+   broken out of the box; docs use `larp.exe` 118×). Stale `crates/larp-*` paths:
+   18 refs/6 files (`AGENTS.md:6,12,13,41`, `CONTRIBUTING.md:8`,
+   `docs/releases.md:46` — the maintainer cache-label diff command matches
+   nothing). **`.github/CODEOWNERS:18,22` matches no files** — the PR #376 /
+   shader ownership guard silently falls back to `*`. `AGENTS.md:16-17` links
+   `docs/backlog-maintenance.md` twice — **the file does not exist** (the only
+   broken relative link in the repo; §2's whole backlog workflow is
+   unverifiable in-tree). `.rs` files carry 1,068 `larp[-_]` occurrences (many
+   legitimate `LARP_` legacy env names per ADR‑0002 — those stay). One
+   mechanical sweep with a denylist diff (`-p larp`, `crates/larp-`, `larp.exe`
+   where the shipped binary is meant, `apps/larp`).
+   Related doc drift: env doc default paths say `%LOCALAPPDATA%\larp\…`
+   (`environment-variables.md:112-113`) but code defaults to
+   `%LOCALAPPDATA%/luna/…` (`config.rs:210`); **5 documented env vars are
+   phantom** (zero code refs — `FAST_HEAP_TABLES`, `OPT_COPY_BATCH`,
+   `OPT_VIEW_MIRROR`, `OPT_LIST_REUSE`, `OPT_RELEASE_HELD`, doc lines 170-175);
+   92 code suffixes are undocumented (legit internal ones aside).
+4. **Two shipped tools are broken/orphaned.**
+   `tools/descriptor_locks.rs:12` `#[path]`s
+   `../crates/luna-gpu/src/descriptor/host/stripes.rs` — the dir is
+   `descriptors/` (singular has never existed at that path; file exists at
+   `crates/luna-gpu/src/descriptors/host/stripes.rs`). It does not compile.
+   `tools/measure/analyze.py` (925 lines + 652 lines of tests) consumes
+   `Measure-Scene.ps1` runs whose scripts are **not in the repo**
+   (`tools/measure/ANALYZE.md:3-4`: "the scripts are in #664"; `*.ps1` count
+   repo-wide = 0). Either land the producer or delete the consumer; a
+   schema-validated report for evidence nobody can produce is pure drag.
+5. **`crates/luna-game/src/early_pipelines/b99f876b74d4a77f.txt`** (1,981 lines,
+   67 KB): no Rust code references `early_pipelines` (grep = 0). Its header
+   cites `larp_game::early_pipelines`, a module path that doesn't exist. The
+   runtime warm-manifest (`crates/luna-gpu/src/pipeline/manifest.rs:162`) reads
+   a cache-dir file with a different name/format. This is orphaned reference
+   data in `src/` — move to `docs/` as a sample or delete; don't ship in the
+   crate tree.
+6. **`luna-shader` thread-local mode flags are not panic-safe (latent hang).**
+   Nine `with_*` wrappers set/restore bare `Cell`s with no Drop guard
+   (`emit/lower.rs:2618-2750`, `ir.rs:786`). Shader compile workers do **not**
+   catch panics (bare `translated()`/`make()` calls, `pipeline/make.rs:2596,2980`
+   — pass-2 correction of pass 1's mechanism claim): one panic inside any
+   wrapper (35 `unreachable!()` in the lower family) kills the worker, and
+   inside `Pending::make` leaves `done` unset → **title thread hangs forever**.
+   Fix is one shared `with_flag(LocalKey<Cell<bool>>)` helper (−120 lines, §5 S1)
+   plus catch-and-refuse in the worker loops. Do this with phase 1 — it's the
+   only correctness bug in this review found by reading rather than by measurement.
+7. **250 files fail `cargo fmt --check`** (config `max_width=100` exists,
+   `rustfmt.toml`). Not a style opinion — it's why every PR diff is noisy and
+   reviews can't tell real changes from reformat churn of the other agent's
+   22-file diffs. One mechanical `cargo fmt` commit (separate from all other
+   work, per AGENTS.md bisect rule), then gate in CI (§9). Do this **before**
+   the concurrent agent lands, or the merge pain doubles.
+
+## 3. Cross-cutting systems (the actual over-engineering)
+
+### 3.1 Environment variables: 221 names, 4 mechanisms, ≥5 parsers, 0 registry
+
+Census (`.rs` literals): **221 distinct `LARP_*`** (+ `LUNA_*` twins constructed
+at runtime), 848 occurrences; `luna-gpu` alone reads ≥110 distinct suffixes.
+Mechanisms: `luna_core::config::env_var*` (101 call lines in luna-gpu), `switch::on/word`
+(14 sites), raw `std::env::var` incl. a third brand (`DARNER_*` fallbacks,
+`hdr.rs:26,63`), and per-file private parsers (`passrec.rs:141-151` ×8 vars,
+`mip_bias.rs:36,77`, `overlay/panels.rs:55` generic `var(key)`) — plus a third
+legacy prefix **`DARNER_*`** (9 sites in luna-hle, §6.2) making ~190 effective
+names, and ≥5 divergent bool dialects workspace-wide (unknown ⇒ on/off/default
+varies by file). Caching is
+re-invented per file: 51 `OnceLock<bool>` guard clones in luna-gpu
+(`pipeline/make.rs` ×13-16), and the env-`once` macro is **redefined in at
+least 6 files** (`copyback.rs:56`, `draw.rs:2697`, `slfg.rs:204`,
+`texture.rs:20`, `copyback/buffers.rs:77`, `descriptors/host.rs:2294`, …each
+with local variants). Docs (`docs/environment-variables.md`, 186 lines/49 KB)
+cover 156 names; ≥70 code tokens are undocumented (some are test-only
+`LARP_TEST_*`, some dynamically constructed families like `LARP_PANEL_*` — the
+doc/code diff needs a script, not eyeballs). AGENTS.md already forbids new vars
+without a promotion/removal plan; there is no inventory to enforce it against.
+
+**Fix (§10):** one `Switches` registry in `luna-core` — table of
+`(suffix, kind, default)` parsed once at startup into a struct; generated
+`docs/environment-variables.md` table + CI check that code⊆docs. Kill
+`parse_bool_default_*` vs `switch::on` divergence by giving every var an
+explicit default in the table. Est. −400…−600 lines in luna-gpu alone,
+−2 syscalls per descriptor-heap creation (`descriptors/host.rs:547` re-reads
+env per heap today).
+
+### 3.2 Locks: ~300 static Mutex declarations, 1,125 poison-recovery sites, no ordering types
+
+Workspace totals: 2,036 `.lock()/.read()/.write()` calls, 641 `OnceLock`,
+3092 `Atomic*` mentions, 79 `thread::spawn`, 93 `mpsc`, 75 `sleep(`,
+343 `Instant::now()`. luna-gpu: 308 lines declaring a static `Mutex`
+(+10 static `RwLock`, 125 static `OnceLock`, 63 `thread_local!`, 44 `Condvar`
+mentions — counts are line-matching greps, ±5% by spelling) — and **977
+sites** of `.lock().unwrap_or_else(|e| e.into_inner())`
+(`shadow.rs` ×77 lock-lines, `host/list.rs` ×56, `descriptors/stage.rs` ×51…).
+That idiom is correct and also a smell: it means a panic under any of ~300
+global locks silently continues on possibly-inconsistent state, and the policy
+lives in 977 copies. Lock ordering exists only as comments.
+
+Two honest options, pick per-lock-class after A/B (web-checked 2026):
+- **Minimal:** one `LockExt::lock_or_poison` trait method (§4 #8) — zero-risk,
+  makes the policy auditable in one place, saves ~30 chars ×1,125.
+- **Structural:** `parking_lot` for the hottest contended locks — no poisoning
+  ceremony at all, 1-byte lock, fair wakeups (std Mutex can starve threads
+  under contention; benchmarks 2025 still show std *slightly* faster
+  uncontended throughput, parking_lot up to 5× under contention/starvation
+  scenarios). Recommend for `descriptors/stage.rs` ORDER/OPEN_SETS,
+  `shadow BUFFERS`, pipeline worker queues; keep std elsewhere. Do **not**
+  convert ~300 locks blindly.
+- Not recommended: `arc-swap`/`dashmap` deps — TLS caches and striped locks
+  already in-tree cover the patterns (see §4 #3).
+
+### 3.3 Hashing: a hand-rolled hasher + 321 SipHash maps still on the hot path
+
+`crates/luna-core/src/hash.rs` (69 lines) is a bespoke multiply-xorshift
+`FastHasher` — reinventing `rustc-hash` 2.x (maintained, faster, proven on
+exactly these integer/pointer keys) or `foldhash` (hashbrown's default, better
+quality for larger keys). Its `write()` hashes remainder bytes one-by-one
+(`x*0x9E37…` per byte), so string keys pay per-byte multiplies. Only ~103
+`FastMap/FastSet` mentions vs **321 `HashMap<` + 138 `HashSet<`** still on
+std SipHash, concentrated in `luna-shader/src/emit/lower.rs` (67 maps, 30 sets —
+per-shader translation, i.e. startup/preload hot) and `sites.rs`. Fix: delete
+`hash.rs`, alias `FastMap = HashMap<K,V,BuildHasherDefault<rustc_hash::FxHasher>>`
+so call sites don't change, then sweep the shader-emit maps. `lower.rs` hash
+count is a compile-time-adjacent cost (every translate), not frame cost — but
+user-visible as hitch on first draws.
+
+### 3.4 Two Windows binding crates, everywhere
+
+`windows` 0.62 (540 `windows::` uses in luna-gpu) **and** `windows-sys` 0.61
+(134 in luna-gpu, 149 in luna-hle, 61 in luna-loader) are both linked by the
+same crates. The `windows` crate is notoriously the slowest-compiling dep in a
+workspace; carrying two generations doubles that tax and complicates interop
+casts (see the vtable-index hack at `byteviews.rs:108`, §4). Pick one per
+crate (flat `windows-sys` for function-style FFI, `windows` only where COM
+interfaces are actually implemented) and drop the other. Compile-time win is
+the prize; runtime neutral.
+
+### 3.5 Structure: 6 traits, god impls, `#[path]` spaghetti
+
+Workspace: 1,341 structs, 344 enums, **6 public traits** (`Converter`,
+`ImportResolver`, `Source`, `FreeSink`, `EnvSource`, `TitleAdapter`), 638 impl
+blocks, 249 type aliases, 861 `pub fn` (3,276 consts, 1,938 statics). Median function = 9
+lines (good), but 192 functions >100 lines, 56 >200, 26 >300, 4 >500
+(brace-matched): `valu_op` 797 (`lower/alu.rs:189`), `image` 676
+(`lower/tex.rs:235`), `ready` 547 (`rt.rs:25`), `buffer` 516 (`lower/tex.rs:975`).
+Longest impls: `impl Module` **3,814 lines** (`bitcode/opt.rs:554`, runs to EOF),
+`impl Module` 984 (`bitcode.rs:238`), `impl Shader` 767 (`emit/shader.rs:89`).
+This is inherent-impl design: everything is a method on a god struct, so
+nothing is independently testable/replaceable and files can't split by
+responsibility. `#[path]` includes compound it: `emit/lower.rs` pulls 7 files
+(`alu`, `mem`, `tex`, `perm`, `halves`, `intersect`, `rayquery`) by path
+instead of a module tree; `descriptors/heap.rs` `#include`s `host.rs`+`stage.rs`
+(so `descriptors/host.rs` is heap's child — the naming confusion that broke
+`tools/descriptor_locks.rs`); `luna-gpu/src/shader_cache.rs:452-454` includes a
+**luna-shader integration-test file** as its own unit test. Replace with real
+`mod` trees (`lower/alu.rs` as `#[path]`-free submodule files already exist on
+disk — just declare them properly).
+
+### 3.6 Comments: superb SAFETY discipline, decaying module essays
+
+52,728 comment lines (16.5%), 37,841 doc-comment lines (71.8% of comments).
+The `// SAFETY:` comments (~1 per unsafe block) and invariant explanations are
+the best documentation in the repo — **keep them**. The liability is module
+essays that restate sibling essays and rot: `textures/mips.rs:1` is a 227-line
+essay (8% of that file), `descriptors/stage.rs:1` 123 lines, `upload/pieces.rs:1`
+111, `host/flights.rs:5` 98, plus 77 blocks ≥25 lines in luna-gpu alone.
+Move essays to `docs/` (they're architecture docs wearing code comments),
+cap module docs at ~15 lines, keep SAFETY/invariant comments in place.
+Est. −6,000…−10,000 comment lines in luna-gpu, zero behaviour risk. luna-game
+is worst by ratio (25.1%, `hooks.rs` 45% comments).
+
+### 3.7 Unsafe surface (totals, so nobody has to guess)
+
+2,859 `unsafe {` blocks, 192 `unsafe fn`, 140 `unsafe impl`, 270 `transmute`,
+4,161 `*const/*mut` mentions, 287 `from_raw`, 12 `MaybeUninit` (exemplary where
+used). Clippy flagged real clarity bugs: `pub fn` in `dlss.rs:1289,1299,1311,1335,1590`
+dereference raw pointers without being `unsafe fn`. Given `undocumented_unsafe_blocks`
+is explicitly allowed in workspace lints (`Cargo.toml:62`), tighten to deny
+for `luna-gpu`/`luna-loader` new code. Error types: 124 `Result<_,String>` +
+46 `.map_err(|e| e.to_string())` — stringly errors in shader/pipeline paths
+(clips `Err`-variant size; `descriptors/stage.rs:1726` clippy: Err very large).
+
+### 3.8 Tests & benchmarks
+
+1,479 `#[test]`s, 48 `#[ignore]`d (mostly honest hardware gates). Inline
+`#[cfg(test)] mod` ≈32k lines (10.1%) + 15 test-named src files = 13,385 lines
+(`opt/tests.rs` 5,211 alone) + `tests/` dirs (luna-shader 1,250). Test volume
+is justified by invariant density; placement (trailing 1,500-line mods inside
+prod files) is the problem — sibling `tests.rs` files (pattern exists:
+`descriptors/read_tests.rs`, `list/wait_tests.rs`) fix navigation for 0 LOC.
+**Benchmarks: none.** No `benches/`, no criterion, 12 `fn bench*` ad-hoc
+(broken `descriptor_locks.rs`, `console_insn.rs:922` bench-as-test). The
+project once had per-module synthetic A/B bench fns across 15 gpu modules —
+deleted as dead in `2931f07f` (1,156 lines) rather than wired into CI, which
+is exactly backwards for the stated FPS goal. For a
+30→60 FPS project this is the process hole: the README's "+12% median FPS"
+(`README.md:107`) is not reproducible from the tree. Add criterion benches for
+the 4 kernels that matter (shader translate+opt, descriptor stage/bind,
+texture detile, bcpack decode) before any §4/§5 perf item can be claimed.
+
+## 4. `crates/luna-gpu` (159,960 lines, 148 files) — deep dive
+
+Top 11 files = 37% of crate (`draw.rs` 9,028; `shadow.rs` 6,431;
+`descriptors/host.rs` 6,192; `host.rs` 6,161; `rt.rs` 5,330;
+`textures/events.rs` 4,977; `pipeline/make.rs` 4,922; `resource.rs` 4,753;
+`list.rs` 4,090; `host/list.rs` 3,878; `upload/heapfeed.rs` 3,438).
+Diagnostics-only modules = 6,715 lines (11 files gated
+`#[cfg(feature="diagnostics")]`, but 1,689 cfg-mentions are woven through prod
+files and 69 lines carry `allow(dead_code)` — 42 of them
+`cfg_attr(not(feature="diagnostics"), allow(dead_code))` — keeping diagnostics
+fns compiled in release (§13.3 traces what still runs). God-module SRP failures, hot-path allocs and D3D12 spec
+risks are itemised in the table below (file:line evidence; FPS = recording-thread
+CPU unless stated). The crate's blob scoping (PR #376) is correct — keep (§11).
+
+| # | Finding | Evidence | Fix | ΔLOC | Risk |
+|---|---|---|---|---|---|
+| G1 | Range subtraction implemented twice; value-owned API forces clones on shadow hot path | `shadow.rs:737` allocates+sorts from owned `Vec`; `busy` Vec re-collected per refresh (`:3045`) then cloned into `outside(…)` at `:3057,3064` (diagnostics), `:3069` (finals-touch), and **per-range in prod** `:3365`; allocation-free twin `upload/heapfeed.rs:992-1104` hand-rolls a 118-line smallvec+iterator | One lazy `gaps(from,to,skip:&[..])` in `regions.rs` + TLS scratch stack array (pattern proven at `heapfeed.rs:997`) | −120 net | Low-med (preserve sort contract) — **best FPS/LOC in the crate**; est. 0.1–0.5% frame CPU in streaming scenes |
+| G2 | `dynamic()` slot search is O(slots) under the heap lock, worst-case whole-ring scan holding the lock | `descriptors/host.rs:1069-1115`, `free_run` `:6108-6125` over `taken:&[bool]` | `Vec<u64>` bitset freelist, 64 slots/word; reuse `free_run_tests` as oracle | +30/−20 | Med (wrap semantics; tests exist) |
+| G3 | Every uncached shadow `find` = global `RwLock<BTreeMap>` read; any mutation bumps `OPENED` invalidating all TLS kept-answers (4/thread) | `shadow.rs:3642-3656`, `KEPT_ANSWERS:3724` | 256-entry direct-mapped TLS cache keyed `(addr,len)` validated by generation (generalise `Kept` at `:3679`); BTreeMap stays as backstop | +60 | Med (generation semantics exact) — biggest streaming-scene win |
+| G4 | Descriptor striping hashed mode exists but default is 64 low-bit locks (slots 0,64,128 alias); env re-read per heap creation | `descriptors/host/stripes.rs:35-37`, `descriptors/host.rs:547-550` | Default = mode 1 (1,024 hashed); cache env in `OnceLock` | −10, −8B/slot heap mem | Low (code+tests exist) |
+| G5 | Heap construction churns per-slot `Vec<Mutex>`×2 + 3 atomic arrays (~48 MB churn at 1M slots) | `descriptors/host.rs:562-597` (incl. duplicate-purpose `null_kind`/`view_null_sig` `:567,570`) | Single `Box<[…]>` allocations now; sparse map only for written slots later | −40 now | Med |
+| G6 | `release()` does ~12 lock/unlock cycles per list recycle; `own_use` linear scan + Arc clone; `own_back` allocs barrier Vec per close | `host/list.rs:1832,1882-1946`, `:2109-2117`, `:2135` | Batch under one lock acquisition; per-list state type (§G9) | −80… | Med |
+| G7 | Prelude per-submission: 3×`Vec::new` + collect + linear dedup scans | `host/list.rs:2279-2304` | Scratch buffers on `HostList` (reuse pattern `Scratch:692` already in file) | −40 | Low |
+| G8 | `Instant::now()` per heapfeed announcement (unconditional) | `upload/heapfeed.rs:1176,1206` | Diagnostics-gate the timing | −2 QPC/announce | Low |
+| G9 | **D3D12 spec risk:** enhanced vs legacy barriers segregated by convention on identical `Arc<HostTexture>` type; unbracketed layer reads assume GENERIC_READ/COPY_SOURCE | `barriers.rs:31-61`, `host/list.rs:2123-2144` | Distinct `LayerTexture` wrapper type; GBV soak test for unbracketed reads before calling it safe | +80 (types) | Med — correctness, not perf; do regardless |
+| G10 | Boilerplate ×N: COM null-desc guard ×5 identical + ×4 near; `D3DCompile` ×9; root-sig literals ×6; EVER/LAST delta ×4; draw-tail ×3 | `list.rs:837`, `pipeline.rs:859…`, `host/list.rs:308`, `rt.rs:3842`, `draw.rs:5779…` | Helpers/macros per pattern, one PR each | −250…−350 | Low each |
+| G11 | `COPY_MEMO` subsystem (~210 lines, default-off, unproven benefit) + `HEAP_CHECK` follow apparatus (~600 lines in prod file) | `descriptors/host.rs:2831-3038`, `upload/heapfeed.rs:1565-2200` | Measure or delete; move diagnostics apparatus behind `#[cfg]` | −800 or keep-with-data | Med (needs A/B) |
+| G12 | Blob/manifest key hygiene split-brain: `key_of_described` hashes without length prefixes + hex-String-then-truncate; `retain()` dual bookkeeping can desync byte accounting | `pipeline/make.rs:382-397`, `blobs.rs:143-162,430-437` | `[u8;32]` digest keys, length-prefix everywhere, store size in map value; version the key format | −30…−60 | Low-med (persisted format — version it) |
+| G13 | `prepare_host()` mutates process env (`set_var VKD3D_CONFIG`) on a prose safety argument | `pipeline/blobs.rs:347-350` | `debug_assert!` ordering (pre-device, pre-spawn) | +3 | Low |
+
+Landing order (each = own PR with issue + A/B per AGENTS.md): G4 → G1 → G2 →
+G3 → G10/G11 (mechanical) → env registry (§3.1) → G9 → G5/G12 (versioned).
+**Collision warning:** the concurrent agent is currently editing 22 files in
+this crate (incl. `shadow.rs` −636 lines uncommitted) — sequence after it lands.
+
+## 5. `crates/luna-shader` (64,291 lines, 62 src files) + cache keying
+
+Size map: `emit/lower.rs` **10,008** (+ `#[path]` children `alu` 2,644 / `mem` 1,946 /
+`tex` 1,811 / `perm` 930 / `tests` 1,130) · `bitcode/opt.rs` 4,370 +
+`guarded_facts.rs` 579 · `sites.rs` 3,109 · `structure.rs` 2,430 · `resource.rs`
+2,408 · `ir.rs` 2,158 · `bitcode.rs` 1,674 · `sites/table.rs` 1,610 (data) ·
+`shader.rs` 1,570 · `emit/mod.rs` 1,263 (32% comments) · `gfx10/opcodes.rs` 1,315
+(generated from Mesa's `aco_opcodes.py`). Test ratio is healthy (opt tests 5,211 ≈
+1.05× opt prod, reference-model stress tests, random-module digest oracle) —
+placement, not quantity, is the problem (S3 below).
+
+| # | Finding | Evidence | Fix | ΔLOC | Risk |
+|---|---|---|---|---|---|
+| S1 | **9 of 10 `with_*` thread-local wrappers are not panic-safe.** Only `with_split_joins` uses a Drop guard (with test). Bare set/restore in `with_made`, `with_console_branches`, `with_local_waves*`, `with_lists`, `with_quad_mask`, … **Pass-2 correction:** shader workers do *not* catch panics (bare calls `pipeline/make.rs:2596,2980`) — a lowering panic kills the worker and, inside `Pending::make`, never sets `done`: title thread hangs forever. (Stuck-flag-on-reused-thread remains a hazard for any future catching caller.) 35 `unreachable!()` in the lower family are panic sources. **New P0.** | `lower.rs:2618-2750`, `ir.rs:786`, guard at `lower.rs:1415-1424` | `with_flag(LocalKey<Cell<bool>>, bool, f)` Drop-guard helper **plus** catch-and-refuse (`Unsupported`) in both worker loops | −120 | Low |
+| S2 | `CompileTarget` snapshots globals while translation reads live atomics — **pass-2 verdict: not live in the Run path** (every snapshot probes/`host()`s first; setters run inside `create()` before `Ok`). Residuals: redundant live-wave32 key byte (dual truth), probe `Once` consumed on `None`, probe depends on `shader_replace::open()` ordering. See §13.1. | `target.rs:29-55`, `shader_cache.rs:50-73,109`, `device.rs:666-754` | Delete redundant byte; assert `open()` before probe; long-term thread target through `Parts` | −5…−300/+200 | Low (was Med) |
+| S3 | `sources()` embeds test files (393 KB: `opt/tests.rs` 216 KB, `buffer_tests.rs` 117 KB, `lower/tests.rs` 50 KB, `load_tests.rs` 10 KB) — **any test edit invalidates every shader cache entry**. Exclusion is a fragile first-line string match (`"// The entries of "`): a code file with that header is silently excluded → stale reuse (correctness); a data file missing it → whole-cache bust. Embedded total 46 files / 2,478,608 B. ADR‑0003's "structurally impossible" overclaims. | `build.rs:13,42,61-65`, `lib.rs:42`, `tests/sources.rs:43-57` | Build-time **digest** (§10.2) + path-based exclusion (`emit/by_hash/*.rs`, `sites/table.rs`, `*tests.rs`); header becomes documentation only | −393 KB binary | Low |
+| S4 | Dead OPT pass: `elide_masked_selects` (304 lines, `#[allow(dead_code)]`, zero call sites) + helper `is_pure_lane_scalar_op` (~50). Its named test actually exercises the successor path → false coverage | `opt.rs:746-1104`, `optimise():569-571`, `opt/tests.rs:498` | Delete after digest-benchmark check (`opt/tests.rs:868-892`) | −350 prod, ~−100 test | Low |
+| S5 | `by_hash` rules re-hash the **full container ≥10× per translation** (BLAKE3 each); one program's treatment spans up to 5 files / 14 data files / 9 linear lists; three key spaces (CODE len+FNV, TABLE DXIL-blake3 prefix, container blake3) must be preserved verbatim or every key changes | `by_hash.rs:429-432,118-124,455-539`, `mod.rs:556,582-696,1089`, `shader_cache.rs:111` | Compute one `ProgramSpec` once in `emit()`, carry in ctx (with S9); collapse 3 `Entered*` guard types | −300…−450 net, −~9 hashes/form | Med-High (bump `rules_for` tags) |
+| S6 | OPT perf: dominator tree rebuilt every round (×4), `resolve()` chains without path compression (quadratic in fold-chain length), depth-8 bound recursions unmemoised (~3⁸/query worst case), `InstSet::clear()` full fill per block | `opt.rs:486-494,556-611,1105-1183,2149,2270,340-345` | Path compression in final remap (~15 L) + per-round memo keyed `(V,depth)` (+~50); gate on the ignored release benchmark — run it, don't merge on intuition | +50…+100 | Medium |
+| S7 | OPT correctness rests on name/attr heuristics, no execution proof: `FIXED` aliasing (no buffer stores ⇒ **every** buffer read hoisted — the one assumption to verify against `shader.rs` view kinds), `effect()` trusts lowering attrs, `canonical_cmp` float-opposite symmetry via `15−p` | `opt.rs:37-46,2830-2866,535-552,400-448` | Verification pass + table-driven assert vs `bitcode.rs` pred consts; tests only | — | — (miscompile class) |
+| S8 | `lower.rs` monolith: 203 `inst.name()` string dispatches, 197 `starts_with(`; f32/f16 unary-opcode tables duplicated (rsq/sqrt/log/exp/…) | `alu.rs:662-671,1733-1742`, `valu_op` 935 L, `image` 814 L | Suffix-stripped table (−40…−80, Low); split families into child modules. **Not** a typed-opcode-enum big-bang (LOC-neutral, touches everything, High risk) | −150…−300 incremental | Med |
+| S9 | 21 `thread_local!` blocks bypass the existing `Parts` ctx; flags must persist across form retries (nesting is load-bearing) | `lower.rs:97-108,2599-2755`, `by_hash.rs:183` (`current_hash()` exists yet unused by callers) | Phased: S1 helper → `ProgramSpec` TLS → maybe flags onto `Lower`. Not one PR | −250…−450 (with S5) | High if rushed |
+| S10 | Cache-input copy: `[...parts, container].concat()` copies the whole container per translation; `luna-pipeline` hit path is `is_file()` only (no fsync/integrity — mitigated by downstream decode-validate) | `shader_cache.rs:166`, `cache.rs:54-58,91-103` | Stream hash prefix into `CacheKey` (API takes parts); document "advisory cache" or add size check | −alloc/container | Low-Med |
+
+Modern-Rust verdict for this crate: already idiomatic (let-else, exhaustive
+destructuring in key feeders — keep, it's what prevents S2-class drift,
+`OnceLock` caches, zero macros). Do S1/S3/S6; don't introduce macros for the
+`Entered*` guards or opcode enums, don't sort the ≤51-entry hash lists
+(linear `contains` is fine against BLAKE3 costs), don't replace `InstSet`
+with allocating keys. Comments here are mostly load-bearing (by_hash tables
+are the audit trail for exceptions — `whole.rs` 86% comments is *correct*);
+safe trim ≈300–600 lines only. Wave handling is genuinely adaptive on the
+translator side (`HOST_MAX_WAVE`, 5 wave64-on-wave32 `Rule` forms) — the
+replacement HLSL is not (§8, F12). No provably dead hashes found; add a
+duplicate-hash test for `sites::TABLE` (first-match `find` would silently
+shadow) and an out-of-tree corpus liveness check.
+
+## 6. `luna-hle` / `luna-loader` / `luna-formats` / `luna-game` / `luna-core` / `luna-pe` / `apps/luna`
+
+### 6.1 God files & concentration
+`modules/gameinput/` = 12,383 lines + `gameinput.rs` 1,992 = **14,375 (27% of luna-hle)**
+for one API area. Worst files: `gameinput/mouse.rs` **5,387** (bindings+profiles+INI
+R/W+RawInput+window routing+poll in one file; 3,457 prod / 1,930 test),
+`gameinput/playstation.rs` 2,845, `audio.rs` 2,618, `dstorage.rs` 2,586,
+`xasync.rs` 2,328, `xmem.rs`
+2,277. Settings sprawl: `luna-hle/src/settings*` 7,243 lines + `luna-game/settings.rs`
+569 + `luna-core/title.rs` 200 ≈ **8,000 lines across three crates**, with options
+bound in three places (env reads in `mouse.rs:1051-1064`, a 24-entry table in
+`settings/extra.rs:44-173`, the game catalog's `env: Some(…)` at
+`luna-game/settings.rs:140+`). Split `mouse.rs` → `bindings/profiles/capture/poll`
+(bcpack's sibling-tests model, §6.5) and put settings schema in exactly one crate.
+
+### 6.2 Env sprawl, part II (adds to §3.1)
+Union of normalised suffixes in hle+loader+core+formats+game ≈ **91 distinct**;
+each accepts **three** prefixes: `LUNA_`, `LARP_`, and an undocumented legacy
+**`DARNER_*`** at 9 sites bypassing `brand` entirely (`modules/mod.rs:82`,
+`dstorage.rs:237,611`, `mouse.rs:43,1052,1058,1061,1064`, `theme.rs:62`) —
+effective accepted names ≈190. Bool parsing exists in **≥5 dialects** (canonical
+`switch::said` unknown→On+warn; `config::parse_bool_*` unknown→default — duplicated
+inside luna-core itself; `audio::env_switch_on` any-non-off→on silent;
+`playstation::parse_flag` reads raw `std::env::var` so `LUNA_` is invisible;
+`mapmouse::var_is`; `mod::trainer_said` only `"1"`). Registry fix (§10) must audit
+each site's current unknown-value semantics (existing `switch.rs` tests are the spec).
+
+### 6.3 Thread model & polling (real FPS-adjacent waste)
+- **SDL thread ticks at 1 ms forever** (`sdl.rs:45,425-428`): 1,000 wakeups/sec
+  including idle/no-pads. Events are disabled so polling is forced — raise to
+  ≤8 ms (hub poll parity) after latency A/B.
+- **Two GameInput threads both sleep-poll 8 ms** (`gameinput.rs:895-922`); the
+  rumble thread only swaps atomics — make it Condvar-driven, merge the threads.
+- **APU/DSP disconnect waits busy-spin `yield_now()` up to 5 s on the title's
+  thread**, then deliberately leak the connection (`apu.rs:407-413,410`,
+  `dsp.rs:311-316,319`). Replace with Condvar wait; keep leak-on-timeout explicit.
+- **xasync spawns a fresh OS thread per delayed callback / work item /
+  termination batch / cancel** (`xasync.rs:185,469,676,1159`) despite existing
+  serialized-port workers (`:292-306`) and an unbounded overflow pool (`:389-393`).
+  Route through the ports; ordering semantics are test-covered (`:1500-2328`).
+- Correct patterns to copy: DStorage/APU/DSP Condvar+mpsc blocking, XMA
+  `park_timeout(2ms)` with reused Vec, gated `waits.rs` spin (off by default).
+
+### 6.4 Duplication & layering
+- **APU≡DSP near-clones:** identical `asynchronous()`, `workers()` mpsc pools,
+  priority raise, `unsafe impl Send for Job`, spin waits (~80–100 dup lines each).
+  One shared audio-worker module in luna-hle.
+- Lock-poison idiom in hle: 132 inline sites **plus** 8 hand-rolled helpers
+  (`mapmouse.rs:185`, `audio.rs:51`, `gameinput.rs:841`, …) **plus** 22 plain
+  `.lock().unwrap()` — three spellings, same helper (§3.2 fix covers all).
+- **Layering inversion:** `ps5_rumble.rs` (145) + `vehicle_notch.rs` (315) are
+  title/DualSense detours living in generic `luna-loader`, called only from
+  hle `playstation.rs:224,642`. Move to `hle/gameinput/` via loader's pub detour API.
+- `luna-hle/lib.rs:47-77` re-exports ~25 `luna_gpu::*` items — hle is a façade
+  for gpu; apps should import gpu directly. Missing `module()` registrations:
+  13/30 `pub mod`s in `modules/mod.rs` have none (registration via 3 mechanisms).
+- Build hash `b99f876b…` duplicated in ≥4 files (`loader/hooks.rs:7`,
+  `hle/vehicle.rs:36`, `game/lib.rs:48`, `game/hooks.rs:1344`, + apps) though
+  `luna-game` owns build identities by charter. One const, one home.
+- Name collision: `hle/.../gameinput/playstation.rs` (HID pads) vs
+  `game/prompts/playstation.rs` (glyphs). Rename one.
+
+### 6.5 Errors, unsafe, dead code (these crates)
+- **Four error styles:** luna-pe thiserror (exemplary; wart: `Malformed(String)`
+  via `e.to_string()` at `lib.rs:30` discards source — use `#[from]`),
+  luna-loader hybrid anyhow-inside/thiserror-outside (undocumented policy —
+  document it or pick one), luna-hle **stringly** (`Result<_,String>` ×10 in
+  `mouse.rs:1295-1900`, HRESULT consts redefined per module), luna-formats
+  **three styles in one dep-free crate** (`bcpack`/`xma` identical manual
+  `Error(&'static str)` dup; `texture::Error` has *no Display impl at all*;
+  `gfx` returns `Option` everywhere). Unify formats under one thiserror type (−~30).
+- Unsafe: hle 868 matching lines, loader 297; **file-wide
+  `#![allow(clippy::not_unsafe_ptr_arg_deref)]` in ~25 HLE files** — 553
+  `extern "system" fn` signatures are safe fns derefing raw title pointers;
+  contract lives in prose. Inline asm `gs:[0x58]` TLS reads duplicated in 4
+  loader files (`threads.rs:310`, `crash.rs:613`, `replay.rs:89`, `tls_watch.rs:182`).
+  Counter-keepers: luna-pe **zero unsafe**, formats 20 lines.
+- Prod unwrap risk is ~4× smaller than raw counts (83 prod / 375 test unwrap)
+  but real: `texture.rs:735,748` expects on the texture hot path (invariant at
+  `offset():716`, two calls away), `after.rs:47` expect inside asm callback.
+- **Dead:** `luna-game/src/dof.rs` (208 lines) declares itself dead
+  ("there is none yet", zero callers) — delete or gate. `early_pipelines` txt (§2.5).
+  **Data provenance:** `bcpack-tables.bin` (78 KB, live, `include_bytes!`) has
+  **no generator/checksum in repo** — add regen+blake3 test. `subrender_table.rs:1`
+  admits a scan script that isn't in the tree. And `bcpack.rs:44`:
+  `IDENTITY` embeds the **70,375-byte bcpack.rs source itself** (+`BUILTIN`) into
+  the binary purely for cache hashing at `store.rs:215` — same disease as §5's
+  `sources()`, same cure (32-byte digest const; comment edits currently bust the
+  whole texture store). luna-game `hooks.rs` is 45% comments (1,008/2,240).
+- `luna-hle` dev-depends on `luna-game` to test settings catalogs — the settings
+  seam is in the wrong layer (should test via `TitleAdapter` in core, §6.1).
+  `luna-formats/lib.rs:3-6` doc still says codecs are "Planned" (implemented).
+  `luna-pe` has two PE parsers (`object`-based `image.rs` + hand math in
+  `layout.rs` used by loader patching) — drift risk (§10: one parser).
+
+### 6.6 `apps/luna` (15,817 lines incl. build scripts) — test deserts in the riskiest files
+92 `#[test]`s. **Zero-test files:** `copyback.rs` (593 L, 24 unsafe blocks),
+`pieces.rs` (534, 19), `subrender.rs` (813, 27, SAFETY ratio only 56%),
+`hud_virtual.rs` (209, 9), `census.rs` (124; silently drops walk errors `:37`,
+opens each file twice `:40,43`), `inspect.rs` (153, no module doc),
+`shader.rs` (236) — 2,662 untested lines. Near-zero: `mips.rs` 2 tests/2,754 L,
+`heap_events.rs` 2/1,693, `hooks.rs` 8/3,074 (31 pub hook installers + dozens of
+`static AtomicUsize` originals — split by subsystem, 0 net LOC). `run()` is a
+~300-line god function (`run.rs:7-309`) ending in a 35-call hook cascade mixing
+fallible and failure-swallowing installers. Exemplary counter-examples:
+`ziplogs.rs` (22 tests; but hand-rolled ZIP+CRC32 stored-entry writer
+`:300-519` — `zip` crate over existing `zlib-rs` nets ≈−80 and compresses),
+`mods.rs` (19). `build.rs` ignores `CARGO_TARGET_DIR` (hardcodes
+`repo/target/shader-replace:153`; honour the env var), mtime staleness is
+clock-fragile (§8), thread pool masks poison with `lock().unwrap()` (`:232`).
+
+## 7. `luna-pipeline` + `luna-tracy`
+
+`luna-pipeline` (360 lines) is the model crate: single-flight coalescing +
+atomic publish (`cache.rs:50-104`), proper tests for the race cases. Reuse its
+`Flight` pattern instead of per-crate reinventions. `luna-tracy` (522 lines,
+12 `macro_rules!` pairs for on/off builds) is justified — one crate owns the
+`zone!` surface; keep. Note both are ≈880 lines combined of the 319k; the bloat is not here.
+
+## 8. Vendored code & replacement shaders
+
+**Vendored (14,651 lines tracked as source):** `d3d12ma/D3D12MemAlloc.cpp`
+(10,698) + `.h` (3,693) — AMD's D3D12MA, compiled via `cc` in
+`crates/luna-gpu/build.rs` with a 216-line hand-written `shim.cpp`;
+`src/nis/NIS_Scaler.h` (1,053) + `NIS_Main.hlsl`, embedded via `include_str!`
+and runtime-compiled (`sharpen.rs`). Options, honestly traded:
+- **Keep D3D12MA vendored** (reference implementation, MIT, battle-tested) but
+  track upstream via submodule/vendor-branch so updates aren't manual 14k-line
+  diffs; pin the version in `NOTICES.txt` with an update cadence.
+- **`gpu-allocator` crate (0.28.x, pure Rust, D3D12 backend exists)** replaces
+  the C++ entirely (−14.4k tracked lines, −`cc` build dep) at the cost of a
+  less-proven allocator on your exact driver matrix. Worth a spike branch with
+  VRAM/fragmentation A/B; not a blind swap.
+- NIS scaler: it's a fixed upscaler kernel; if §8's FG consolidation keeps
+  FSR/NIS as the non-DLSS path, keep the header; else delete with `sharpen.rs`
+  consolidation below.
+
+**Replacement shaders (634k lines, 46.2 MB, 87 `.hlsl` + sidecars):** classified
+by header — **85.4% machine-generated** (55 files, dxil-spirv → SPIRV-Cross →
+HLSL, hand-edited after), ~6.6% other decompiled translations, **only ~2.5%
+hand-written** (11 files, 16k lines). They compile via `apps/luna/build.rs`
+(mtime-incremental, 4-way pool). They are **not line-reviewable** and should not
+be: review burden belongs on (a) the build/loader contract
+(`shaders/replace/README.md`, `shader_replace.rs`), (b) per-hash DXIL
+before/after on change, (c) shared helpers. Process defects, worst first:
+**(1) No regeneration script exists** — provenance is a manual runbook
+(`README.md:52-57,262-274`); when the translator changes, 634k derived lines
+age silently and failure surfaces only as runtime refusal logging. Check in a
+dxil-spirv/SPIRV-Cross regen script + an interface-drift test for the 10
+programs that have both by-hash rules and replacements (their rules are
+load-bearing for the binding interface — do not delete as "redundant").
+**(2) Every shader compiles twice** (1M + 2M heap variants, ~176 dxc jobs cold,
+~1 GB peak) and incrementality is all-or-nothing: touching any `.hlsli`
+anywhere rebuilds everything (`newest_include:166-167` vs per-file deps;
+`trace_shadow_rays.hlsli` is included by only 5 files). Per-file dep tracking
+is a large pure build-time win. **(3)** mtime staleness + output-dir rerun
+trigger (documented double-run hack, `build.rs:22-26`) + ignoring
+`CARGO_TARGET_DIR` — content-hash inputs instead. **(4) Wave lock-in:** 68
+files hardcode `[WaveSize(32)]`, zero `[WaveSize(64)]`, while the translator
+adapts dynamically — fine on NVIDIA, a baked-in assumption if wave64/AMD is a
+target (fix = build variant like `heap-2097152`, not hand edits). **(5)** 6,678
+literal `2097151` clamps coexist with layout macros — verify `t253` allocation
+in luna-gpu; macro-ize at regen time, never by hand-editing generated files.
+The model to copy is `trace_shadow_rays.hlsli` (686 lines shared by 5 programs
+with documented diffs); the big RTShadowTrace families are SSA-renumbered
+per decompilation (Jaccard 0.01–0.02) so textual dedup is *not* available —
+a shared declaration-boilerplate include saves only ~0.4–1.1%. Repo-size note:
+46 MB of HLSL in git history is permanent; keep HLSL as the auditable source
+(no compiled `.dxil` alongside — AGENTS.md bans binaries).
+
+**FG/upscaler sprawl (12,065 lines):** `dlss.rs` 1,986 + `dlssfg.rs` 2,865 +
+`slfg.rs` 1,304 (+`abi` 803) + `mfg.rs` 1,159 + `mvfg.rs` 674 + `fsr.rs` 554 +
+`fsrfg.rs` 380 + `ffx.rs` 438 + `sharpen.rs` 1,320 + `reflex.rs` 582. Four FG
+implementations (Streamline `dlssfg`, own `slfg`, `mfg`, `mvfg`/`fsrfg`) plus
+two upscalers. At ~30 FPS base, FG multiplies artifacts on a shaky frame; the
+engineering priority is base FPS (§4). **Decision needed:** keep one FG path
+per vendor (Streamline on NVIDIA, FSR-FG on AMD) and delete/freeze the rest
+(−6,000…−8,000 lines), or document why each survives with its own env surface
+(`FG_BACKEND`, `MFG_UNLOCKER`, `SL_*`, `MVFG_OFF`, `FG_HUDLESS`, `FG_PACE_MADE`…).
+Also: replacement HLSL for MVFG is embedded as a string (`mvfg.rs: include_str!`)
+while replace-shaders compile at build time — two shader strategies; unify on
+build-time dxc.
+
+## 9. Build, CI, tools, docs, launchers, locales
+
+**Build graph.** `cargo check --workspace --all-targets` ✅ (8s warm);
+clippy ✅-ish (73 warning lines, §3.7). Real costs: dual windows crates (§3.4),
+`luna-shader/build.rs` embedding 2.48 MB of `include_str!` (compile/link tax on
+every luna-shader rebuild — §5 fix removes it), dxc-at-build for 87 shaders
+(§8), `cc` C++17 for D3D12MA. `rust-toolchain.toml` pins 1.98.1 vs
+workspace `rust-version = 1.88` (10 minors apart; the 1.88 MSRV is never
+CI-tested — CI floats `@stable` and README tells users to override the pin to
+`stable`). Pick one story: raise MSRV to the pin or add an MSRV job. Profiles `diag`/`tracy`
+inherit release without `debug=false` care — fine, but `debug="line-tables-only"`
++ thin-LTO is the shipping config; document expected binary size so regressions
+are visible. `Cargo.lock` (22 KB, ~90 pkgs) is sane — the dependency surface is
+not the problem; the *duplicated internal* surface is.
+
+**CI (`.github/workflows/ci.yml`, 177 lines).** Strengths: hygiene job
+(binary guard, Trojan-Source scan, LF check, locale JSON validation), PR #376
+test as a named step, docs-only fast path. Gaps: **no `cargo fmt --check`, no
+clippy gate** (hence §2.7/§3.7 drift), no bench regression job, inline Python
+heredocs in YAML (untestable, unlintable — move to `tools/` scripts with
+tests), `fetch-depth: 0` everywhere (slow/history-hungry; only the binary-guard
+diff needs base..head), triggers reference `amd-test`/`linux-test` branches and
+a `linux/` dir that don't exist in this tree (guarded no-ops — delete or
+restore), serial `cargo test` (adopt `cargo-nextest` + `sccache` with GHA cache;
+typical 2–4× on test wall-time). The supply-chain Python is good policy trapped
+in the wrong file. Further: **actions unpinned** (`checkout@v4`,
+`dtolnay/rust-toolchain@stable`, `rust-cache@v2` — ironic under the repo's own
+`goal:security-ci`), **no `timeout-minutes`** (6 h defaults), **no
+`dependabot.yml`/`cargo-deny`**, Python test suites (68 tests) and
+`tools/audio-tests` never run anywhere, locale *key-parity* unchecked on the
+docs-only fast path (syntax only), redundant compiles (test → re-test →
+check-diagnostics → test-shader-diagnostics → release+LTO; `tracy`/`aftermath`
+features and both extra profiles never built in CI), and **no release workflow
+at all** — FULL/UPDATE zips + `configure.cmd`/`series-*.cmd`/`launch.ps1`
+referenced 37+/29+/14+/16× in docs have no generator in-repo; releases are
+irreproducible from source. Add a tag-triggered `release.yml`. Also stale:
+`tools/audio-tests/Cargo.lock` still names `larp-formats` (regenerate or delete
+with the tool, §2.4); `.gitignore` is 3 lines — add `descriptor_locks.exe`,
+`__pycache__/`, `*.report.json`, `*.log`, `game-dir.txt`.
+
+**Tools.** `tools/measure/` — producer missing (§2.4). `tools/frame-report/`
+(175-line Python + tests) — keep if used, else fold into `measure`. `tools/audio-tests/`
+— separate workspace that `#[path]`-includes `luna-hle`'s audio module and
+**`compile_error!`s on Windows** telling you to run the luna-hle tests instead
+(`src/lib.rs:6`); the primary platform is exactly where it can't run — fold
+into `luna-hle` tests with `cfg` stubs or delete. `tools/descriptor_locks.rs` —
+broken path (§2.4); fix the one path segment and keep (it's the only bench-like
+tool in the tree) or delete.
+
+**Docs.** `README.md` (180 lines) mixes user setup with a 20-line release
+changelog + per-issue war stories (`README.md:99-112`) — move changelog to
+`docs/releases.md` (exists, 50 lines) and keep README as setup+links. `docs/environment-variables.md`
+(49 KB) vs code: §3.1 census drift. `docs/launchers/` 6×~62-line near-clones
+(S/X × KBM/Xbox/PS differ in ~6 lines each) → one parameterised launcher +
+thin shims (−300 lines, one place to fix the UTF-8 game-dir dance), and fix
+`bin\larp.exe`→`bin\luna.exe` (§2.3). ADRs 0001–0004 are good format; 0002/0003
+decisions not yet true in code (§2.2, §5) — either finish them or amend with
+status. AGENTS.md/CONTRIBUTING.md/PR template: sweep per §2.3.
+
+**Locales — the clean corner.** 11 files × 498 message keys, exact key parity,
+enforced by `luna-core/build.rs` validation (duplicate-tag/key checks, key-shape
+rules). Keep the discipline; only the hand-rolled JSON parser behind it is the
+problem (§2/§5: replace 279 lines with `serde_json` build-dep + derive —
+`serde` is the one dependency worth adding there).
+
+## 10. Target architecture (what "clean" looks like, concretely)
+
+```
+apps/luna ──> luna-hle ──> luna-gpu ──> luna-shader, luna-formats, luna-pipeline
+    │            │             │                │
+    └────> luna-game ─────────┴──> luna-loader ─┘   luna-core (brand/config/switches/hash-alias)
+```
+(≈ today's graph, ADR‑0004 — keep it; the problem is intra-crate, not inter-crate.)
+
+1. **`luna-core` becomes the only place for:** brand consts (done), env registry
+   (§3.1: `Switches` struct, one parse at startup, generated docs), lock-ext
+   trait (§3.2), hash aliases (`rustc-hash`, §3.3). `luna-shader` depends on
+   `luna-core` (no cycle: core depends on nothing internal). Delete
+   `luna-shader`'s private env fns and `hash.rs` bespoke hasher.
+2. **Cache keys stop embedding source text.** `luna-shader/build.rs` computes a
+   blake3 digest of normalised translator sources (+ `CompileTarget` inputs)
+   at build time and emits `pub const BUILD_DIGEST: [u8;32]`; `sources()` (text)
+   is deleted. Excludes test files by construction (digest input = non-test
+   modules list), immune to CRLF (§2.1), −2.48 MB binary / link tax, no
+   per-process 2.48 MB re-hash. `pipeline/manifest.rs` + `shader_cache.rs`
+   consume the digest. The `tests/sources.rs` oracle becomes a digest-input
+   listing test (or is deleted — build.rs is the oracle now).
+3. **luna-gpu splits along existing seams** (no behaviour change): `draw.rs` →
+   `draw/{record,rect,diag}.rs`; `shadow.rs` → `shadow/{cache,refresh,report}.rs`;
+   `host.rs` → submission vs lifecycle/reporting; `descriptors/host.rs` →
+   heap-construction vs bind-path. Each god file already contains its seams as
+   section comments/statics clusters. Target: no file >2,500 lines.
+4. **FG consolidation decision** (§8): one path per vendor, rest deleted.
+5. **Module trees, not `#[path]`**: declare `lower/{alu,mem,tex,perm}.rs`,
+   `descriptors/{host,stage}.rs` as real submodules; sibling `tests.rs` files
+   replace trailing mega-mods (§3.8).
+6. **Benches in-tree** (criterion): translate+opt, stage/bind, detile, bcpack —
+   gate §4/§5 claims on them.
+
+## 11. Keepers — do not "clean up" these
+
+- PR #376 PSO blob scoping (`pipeline/blobs.rs:167-175`) + its CI-named test.
+- `luna-pipeline` cache (single-flight, atomic publish, race tests).
+- `shader_cache.rs` decode bounds (`Vec::with_capacity(n.min(256))`,
+  slot-range filters) — hand-rolled but careful; only the key input changes (§5).
+- mimalloc rationale in `apps/luna/src/main.rs` (documented tradeoffs; web-check:
+  mimalloc remains the right latency-sensitive default in 2026 — keep).
+- SAFETY comments, locale parity enforcement, `TitleAdapter` inversion
+  (ADR‑0004), checked-math discipline in `resource.rs`.
+- bcpack heuristic tables-as-data (with the §6.5 generator/checksum test added).
+
+## 12. Sequenced roadmap (each step = own PR, own A/B, per AGENTS.md)
+
+| Phase | Work | Est. ΔLOC | Risk | Verify |
+|---|---|---|---|---|
+| 0 | fmt commit; `.gitattributes` paths (+locales LF); CODEOWNERS fix; rename sweep (`-p luna`, launchers, templates); phantom-var doc fix (12 vars); fix-or-delete the 3 broken tools; orphan txt + dead `dof.rs` out of `src/`; policy fail-open fix (§13.2, +3 lines) | −600 (net, mostly docs/data) | Low | `cargo fmt --check`, launcher smoke, grep denylist |
+| 1 | **S1 `with_flag` + worker catch-and-refuse (§5/§13.1)**; RIP-relative relocation fix (§13.2, 3 lines); fence `DuplicateHandle` (§13.3 H5); cache-I/O fallback (§13.1 F7); env registry (§3.1/§6.2) + LockExt (§3.2) + rustc-hash alias (§3.3); bcpack digest-not-source (§6.5) | −800…−1,100 | Med (default-matrix diff test per var) | var-matrix test vs old parsers; panic-in-wrapper test (pattern exists: `buffer_tests.rs:1727`); unwritable-cache smoke |
+| 2 | G4 stripes default → G1 gaps → G2 bitset → G3 shadow TLS cache (after concurrent agent lands); SDL 1ms tick + gameinput thread merge + xasync spawn routing (§6.3, latency A/B); **present semantics H1–H3** (HRESULT backoff/recreate, tearing re-eval on monitor change, frame-counter poll fix H2) | −200, +150 | Med each | benches (§3.8) + PresentMon A/B; `free_run_tests` oracle; GBV soak for H6/G9 |
+| 3 | `sources()` → build-time digest + path exclusion (S3); delete dead `elide_masked_selects` (S4, digest-checked); serde_json in luna-core build.rs; apps build.rs per-file dxc deps + content hashes (F11) | −800, binary −2.48 MB | Med (cache version bump ONCE, noted FULL) | cold-cache translate DXIL byte-identical; opt digest benchmark unchanged |
+| 4 | FG consolidation (§8 decision) + windows-crate diet (§3.4) | −6,000…−9,000 | Med-high (feature decision) | per-vendor FG smoke; compile-time before/after |
+| 5 | God-file splits (§10.3) + `#[path]`→mods + test placement + essay→docs moves | −6,000…−10,000 (comments) | Low (mechanical) | bisect-clean per file; clippy/fmt gates in CI |
+| 6 | CI: fmt+clippy gates, nextest, sccache, pinned actions + timeouts + dependabot, drop dead branch/dir triggers, run Python suites; tag-triggered release workflow; bench job | — | Low | CI wall-time |
+
+Total realistic: **−12,000…−20,000 lines** without the FG deletion,
+**−18,000…−29,000** with it (essay→docs moves count as comments relocated, not
+deleted knowledge; ranges overlap phases, don't sum maxima). FPS: G1+G2+G3+G4 are the only items expected to move
+frame-time (streaming-scene CPU); everything else buys compile time,
+reliability, and reviewability — say so honestly in PRs.
+
+## 13. Second pass — connections & missed mistakes (new HEAD `6fe43c06`)
+
+Pass 1 measured size/structure well but read mostly *within* files. Pass 2
+traces cross-file cause chains (present → FG → fences → eviction clocks →
+cache keys → startup order) and re-verifies pass-1 claims (method note at end).
+New findings only; pass-1 items stand unless corrected here.
+
+### 13.1 Shader cache-key completeness, parser robustness, init order
+
+**S1 mechanism corrected (pass 2):** shader compile workers do **not** catch
+panics — they call `translated()`/`make()` bare (`pipeline/make.rs:2596,2980`).
+So the failure mode of the 9 unguarded `with_*` wrappers is not "stuck flag on
+reused thread" (that was pass 1's claim, via `shadow.rs:971` catch_unwind in a
+*different* worker pool) — it's worse: a lowering panic kills the worker, and if
+it happens inside `Pending::make`, `done` is never set and the **title thread
+waits forever** (`make.rs:1159`). Hang + lost workers instead of the designed
+`Unsupported` refusal. The stuck-flag hazard remains for any future catching
+caller (the one guarded wrapper's test doc explicitly designs for catching
+workers, `buffer_tests.rs:1723`). Fix unchanged (`with_flag` helper, §5 S1);
+severity up, mechanism corrected.
+
+**Cache-key completeness audit (mostly sound):** every prod translation input
+is keyed — wave bools, NVIDIA/f16, view limits, loop limit, shader_opt,
+by-hash rules digest, sites field-by-field (`by_hash.rs:455-539`,
+`sites.rs:432-527`), converter id+version+container. Two gaps:
+- **F1 (Medium-Low):** resolved `loop_report()` bool is in no key —
+  `CompileTarget` has no such field, `SWITCHES` carries only the raw env value,
+  and the effect is feature-gated (`mod.rs:179`, output at `lower.rs:9329`).
+  With `LARP_LOOP_REPORT=1` set, diagnostics and release builds compute the
+  same `build()` hash and serve each other's entries for ordinary programs
+  (bounded impact by design — stores go to a null slot; manifest *does*
+  separate features). The doc claim at `mod.rs:453` ("reads the feature
+  nowhere else") is false.
+- **F2 (Low, fragility):** `LUNA_HOST_FLOAT` is absent from `SWITCHES`
+  (`lib.rs:65-70`) despite its doc promising "every switch a translation
+  reads" — rescued only because `CompileTarget.host_float_bits` is hashed in
+  both caches. The manifest guard test enumerates only `SWITCHES`, so a future
+  field removal would silently reopen the hole.
+
+**Blob identity (sound, two Lows):** adapter identity hashes stable
+`adapterDevicePath`+vendor/device/subsys/revision, *not* LUID
+(`host/device.rs:435-525`, with LUID-invariance test); driver version from
+`CheckInterfaceSupport`, failure ⇒ in-memory-only blobs (safe). F3: PIX flag
+sampled once at device creation — timing-capturer-only attach leaves blobs in
+the `plain` folder while capturing. F4: Wine+PIX = one shared `blobs-pix`
+folder across vkd3d builds (refusal→recreate saves correctness, costs compiles).
+
+**Parser robustness — verified sound, untested by fuzz (F5):** dxbc/dxil/gfx10/
+native parsers have **zero file-reachable panics on 64-bit** (5 guarded expects
+on `.get()`-length slices; capped counts; incremental zlib to exact declared
+size ≤16 MiB). But there are **no fuzz targets, no proptest, no truncated-input
+tests** anywhere in the repo — robustness rests on this by-construction audit
+alone. The reachable panic class is downstream: ~140 non-test
+unwrap/expect/unreachable sites in lowering/opt asserting invariants, fed by
+crafted-but-decodable GFX10 (mod-supplied containers via `shader_replace`) —
+and per S1-corrected, the consequence is hang, not refusal.
+
+**Form ladder (verified sound):** deterministic order, monotonic widening,
+`BTreeMap`/sorted iteration (no hash-order nondeterminism), partial state
+drained on error (`NEEDS`, `LIVE_QUADS` reset, RAII thread-local restore),
+failures not cached. The one gap is F7: `cached()` propagates cache *I/O*
+errors instead of falling back to direct translation — a full/unwritable cache
+dir permanently fails every shader in-process (frozen `None` in `OnceLock`,
+`pipeline.rs:406`). Plus a diagnostics-only misattribution (`live_quads_fell_back`
+read stale after cache hits).
+
+**Wave simulation (new Medium/Low):** F8 — instructions inside an
+`s_or_saveexec` section are *skipped* (`lower.rs:4123`) with **no purity
+check**: a `buffer_store`/`ds_write`/`s_barrier` inside a section span silently
+vanishes (stores have no writes for the sim to mark `Unknown`). Title shaders
+won't hit this (compiler expansions are pure); crafted/mod shaders can.
+F9 — `combine()` folds `AddF` associatively with no tree-shape guard (the
+`buddies()` guard applies only to `AddH`), `MinF/MaxF` ±∞ identities:
+last-ulp/NaN-payload divergence vs console DPP is a false-proof class.
+F10 — `s_or_saveexec_b32` accepted in wave64 programs where sim assumes
+exec=all. Verified sound: unmodelled EXEC writes stop simulation; unmodelled
+DPP yields `Unknown`; prefix shapes re-verify lane sets.
+
+**Init order (S2 downgraded):** traced end-to-end — the pre-device snapshot
+hazard in §5 S2 is **not live** in the Run path: every snapshot path calls
+`host()`/`probe_view_limit()` first, and all `set_host_*` setters run inside
+`create()` before it returns (`device.rs:666,703,724`; `run.rs:47-49` →
+`device.rs:19-32` → `manifest.rs:450,488` → `shader_cache.rs:69`). Residual
+fragilities: probe `Once` consumed even when `host()` is `None`
+(`descriptors/host.rs:320` — dead state either way); wide-heap probe decision
+depends on `shader_replace::open()` having run first (`run.rs:49` today; probe
+doesn't call `open()` itself, `shader_replace.rs:345`); `OPTIONS1` query
+failure silently treats host as wave64 (`device.rs:661` — fail-visible via
+`E_INVALIDARG`, not silent). The `translate` CLI legitimately differs from
+in-game output for wave64 (never sets host caps) — document, don't fix.
+
+### 13.2 Loader/HLE races, ABI, settings/mods/policy
+
+**HIGH (latent, generic detour path) — RIP-relative trampoline relocation is
+wrong when trailing bytes follow the displacement.** `replay.rs:320-325`
+collects any IP-relative operand without checking for trailing immediate bytes;
+`detour.rs:130` computes the target from instruction start + 4. For
+`mov dword [rip+disp32], imm32` (`C7 05 …`) or `cmp [rip+disp], imm8` the correct
+base is instruction *end* — the trampoline aims 4/1 bytes off and
+reads/writes the wrong global. Current replay targets have plain prologues;
+the generic `detour_found`/`replay_install` API is wrong for the general case.
+Fix: compute RIP as `len + ins.len()` (iced-x86 gives `ins.len()` — the data is
+already in hand at `replay.rs:317`).
+
+**Detour patching (Medium, latent):** byte-by-byte non-atomic writes (`E9`, disp,
+`0xCC` fill — `detour.rs:166,259,329`, `callhook.rs:128`), no SuspendThread, no
+int3-first two-phase. Safe today only by install-order convention (all installs
+before `spawn_main`, `run.rs:231-296`); the API doesn't enforce it — a late caller
+tears a live instruction. "Branch into displaced bytes" check (`replay.rs:338`)
+covers only near branches from within the replayed range; calls/indirect/other
+functions landing mid-displaced-bytes hit `0xCC`. **SEH/C++ exceptions through
+replay/after thunks leak thread-local state** (`DEPTH`, `FAKED`, `UNDER_WAY` never
+restored — no cleanup landing pad, `replay.rs:96-284`, `after.rs:41`); contracts
+forbid it, but C++ exceptions are a normal title mechanism.
+
+**Crash handler (Medium):** `report()` allocates/formats/prints/queries modules
+and opens files inside VEH context (`crash.rs:569-621,61`) — fault while heap or
+stderr lock held = deadlock instead of death; stack-overflow case worse.
+`thrown()` derefs unvalidated C-strings/message pointers (`:471,498`) — corrupt
+throw metadata faults *inside* the handler → recursive report. `dump_stacks`
+from VEH suspends all threads while holding handler locks. Panics = process abort
+across most HLE exports (bare `extern "system"`, no `catch_unwind`); the unguarded
+title entry (`windows.rs:500`) surfaces as join error while other title threads
+run as the image drops. TLS snapshot misses `THREAD_ATTACH` for threads created
+during a DLL's attach (`threads.rs:247`, `windows.rs:493-499`); `OwnTls::save`
+`to_vec()` + unchecked deref inside a loader-lock callback (`threads.rs:304-323`).
+
+**XMem (Medium ×2):** Scatter's "shown already" snapshot (`xmem.rs:1337`) is
+taken under lock, released, then trusted — concurrent unmap/remap in the gap
+returns success without applying the mapping (the single-map path rechecks;
+scatter doesn't). Multi-run map is non-atomic: old mapping removed first
+(`:1157`), later failure leaves earlier runs remapped, rest unmapped, GPU already
+notified of the gone range. Unmap notifies GPU *before* `UnmapViewOfFile2`
+(`:1714,1723`); on failure the OS view stays mapped but untracked — GPU/OS state
+diverges permanently. `PHYSICAL` lock held across the GPU remapping wait
+(head-of-line stall only; no deadlock found — `try_lock` escape exists).
+
+**DStorage (Medium):** worker panic permanently wedges the scheduler — `work()`
+calls `execute` with no `catch_unwind` and `Job` has no Drop releasing staging
+(`dstorage.rs:657,674`); each panic leaks staged bytes + destination hold and
+costs a worker until the title polls forever. Title-controlled sizes drive
+multi-GiB scratch allocs (alloc failure aborts). Scheduler returns `Some` even
+with **zero workers started** (`:616-628`, `started` counted then ignored)
+contradicting its doc — requests enqueue forever instead of `E_OUTOFMEMORY`.
+ABI: `iid` ignored on queue creation (always 2020 vtable), fence/cancel-by-tag
+slots are `missing` stubs returning `E_NOTIMPL` without writing the fence
+out-param (`:201,1685`) — latent (title leaves `tag=0`). Store key includes mtime:
+same-size content swap inside mtime granularity serves stale decoded bytes;
+store thread detached/never joined (torn appends truncated on reload — sound).
+Ordering core verified sound.
+
+**Settings file (Medium):** whole-file snapshot parsed once; every menu change
+rewrites the snapshot (`menu.rs:873`) silently reverting in-run external edits.
+Deterministic shared tmp name `*.ini.new` (`settings.rs:642`) — two processes
+interleave write/rename on the same tmp path. No `fsync` before rename (power
+loss → zero-length settings). Save failure still applies the value in-memory
+(`menu.rs:879-907`) → silently reverts next start. Lossy UTF-8 rewrite destroys
+code-page bytes permanently. File IO held under `STATE` lock blocks title-thread
+`applying()`. Parser itself: no panic path found (keeper).
+
+**Mods loading (Medium):** winmm delay-load has **no System32 fallback** —
+`load_winmm` accepts a beside-exe proxy by mere existence and returns on load
+failure (`mods.rs:463`), so delayimp re-finds the same broken proxy and raises;
+worse, it **bypasses the MFG refusal** (`load_mfg` refuses the external DLL when
+Streamline is missing, `mods.rs:236`; `load_winmm` loads beside-exe `winmm.dll`
+anyway, order `:426`). Mods/MFG use bare `LoadLibraryW` (default search incl.
+CWD/PATH for transitive deps) vs the host resolver's System32-only discipline
+(Low). `LARP_NO_MODS` accepts only exact `"1"` (a fifth bool dialect, §6.2).
+Scan→load TOCTOU + filename-based dedup (Low). No game-dir `.asi` auto-load
+found (keeper); load failures contained (keeper).
+
+**Policy guard (Medium): `ensure_outside_repo` fails open when the marker is
+absent.** Both checks are marker-gated (`policy.rs:49-66`, verified) — a clone
+that lost `.larp-root`/`.luna-root` (dotfile dropped by a copy tool) makes
+`ensure_outside_repo(<repo>/cache) == Ok`, silently disabling the repo guard
+including for the compiled-from tree. Plus check-then-create TOCTOU by path
+(junction swap between check and `create_dir_all`, `:155-159` callers).
+Static vectors are **proved sound**: symlinks/junctions/`..`/case/8.3 resolved
+via longest-existing-prefix canonicalisation (`:72-127`), ancestor marker walk
+backstops other clones, relative-path failure is fail-closed. Fix: also compare
+against the compiled workspace root *path* unconditionally (marker or not).
+
+### 13.3 `luna-gpu` present / fence / retirement / residency (HIGH cluster)
+
+**H1 — Present failure is swallowed, phantom frames metered, resize failure loops.**
+Every present is `Present(0, flags)` (`host/present.rs:1935`); the HRESULT only
+reaches `presented()` (`:2215`) which logs once per code — occluded, invalid-call,
+device-removed treated identically, no backoff/recreate. `meter.frame()` (`:1946`)
+runs unconditionally, so failed/occluded presents count as shown and FG pacing
+anchors to phantom frames (`dlssfg.rs:2355`). Copy-to-backbuffer work (`:1838`)
+is spent before every doomed present while minimized. A persistent `ResizeBuffers`
+failure warns per frame and retries each frame preceded by `settle_now` — a full
+flight drain per frame, forever (see H3 for why resize keeps failing).
+
+**H2 — `frame::wait` inflates the frame counter per poll.** On timeout with
+`TOKEN_ON_TIMEOUT`, `FRAME.fetch_add(1)` runs anyway (`frame.rs:169-181`). A title
+polling the origin event N×/frame advances `current()` N×. Consumers trust it as a
+clock: retirement `moment()/long_ago` (`retirement.rs:399`), mip trim gate
+(`textures/mips.rs:1711`), texevents stamps. Poll-frequency-dependent shadow
+eviction is a correctness hazard. Also missed-tick catch-up rewinds only one tick
+(`frame.rs:145`) and `sleep` is minimum-only.
+
+**H3 — No runtime vsync/tearing selection; tearing frozen at creation.** All
+presents interval 0 (`present.rs:1935`, `dlssfg.rs:1468`); title present params
+ignored (`queue.rs:1209`); no `Present1`, no waitable object, no
+`SetMaximumFrameLatency` anywhere. Latency rests solely on the `present_flights`
+pacer — disabled entirely when FG is asked (`present.rs:1912`). `TEARING` is
+decided once from that moment's monitor (`:1970-2027`); moving to a smaller/non-VRR
+monitor never re-evaluates → `ResizeBuffers` reuses stale `ALLOW_TEARING` → fails →
+H1 loop. If tearing unsupported at creation, `Present(0)` without the flag is
+invalid-call territory on strict drivers, silently counted as success (H1).
+
+**H4 — Streamline resize doesn't drain DLSS-G.** `slfg::resizing()` (`slfg.rs:1202`)
+sets options OFF without a fence wait; `present.rs:1747` immediately
+`ResizeBuffers` — DLSS-G may hold pending presents on old back buffers. dlssfg's
+`before_resize` does wait but bounded: 200µs polls ×2s then proceeds anyway
+(`dlssfg.rs:1494`). All under the presenter mutex held for the whole `present()`.
+
+**H5 — Fence waiters store raw Win32 event handles (use-after-close).**
+`fence.rs:332` queues `(value, event as usize)`; `set_event` (`:387`) `SetEvent`s
+the stored integer. Nothing duplicates/retains the handle: title closes it (or
+reuses the handle value) first → signals a stranger, or no-ops and the real waiter
+never wakes. Fast paths (`:300-331`) share the exposure. Fix: `DuplicateHandle` at
+registration, close on completion.
+
+**H6 — Cross-queue layout snapshot is submit-ordered; GPU order is fence-ordered.**
+Enhanced barriers for layer work (`present copy, uploads, transformer`) are built
+from a CPU snapshot applied at submission-prep (`host.rs:4507` → `host/list.rs:2062`
+→ `resource.rs:2175`), but cross-queue ordering relies on `meet()/Touch`
+(`flights.rs:694`) whose own doc admits heap-picked views are untracked (`:550`).
+An unordered compute-queue layout statement + graphics bracket-from-snapshot =
+before-layout mismatch on GPU (debug-layer invalid barrier / list rejection).
+`Host::present` does no cross-queue `meet` check at all. Same assumption in
+`DiscardResource` planning (`list.rs:2309`, `layouts_now`).
+
+**M-series (condensed):** FG holds `PRESENTING` lock through NGX recording
+(`dlssfg.rs:2045-2365`) contending with its pacer thread; `run()` allocates
+unbounded lists while GPU lags (`:1336`), retired objects leak if FG simply stops
+being driven (`:2297`); HDR is adapter-0/output-0 `OnceLock` forever-cached, no
+`SetHDRMetaData` anywhere (`hdr.rs:72-85`) — monitor move → PQ on SDR output;
+retirement pending-window leak class (token never completes ⇒ COM objects parked
+forever, invisible to `RETIRED_QUEUED`, `retirement.rs:883,1020`) and gate-held
+`drop(object)` with unbounded spin in `enter_submit_guard` (`:286,875`) — deadlock
+by future-`Drop` convention; sweep reclamation only runs from submit path, so a
+paused title never reclaims (`host.rs:4208`).
+
+**Worst-case title-thread stalls:** `settle_now` drains ≤256 flights
+(`flights.rs:2056`); blocking fence = full settle (`fence.rs:285`); sync submit
+waits `INFINITE` in release (`host.rs:4802` — diag warns at 5s then still waits);
+`enter_submit_guard` unbounded spin; 5s sweep settle self-noted 15ms/frame.
+
+**Oversubscription is soft-target only:** `Required` pools are "never refused"
+(`cardmem.rs:38,76`); `may_grow` gates heap growth but the C allocator places past
+target anyway (counted, `textures/heap.rs:185`); mip trim only drops *kept*
+textures once (`textures/mips.rs:1707`) then does nothing — de-facto response is
+WDDM paging / title retry storms (tens of thousands of retries/frame noted at
+`cardmem.rs:33`). Auto stream budget (46%/38%) gets **no small-alloc reserve**
+unless `--stream-budget` is explicit (`pager.rs:183-248`) — small UI chunks starve
+when the pool fills with world textures. `host_ram_ok()` syscalls
+`GlobalMemoryStatusEx` per card-copy decision, uncached (`retirement.rs:498`).
+
+**WC-heap premise violations are silent in release (correctness):** `finals`
+trusts writes occur only inside detected lock windows (`wcheap.rs:6`). A write
+outside (raw memset missed hook) leaves bytes permanently stale — generation held,
+refresh skipped forever. The only detectors (`LARP_WCHEAP_FINAL_CHECK`,
+`wcheap.rs:1452` check module) are diagnostics-only. Lock bookkeeping keyed by raw
+*pointer* not range (`wcheap.rs:708,772`) — overlapping offset locks at different
+pointers can declare final while inner lock still writes.
+
+**Release-build diagnostics overhead — mostly clean, one real leak:**
+`regions::why` **runs ungated on the submit path** via `shadow.rs:3371,3382`
+(`take_exact`): RwLock read + O(regions) border scan per exact refresh
+(`regions.rs:1425,1326`). Every other why/asked site is gated — these two slipped.
+Plus: `capture::listed` per-present (`present.rs:1780`, syscall `remove_file("now")`
+per frame-change when folder set); texevents dead hash-field stores; live atomic
+counters (`BACK_CLASS`, `PREPARING`) always-on but batched/few. Askwhy/vmcalls/
+copystat correctly fold to ~zero in release — keepers.
+
+**Barrier extras:** split barriers unhandled — split pairs separated by
+`send_groups` at value-waits are spec-invalid (`host.rs:4513`); `side()` widening
+invents ALL→ALL edges defeating title fine-grained ordering (`barriers.rs:245,274`
+— safe-direction but perf); `own_use` rest-state assumption desyncs if a submitted
+list is ever cleared (`host/list.rs:1884,2104`).
+
+**Numeric footnotes:** `REGISTERING` token hard-`assert!` at 2⁴⁰ (`retirement.rs:299`,
+~11 yrs @3000/s — assert on title thread in release); mip handle generation u16
+wraps at 65,536 slot reuses (`mips.rs:687` — negligible, noted for completeness).
+
+### 13.4 Robustness, redaction, docs-claims
+
+**Threat model (honest framing):** parsers consume the user's own dumped files
+and `luna run` executes the title PE by design, so parser memory-safety is not a
+security boundary. Real exposure: offline tools (`census/inspect/translate`)
+pointed at *downloaded* containers, and Python tools pointed at *someone else's*
+shared log. Harm class = availability (panic-abort/OOM/hang), not code exec.
+
+**A1 (Medium) — `texture.rs` panics instead of erroring.** 9 prod `assert!` +
+1 `unreachable!` in `copy_block`/`SwizzleTable` paths (`:982,990,1002,1061`)
+hard-assert addrlib invariants that validation (`:419`) doesn't prove for every
+valid `Desc`; tests cover ≥350 layouts, not the full descriptor space. A crafted
+texture descriptor combination can abort detile in release. Fix: return
+`Error::Unsupported` from the asserts; fuzz the Desc space in tests.
+**A2 (Medium) — `translate.rs` batch-abort:** no `catch_unwind` in
+translate/census/inspect (grep = 0); one crafted DXIL container panics a worker
+under `thread::scope` and kills the whole scan instead of tallying a failure.
+Plus unchecked `p.layout[param]` indexing (`:738,749`) fed by shader-derived
+values. Entry gates are good (2 GiB cap, container size checks).
+**A3 (Low):** census/inspect `fs::read` with **no size cap** (multi-GB MZ file →
+abort on alloc failure); latent `unreachable!` in census `:71` if resolver ever
+returns `Title` provenance. **A4/A5 (Low, mostly clean):** bcpack is the most
+defensive file in scope (0 prod unwrap/expect/assert) — residual: pub
+`Tables::parse` arithmetic fragility (`split_at` panic if a future table edit
+breaks size math), AVX2 gather indices trust the scalar model. XMA: no reachable
+panic; fragile private helpers (`Bits::read` shift, `Vlc::new` underflow) safe
+only by caller discipline + static tables.
+**Clean (keepers):** `gfx.rs` zero panic paths; `luna-pe` checked arithmetic +
+1024-callback cap; `sgd5.rs` 64 MiB cap + progress-required inflate. No parser
+recurses on file-controlled structure.
+
+**B1 (Medium) — `ziplogs` redaction leaks by construction.** Only two path
+functions (`sanitize_text:14`, `redact_profile:152`), no IP/MAC/host/email/token
+redaction anywhere. Concrete leaks: relative paths & bare usernames pass
+(`Users\Alice\…`, `C:Users\Alice`); UNC paths to *other* users' shares;
+other people's profiles outside `Users`/`home` (test at `:291` demonstrates
+`D:\Profiles\Alice\…` surviving); non-profile absolute paths wholesale
+(`D:\Games\…`, Steam libs — install drive/location disclosed); log *filenames*
+and title-id dirs unredacted; `crashes.log` bundling full GPR dumps, TLS words,
+PID, panic messages reachable via title debug output (`crash.rs:580,621,92`) —
+only path components masked. Entry timestamps zeroed (good); zip name leaks run
+time. Note `redact_profile` rescans from every char boundary — crafted multi-MB
+logs degrade CPU ~O(n·profile_len). The tool does warn users; the warning
+understates B1.1–1.4.
+**B2 (Medium/Low) — `analyze.py`:** raw log/CSV correctly *not* copied (digests
+only — strongest property). Gaps: dict **keys** never redacted; version/`*_sha256`
+fields bypass all redaction; hostname redaction covers only this machine's first
+label; no IPv6/MAC patterns; bare usernames/relative paths/`alice@localhost`
+leak. Every report still carries a hardware fingerprint + save-file SHA-256
+(acknowledged in its docs).
+
+**C — Docs describe a product this tree doesn't build (extends §2.3):**
+`larp.exe` ×87 in five docs, `luna.exe` ×0. **7 documented AMD env vars are
+phantom** (zero `.rs` hits, verified): `HEAP_FIRST_LANE`, `COMPILER_GUARD`,
+`ANTILAG2`, `NO_LIVE_QUADS`, `LOOP_EXIT`, `EVEN_PACING`, `RADV_TRANSFER_QUEUE` —
+plus pass-1's 5 → **12 phantom documented vars** total; setting them is a silent
+no-op. Release artifacts (`configure.cmd`, `series-s/x.cmd`, `bin\launch.ps1`,
+FULL/UPDATE zips, `linux/` scripts) are referenced as guaranteed contents but
+**neither tracked nor producible by CI** (no packaging workflow — §9). Version
+story incoherent: workspace `0.1.0`, displayed version from compile-time
+`LARP_BUILD` (default `"dev"`), docs simultaneously claim v1.1.11 "Current
+Stable", describe pre-v1.2.4 behaviour, cite `v2026.12.05-enhanced-v5` as fix
+vehicle while `releases.md` says date-based Enhanced builds were removed.
+Perf numbers (README RTX 3070 Ti A/B, ~15.7 MB UPDATE zip, FAQ "~11.7 GB /
+~95,000 PSOs" from a single-run code comment at `make.rs:21`) have **no
+in-repo evidence artifact**. Minor: `GLOSSARY.md` names two nonexistent
+entrypoints (`PeImage` → actual `ImageInfo`; `Loader` → free fns) and
+misdescribes `luna-pipeline`. Verified-true spot checks (no finding): exit 78
+for no-DXR, tier-1.0 RT-off, S/X default resolutions, `LARP_HDR` exact-`"1"`
+semantics, all markdown links in the five docs resolve (anchors incl.
+double-hyphen slugs correct; the only broken link is AGENTS.md's
+`docs/backlog-maintenance.md`, §2.3).
+
+### 13.5 Pass-2 verification ledger (pass-1 claims re-checked @ `6fe43c06`)
+
+Re-verified true (spot-checked at cited lines ±3, counts re-run): poison sites
+1,125 / gpu 977 ✓ · FG total 12,065 ✓ · diagnostics modules 6,715 ✓ · S1 wrapper
+lines (`lower.rs:2618`, guard `:1415`) ✓ · `shadow.rs:971` catch_unwind exists
+(but see S1 correction) ✓ · stripes default `&63` ✓ · `dynamic()` `:1069` ✓ ·
+`outside` `:737` ✓ · SDL 1 ms tick ✓ · bcpack `IDENTITY` ✓ · blob scope
+`blobs.rs:170` ✓ · `shader_cache.rs:61,166` ✓ · draw `FRAME` mutex `:1666` ✓ ·
+heapfeed timers `:1176,1206` ✓ · zero `Present1`/`SetMaximumFrameLatency`/
+`SetHDRMetaData`/`DuplicateHandle` ✓ · 7 phantom AMD vars zero `.rs` hits ✓ ·
+`docs/backlog-maintenance.md` absent ✓.
+
+Corrected in pass 1 text: S1 mechanism (hang, not stuck-flags — §13.1) · S2
+downgraded (init order traced safe — §13.1) · `impl Module` 3,814 @ `opt.rs:554`
+(was 3,491 @ :293) · static Mutex ~308 lines (was 244) · SAFETY gpu 1,420 ·
+`allow(dead_code)` 69 lines/42 cfg_attr (was "68 cfg_attr") · tests 1,479 ·
+totals 319,313 lines, gpu 159,960, top-11 59,200 · G1 clone sites updated to
+`:3057,3064,3069,3365` with diagnostics/prod split · G6 fn is `release()` ·
+bool dialects ≥5 (was "three…plus fourth") · phantom documented vars total
+**12** (5 pass-1 + 7 AMD) · benchmarks: synthetic A/B fns existed and were
+deleted in `2931f07f` rather than CI-wired.
+
+## 14. Implementation log (pass 3 — fixes landed, verified)
+
+Safety net first: `tools/verify.ps1` (fmt check → clippy lib/bins `-D warnings`
+→ full tests → targeted suites; exits 1 on any failure) and matching CI gates
+in `.github/workflows/ci.yml` (fmt, clippy, Python tool tests, job timeouts).
+Baseline before changes: **1,426 passed / 0 failed / 49 ignored**;
+`cargo fmt --check` dirty on 250 files; clippy lib/bins 120 warning lines.
+
+**Done + verified** (targeted tests per item; full suite at the end):
+
+| Item | Change | Evidence |
+|---|---|---|
+| §2.1 `.gitattributes` | `larp-`→`luna-` paths + `locales/*.json text eol=lf` | `git check-attr` now matches |
+| §2.3 rename sweep | `-p luna` (12 sites), `luna.exe`, crate paths in docs/templates/launchers/Cargo.toml comments; CODEOWNERS crate paths fixed (PR #376 guard live again); AGENTS.md paths | grep denylist clean outside legacy `LARP_*` |
+| §2.4 tools | `descriptor_locks.rs` path fixed + compiles/runs; `tools/audio-tests` lock regenerated (`luna-formats`), package renamed | rustc build + run (mode0 58,191 vs mode2 0 contentions) |
+| §2.5/§6.5 orphans | `early_pipelines` txt + dead `dof.rs` deleted (zero refs verified) | cargo check |
+| §2.6 fmt | full `cargo fmt --all`; tree now fmt-clean, CI-gated | `cargo fmt -- --check` clean |
+| §3.1 (partial) | `LUNA_HOST_FLOAT` added to `SWITCHES` (§13.1 F2); 12 phantom documented vars removed from docs | grep |
+| §3.2 locks | `LockOrPoison`/`RwLockOrPoison` in luna-core; **1,077 sites migrated** (skipped: `audio.rs` standalone-workspace, luna-shader no-dep, Condvar waits); poison-recovery test added | compile + suite |
+| §3.3 hasher | hand-rolled hasher deleted → `rustc-hash` FxHasher behind same aliases; +spread test | luna-core tests |
+| §3.7 clippy | lib/bin warnings **120 → 0** (cargo fix for shader suggestions, targeted allows for too-many-args ingress, dlss FFI file allow matching house style) | `cargo clippy --lib --bins -D warnings` clean |
+| §3.8 benches | `descriptor_locks` repaired (see above); criterion benches still TODO (needs design, §12 phase 2) | tool runs |
+| §5 S1 | `ir::with_flag` Drop-guard helper; all 10 wrappers unified; translation + PSO workers catch panics (PSO completes as refused via `finish_with(None)`) | new panic-restore test + existing split-joins test |
+| §5 S3 / §10.2 | `sources()` text embed → build-time `TRANSLATOR_DIGEST` (path exclusion, test files excluded, LF-normalised); oracle test recomputes from disk. **Cache: FULL** — shader keys rotate once | sources test |
+| §5 S4 | dead `elide_masked_selects` + helper deleted (−341 lines); misnamed test renamed | opt tests 80 green |
+| §5 S10 / §13.1 F7 | cache I/O errors fall back to direct translation instead of failing every shader | compile + suite |
+| §13.1 F1 | `loop_report` resolved bool in `CompileTarget` + hashed (diagnostics/release no longer share entries); fingerprint test extended | target tests |
+| §13.2 policy | compiled-root check no longer marker-gated (fail-open closed) | policy tests |
+| §13.2 RIP-relative | `detour_in` decodes displaced bytes for instruction-end RIP (trailing immediates correct); API unchanged (spec tables untouched) | new executing regression test (fails on old math: 142≠107) |
+| §13.2 dstorage | zero-worker scheduler returns `None`; worker panic completes job as `INVALID_DATA` (staging/landing/finish accounting preserved) | dstorage tests |
+| §13.2 settings | unique per-process tmp name + `sync_all` before rename | settings tests |
+| §13.3 H2 | **Split reverted after runtime evidence (2026‑12‑09 run):** the title only polls origin waits (never blocks to a tick), so a tick-only `FRAME` froze at 0 — slot recycling/mip expiry froze, staged region filled, textures went missing (`stall: no frame begun (frame 0)` in log). Restored single counter (polls advance it, as before); test now pins poll-advance semantics. The H2 inflation concern is documented at the counter but subordinate to not freezing the clock. | new frame test + live log |
+| §13.3 H5 | queued fence waiters hold `DuplicateHandle` duplicates (closed on signal/drop); fast paths unchanged | new fence test (title closes original first) |
+| §13.3 low | `regions::why` body diagnostics-gated (was running per exact refresh in release) | compile |
+| §13.4 B1 | ziplogs: boundary-start roots (`Users`/`home`/`Profiles`, drive-relative) + UNC-component masking; asset folders/URLs preserved; one deliberate test expectation updated | ziplogs tests 23 green |
+| §4 G1 | one lazy `regions::gaps` iterator; shadow sorts skip lists once (clones at `:3056-3068,3364` gone), heapfeed local algorithm deleted (stack storage kept, `FromIterator` added) | heapfeed randomized equivalence tests vs reference oracle |
+| §4 G4 | descriptor stripes default mode 1 (hashed 1024), env read once per process (`OnceLock`) | stripes tests + bench data above |
+| §6.5 bcpack | source-text `IDENTITY` embed → build-time `BCPACK_DIGEST` (LF-normalised); store identity hashes digest | formats tests |
+| §6.5 JSON | 279-line hand parser → serde_json build-dep (duplicate-key detection kept via visitor; +reverse-completeness assert) | luna-core tests (39) |
+| §9 launchers | 6×~62-line clones → shared `play.bat` (60 lines) + 6 thin wrappers (−300 lines) | cmd smoke test: reaches game-dir check, exit 1 propagates |
+| §9 CI | fmt + clippy (`-D warnings` lib/bins) + Python tool tests + job timeouts | yaml |
+| §9 locales | reverse-completeness assert in build (all 498 keys × 11 files verified) | build green |
+
+**Final verification:** `cargo test --workspace` **1,429 passed / 0 failed / 49
+ignored** (baseline 1,426/0/49; +6 net new tests, none removed except the
+renamed opt test). `cargo clippy --workspace --lib --bins -- -D warnings`
+clean (test-target warnings remain, ~46 lines, pre-existing noise).
+`cargo fmt --all -- --check` clean. `tools/verify.ps1` green end-to-end.
+Diff: 299 files, +44,356/−13,455 — the insertions are overwhelmingly the
+one-time fmt rewrap (250 files), not new code; semantic deletions include
+elide pass (−341), JSON parser (−~170 net), sources text embed (−2.48 MB
+binary, −393 KB of it test code), heapfeed/shadow duplicate subtraction.
+
+**Upstream ports landed after §14 (larpcity/larp @ `0d7bfe4b`, 71 commits reviewed):**
+`a5d03aaf` VALU scalar-code refusal (+upstream tests) · `255bede9` f16 interp
+op_sel/clamp/omod (+tests, one assertion adapted to fork's reciprocal unary) ·
+`67f33f49` rayquery TMin clamp (+tests incl. on-GPU) ·
+**`2fb7dd36`+`ffc5094a` #432 tiled-shadows-exact on wave32** (ir `unspill`
+site-webs rework + by_hash table moves; fork's SSR `WaveWide` entries
+preserved) · `038c34ec` mesh USER_ZERO already present in fork (verified,
+skipped) · `adeaab51` already present; `fe21e45c` sized_for + `fab4a9d7`
+vertices_fit ported (+tests) · `1243a7b0` stop double-compiling shared shaders
+(+queue test) · `25234f61` WaitOnAddress fence-wait detour (+test; opt flag in
+fence.rs since fork deleted perf_flags) · `f9d8aeef` dstorage 4-class priority
+(+tests) · `be926498` store drain-on-fail helpers wired · `aad75b9e` xgameui
+null guards · `e43f976f` haptics gain clamp (+tests) · `0c5a9eb4` typed-buffer
+format-support validation (adapted to fork's split validator; +GPU tests) ·
+`fa933920` D3D12 modules by content hash (+test) · `ee28f114` stall/stack/
+watchdog vars runtime-only in manifest · `de5e3a26` dxc PATH/PATHEXT watch
+(+upstream tests) · PRs `4916` (16-bit int inline-float bits), `4915`
+(`inline64` doubles), `4929` (xmem registry free validation +test), `4884`
+(loader PE bounds +tests), `4871` (replacement-shader TMin clamps, 7 files),
+`4878` (stripes default mode 2 — default/parse semantics only; copy_simple
+streamlining not ported).
+**Deferred upstream, with reasons:** `549b0dfc` heap_buffers span cache
+(521 lines in draw.rs, needs frame-time A/B) · `3cc15173` CFG simplification
+pass + `c63f5980` bitcast-phi retype (new opt passes: port only behind the
+ignored digest benchmark + DXIL byte-diffing) · scoped-digest series
+(`6a792ee3`/`c1a36163`: finer than our single digest; adopt only if cache
+churn from subsystem edits becomes a measured problem) · FG camera/give-up
+(`5ad87b68`/`791bc32a`: fork already carries camera plumbing; needs visual
+A/B) · inventory-only PRs (40+ open upstream — triaged in session notes;
+all of those named here at the time are now ported, see the batch below).
+
+**Grainy shadows / blur — diagnosis from the 2026‑12‑09 fixed-run log:**
+render is DLSS **ultra-performance at 640×368** → 1920×1080 (9× pixel
+upscale, preset M, sharpening 0.2) — the blur is mostly that, compounded by
+`directional_screen_space_shadow_quality = 0` (lowest of 0..3, sun
+screen-space shadows) and, until this port, inexact tiled-shadow translation
+on wave32 hosts (#432: half-wave decisions gave the two halves of a tile
+different filters). GPU is the bottleneck (graphics queue ~22–27 ms/frame at
+640×368, ~7,000 draws/frame at traffic/crowd 100%; CPU preparing only
+2.4–5.7 ms), so raising render scale costs real FPS: quality (1280×720,
+2.25× pixels) is the honest trade, balanced (0.58×) the middle. Cheap
+quality levers first: shadow quality 0→3 (live, `When::Now`), sharpening
+0.2→0.4, then DLSS balanced/quality A/B with card-times from the log.
+
+**Balanced-mode run (`luna-profile-20261209-161713.log`, build with #432):**
+user raised `upscaler_mode` to balanced (1120×624, 3× the pixels of
+ultra-performance) + sharpening 0.4 + FG 4× mid-run. Last-third steady state
+≈27.8 fps median vs ≈26.9 in the ultra run's last third — balanced held FPS
+for 3× the pixels (graphics queue 27.8 vs 24.7 ms/frame; most GPU cost is
+fixed-cost draws/lighting at this scene). Lighting visibly improved (consistent
+with #432). `directional_screen_space_shadow_quality` was still 0 in that run.
+Next A/B worth doing: DLSS quality (1280×720) and shadow quality 0→3.
+Warnings unchanged (14 warn lines, no device removal/stalls/regressions);
+the 5 `shader-lists.dxil` cannot-store warnings are 5 replaced shaders whose
+lists-variant translation fails every run (fallback works); the cache now
+records the translation's own error and fails fast instead of re-running the
+failed translation, and logs the container's BLAKE3 prefix — the next log will
+name the reason and the shaders.
+
+**Batch 2 ports (upstream @ `948acdd9`, 7 commits past `0d7bfe4b`, + open PRs):**
+`948acdd9` audio-shutdown quieting (+test) · `3b2ba028` loader Answers expiry
+after 4096 uses (+test; fork RefCell form) · `4998` fence monotonic delivery
+**hybrid**: queue/flight delivery takes `set_monotonic` (fetch_max/effective,
+upstream #4366), the title's CPU `Signal` keeps the fork's literal rewind
+protocol and its tests (+upstream test adapted) · `4942` host-heap retry cell
+(`HostCell` + `make_or_retry`, pending dedupe, +3 tests) · `4950` texheap
+allocator retry cell (+tests) · `4974` directory-offset 32-bit guard (+test) ·
+`4927` BVH prebuild null-info guard + empty-buffer bound (+4 tests) ·
+`5000` agility PE export bounds (checked arithmetic throughout, forwarder and
+ordinal checks; test fixture updated) · `4945` fread overflow delegates to CRT
+(+test) · `4881` thread-affinity decision table for all modes (+3 tests) ·
+`4967` already present in fork (equivalent, skipped) · `4970` title-args set
+once + relaunch handle close (+test) · `4909` preparing counters in nanoseconds
++ wide-refresh wall accounting (**adapted**: fork already counts wide wall
+once; units + flush-time exclusion ported, consumers rescaled) · `4993`
+malformed-input refusal tests (new file, 6 tests, all pass unchanged) ·
+`5017` translator speedups (**verified byte-identical here**: kept dominator
+tree across merge rounds — new 60-seed equivalence test had to mirror the
+fork's coalesce section to pass; FxHashMap swaps; lazy second form) ·
+`4991` resident-pages fast path (`QueryWorkingSetEx` run cache avoids 1–18 ms
+`VirtualQuery` walks on the submitting thread, +3 tests incl. live query) ·
+`4925` `preload_threads` settings key wired to pipeline workers (+tests) ·
+`5003`+`5011` warm-manifest runtime-only suffixes (`DSP_REVERB`,
+`SUBRENDER_WORKERS`, `INPUT_SCRIPT`, +tests) · `5018` constant-view counters
+diagnostics-only · `4914` intermediate 1 MiB scratch chunk (+test) · `4969`
+AVX2 `tight_upload` for unsent mip rows (+test) · `4910` ended/changes logs
+262,144 entries + `MET_LOOK` cap (prevents ~0.1 s full-heap sweeps on
+streaming bursts, +2 tests) · `4980` NVIDIA shader-heap auto-raise at `run`
+start (fork-adapted `startup_heap`; the 512 MiB-default case, `LARP_NO_ADVISOR`
+opts out, +4 tests) · `2fa3ee43` `luna startup-report` from play.log (new
+module, +5 tests; docs hunks not ported).
+**Found & fixed along the way:** the diagnostics feature build
+(`--features diagnostics`) did not compile at all (65 errors: missing
+`LockOrPoison`/`Mutex` imports in diagnostics-only code across 26 files,
+from the pass-3 lock migration) — now compiles workspace-wide with the
+default build warning-clean. The upstream #4913 xasync test itself double-freed
+its boxed block (shadowed `Box` + manual `Box::from_raw` drop); fixed in the
+port by dropping the box once.
+**Deferred batch 2, with reasons:** `549b0dfc`+`da95d17e` heap_buffers
+published-span cache (fork `Picks` already keeps spans incrementally and has
+its own bucket index; upstream port is generic-refactored and needs careful
+adaptation + frame-time A/B; GPU-bound at 27.8 ms so expected FPS gain ≈ 0) ·
+`4911` pooled host-copy heaps ≤1 MiB + piece-rest quarantine (allocator
+correctness change; needs in-game validation) · `4990` `larp tdr` command +
+timeout offer (runtime GPU-timeout behavior; needs device-removal A/B) ·
+`4955` dstorage decompression diagnostics (540 lines of message text) ·
+`5021` recommend-text attribution (targets upstream's recommend feature, which
+the fork does not have) · env-gated opt-ins `5006`/`5007` (env-var sprawl
+per AGENTS.md non-goals).
+
+**Verification (2026-12-09, batch 2):** `cargo fmt --all` clean;
+`tools/verify.ps1` → VERIFY OK (fmt check, clippy lib/bins `-D warnings`,
+full workspace tests: 1,662 passed incl. targeted reruns, 0 failed);
+`cargo check --workspace --features diagnostics` passes;
+`cargo build --release -p luna` deployed to `C:\GTAVI\Larp-Runtime\bin\`
+(exe + 245-file shader-replace tree). Note `TRANSLATOR_DIGEST` changed again
+(#5017 sources) — one more one-time shader-cache retranslation on next run.
+
+**Deliberately not done here (need runtime A/B or a product decision):**
+FG consolidation to one path per vendor (§8, −6–8k lines); full env registry
+(§3.1 — registry design + per-var default audit is a project of its own;
+HOST_FLOAT/SWITCHES + stripes caching landed); god-file splits (§10.3,
+mechanical but large; do file-by-file with the fmt-clean base); present-path
+H1/H3 rework (occlusion backoff, tearing re-evaluation, `Present1` — needs
+in-game validation); G2 bitset freelist + G3 shadow TLS cache (hot-path
+perf, needs PresentMon A/B per AGENTS.md); criterion benches for the four
+kernels; xasync spawn routing + SDL tick (input-latency A/B); wave-sim
+purity guard F8 (crafted-shader only); `parking_lot` adoption decision
+(§3.2 — `LockOrPoison` now makes it a one-line-per-lock-class swap if
+measurements justify it).
+
+## Appendix A — inventory (measured)
+
+Rust by crate (pass-2 recount @ `6fe43c06`): luna-gpu 159,960 (148f, 18.8%
+comments) · luna-shader 64,291 (71f) · luna-hle 51,057 (64f) · apps/luna 15,817
+(22f) · luna-formats 9,102 · luna-game 7,720 (25.1% comments — worst) ·
+luna-loader 7,451 · luna-core 1,959 · luna-pe 879 · luna-tracy 522 ·
+luna-pipeline 360. Workspace: 319,313 lines, 248,793 LOC (excl. blank+comment,
+pass-1 tree), 1,479 tests (48 ignored), 189 files with
+`#[cfg(test)]`, 2,537 `#[cfg` sites, 78 `#[allow(` (9 clippy categories
+blanket-allowed in `Cargo.toml:52-62` — narrow per-crate as §3.7).
+
+## Appendix B — verification (re-run me)
+
+```pwsh
+cargo check --workspace --all-targets        # ✅ 15.9s warm @ 6fe43c06 (pass 2)
+cargo clippy --workspace --all-targets --message-format short
+cargo fmt --all -- --check                   # ❌ 250 files differ (6,651 hunks)
+git ls-files | measure tracked bytes         # 611 files, 61.1 MB; hlsl 46.2 MB (75.6%)
+```
+Censuses were scripted regex/brace counts over `*.rs` excluding `target/` —
+exact numbers in §§1–4; pass-2 re-verification ledger in §13.5.
+
+## Appendix C — web verification (2026 state)
+
+- `gpu-allocator` 0.28.x: pure-Rust Vulkan/D3D12/Metal allocator exists with a
+  D3D12 backend (docs.rs/crates.io) — viable D3D12MA alternative, §8 caveat applies.
+- `rustc-hash` 2.x / `foldhash`: current consensus for internal maps
+  (rustc-hash for ≤64-bit keys, foldhash for larger) — wgpu issue #6999, perf-book.
+- `parking_lot` vs std Mutex (2025–26 benchmarks): std wins uncontended
+  throughput marginally; parking_lot wins contention/fairness, 1-byte size,
+  no poisoning — §3.2 per-class recommendation stands.
+- mimalloc: still the latency-sensitive default (Microsoft research, in Unreal/
+  Death Stranding) — keeper (§11).
+- sccache + cargo-nextest + GHA cache: standard 2026 Rust CI diet (§9).
+- `serde_json` as build-dependency for build scripts: unremarkable standard
+  practice; the 279-line hand parser it replaces is the anomaly (§5).

@@ -1,3 +1,4 @@
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub(crate) fn queue_state(host: &Host, queue: usize) -> QueueState {
     QueueState {
         signalled: host.signalled[queue].load(Ordering::Acquire),
         completed: unsafe { host.fences[queue].GetCompletedValue() },
-        waited_for_other: host.waited.lock().unwrap_or_else(|e| e.into_inner())[queue],
+        waited_for_other: host.waited.lock_or_poison()[queue],
     }
 }
 

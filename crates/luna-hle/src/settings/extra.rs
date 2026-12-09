@@ -6,6 +6,7 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
+use luna_core::LockOrPoison as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -40,33 +41,69 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
-        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        values: &[
+            ("1", "menu.choice.on"),
+            ("auto", "menu.choice.auto"),
+            ("0", "menu.choice.off"),
+        ],
         first: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Start {
         key: "sensitivity",
         store: Store::Controls,
-        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        values: &[
+            ("1", "1"),
+            ("0.25", "0.25"),
+            ("0.5", "0.5"),
+            ("0.75", "0.75"),
+            ("1.25", "1.25"),
+            ("1.5", "1.5"),
+            ("2", "2"),
+            ("3", "3"),
+        ],
         first: Some("LARP_MOUSE_SENS"),
     },
-    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
-    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start {
+        key: "invert_y",
+        store: Store::Controls,
+        values: OFF_ON,
+        first: Some("LARP_MOUSE_INVERT_Y"),
+    },
+    Start {
+        key: "wheel_invert",
+        store: Store::Controls,
+        values: OFF_ON,
+        first: Some("LARP_WHEEL_SCROLL_INVERT"),
+    },
     Start {
         key: "controls",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("mnk", "look.controls.mnk"),
+            ("pad", "look.controls.pad"),
+        ],
         first: Some("LARP_CONTROLS"),
     },
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("xbox", "Xbox"),
+            ("playstation", "PlayStation"),
+            ("keys", "look.prompts.keys"),
+        ],
         first: Some("LARP_PROMPTS"),
     },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("1", "menu.choice.on"),
+            ("0", "menu.choice.off"),
+        ],
         first: Some("LARP_DS_TRIGGERS"),
     },
     Start {
@@ -97,7 +134,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "ds_haptics",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("1", "menu.choice.on"),
+            ("0", "menu.choice.off"),
+        ],
         first: Some("LARP_DS_HAPTICS"),
     },
     Start {
@@ -114,30 +155,63 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start {
+        key: "mfg_unlocker",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_MFG_UNLOCKER"),
+    },
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[
+            ("ngx", "look.fg_backend.larp"),
+            ("streamline", "Streamline"),
+        ],
         first: Some("LARP_FG_BACKEND"),
     },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[
+            ("0", "menu.choice.off"),
+            ("mini", "look.perf.small"),
+            ("1", "look.perf.medium"),
+        ],
         first: Some("LARP_PERF_OVERLAY"),
     },
-    Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
+    Start {
+        key: "advisor",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_NO_ADVISOR"),
+    },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[
+            ("0", "menu.choice.off"),
+            ("mini", "look.perf.small"),
+            ("1", "look.perf.medium"),
+        ],
         first: None,
     },
     Start {
         key: "panel_scale",
         store: Store::Menu,
-        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        values: &[
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
+            ("110", "110%"),
+            ("120", "120%"),
+            ("130", "130%"),
+            ("140", "140%"),
+            ("150", "150%"),
+        ],
         first: Some("LARP_PANEL_SCALE"),
     },
     Start {
@@ -154,33 +228,77 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[
+            ("50", "50%"),
+            ("0", "0%"),
+            ("25", "25%"),
+            ("75", "75%"),
+            ("100", "100%"),
+        ],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
         key: "panel_color",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
+        values: &[
+            ("black", "look.color.black"),
+            ("plum", "look.color.plum"),
+            ("graphite", "look.color.graphite"),
+            ("navy", "look.color.navy"),
+            ("petrol", "look.color.petrol"),
+            ("forest", "look.color.forest"),
+            ("wine", "look.color.wine"),
+            ("violet", "look.color.violet"),
+            ("brown", "look.color.brown"),
+            ("midnight", "look.color.midnight"),
+        ],
         first: Some("LARP_PANEL_COLOR"),
     },
-    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    Start {
+        key: "panel_small_detail",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_PANEL_SMALL_DETAIL"),
+    },
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        values: &[
+            ("windowed", "look.display.windowed"),
+            ("borderless", "look.display.borderless"),
+        ],
         first: Some("LARP_DISPLAY_MODE"),
     },
-    Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
+    Start {
+        key: "stretch",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_STRETCH"),
+    },
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "menu.value.default"),
+            ("2000", "2000 MB"),
+            ("3000", "3000 MB"),
+            ("4000", "4000 MB"),
+            ("5000", "5000 MB"),
+            ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {
         key: "card_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
+        values: &[
+            ("", "menu.value.default"),
+            ("4096", "4096 MB"),
+            ("6144", "6144 MB"),
+            ("8192", "8192 MB"),
+            ("10240", "10240 MB"),
+            ("12288", "12288 MB"),
+        ],
         first: Some("--card-budget"),
     },
     Start {
@@ -213,16 +331,27 @@ fn controls_path() -> PathBuf {
         places.push(PathBuf::from(p.trim()));
     }
     let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
+    if let Some(root) = exe
+        .as_deref()
+        .and_then(|e| e.parent())
+        .and_then(|p| p.parent())
+    {
         places.push(root.join("controls.ini"));
         places.push(root.join("data").join("7952987A").join("controls.ini"));
     }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
+    let beside = exe
+        .as_deref()
+        .and_then(|e| e.parent())
+        .map(|b| b.join("controls.ini"));
     places.extend(beside.clone());
     if let Ok(cwd) = std::env::current_dir() {
         places.push(cwd.join("controls.ini"));
     }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+    places
+        .into_iter()
+        .find(|p| p.is_file())
+        .or(beside)
+        .unwrap_or_else(|| PathBuf::from("controls.ini"))
 }
 
 fn controls_value(key: &str) -> Option<String> {
@@ -232,7 +361,10 @@ fn controls_value(key: &str) -> Option<String> {
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
 /// it (UTF-16 or a code page too).
 fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+    controls_value_in(
+        &crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?),
+        key,
+    )
 }
 
 /// `key`'s value in a `controls.ini` text as the game reads it
@@ -263,11 +395,20 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     let mut out: Vec<String> = text
         .lines()
         .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
+            let k = l
+                .split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .split_once('=')
+                .map(|(k, _)| k.trim().to_owned());
             // (A byte order mark before the first key is kept, not taken as part of it.)
             if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
-                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                let bom = if l.starts_with('\u{FEFF}') {
+                    "\u{FEFF}"
+                } else {
+                    ""
+                };
                 format!("{bom}{key} = {to}")
             } else {
                 l.to_owned()
@@ -294,20 +435,30 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+        .unwrap_or_else(|| default_of(o))
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    if o.key == "panel_scale" {
+        o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
-        Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(first) if first.starts_with("--") => {
+            std::env::args().any(|a| a == first || a.starts_with(&format!("{first}=")))
+        }
+        Some(var) => {
+            std::env::var_os(var).is_some_and(|v| !v.is_empty())
+                && !SET_BY_MENU.lock_or_poison().contains(&var)
+        }
         None => false,
     }
 }
@@ -317,7 +468,7 @@ static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Notes that `var` was set from the menu's file at the start.
 pub fn set_by_menu(var: &'static str) {
-    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+    SET_BY_MENU.lock_or_poison().push(var);
 }
 
 /// A start option set to its value `to` and kept.
@@ -327,11 +478,18 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         luna_gpu::overlay::perf::set_size(luna_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        println!(
+            "settings       menu: panel_shown -> {}",
+            name(o.values[to].1)
+        );
         return;
     }
     match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
+        Store::Menu => menu::set_value(
+            s,
+            o.key,
+            (to != default_of(o) && !value.is_empty()).then_some(value),
+        ),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
@@ -347,17 +505,27 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = luna_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        println!(
+            "settings       menu: display_mode -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        println!(
+            "settings       menu: ds_trigger_strength -> {}",
+            name(o.values[to].1)
+        );
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        println!(
+            "settings       menu: ds_lightbar -> {}",
+            name(o.values[to].1)
+        );
         return;
     }
     if o.key == "ds_haptics" {
@@ -373,10 +541,17 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        println!(
+            "settings       menu: haptics_gain -> {}",
+            name(o.values[to].1)
+        );
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    println!(
+        "settings       menu: {} at the next start -> {}",
+        o.key,
+        name(o.values[to].1)
+    );
 }
 
 /// Alt+Enter switched the window (`luna_gpu::on_alt_enter`): the display
@@ -398,7 +573,10 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    println!(
+        "settings       Alt+Enter: display_mode -> {} (kept for the next start)",
+        name(o.values[to].1)
+    );
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -494,10 +672,12 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// variables `larp run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for var in SET_BY_MENU.lock_or_poison().iter() {
         cmd.env_remove(var);
     }
     match cmd.spawn() {
@@ -527,20 +707,22 @@ pub fn shader_heap_is(read: Option<Option<u32>>) {
     if let Some(line) = heap_line(read) {
         println!("nvidia         {line}");
     }
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+    *HEAP.lock_or_poison() = read;
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
 /// nothing to say).
 fn heap_line(read: Option<Option<u32>>) -> Option<String> {
     Some(match read? {
-        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        None => {
+            "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned()
+        }
         Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
     })
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner())
+    *HEAP.lock_or_poison()
 }
 
 /// The sizes `larp nv-profile` sets.
@@ -550,7 +732,7 @@ pub(super) const HEAPS: [u32; 2] = [1024, 2048];
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(super) fn asked() -> Option<u32> {
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+    *ASKED.lock_or_poison()
 }
 
 #[link(name = "shell32")]
@@ -568,23 +750,44 @@ unsafe extern "system" {
 /// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
 /// for larp.exe and the title's executable. True if it was started.
 pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     let mut params = format!("nv-profile --mb {mb}");
     // `larp run <title exe> ...`: the title's executable by its name.
-    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
-        && title.to_ascii_lowercase().ends_with(".exe")
+    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| {
+        std::path::Path::new(a)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    }) && title.to_ascii_lowercase().ends_with(".exe")
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
     let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
     // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            0,
+        )
+    };
     let started = r > 32;
     if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+        *ASKED.lock_or_poison() = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    println!(
+        "settings       menu: shader heap {mb} MiB {}",
+        if started {
+            "asked as Administrator"
+        } else {
+            "not asked (refused)"
+        }
+    );
     started
 }
 
@@ -601,7 +804,10 @@ mod tests {
             heap_line(Some(None)).as_deref(),
             Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
         );
-        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+        assert_eq!(
+            heap_line(Some(Some(2048))).as_deref(),
+            Some("shader heap: 2048 MiB, from the driver profile")
+        );
     }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
@@ -634,11 +840,19 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let wide = dir.join("wide.ini");
         let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.extend(
+            "jump = E\r\nsensitivity = 2\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
         std::fs::write(&wide, bytes).expect("the file written");
         let bom = dir.join("bom.ini");
-        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
-        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n")
+            .expect("the file written");
+        let (from_wide, from_bom) = (
+            controls_value_at(&wide, "sensitivity"),
+            controls_value_at(&bom, "sensitivity"),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(from_wide.as_deref(), Some("2"));
         assert_eq!(from_bom.as_deref(), Some("1.5"));
@@ -687,7 +901,10 @@ mod tests {
                 luna_game::settings::Page::Picture,
                 "{key} must remain a tested picture setting"
             );
-            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+            assert!(
+                super::super::parse(setting, value).is_some(),
+                "{key} must offer {value}"
+            );
         }
     }
 
@@ -696,7 +913,12 @@ mod tests {
     /// out, and a switch to what is already kept writes nothing.
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
-        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+        if fixed(
+            STARTS
+                .iter()
+                .position(|o| o.key == "display_mode")
+                .expect("display_mode"),
+        ) {
             return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
         }
         let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
@@ -734,7 +956,10 @@ mod tests {
         let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
         assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
-        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(
+            controls_value_in(text, "wheel_invert").as_deref(),
+            Some("1")
+        );
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
     }
 
