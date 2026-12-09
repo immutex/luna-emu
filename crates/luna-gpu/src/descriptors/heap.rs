@@ -1073,11 +1073,13 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
 static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static HAS_STATED_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -1089,7 +1091,9 @@ static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::ne
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+    let mut guard = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(resource);
+    HAS_STATED_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -1134,10 +1138,9 @@ pub(crate) fn makings_line() {
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1170,11 +1173,24 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+    if HAS_STATED_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        let stated = {
+            let mut guard = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+            HAS_STATED_LATE.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for resource in stated {
+            crate::resource::host_copy_stated(resource as This);
+        }
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1660,14 +1676,38 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// A single seqlock-consistent snapshot of a 32-byte view descriptor slot,
+/// avoiding redundant seqlock reads when callers need raw comparison,
+/// staged-record decoding, and fallback `View` resolution from the same slot.
+#[derive(Clone, Copy)]
+pub(crate) struct RawSlot {
+    pub(crate) words: [u32; 8],
+}
+
+impl RawSlot {
+    pub(crate) fn read(handle: u64) -> Self {
+        Self { words: read_record::<8>(handle) }
+    }
+
+    pub(crate) fn staged_record(&self) -> Option<Record> {
+        let [tag, i, generation, a, b, c, d, e] = self.words;
+        (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+            .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    }
+
+    pub(crate) fn view(&self) -> Option<View> {
+        let [tag, i, generation, ..] = self.words;
+        (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+    }
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    RawSlot::read(handle).staged_record()
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2120,5 +2160,29 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn raw_slot_matches_staged_record_and_view_helpers() {
+        use super::{RawSlot, View, record, staged_record, view};
+        let mut buf = [0u32; 8];
+        let handle = buf.as_mut_ptr() as u64;
+        // Empty/untagged slot yields None for both staged_record and view.
+        let empty = RawSlot::read(handle);
+        assert!(empty.staged_record().is_none());
+        assert!(empty.view().is_none());
+
+        // Constant buffer view record: staged_record must be None, view must decode the CBV.
+        record(handle, View::Constant(0x1234_5600, 256));
+        let cbv = RawSlot::read(handle);
+        assert!(cbv.staged_record().is_none());
+        assert!(staged_record(handle).is_none());
+        match (cbv.view(), view(handle)) {
+            (Some(View::Constant(a1, s1)), Some(View::Constant(a2, s2))) => {
+                assert_eq!((a1, s1), (0x1234_5600, 256));
+                assert_eq!((a1, s1), (a2, s2));
+            }
+            _ => panic!("expected identical Constant view from RawSlot::view and view()"),
+        }
     }
 }

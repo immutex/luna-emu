@@ -1026,7 +1026,7 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
-    records: Vec<Option<[u64; 4]>>,
+    records: Vec<Option<[u32; 8]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -1548,6 +1548,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            #[cfg(feature = "diagnostics")]
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
@@ -2251,11 +2252,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.gpu_offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4222,9 +4219,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.gpu_offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`luna_shader::emit::USER_VIEW_BIAS`).
@@ -4318,7 +4313,7 @@ impl State {
         address: u64,
         size: u32,
     ) -> Option<u64> {
-        let (buffer, offset, filled) = match at {
+        let (width, gpu, offset, filled) = match at {
             Constants::InHeap(units) => {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4332,14 +4327,21 @@ impl State {
                     });
                 }
                 // (The heap view is a raw view of the card buffer from its start.)
-                (crate::heapfeed::card_buffer()?.0, u64::from(units) * 16, None)
+                let fed = crate::heapfeed::copy_holding(address, u64::from(size))?;
+                (fed.room(fed.span().0), fed.gpu_base(), u64::from(units) * 16, None)
             }
-            Constants::At(buffer, offset, card) => (buffer, offset, (!card).then_some(size)),
-            Constants::Copied(buffer, offset) => (buffer, offset, None),
+            Constants::At(buffer, offset, card) => {
+                // SAFETY: a live buffer.
+                let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+                (width, gpu, offset, (!card).then_some(size))
+            }
+            Constants::Copied(buffer, offset) => {
+                // SAFETY: a live buffer.
+                let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+                (width, gpu, offset, None)
+            }
         };
         let end = u64::from(d.end);
-        // SAFETY: a live buffer.
-        let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
         if end <= constants_in_place(width, offset, filled) {
             return Some(gpu + offset);
         }
@@ -4401,9 +4403,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.gpu_offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5108,10 +5108,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.gpu_offset(address), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -6108,7 +6106,7 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
             let built = self.built_ref(compute, at);
-            if built.owed != 0 {
+            if built.owes_any(&reads) {
                 cacheable = false;
             }
             let len = built.words.len();
@@ -6409,8 +6407,10 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                // One seqlock-consistent read of the 32-byte slot, reused for
+                // prior-record comparison, bytes_word, staged_record, and fallback view.
+                let slot_raw = title(k).map(|_| crate::descriptor::RawSlot::read(handle(k)));
+                let record = slot_raw.map(|r| r.words);
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -6449,13 +6449,14 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let staged = slot_raw.and_then(|r| r.staged_record());
+                let entry = match staged.as_ref().and_then(|r| bytes_word_of(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, slot_raw, staged, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6500,8 +6501,10 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let slot_raw = title(k).map(|_| crate::descriptor::RawSlot::read(handle(k)));
+                let staged = slot_raw.and_then(|r| r.staged_record());
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, slot_raw, staged, host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6611,7 +6614,9 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            let slot_raw = title.map(|_| crate::descriptor::RawSlot::read(handle));
+            let staged = slot_raw.and_then(|r| r.staged_record());
+            self.list_entry(list, slot_raw, staged, host, heap_key, staged_here, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6665,7 +6670,8 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let raw = crate::descriptor::RawSlot::read(handle);
+        if let Some(r) = raw.staged_record()
             && let Some(q) = stage::quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
@@ -6690,7 +6696,7 @@ impl State {
                 };
             }
         }
-        match crate::descriptor::view(handle) {
+        match raw.view() {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
@@ -6793,11 +6799,11 @@ impl State {
     fn list_entry(
         &mut self,
         list: &HostList,
-        title: Option<u32>,
+        slot_raw: Option<crate::descriptor::RawSlot>,
+        record: Option<crate::descriptor::Record>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6825,11 +6831,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
-        if title.is_none() {
+        let Some(slot_raw) = slot_raw else {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
-        }
-        let record = crate::descriptor::staged_record(handle);
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6931,7 +6936,7 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = slot_raw.view();
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -8069,9 +8074,18 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_of(list, host, &r)
+}
+
+fn bytes_word_of(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    r: &crate::descriptor::Record,
+) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -8120,6 +8134,19 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+
+    /// Whether any entry read by `reads` (named bitset or dynamic `picks`) is still owed.
+    fn owes_any(&self, reads: &Reads<'_>) -> bool {
+        if self.owed == 0 {
+            return false;
+        }
+        for at in 0..self.owing.len().min(reads.bits.len()) {
+            if self.owing[at] & reads.bits[at] != 0 {
+                return true;
+            }
+        }
+        reads.picks.iter().any(|&k| self.owes(k))
     }
 }
 
@@ -8698,48 +8725,6 @@ mod fixed_state_tests {
         assert!(state.cache_stencil_ref(0x7F));
         assert!(state.cache_depth_bounds(0.1, 0.9));
     }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_fixed_state_cache_and_qi() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const CALLS: usize = 12_000;
-        let mut state = State::default();
-        let vp_a = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: 2560.0,
-            Height: 1440.0,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let vp_b = D3D12_VIEWPORT { Width: 1280.0, Height: 720.0, ..vp_a };
-        let rect_a = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
-        let rect_b = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
-
-        let t0 = Instant::now();
-        let mut emitted = 0usize;
-        for i in 0..CALLS {
-            // ~22% unique changes (every ~9th call), ~78% duplicates matching observed frame traffic.
-            let changed = i % 9 == 0;
-            let vp = if changed && (i / 9) % 2 == 1 { vp_b } else { vp_a };
-            let rect = if changed && (i / 9) % 2 == 1 { rect_b } else { rect_a };
-            emitted += usize::from(state.cache_topology(if changed && (i / 9) % 2 == 1 { 3 } else { 4 }));
-            emitted += usize::from(state.cache_viewports(black_box(&[vp])));
-            emitted += usize::from(state.cache_scissors(black_box(&[rect])));
-            emitted += usize::from(state.cache_stencil_ref(if changed && (i / 9) % 2 == 1 { 1 } else { 0 }));
-            emitted += usize::from(state.cache_depth_bounds(0.0, if changed && (i / 9) % 2 == 1 { 0.5 } else { 1.0 }));
-        }
-        let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-        println!(
-            "fixed_state_cache ({} setter checks across 5 states = {} total): {us:.1} us ({:.2} ns/check), emitted={emitted}",
-            CALLS,
-            CALLS * 5,
-            (us * 1000.0) / (CALLS * 5) as f64
-        );
-    }
 }
 
 #[cfg(test)]
@@ -9014,5 +8999,30 @@ mod watch_bucket_tests {
         s.stage_list_memo[0].plan_ptr = 0xDEAD;
         s.tables_done();
         assert_eq!(s.stage_list_memo[0].plan_ptr, 0);
+    }
+
+    #[test]
+    fn built_owes_any_distinguishes_read_vs_unread_owed_entries() {
+        let mut built = Built::default();
+        built.words.resize(130, 0);
+        built.reset_owing();
+        // Mark slots 5 and 70 as owed (simulating a persistent table with unread entries).
+        built.note_owed(5 | OWED);
+        built.note_owed(70 | OWED);
+        assert_eq!(built.owed, 2);
+
+        // Stage reading only slots 0..4 and pick 64 sees NO owed entries (cacheable for StageListMemo).
+        let named_bits = [0b1111u64, 0u64, 0u64];
+        let reads_clean = Reads { named: &[], bits: &named_bits, picks: &[64] };
+        assert!(!built.owes_any(&reads_clean));
+
+        // Stage reading slot 5 via named_bits sees an owed entry.
+        let named_hit = [1u64 << 5, 0u64, 0u64];
+        let reads_named = Reads { named: &[], bits: &named_hit, picks: &[] };
+        assert!(built.owes_any(&reads_named));
+
+        // Stage reading slot 70 via dynamic picks sees an owed entry.
+        let reads_pick = Reads { named: &[], bits: &[0u64], picks: &[70] };
+        assert!(built.owes_any(&reads_pick));
     }
 }
