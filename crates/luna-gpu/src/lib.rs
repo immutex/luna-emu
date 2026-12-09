@@ -41,8 +41,6 @@ pub(crate) use upload::{ownedslab, staging, watch};
 mod passes;
 pub mod pager;
 mod bufobj;
-/// The title's freed view slots, held back from its pool while lists in flight can name them.
-pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
@@ -73,7 +71,12 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
-pub mod descriptor;
+pub mod descriptors;
+pub use descriptors as descriptor;
+pub use descriptors::{
+    BackendOp, DescriptorBackend, DescriptorSpace, FakeDescriptorBackend, TableCompiler, slotfree,
+    tablefill,
+};
 pub mod device;
 mod draw;
 mod perf_flags;
@@ -135,7 +138,6 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
-pub mod tablefill;
 mod vmcalls;
 pub mod wcheap;
 pub mod wcdemand;

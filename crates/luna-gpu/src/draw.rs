@@ -1756,13 +1756,8 @@ struct Span {
 static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
-/// Drops the per-heap buffer-view cache when a title descriptor heap's
-/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
-pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
-    forget_heap_at(std::ptr::from_ref(host) as usize);
-}
-
-/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
+/// [`forget_heap_at`]: registered with `descriptors::register_heap_drop_hook`
+/// on first `HEAP_PICKS` insertion so `descriptors` never imports `draw`.
 fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
@@ -4466,6 +4461,8 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+        HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)

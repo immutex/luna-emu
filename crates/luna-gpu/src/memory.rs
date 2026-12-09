@@ -560,12 +560,11 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
 }
 
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
-/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
-/// lock is fine even when `MEMORY` was never made.
-pub(crate) fn forget_heap(host: &HostHeap) {
+/// is destroyed (registered via `descriptors::register_heap_drop_hook`).
+fn forget_heap_at(host_ptr: usize) {
     let gone = memory()
         .as_mut()
-        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+        .and_then(|m| m.heaps.remove(&host_ptr));
     drop(gone);
 }
 
@@ -714,6 +713,8 @@ pub(crate) fn ready(
     }
     let key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&key) {
+        static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+        HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);

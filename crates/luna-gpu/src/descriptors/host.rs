@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+#[path = "host/stripes.rs"]
 mod stripes;
 use stripes::Stripes;
 

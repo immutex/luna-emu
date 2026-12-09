@@ -10,9 +10,12 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+#[path = "host.rs"]
 pub(crate) mod host;
 #[cfg(test)]
+#[path = "read_tests.rs"]
 mod read_tests;
+#[path = "stage.rs"]
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -325,11 +328,11 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
-        // Both caches are keyed by the HostHeap's address, which a later
-        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        // Notify registered per-heap cache owners (e.g. `draw::HEAP_PICKS`,
+        // `memory::MEMORY`) via the decoupled heap-drop hook before this heap's
+        // fields go.
         if let Some(Some(host)) = self.host.get() {
-            crate::draw::forget_heap(host);
-            crate::memory::forget_heap(host);
+            super::notify_heap_destroyed(std::ptr::from_ref(host) as usize);
         }
     }
 }
