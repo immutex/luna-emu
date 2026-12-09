@@ -31,10 +31,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 pub mod upload;
-pub use upload::{
-    BitmapDirtyTracker, CopyOp, CopySink, DirtyPageTracker, DirtyWindow, FakeCopySink,
-    UploadBroker, Win32WatchTracker, heapfeed, pieces,
-};
+pub use upload::{heapfeed, pieces};
 pub(crate) use upload::{ownedslab, staging, watch};
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -71,10 +68,7 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptors;
 pub use descriptors as descriptor;
-pub use descriptors::{
-    BackendOp, DescriptorBackend, DescriptorSpace, FakeDescriptorBackend, TableCompiler, slotfree,
-    tablefill,
-};
+pub use descriptors::{slotfree, tablefill};
 pub mod device;
 mod draw;
 mod perf_flags;
@@ -122,10 +116,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod textures;
-pub use textures::{
-    DescriptorMirror, MipStreamEvent, TextureCopySink, TextureStreamer, events as texevents, mips,
-    streamed,
-};
+pub use textures::{events as texevents, mips, streamed};
 pub(crate) use textures::heap as texheap;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
@@ -146,9 +137,6 @@ pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
     on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
-pub use host::flights::{FakeQueue, QueueExecutor};
-pub use host::present::{DisplaySurface, HeadlessSurface};
-pub use host::retirement::RetirementGate;
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

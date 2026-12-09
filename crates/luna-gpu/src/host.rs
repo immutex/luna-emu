@@ -4310,6 +4310,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
+        let mut dirty_window = crate::upload::DirtyWindow::inactive();
         {
             thread_local! {
                 static ASK_SCRATCH: std::cell::RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
@@ -4356,7 +4357,7 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
-                let _dirty_window = crate::upload::DirtyWindow::open_win32(ranges);
+                dirty_window.open(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
@@ -4371,7 +4372,7 @@ impl Host {
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                     settled += waited;
-                    crate::watch::ask_once(ranges);
+                    dirty_window.open(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
                 // may write too, and this submission refreshes it. The flights
@@ -4381,16 +4382,10 @@ impl Host {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
                     settled += settling.elapsed();
-                    crate::watch::ask_once(ranges);
+                    dirty_window.open(ranges);
                 }
-                // Keep the RAII window open across step execution below; closed
-                // cleanly by `dirty_window.take()` right before snapshots.
-                std::mem::forget(_dirty_window);
             });
         }
-        let dirty_window = crate::upload::DirtyWindow::with_close(|| {
-            crate::watch::ask_once_end();
-        });
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run

@@ -14,7 +14,7 @@ pub mod policy;
 pub mod switch;
 pub mod title;
 
-pub use config::{Config, EnvSource, MapEnv, OsEnv, RuntimeConfig};
+pub use config::{Config, EnvSource, MapEnv, OsEnv};
 pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.

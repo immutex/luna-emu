@@ -18,10 +18,6 @@ pub trait EnvSource {
     fn var(&self, key: &str) -> Option<String> {
         self.var_os(key).and_then(|v| v.into_string().ok())
     }
-
-    fn vars(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
 }
 
 /// Production adapter reading the process environment.
@@ -31,10 +27,6 @@ pub struct OsEnv;
 impl EnvSource for OsEnv {
     fn var_os(&self, key: &str) -> Option<OsString> {
         std::env::var_os(key)
-    }
-
-    fn vars(&self) -> Vec<(String, String)> {
-        std::env::vars().collect()
     }
 }
 
@@ -60,13 +52,6 @@ impl MapEnv {
 impl EnvSource for MapEnv {
     fn var_os(&self, key: &str) -> Option<OsString> {
         self.0.get(key).cloned()
-    }
-
-    fn vars(&self) -> Vec<(String, String)> {
-        self.0
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), v.to_str()?.to_owned())))
-            .collect()
     }
 }
 
@@ -115,56 +100,6 @@ pub fn parse_bool_default_off(raw: Option<&str>) -> bool {
 /// `0`/`off`/`false`/`no` -> `false`; everything else (including unset) -> `true`.
 pub fn parse_bool_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// Parses a trimmed `u64` from an optional env string.
-pub fn parse_u64(raw: Option<&str>) -> Option<u64> {
-    raw?.trim().parse::<u64>().ok()
-}
-
-/// Parses a trimmed `usize` from an optional env string.
-pub fn parse_usize(raw: Option<&str>) -> Option<usize> {
-    raw?.trim().parse::<usize>().ok()
-}
-
-/// Typed startup configuration snapshot constructed once from an [`EnvSource`].
-#[derive(Debug, Default, Clone)]
-pub struct RuntimeConfig {
-    pub paths: Config,
-    pub card_times: bool,
-    pub dred: bool,
-    pub preload_drawn_only: bool,
-    pub host_float: Option<String>,
-    pub active_overrides: Vec<(String, String)>,
-}
-
-impl RuntimeConfig {
-    pub fn load() -> Result<Self> {
-        Self::from_env(&OsEnv)
-    }
-
-    pub fn from_env(env: &impl EnvSource) -> Result<Self> {
-        let paths = Config::load_with(env)?;
-        let card_times = parse_bool_default_off(env_var_with(env, "CARD_TIMES").as_deref());
-        let dred = parse_bool_default_off(env_var_with(env, "D3D12_DRED").as_deref());
-        let preload_drawn_only = parse_bool_default_off(env_var_with(env, "PRELOAD_DRAWN_ONLY").as_deref());
-        let host_float = env_var_with(env, "HOST_FLOAT");
-        let mut active_overrides = Vec::new();
-        for (k, v) in env.vars() {
-            if k.starts_with(brand::ENV_PREFIX) || k.starts_with(brand::LEGACY_ENV_PREFIX) {
-                active_overrides.push((k, v));
-            }
-        }
-        active_overrides.sort();
-        Ok(Self {
-            paths,
-            card_times,
-            dred,
-            preload_drawn_only,
-            host_float,
-            active_overrides,
-        })
-    }
 }
 
 #[derive(Debug, Default, Clone)]

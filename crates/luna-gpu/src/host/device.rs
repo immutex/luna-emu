@@ -903,6 +903,7 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| luna_core::switch::on("LARP_D3D12_DRED"))
 }
 
+#[cfg(not(feature = "diagnostics"))]
 pub(super) fn dred_markers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

@@ -135,13 +135,17 @@ fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
         host.card_sent(crate::queues::GRAPHICS);
     }
     // Until this submission has finished (it is counted started).
-    let mut sent_arenas = Vec::new();
+    let mut sent_arenas = Vec::with_capacity(drained.uploads.len());
+    let mut own_buffers = Vec::new();
     for upload in drained.uploads {
         if let Some(arena) = upload.arena() {
             sent_arenas.push(arena);
         } else if let Some(buffer) = upload.buffer() {
-            retire(buffer);
+            own_buffers.push(buffer);
         }
+    }
+    if !own_buffers.is_empty() {
+        retire(own_buffers);
     }
     crate::texevents::sent_uploads(number, &sent_arenas);
     for handle in drained.mirrors {
@@ -173,24 +177,31 @@ fn mips_send(host: &Host, number: u64) {
         return;
     }
     let _zone = luna_tracy::zone!("mips: the handles' copies");
-    struct Seen {
-        hosted: std::sync::Arc<Hosted>,
-        texture: ID3D12Resource,
+    struct Seen<'a> {
+        hosted: &'a Hosted,
+        texture: &'a ID3D12Resource,
         state: D3D12_RESOURCE_STATES,
     }
     // (A texture the host had no memory for has no copy and no state.)
-    fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-        if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+    fn find<'a>(
+        seen: &mut Vec<Seen<'a>>,
+        seen_idx: &mut std::collections::HashMap<usize, usize>,
+        hosted: &'a Hosted,
+    ) -> Option<usize> {
+        let key = std::ptr::from_ref(hosted) as usize;
+        if let Some(&i) = seen_idx.get(&key) {
             return Some(i);
         }
-        let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+        let texture = hosted.texture(crate::texevents::Maker::Drain)?;
         let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-        seen.push(Seen { hosted: hosted.clone(), texture, state });
-        Some(seen.len() - 1)
+        let i = seen.len();
+        seen.push(Seen { hosted, texture, state });
+        seen_idx.insert(key, i);
+        Some(i)
     }
-    fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    fn move_to(seen: &mut [Seen<'_>], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
         if seen[i].state != state {
-            barriers.push(transition(&seen[i].texture, seen[i].state, state));
+            barriers.push(transition(seen[i].texture, seen[i].state, state));
             seen[i].state = state;
         }
     }
@@ -199,7 +210,8 @@ fn mips_send(host: &Host, number: u64) {
         fail(format_args!("no host list for the mip handles' copies"));
     };
     crate::cardzones::layer(&list, true, "layer: mip handles' copies");
-    let mut seen: Vec<Seen> = Vec::new();
+    let mut seen: Vec<Seen<'_>> = Vec::with_capacity(ops.len());
+    let mut seen_idx: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(ops.len());
     let mut shows = Vec::new();
     let mut buffers = Vec::new();
     let mut arenas = Vec::new();
@@ -208,7 +220,7 @@ fn mips_send(host: &Host, number: u64) {
     // subresources inside them.
     let sent = unsafe {
         (|| -> windows::core::Result<()> {
-            let mut barriers = Vec::new();
+            let mut barriers = Vec::with_capacity(ops.len().min(64));
             for op in &ops {
                 match op {
                     Op::Upload { into, buffer, copies, arena } => {
@@ -218,14 +230,15 @@ fn mips_send(host: &Host, number: u64) {
                         if let Some(a) = arena {
                             arenas.push(*a);
                         }
-                        let Some(i) = find(&mut seen, into) else { continue };
+                        let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                         if !barriers.is_empty() {
-                            list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            list.ResourceBarrier(&barriers);
+                            barriers.clear();
                         }
                         for &(subresource, footprint) in copies {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                pResource: std::mem::transmute_copy(seen[i].texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                             };
@@ -238,22 +251,23 @@ fn mips_send(host: &Host, number: u64) {
                         }
                     }
                     Op::Copy { from, into, subresources } => {
-                        let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                        let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
                             continue;
                         };
                         move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                         if !barriers.is_empty() {
-                            list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            list.ResourceBarrier(&barriers);
+                            barriers.clear();
                         }
                         for &(source, destination) in subresources {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                pResource: std::mem::transmute_copy(seen[i].texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
                             };
                             let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[f].texture),
+                                pResource: std::mem::transmute_copy(seen[f].texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                             };
@@ -261,7 +275,7 @@ fn mips_send(host: &Host, number: u64) {
                         }
                     }
                     Op::Shows { handle, hosted } => {
-                        let _ = find(&mut seen, hosted);
+                        let _ = find(&mut seen, &mut seen_idx, hosted);
                         shows.push((*handle, hosted.clone()));
                     }
                 }
@@ -302,8 +316,8 @@ fn mips_send(host: &Host, number: u64) {
     host.card_sent(crate::queues::GRAPHICS);
     // Until this submission has finished (it is counted started).
     crate::texevents::sent_uploads(number, &arenas);
-    for buffer in buffers {
-        retire(buffer);
+    if !buffers.is_empty() {
+        retire(buffers);
     }
     drop(seen);
     drop(ops);
@@ -382,10 +396,13 @@ pub(crate) fn object_send(host: &Host, number: u64) {
     keep_small(number, (lease, list), Vec::new());
     host.card_sent(crate::queues::GRAPHICS);
     // Until this submission has finished (it is counted started).
+    let mut retired_buffers = Vec::new();
+    let mut retired_hosts = Vec::with_capacity(uploads.len());
     for u in uploads {
         if u.arena.is_none() {
-            retire(u.buffer);
+            retired_buffers.push(u.buffer);
         }
-        retire(u.host);
+        retired_hosts.push(u.host);
     }
+    retire((retired_buffers, retired_hosts));
 }

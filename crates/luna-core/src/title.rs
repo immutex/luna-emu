@@ -180,19 +180,11 @@ impl SettingsCatalog {
     };
 }
 
-/// Staged lifecycle seam consolidating title-specific initialization,
-/// settings registration, and teardown at the application composition root.
+/// Title profile contract supplying build-specific settings catalogs without
+/// inverting crate dependencies from `luna-hle` into `luna-game`.
 pub trait TitleAdapter: Send + Sync {
-    /// Human-readable adapter / title profile name.
     fn name(&self) -> &'static str;
-    /// Settings catalog injected into `luna-hle::settings`.
     fn settings_catalog(&self) -> &'static SettingsCatalog;
-    /// Hook executed before host D3D12 device initialization.
-    fn pre_device_init(&self) {}
-    /// Hook executed after device creation and before title image binding.
-    fn pre_bind(&self) {}
-    /// Hook executed during orderly runtime shutdown.
-    fn shutdown(&self) {}
 }
 
 #[cfg(test)]

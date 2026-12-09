@@ -2310,12 +2310,7 @@ fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         }
         drop(made);
 
-        // Unlocked write into the exclusively owned staging slices.
-        // For multi-block frames (>= 8 blocks and >= 1 MiB total), fan out
-        // disjoint Write-Combined staging slice fills across `shadow::wide_run`
-        // so multiple CPU cores saturate independent WC fill buffers concurrently.
-        let targets: Vec<(Block, *mut u8)> = allocated.iter().map(|(b, p)| (*b, p.data)).collect();
-        pack_blocks_into_slices(&targets, &spans, &slab, heap_start);
+        pack_slice_entries(&allocated, |(b, p)| (*b, p.data), &spans, &slab, heap_start);
 
         direct.reserve(allocated.len());
         for (block, piece) in allocated {
@@ -2394,19 +2389,20 @@ fn pack_one_block(block: Block, dst_base: *mut u8, spans: &[Pending], slab: &[u8
     }
 }
 
-/// Copies every pending span into its exclusively owned staging slice. Uses
-/// `shadow::wide_run` in parallel when the batch is large enough to benefit
-/// from concurrent Write-Combined fill buffers; falls back to sequential copy
-/// for small batches.
-fn pack_blocks_into_slices(
-    targets: &[(Block, *mut u8)],
+/// Copies every pending span into its exclusively owned staging slice,
+/// fanning multi-block Write-Combined fills across `shadow::wide_run` when
+/// `entries.len() >= 8 && total_bytes >= 1 MiB`.
+fn pack_slice_entries<T: 'static>(
+    entries: &[T],
+    extract: fn(&T) -> (Block, *mut u8),
     spans: &[Pending],
     slab: &[u8],
     heap_start: usize,
 ) {
-    let total_bytes: u64 = targets.iter().map(|(b, _)| b.len).sum();
-    if targets.len() < PARALLEL_PACK_MIN_BLOCKS || total_bytes < PARALLEL_PACK_MIN_BYTES {
-        for &(block, dst) in targets {
+    let total_bytes: u64 = entries.iter().map(|e| extract(e).0.len).sum();
+    if entries.len() < PARALLEL_PACK_MIN_BLOCKS || total_bytes < PARALLEL_PACK_MIN_BYTES {
+        for e in entries {
+            let (block, dst) = extract(e);
             pack_one_block(block, dst, spans, slab, heap_start);
         }
         return;
@@ -2415,26 +2411,26 @@ fn pack_blocks_into_slices(
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     let mut chunk_bytes = 0u64;
-    for (i, &(block, _)) in targets.iter().enumerate() {
-        chunk_bytes += block.len;
-        if chunk_bytes >= PARALLEL_PACK_TARGET_CHUNK_BYTES && i + 1 < targets.len() {
+    for (i, e) in entries.iter().enumerate() {
+        chunk_bytes += extract(e).0.len;
+        if chunk_bytes >= PARALLEL_PACK_TARGET_CHUNK_BYTES && i + 1 < entries.len() {
             ranges.push((start, i + 1));
             start = i + 1;
             chunk_bytes = 0;
         }
     }
-    if start < targets.len() {
-        ranges.push((start, targets.len()));
+    if start < entries.len() {
+        ranges.push((start, entries.len()));
     }
     if ranges.len() <= 1 {
-        for &(block, dst) in targets {
+        for e in entries {
+            let (block, dst) = extract(e);
             pack_one_block(block, dst, spans, slab, heap_start);
         }
         return;
     }
 
-    let items: Vec<(Block, usize)> = targets.iter().map(|&(b, p)| (b, p as usize)).collect();
-    let items_ptr = items.as_ptr() as usize;
+    let entries_ptr = entries.as_ptr() as usize;
     let spans_ptr = spans.as_ptr() as usize;
     let spans_len = spans.len();
     let slab_ptr = slab.as_ptr() as usize;
@@ -2444,16 +2440,15 @@ fn pack_blocks_into_slices(
         .into_iter()
         .map(|(lo, hi)| {
             Box::new(move || {
-                // SAFETY: `wide_run` completes every job before returning to
-                // `pack_blocks_into_slices`, while `items`, `spans`, `slab`, and
-                // every exclusively owned destination slice remain alive and disjoint.
-                let slice_items = unsafe {
-                    std::slice::from_raw_parts((items_ptr as *const (Block, usize)).add(lo), hi - lo)
-                };
+                // SAFETY: `wide_run` completes every job before returning,
+                // while `entries`, `spans`, `slab`, and every exclusively owned
+                // destination slice remain alive and disjoint.
+                let slice = unsafe { std::slice::from_raw_parts((entries_ptr as *const T).add(lo), hi - lo) };
                 let slice_spans = unsafe { std::slice::from_raw_parts(spans_ptr as *const Pending, spans_len) };
                 let slice_slab = unsafe { std::slice::from_raw_parts(slab_ptr as *const u8, slab_len) };
-                for &(block, dst_addr) in slice_items {
-                    pack_one_block(block, dst_addr as *mut u8, slice_spans, slice_slab, heap_start);
+                for e in slice {
+                    let (block, dst) = extract(e);
+                    pack_one_block(block, dst, slice_spans, slice_slab, heap_start);
                 }
             }) as Box<dyn FnOnce() + Send>
         })
@@ -2502,12 +2497,12 @@ mod parallel_pack_tests {
         }
 
         let mut par_bufs: Vec<Vec<u8>> = (0..num_blocks).map(|_| vec![0u8; block_len]).collect();
-        let targets: Vec<(Block, *mut u8)> = blocks
+        let targets: Vec<(Block, usize)> = blocks
             .iter()
             .zip(par_bufs.iter_mut())
-            .map(|(&b, buf)| (b, buf.as_mut_ptr()))
+            .map(|(&b, buf)| (b, buf.as_mut_ptr() as usize))
             .collect();
-        pack_blocks_into_slices(&targets, &spans, &slab, 0);
+        pack_slice_entries(&targets, |&(b, p)| (b, p as *mut u8), &spans, &slab, 0);
 
         for (bi, buf) in par_bufs.iter().enumerate() {
             let expected = &slab[bi * block_len..(bi + 1) * block_len];
