@@ -112,7 +112,8 @@ fn send(
 mod tests {
     use super::*;
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
-        let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
+        let fallback =
+            || super::super::copies::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
         let mut p = if fast {
             prepare(v.len(), |i| v[i], fallback)
         } else {
