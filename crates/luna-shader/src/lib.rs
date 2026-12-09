@@ -7,12 +7,16 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+#[path = "container/dxbc.rs"]
 pub mod dxbc;
+#[path = "container/dxil.rs"]
 pub mod dxil;
 pub mod emit;
 pub mod gfx10;
+#[path = "container/io.rs"]
 pub mod io;
 pub mod ir;
+#[path = "container/native.rs"]
 pub mod native;
 pub mod resource;
 pub mod spill;

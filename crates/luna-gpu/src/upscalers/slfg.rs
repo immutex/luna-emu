@@ -42,6 +42,7 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "slfg/abi.rs"]
 pub(crate) mod abi;
 
 use luna_core::LockOrPoison as _;

@@ -3,27 +3,42 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[path = "report/advisor.rs"]
 mod advisor;
+#[path = "nvidia/agility.rs"]
 mod agility;
+#[path = "report/census.rs"]
 mod census;
 mod copyback;
+#[path = "report/heap_events.rs"]
 mod heap_events;
 mod hooks;
+#[path = "run/host_name.rs"]
 mod host_name;
 mod hud_virtual;
+#[path = "translate/inspect.rs"]
 mod inspect;
 mod mips;
+#[path = "run/mods.rs"]
 mod mods;
 #[cfg(windows)]
 #[cfg(windows)]
+#[path = "nvidia/nvheap_auto.rs"]
 mod nvheap_auto;
+#[path = "nvidia/nvprofile.rs"]
 mod nvprofile;
 mod pieces;
+#[path = "run/run.rs"]
 mod run;
+#[path = "translate/shader.rs"]
 mod shader;
+#[path = "report/startup_report.rs"]
 mod startup_report;
+#[path = "run/subrender.rs"]
 mod subrender;
+#[path = "translate/translate.rs"]
 mod translate;
+#[path = "report/ziplogs.rs"]
 mod ziplogs;
 
 use std::path::PathBuf;

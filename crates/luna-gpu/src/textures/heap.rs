@@ -38,7 +38,6 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -102,31 +101,16 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-/// How long a failed allocator make rests before another is tried:
-/// placements come by the thousand a second, and a make is a factory,
-/// adapter and allocator creation - not a per-texture retry (upstream
-/// #4950).
-const RETRY_AFTER_MS: u64 = 1000;
-
-/// Whether a make may be tried at `now_ms`, the last failure at
-/// `last_fail_ms` (0: never failed).
-fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
-    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
-}
-
-/// Milliseconds since the cell's first ask (the retry clock's epoch).
-fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
+// The failed-make rest bound and clock are `luna_core::retry`'s, shared
+// with the descriptor host heap cell: placements come by the thousand a
+// second, and a make is a factory, adapter and allocator creation - not a
+// per-texture retry (upstream #4950).
+use luna_core::retry::{retry_due, retry_now_ms};
 
 /// The allocator cell: a made allocator published for the run, or nothing
 /// while every make has failed. A failed make is not cached forever (the
 /// `OnceLock` it replaces cached `None` for the session, upstream audit
-/// item 10 of #4513): after [`RETRY_AFTER_MS`] the next placement tries
+/// item 10 of #4513): after [`luna_core::retry::RETRY_REST_MS`] the next placement tries
 /// again. The made allocator is leaked into the cell, never freed, as the
 /// `OnceLock` static's was.
 struct AllocatorCell {
@@ -157,7 +141,7 @@ impl AllocatorCell {
     }
 
     /// The allocator, making it at `now_ms` where the last failure rests
-    /// at least [`RETRY_AFTER_MS`] (or never happened).
+    /// at least [`luna_core::retry::RETRY_REST_MS`] (or never happened).
     fn get_or_make_at(
         &self,
         now_ms: u64,
@@ -192,7 +176,7 @@ impl AllocatorCell {
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR.get_or_make_at(now_ms(), || make_allocator(host))
+    ALLOCATOR.get_or_make_at(retry_now_ms(), || make_allocator(host))
 }
 
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
@@ -319,7 +303,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Allocator, AllocatorCell, BLOCK, block_size_for, retry_due};
+    use super::{Allocator, AllocatorCell, BLOCK, block_size_for};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -329,13 +313,6 @@ mod tests {
         assert_eq!(block_size_for(10 << 30), 64 << 20);
         assert_eq!(block_size_for(8 << 30), 32 << 20);
         assert_eq!(block_size_for(6 << 30), 16 << 20);
-    }
-
-    #[test]
-    fn a_failed_make_rests_before_the_next_try() {
-        assert!(retry_due(0, 0));
-        assert!(!retry_due(100, 1099));
-        assert!(retry_due(100, 1100));
     }
 
     #[test]

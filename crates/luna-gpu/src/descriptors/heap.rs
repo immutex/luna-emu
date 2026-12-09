@@ -9,7 +9,9 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+use luna_core::RwLockOrPoison as _;
+use luna_core::retry::{retry_due, retry_now_ms};
 
 #[path = "host.rs"]
 pub(crate) mod host;
@@ -134,26 +136,10 @@ impl<T> HostCell<T> {
     }
 }
 
-/// How long a failed host-heap make rests before the next attempt
-/// (mirrors the texheap allocator cell's bound): host() is called several
-/// times per draw, and a make that can never succeed must not become a
-/// CreateDescriptorHeap call plus warnings on every one of them.
-const RETRY_AFTER_MS: u64 = 1000;
-
-/// Whether a make may be tried at `now_ms`, the last failure at
-/// `last_fail_ms` (0: never failed).
-fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
-    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
-}
-
-/// Milliseconds since this module's first retry-clock ask.
-fn retry_now_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
+// The failed-make rest bound and clock are `luna_core::retry`'s, shared
+// with the texheap allocator cell: host() is called several times per draw,
+// and a make that can never succeed must not become a CreateDescriptorHeap
+// call plus warnings on every one of them.
 
 /// One slow-path make attempt under the pending lock: returns the published
 /// value if a make already succeeded; while the last failure still rests
@@ -223,7 +209,7 @@ impl Heap {
         {
             return None;
         }
-        // A failed make rests for RETRY_AFTER_MS: checked before the lock so
+        // A failed make rests for `luna_core::retry::RETRY_REST_MS`: checked before the lock so
         // the several host() calls per draw cost nothing while it rests
         // (and make nothing, so no repeated CreateDescriptorHeap warnings).
         if !retry_due(
@@ -2394,13 +2380,6 @@ mod tests {
             [42],
             "queued writes survive failed makes"
         );
-    }
-
-    #[test]
-    fn a_failed_make_rests_before_the_next_try() {
-        assert!(super::retry_due(0, 0));
-        assert!(!super::retry_due(100, 1099));
-        assert!(super::retry_due(100, 1100));
     }
 
     #[test]

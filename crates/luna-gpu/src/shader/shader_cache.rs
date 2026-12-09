@@ -561,7 +561,7 @@ fn a_failed_translation_is_not_tried_again() {
 }
 
 #[cfg(test)]
-#[path = "../../luna-shader/tests/page_boundaries/dispatch.rs"]
+#[path = "../../../luna-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
 
 #[cfg(test)]

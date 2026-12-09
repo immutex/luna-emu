@@ -517,48 +517,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
 }
 
 #[cfg(test)]
-mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
-
-    #[test]
-    fn settings_copy_reads_the_shared_hud_size() {
-        let base = 0x1_4000_0000usize;
-        let stage = base + 0x0800_0000;
-        let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
-        let load = cave
-            .windows(3)
-            .position(|bytes| bytes == [0x48, 0x8b, 0x05])
-            .unwrap();
-        let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
-        let next = base + SETTINGS_CAVE as usize + load + 7;
-        assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
-    }
-
-    #[test]
-    fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-        assert_eq!(
-            ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)),
-            128 << 20
-        );
-        assert_eq!(
-            ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)),
-            106 << 20
-        );
-        assert_eq!(
-            ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)),
-            188 << 20
-        );
-        assert_eq!(
-            ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)),
-            124 << 20
-        );
-    }
-}
+mod ui_pool_tests;
 
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
@@ -910,60 +869,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
-mod range_allocator_tests {
-    use super::RETAIL_BUILD;
-
-    fn range_allocator() -> luna_game::hooks::RangeAllocator {
-        luna_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.range_allocator)
-            .expect("the build's entry")
-    }
-
-    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
-    /// length, same target, so the free set only ever narrows (issue #395).
-    #[test]
-    fn the_free_node_check_rejects_the_negative_index() {
-        let p = range_allocator().is_free_node_head;
-        assert_eq!(p.old.len(), p.new.len());
-        assert_eq!(p.old[7], 0x74, "je short");
-        assert_eq!(p.new[7], 0x76, "jbe short");
-        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
-        assert_eq!(p.old[8], p.new[8], "the same target");
-        assert_eq!(
-            p.old
-                .iter()
-                .zip(p.new)
-                .filter(|(old, new)| old != new)
-                .count(),
-            1
-        );
-    }
-
-    /// The slot ensure's prologue is whole instructions that fit a detour's
-    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
-    /// detour can move it to its copy (`luna_loader::detour`).
-    #[test]
-    fn the_slot_ensure_prologue_fits_a_detour() {
-        let f = range_allocator().slot_ensure;
-        assert_eq!(f.entry.len(), 15);
-        assert!((5..=19).contains(&f.entry.len()));
-        assert!(f.rip_relative.is_empty());
-    }
-
-    /// The allocator's globals sit where the init reads and writes them: the
-    /// capacity's dword, then the watermark and the two heads as u16s. The
-    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
-    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
-    /// what `jbe` relies on.
-    #[test]
-    fn the_allocator_geometry_is_the_one_the_init_sets() {
-        let r = range_allocator();
-        assert_eq!(r.watermark, r.capacity + 0x12);
-        assert_eq!(r.head_a, r.capacity + 0x14);
-        assert_eq!(r.head_b, r.capacity + 0x16);
-        assert_eq!(r.head_b - r.head_a, 2);
-    }
-}
+mod range_allocator_tests;
 
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
@@ -3128,21 +3034,7 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
-mod lod_scale_tests {
-    use super::RETAIL_BUILD;
-
-    /// The two globals are where T0's sweep found every write and read of
-    /// them: the scale the LOD start-up resets and the metres the apply
-    /// makes of it.
-    #[test]
-    fn the_globals_are_where_the_title_keeps_them() {
-        let r = luna_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.lod_scale)
-            .expect("the build's entry");
-        assert_eq!(r.scale, 0x0a15_e200);
-        assert_eq!(r.metres, 0x06b5_20b0);
-    }
-}
+mod lod_scale_tests;
 
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
@@ -3905,71 +3797,4 @@ pub fn speech(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use luna_game::hooks::Function;
-
-    use super::{
-        fence_reached, install_population_group, map_upscaler_mode, should_report_audio_change,
-    };
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn fence_wait_uses_the_titles_wrapping_comparison() {
-        assert!(fence_reached(42, 42));
-        assert!(!fence_reached(41, 42));
-        assert!(fence_reached(1, u64::MAX - 1));
-        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
-    }
-
-    #[test]
-    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
-        let no_output = AtomicBool::new(false);
-        assert!(!should_report_audio_change(&no_output, false, false));
-        assert!(should_report_audio_change(&no_output, true, false));
-        assert!(!should_report_audio_change(&no_output, true, false));
-        assert!(should_report_audio_change(&no_output, false, false));
-        assert!(!should_report_audio_change(&no_output, true, true));
-
-        let already_silent = AtomicBool::new(true);
-        assert!(!should_report_audio_change(&already_silent, false, true));
-    }
-
-    #[test]
-    fn install_population_group_requires_every_detour_in_group() {
-        static S0: AtomicUsize = AtomicUsize::new(0);
-        static S1: AtomicUsize = AtomicUsize::new(0);
-        static S2: AtomicUsize = AtomicUsize::new(0);
-        const F: Function = Function {
-            rva: 0,
-            entry: &[],
-            rip_relative: &[],
-        };
-        let specs = [("a", &F, 1, &S0), ("b", &F, 2, &S1), ("c", &F, 3, &S2)];
-
-        assert!(install_population_group(&specs, |_, _, _, _| true));
-        assert!(!install_population_group(&specs, |name, _, _, _| name != "b"));
-        assert!(!install_population_group(&specs, |_, _, _, _| false));
-    }
-
-    #[test]
-    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
-        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
-        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
-        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
-        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
-
-        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
-        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
-        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
-        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
-        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
-
-        // Unrelated modes remain unchanged in both directions.
-        for mode in [0, 1, 5, 8] {
-            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
-            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
-        }
-    }
-}
+mod tests;

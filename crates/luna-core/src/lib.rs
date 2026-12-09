@@ -13,6 +13,7 @@ pub mod locks;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod retry;
 pub mod switch;
 pub mod title;
 

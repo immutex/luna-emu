@@ -28,11 +28,15 @@ macro_rules! assert_layout {
     }};
 }
 
+#[path = "input/firstperson.rs"]
 pub mod firstperson;
 mod host;
+#[path = "input/inputnames.rs"]
 pub mod inputnames;
+#[path = "input/mapmouse.rs"]
 pub mod mapmouse;
 pub mod modules;
+#[path = "input/mousehook.rs"]
 pub mod mousehook;
 pub mod population;
 pub mod rainrange;

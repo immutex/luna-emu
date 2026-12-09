@@ -22,21 +22,29 @@
 //!    on, pass every thread start and end on to the attached images.
 
 mod after;
+#[path = "hook/callhook.rs"]
 pub mod callhook;
 mod console_insn;
+#[path = "diag/crash.rs"]
 mod crash;
+#[path = "hook/detour.rs"]
 mod detour;
+#[path = "hook/hooks.rs"]
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
 mod relocate;
 mod replay;
 pub mod resolve;
+#[path = "diag/stacks.rs"]
 mod stacks;
 mod threads;
+#[path = "hook/thunks.rs"]
 mod thunks;
+#[path = "tls/tls.rs"]
 mod tls;
 #[cfg(feature = "diagnostics")]
+#[path = "tls/tls_watch.rs"]
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;

@@ -1,0 +1,482 @@
+use super::*;
+
+#[test]
+fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+    let _drain = std::mem::take(&mut *POOL.lock_or_poison());
+    // Single buffer > 64 MiB must be refused, not kept.
+    give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+    assert!(POOL.lock_or_poison().is_empty());
+
+    // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+    for _ in 0..3 {
+        give_back(Vec::with_capacity(30 << 20));
+    }
+    {
+        let pool = POOL.lock_or_poison();
+        let total: usize = pool.iter().map(Vec::capacity).sum();
+        assert!(
+            total <= SNAPSHOT_POOL_KEPT,
+            "total {total} exceeded {SNAPSHOT_POOL_KEPT}"
+        );
+        assert_eq!(pool.len(), 2);
+    }
+
+    // Reuse pops a matching buffer.
+    let reused = pooled(20 << 20);
+    assert!(reused.capacity() >= (20 << 20));
+    assert_eq!(POOL.lock_or_poison().len(), 1);
+    drop(reused);
+    let _drain = std::mem::take(&mut *POOL.lock_or_poison());
+}
+
+/// The memory line's count of windows: each copy once, and apart those
+/// the sweep cannot let go, by what keeps them.
+#[test]
+fn windows_are_counted_once_and_by_what_keeps_them() {
+    const MIB: u64 = 1 << 20;
+    // Copy, bytes, holders of the `Arc`, references on the host buffer.
+    let windows = [
+        // Held by the table alone, shown by no slot: the sweep's to take.
+        (0x1000, 4 * MIB, 1, 1),
+        // A list, a pass or a numbering holds it too.
+        (0x2000, 4 * MIB, 2, 1),
+        // A view slot shows its buffer.
+        (0x3000, 8 * MIB, 1, 2),
+        // Both.
+        (0x4000, 4 * MIB, 3, 5),
+        // The first again, under another key.
+        (0x1000, 4 * MIB, 1, 1),
+    ];
+    assert_eq!(
+        windows_held(windows.into_iter()),
+        [4, 20 * MIB, 2, 8 * MIB, 2, 12 * MIB]
+    );
+    assert_eq!(windows_held(std::iter::empty()), [0; 6]);
+}
+
+/// A window's place and size follow from the ask alone, so the same
+/// memory asked for again finds the same window and the table gains no
+/// entry: it grows only with the memory the title's asks reach.
+#[test]
+fn asks_in_one_window_share_its_key() {
+    let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
+    assert_eq!(first, (0x4000_0000, WINDOW));
+    assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
+    // An ask that crosses the window's end takes the next one too,
+    // under a key of its own.
+    assert_eq!(
+        window_of(0x403f_ff00, 0x4040_0001, WINDOW),
+        (0x4000_0000, 2 * WINDOW)
+    );
+}
+
+#[test]
+fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
+    // Empty, short, and exact-boundary lengths.
+    for len in [
+        0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 95, 96, 128, 257,
+    ] {
+        let a = vec![0x5Au8; len];
+        let b = vec![0x5Au8; len];
+        assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+
+        let c = vec![0xA5u8; len];
+        assert_eq!(changed_runs(&a, &c), changed_runs_scalar(&a, &c));
+    }
+
+    // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32.
+    let base = vec![0x11u8; 104];
+    for start in 0..32 {
+        let a = &base[start..start + 72];
+        for pos in 0..72 {
+            let mut b = a.to_vec();
+            b[pos] ^= 0xFF;
+            assert_eq!(changed_runs(a, &b), changed_runs_scalar(a, &b));
+            assert_eq!(changed_runs(a, &b), vec![(pos, 1)]);
+        }
+    }
+
+    // Unequal slice lengths: must stop at min(now.len(), was.len()).
+    let short = vec![1u8; 40];
+    let long = vec![2u8; 96];
+    assert_eq!(
+        changed_runs(&short, &long),
+        changed_runs_scalar(&short, &long)
+    );
+    assert_eq!(
+        changed_runs(&long, &short),
+        changed_runs_scalar(&long, &short)
+    );
+
+    // Deterministic fuzz across 4 KiB buffers with sparse, dense, and alternating runs.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..64 {
+        let len = 4096 - (case % 33);
+        let mut a = vec![0u8; len];
+        for byte in &mut a {
+            *byte = (next() & 0xFF) as u8;
+        }
+        let mut b = a.clone();
+        match case % 4 {
+            0 => {
+                // Sparse 1..64 byte runs.
+                for _ in 0..12 {
+                    let off = (next() as usize) % len;
+                    let run = 1 + ((next() as usize) % 64).min(len - off);
+                    for j in off..off + run {
+                        b[j] ^= 1;
+                    }
+                }
+            }
+            1 => {
+                // Alternating equal/diff every few bytes (float-like pattern).
+                for j in (0..len).step_by(4) {
+                    b[j] ^= 0x0F;
+                    if j + 1 < len {
+                        b[j + 1] ^= 0xF0;
+                    }
+                }
+            }
+            2 => {
+                // Long contiguous diff crossing multiple 32-byte boundaries.
+                let off = 17 + (case % 31);
+                let end = (len - 19).max(off);
+                for j in off..end {
+                    b[j] = b[j].wrapping_add(1);
+                }
+            }
+            _ => {
+                // Identical buffer (hot unchanged-page fast path).
+            }
+        }
+        assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+    }
+}
+
+#[test]
+fn wide_executes_empty_single_chunked_and_concurrent_batches() {
+    wide(Vec::new());
+
+    let one = Arc::new(AtomicUsize::new(0));
+    let one_ref = one.clone();
+    wide(vec![Box::new(move || {
+        one_ref.fetch_add(1, Ordering::Relaxed);
+    })]);
+    assert_eq!(one.load(Ordering::Relaxed), 1);
+
+    const N: usize = 96;
+    let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+    let jobs = (0..N)
+        .map(|i| {
+            let seen = seen.clone();
+            Box::new(move || {
+                seen[i].fetch_add(1, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+    for (i, c) in seen.iter().enumerate() {
+        assert_eq!(c.load(Ordering::Relaxed), 1, "job {i} ran unexpected count");
+    }
+
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            s.spawn(move || {
+                let count = Arc::new(AtomicUsize::new(0));
+                let jobs = (0..32)
+                    .map(|_| {
+                        let count = count.clone();
+                        Box::new(move || {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }) as Job
+                    })
+                    .collect();
+                wide(jobs);
+                assert_eq!(count.load(Ordering::Relaxed), 32, "thread {t}");
+            });
+        }
+    });
+}
+
+#[test]
+fn wide_handles_zero_and_one_job_batches() {
+    for _ in 0..32 {
+        wide(Vec::new());
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_ref = ran.clone();
+        wide(vec![Box::new(move || {
+            ran_ref.fetch_add(1, Ordering::Relaxed);
+        })]);
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    let single_ran = Arc::new(AtomicUsize::new(0));
+    let single_ran_ref = single_ran.clone();
+    let single_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wide(vec![Box::new(move || {
+            if single_ran_ref.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("single-job panic");
+            }
+        }) as Job]);
+    }));
+    assert!(single_panic.is_err());
+    assert_eq!(single_ran.load(Ordering::Relaxed), 1);
+
+    let both = Arc::new(AtomicUsize::new(0));
+    let jobs = (0..2)
+        .map(|_| {
+            let both = both.clone();
+            Box::new(move || {
+                both.fetch_add(1, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+    assert_eq!(both.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn wide_stress_many_workers_tiny_batches_execute_once() {
+    let warmup = Arc::new(AtomicUsize::new(0));
+    let (w1, w2) = (warmup.clone(), warmup.clone());
+    wide(vec![
+        Box::new(move || {
+            w1.fetch_add(1, Ordering::Relaxed);
+        }),
+        Box::new(move || {
+            w2.fetch_add(1, Ordering::Relaxed);
+        }),
+    ]);
+    assert_eq!(warmup.load(Ordering::Relaxed), 2);
+
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 500;
+    std::thread::scope(|s| {
+        for t in 0..WORKERS {
+            s.spawn(move || {
+                for round in 0..ROUNDS {
+                    let n = 1 + ((round + t) % 8);
+                    let seen: Arc<Vec<AtomicUsize>> =
+                        Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+                    let jobs = (0..n)
+                        .map(|i| {
+                            let seen = seen.clone();
+                            Box::new(move || {
+                                seen[i].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(jobs);
+                    for (i, count) in seen.iter().enumerate() {
+                        assert_eq!(
+                            count.load(Ordering::Relaxed),
+                            1,
+                            "worker {t} round {round} job {i}/{n} ran unexpected count"
+                        );
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn wide_panic_runs_same_chunk_siblings_and_wakes_submitter() {
+    // 64 jobs => chunk_size() == 4, so each 4-job slice is one claimed chunk.
+    // Panics at 0, 5, 18, 63 cover first, middle, and last positions in a chunk.
+    const N: usize = 64;
+    let panic_indices = [0usize, 5, 18, 63];
+    let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+    let threads: Arc<Vec<Mutex<Option<std::thread::ThreadId>>>> =
+        Arc::new((0..N).map(|_| Mutex::new(None)).collect());
+
+    let jobs: Vec<Job> = (0..N)
+        .map(|i| {
+            let seen = seen.clone();
+            let threads = threads.clone();
+            let should_panic = panic_indices.contains(&i);
+            Box::new(move || {
+                *threads[i].lock_or_poison() = Some(std::thread::current().id());
+                seen[i].fetch_add(1, Ordering::Relaxed);
+                if should_panic {
+                    panic!("intentional wide job panic at {i}");
+                }
+            }) as Job
+        })
+        .collect();
+
+    let concurrent_seen: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+    let concurrent_jobs: Vec<Job> = (0..N)
+        .map(|i| {
+            let concurrent_seen = concurrent_seen.clone();
+            Box::new(move || {
+                concurrent_seen[i].fetch_add(1, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(jobs)));
+        let _ = tx.send(res);
+    });
+    let (tx_other, rx_other) = std::sync::mpsc::channel();
+    let handle_other = std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(concurrent_jobs)));
+        let _ = tx_other.send(res);
+    });
+
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("wide() submitter hung after panicking chunk jobs");
+    let err = res.expect_err("wide() should propagate the first job panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&'static str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.starts_with("intentional wide job panic at "),
+        "unexpected panic: {msg:?}"
+    );
+    handle.join().expect("submitter wrapper thread failed");
+
+    let res_other = rx_other
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("concurrent wide() submitter hung");
+    assert!(
+        res_other.is_ok(),
+        "concurrent healthy batch should not inherit foreign panic"
+    );
+    handle_other
+        .join()
+        .expect("concurrent wrapper thread failed");
+
+    for (i, count) in seen.iter().enumerate() {
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "job {i} ran unexpected count"
+        );
+    }
+    for (i, count) in concurrent_seen.iter().enumerate() {
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "concurrent job {i} ran unexpected count"
+        );
+    }
+
+    // Verify all 4 jobs in each panicking chunk shared the same thread and still ran.
+    for chunk_start in [0usize, 4, 16, 60] {
+        let first = threads[chunk_start]
+            .lock_or_poison()
+            .expect("chunk start ran");
+        for offset in 1..4 {
+            let sibling = threads[chunk_start + offset]
+                .lock_or_poison()
+                .expect("chunk sibling ran");
+            assert_eq!(
+                sibling,
+                first,
+                "job {} should share chunk thread with {}",
+                chunk_start + offset,
+                chunk_start
+            );
+        }
+    }
+
+    // Verify pool workers survived and continue serving new batches without hanging.
+    let after = Arc::new(AtomicUsize::new(0));
+    let follow_up: Vec<Job> = (0..16)
+        .map(|_| {
+            let after = after.clone();
+            Box::new(move || {
+                after.fetch_add(1, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let handle2 = std::thread::spawn(move || {
+        wide(follow_up);
+        let _ = tx2.send(());
+    });
+    rx2.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("worker pool hung on follow-up batch after panic");
+    handle2.join().expect("follow-up wrapper thread failed");
+    assert_eq!(after.load(Ordering::Relaxed), 16);
+}
+
+#[test]
+fn next_batch_and_run_batch_drain_claimed_and_count_individual_jobs() {
+    let make_batch = |id: u64, jobs: Vec<Job>| -> Arc<WideBatch> {
+        let total = jobs.len();
+        let slots = jobs
+            .into_iter()
+            .map(|j| std::cell::UnsafeCell::new(Some(j)))
+            .collect();
+        Arc::new(WideBatch {
+            id,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(total),
+            slots,
+            done: (Mutex::new(false), std::sync::Condvar::new()),
+            panic: Mutex::new(None),
+        })
+    };
+
+    let first_ran = Arc::new(AtomicUsize::new(0));
+    let first_jobs: Vec<Job> = (0..8)
+        .map(|_| {
+            let first_ran = first_ran.clone();
+            Box::new(move || {
+                first_ran.fetch_add(1, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    let first = make_batch(1, first_jobs);
+    first.next.store(8, Ordering::Relaxed);
+
+    let second_ran = Arc::new(AtomicUsize::new(0));
+    let stop_after_chunk = Arc::new(AtomicUsize::new(1));
+    let second_jobs: Vec<Job> = (0..32)
+        .map(|_| {
+            let second_ran = second_ran.clone();
+            let stop_after_chunk = stop_after_chunk.clone();
+            Box::new(move || {
+                second_ran.fetch_add(1, Ordering::Relaxed);
+                stop_after_chunk.store(0, Ordering::Release);
+            }) as Job
+        })
+        .collect();
+    let second = make_batch(2, second_jobs);
+
+    let mut batches = std::collections::VecDeque::from([first, second.clone()]);
+    let picked = next_batch(&mut batches).expect("unclaimed second batch should remain");
+    assert_eq!(picked.id, 2);
+    assert_eq!(batches.len(), 1);
+
+    // chunk_size() for 32 jobs is 2; stopping after the first chunk must count
+    // the 2 individual jobs executed rather than 1 chunk claim.
+    assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 2);
+    assert_eq!(second_ran.load(Ordering::Relaxed), 2);
+    assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 0);
+
+    // Drain the remaining 30 jobs and verify a stale advisory hit on an already-claimed
+    // batch is harmless and next_batch clears it once visible.
+    assert_eq!(run_batch(&picked, None), 30);
+    assert_eq!(second_ran.load(Ordering::Relaxed), 32);
+    assert_eq!(second.remaining.load(Ordering::Acquire), 0);
+    assert_eq!(run_batch(&second, None), 0);
+    assert_eq!(first_ran.load(Ordering::Relaxed), 0);
+    assert!(next_batch(&mut batches).is_none());
+    assert!(batches.is_empty());
+}
