@@ -550,7 +550,7 @@ pub(super) struct TexUse {
 /// on the card read. What shaders read through views they pick from a heap
 /// by a computed index is not in it.
 #[derive(Default)]
-pub(super) struct Touch {
+pub(crate) struct Touch {
     pub(super) textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     pub(super) reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -573,6 +573,11 @@ pub(super) struct Touch {
 }
 
 impl Touch {
+    /// Returns true if this flight touched the host texture identified by `key`.
+    #[inline]
+    pub(crate) fn touches_texture(&self, key: usize) -> bool {
+        self.textures.contains_key(&key)
+    }
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.

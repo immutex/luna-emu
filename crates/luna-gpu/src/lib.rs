@@ -21,7 +21,6 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
-mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -41,8 +40,6 @@ pub(crate) use upload::{ownedslab, staging, watch};
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
-/// Streamed mip levels on the card, under handles (in the title's memory's place).
-pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -123,7 +120,12 @@ mod nullviews;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
-pub mod texevents;
+pub mod textures;
+pub use textures::{
+    DescriptorMirror, MipStreamEvent, TextureCopySink, TextureStreamer, events as texevents, mips,
+    streamed,
+};
+pub(crate) use textures::heap as texheap;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -133,7 +135,6 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
-pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 pub mod wcheap;

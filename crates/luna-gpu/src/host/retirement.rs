@@ -364,7 +364,7 @@ pub(crate) fn submissions() -> (u64, u64) {
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
-pub(super) type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
+pub(crate) type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 
 /// A retired object, dropped on whatever thread finishes the submission.
 pub(super) struct Retired(#[allow(dead_code)] pub(super) Box<dyn std::any::Any>);
