@@ -554,7 +554,7 @@ impl FlightTouch {
 /// and back (by host copy), and the host copies its fills on the card
 /// read.
 #[derive(Default)]
-pub(super) struct PreludeNotes {
+pub(crate) struct PreludeNotes {
     pub(super) moves: Vec<usize>,
     pub(super) read: Vec<usize>,
 }
