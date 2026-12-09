@@ -3004,11 +3004,10 @@ impl Shadow {
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
                 return bytes;
             }
-        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -3825,8 +3824,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
-    for shadow in stale {
-        crate::host::retire(shadow);
+    if !stale.is_empty() {
+        crate::host::retire(stale);
     }
     if take.is_some() {
         let windows = {
@@ -3860,8 +3859,8 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             })
             .collect()
     };
-    for shadow in gone {
-        crate::host::retire(shadow);
+    if !gone.is_empty() {
+        crate::host::retire(gone);
     }
 }
 
@@ -3957,8 +3956,9 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+    let retired: Vec<Arc<Shadow>> = gone.into_iter().flatten().collect();
+    if !retired.is_empty() {
+        crate::host::retire(retired);
     }
     any
 }

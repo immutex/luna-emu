@@ -169,8 +169,8 @@ struct LetGo(Vec<Arc<Shadow>>);
 
 impl Drop for LetGo {
     fn drop(&mut self) {
-        for shadow in self.0.drain(..) {
-            crate::host::retire(shadow);
+        if !self.0.is_empty() {
+            crate::host::retire(std::mem::take(&mut self.0));
         }
     }
 }
@@ -712,16 +712,18 @@ pub(crate) fn ready(
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
-        HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
     let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
+    let run = match m.heaps.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+            HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
+            // Held for the heap's life: not given back with a list's slots.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            e.insert(HeapRun { base, shown: Vec::new(), handed: 0 })
+        }
+    };
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.

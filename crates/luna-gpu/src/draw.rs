@@ -4354,21 +4354,13 @@ impl State {
         }
     }
 
-    /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
-    /// check in `heap_buffers` and `view_shifts` (default: on).
-    #[inline]
-    fn fast_heap_tables() -> bool {
-        crate::perf_flags::fast_heap_tables()
-    }
-
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`luna_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
         let id = list.id();
-        if Self::fast_heap_tables()
-            && self.heap_tables[1].0 == id
+        if self.heap_tables[1].0 == id
             && self.heap_tables[1].1 == self.heaps
             && self.heap_tables[1].2 != 0
         {
@@ -4410,8 +4402,7 @@ impl State {
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = luna_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
-        if Self::fast_heap_tables()
-            && self.heap_tables[0].0 == id
+        if self.heap_tables[0].0 == id
             && self.heap_tables[0].1 == self.heaps
             && self.heap_tables[0].2 != 0
         {

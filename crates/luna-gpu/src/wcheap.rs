@@ -674,8 +674,7 @@ pub fn locked(lock: Lock) {
     if lock.mode == 1 {
         if let Some(resource) = lock.resource
             && is_taken(&resource)
-        {
-            if READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
+            && READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     memory = format_args!("{:#x}", resource.memory),
                     len = resource.len,
@@ -684,7 +683,6 @@ pub fn locked(lock: Lock) {
                      title memory does not hold (said once; counted)"
                 );
             }
-        }
         return;
     }
     let Some(end) = lock.ptr.checked_add(lock.size) else { return };

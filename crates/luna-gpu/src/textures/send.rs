@@ -1,5 +1,5 @@
 //! Graphics-queue drain for streamed texture events, mip-handle copies, and
-//! texture-object uploads (extracted from host.rs into the 	extures deep module).
+//! texture-object uploads.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -70,7 +70,7 @@ fn texture_drain(host: &Host, number: u64, drained: crate::texevents::Drained) {
         crate::cardzones::layer(&list, true, "layer: texture uploads");
         // Each texture moves once to the copy state and once out of it,
         // however many uploads of it the drain has.
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = crate::host::FastSet::with_capacity_and_hasher(drained.uploads.len(), Default::default());
         // (Each with its texture, made here if neither the texture
         // thread nor a slot needed it yet; one the host had no memory
         // for has no copy and no state.)
@@ -185,7 +185,7 @@ fn mips_send(host: &Host, number: u64) {
     // (A texture the host had no memory for has no copy and no state.)
     fn find<'a>(
         seen: &mut Vec<Seen<'a>>,
-        seen_idx: &mut std::collections::HashMap<usize, usize>,
+        seen_idx: &mut crate::host::FastMap<usize, usize>,
         hosted: &'a Hosted,
     ) -> Option<usize> {
         let key = std::ptr::from_ref(hosted) as usize;
@@ -211,7 +211,8 @@ fn mips_send(host: &Host, number: u64) {
     };
     crate::cardzones::layer(&list, true, "layer: mip handles' copies");
     let mut seen: Vec<Seen<'_>> = Vec::with_capacity(ops.len());
-    let mut seen_idx: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(ops.len());
+    let mut seen_idx: crate::host::FastMap<usize, usize> =
+        crate::host::FastMap::with_capacity_and_hasher(ops.len(), Default::default());
     let mut shows = Vec::new();
     let mut buffers = Vec::new();
     let mut arenas = Vec::new();
@@ -344,7 +345,7 @@ pub(crate) fn object_send(host: &Host, number: u64) {
     }
     host.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.touches_texture(std::sync::Arc::as_ptr(&u.host) as usize)));
     // Each texture is taken once to the copy layout and once out of it.
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(uploads.len(), Default::default());
     let mut to_copy = Vec::new();
     let mut back = Vec::new();
     for u in &uploads {

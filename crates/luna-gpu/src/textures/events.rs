@@ -2347,14 +2347,19 @@ pub(crate) fn slot_freed(handle: u64) {
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
         let mut freed = freed();
-        if freed.contains_key(&handle) {
-            // Freed again while held back from the pool: the title freed
-            // it twice (must be 0).
-            add(FREED_RENEWED, 1);
-        } else if let Some(hosted) = &showed {
-            freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
-            FREED_COUNT.fetch_add(1, Relaxed);
-            add(FREED_BEGUN, 1);
+        match freed.entry(handle) {
+            std::collections::btree_map::Entry::Occupied(_) => {
+                // Freed again while held back from the pool: the title freed
+                // it twice (must be 0).
+                add(FREED_RENEWED, 1);
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                if let Some(hosted) = &showed {
+                    e.insert(Freed { began, frame, showed: hosted.clone() });
+                    FREED_COUNT.fetch_add(1, Relaxed);
+                    add(FREED_BEGUN, 1);
+                }
+            }
         }
         showed.is_some()
     });
@@ -2885,13 +2890,12 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     // events said of the bytes there says nothing of this one's (seen in a run:
     // streamed textures created where another object had been filled by an
     // event were taken as filled at their making).
-    if kind != crate::resource::Creation::PlacedView {
-        if let Some((memory, _)) = crate::resource::texture_memory(resource) {
+    if kind != crate::resource::Creation::PlacedView
+        && let Some((memory, _)) = crate::resource::texture_memory(resource) {
             with_objects(|o| {
                 o.filled.remove(&(memory as u64));
             });
         }
-    }
     #[cfg(feature = "diagnostics")]
     {
         let chain = crate::writers::title_chain();

@@ -68,15 +68,14 @@ fn mfg_candidates() -> Vec<PathBuf> {
     }
     let mut dirs = Vec::new();
     let mut bin_winmm = None;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent() {
             dirs.push(bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
                 dirs.push(root.join("mfg"));
             }
             bin_winmm = Some(bin_dir.join("winmm.dll"));
         }
-    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join(luna_core::brand::APP_ID).join("mfg"));
         dirs.push(local.join(luna_core::brand::APP_ID).join("mfg-unlocker"));
@@ -371,14 +370,13 @@ pub fn load_mods() {
         return;
     }
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent() {
             if let Some(root) = bin_dir.parent() {
                 dirs.push(root.join("mods"));
             }
             dirs.push(bin_dir.join("mods"));
         }
-    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join(luna_core::brand::APP_ID).join("mods"));
         dirs.push(local.join("larp").join("mods"));

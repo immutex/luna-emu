@@ -23,7 +23,7 @@ pub fn run(
     let cfg = luna_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = luna_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
+    let original_hash = prepared.original_hash;
     let hash = prepared.original_hash.to_hex();
     let build = luna_game::identify(&hash);
     match build {

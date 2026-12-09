@@ -560,12 +560,11 @@ pub(crate) fn release_held(by: Releaser) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
-    let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
-    let mut guard = if opt && !matches!(by, Releaser::Fence | Releaser::Present) {
+    let mut guard = if !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
             Ok(g) => g,
@@ -579,7 +578,7 @@ pub(crate) fn release_held(by: Releaser) {
         RECHECK.store(false, Ordering::SeqCst);
         drain_held(None);
         drop(guard);
-        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+        if !RECHECK.load(Ordering::SeqCst) {
             break;
         }
         guard = match RELEASING.try_lock() {
@@ -612,7 +611,7 @@ pub(crate) fn release_held_at_present(
     }
     drain_held(Some(presenting as usize));
     drop(guard);
-    if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
+    if RECHECK.load(Ordering::SeqCst) {
         release_held(Releaser::Present);
     }
 }

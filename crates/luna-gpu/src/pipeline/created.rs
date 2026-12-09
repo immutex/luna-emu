@@ -677,7 +677,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Collects complete container record slices without hashing yet, returning the append boundary.
-fn collect_shader_slices<'a>(bytes: &'a [u8]) -> (Vec<&'a [u8]>, u64) {
+fn collect_shader_slices(bytes: &[u8]) -> (Vec<&[u8]>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (Vec::new(), 0);
     }

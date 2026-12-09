@@ -1142,7 +1142,6 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
 /// card's memory off (`make_card_work`).
 /// shortcut: the final mixing is not one-to-one, so a change in one thread's
 /// steps changes its hash before that mixing, not certainly after it.
-
 pub(crate) const CARD_COMPARE_WIDE: &str = r#"
 cbuffer Span : register(b0) {
     uint first;
@@ -1812,7 +1811,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+        if self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
         self.open();
@@ -2130,7 +2129,7 @@ impl HostList {
     /// Before the close: every texture of the layer's own the list has out
     /// of its resting state goes back to it ([`HostList::own_use`]).
     pub(super) fn own_back(&self) {
-        if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
+        if !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));

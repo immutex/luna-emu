@@ -578,7 +578,7 @@ impl HostHeap {
             dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
+            strides_held: if strides.is_some() {
                 let len = (count as usize).min(luna_shader::emit::SLOT_STRIDES_COUNT as usize);
                 (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
             } else {
@@ -1361,7 +1361,7 @@ impl HostHeap {
         if self.sampler {
             return;
         }
-        if crate::perf_flags::opt_view_mirror() && !is_buffer_slot_set(&self.is_buffer, index) {
+        if !is_buffer_slot_set(&self.is_buffer, index) {
             return;
         }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
@@ -1388,7 +1388,6 @@ impl HostHeap {
             }
             _ => {}
         }
-        let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
@@ -1398,13 +1397,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < luna_shader::emit::SLOT_STRIDES_COUNT
         {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
+            let write_wc = self
+                .strides_held
+                .get(index as usize)
+                .is_none_or(|held| held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val);
             if write_wc {
                 // SAFETY: inside the mapping; shaders read it while we write (a
                 // dword, either value is one the slot had).
@@ -1413,10 +1409,7 @@ impl HostHeap {
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && !is_buffer_slot_set(&self.is_buffer, index)
-        {
+        if stride.is_none() && !is_buffer_slot_set(&self.is_buffer, index) {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -2085,8 +2078,7 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
                 self.view_null_sig[index as usize].store(null_sig(&view), std::sync::atomic::Ordering::Relaxed);
-                if crate::perf_flags::opt_view_mirror()
-                    && prev_made == 0
+                if prev_made == 0
                     && wanted != NULL_KIND_OTHER
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
                 {
@@ -3108,7 +3100,7 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
+    let read = base.saturating_add(b.FirstElement.saturating_mul(element));
     let bytes = u64::from(b.NumElements) * element;
     match u32::try_from(bytes) {
         Ok(len)
@@ -3181,7 +3173,7 @@ fn buffer_srv_on(
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut start = offset;
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(

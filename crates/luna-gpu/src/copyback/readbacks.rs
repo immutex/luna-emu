@@ -162,7 +162,7 @@ impl Readback {
     /// sample read and the `self.hash` lookup.
     fn compare_seqlocked(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> Compared {
         let seq = self.seq.load(Ordering::Acquire);
-        if seq % 2 != 0 {
+        if !seq.is_multiple_of(2) {
             return Compared::NotJudged;
         }
         let Some(now) = sample() else {

@@ -14,12 +14,11 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 
     // 1. NVIDIA shader heap check
-    if let Some(heap_mb) = heap {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
+    if let Some(heap_mb) = heap
+        && heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", luna_core::i18n::text("advisor.nv_heap_warn"));
             eprintln!("{}", luna_core::i18n::text("advisor.nv_heap_fix"));
         }
-    }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {

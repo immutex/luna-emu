@@ -29,7 +29,7 @@ impl Views {
     /// Adds (or, with `add` false, removes) the blocks of the view at `at`
     /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
     fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
-        if at % ALIAS_BLOCK != 0 || offset % ALIAS_BLOCK as u64 != 0 {
+        if !at.is_multiple_of(ALIAS_BLOCK) || offset % ALIAS_BLOCK as u64 != 0 {
             return;
         }
         for i in 0..len / ALIAS_BLOCK {

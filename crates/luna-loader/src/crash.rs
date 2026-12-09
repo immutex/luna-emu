@@ -606,8 +606,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
+    if code as u32 == 0x8000_0003
+        && let Some(index) = crate::tls::title_tls_index() {
             let array: usize;
             // SAFETY: the thread's TLS array pointer, a plain load.
             unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
@@ -623,7 +623,6 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
                 line(crate::tls_watch::at_assertion(block));
             }
         }
-    }
     if to_file {
         let said = title_output();
         eprint!("{said}");

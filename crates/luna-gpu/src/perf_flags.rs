@@ -1,88 +1,29 @@
-//! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Opt-in GPU performance tuning flags.
 
 use std::sync::OnceLock;
 
-#[inline]
-pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = flag_on(luna_core::config::env_var_os(var).as_deref());
-        let key = luna_core::brand::env_key(var);
-        tracing::info!(on, "perf: {label} ({key})");
-        on
-    })
-}
-
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off` / `false` / `no` (delegated to `luna_core::config::parse_bool_default_on`).
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    luna_core::config::parse_bool_default_on(value.and_then(|v| v.to_str()))
-}
-
-#[inline]
-pub(crate) fn fast_heap_tables() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "FAST_HEAP_TABLES", "fast heap table cache")
-}
-
-#[inline]
-pub(crate) fn opt_view_mirror() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "OPT_VIEW_MIRROR", "descriptor view mirror fast path")
-}
-
-#[inline]
-pub(crate) fn opt_list_reuse() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "OPT_LIST_REUSE", "command-list reset/recycle fast path")
-}
-
-#[inline]
-pub(crate) fn opt_release_held() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "OPT_RELEASE_HELD",
-        "non-blocking release_held + bounded COM reaper",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_skip_untouched_lists() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "OPT_SKIP_UNTOUCHED_LISTS",
-        "skip submitting untouched title command lists",
-    )
-}
-
-/// `LUNA_OPT_RECORD_PRIORITY` (legacy `LARP_OPT_RECORD_PRIORITY`, opt-in): 1 (`1` or
-/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
-/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
-/// frame-rate line, for a measurement in one run; 0 (unset or anything
-/// else) leaves them as the title made them.
+/// `LUNA_OPT_RECORD_PRIORITY` (legacy `LARP_OPT_RECORD_PRIORITY`, opt-in):
+/// 1 (`1` or `on`) raises title recording threads to `THREAD_PRIORITY_HIGHEST`;
+/// 2 (`ab`) toggles per report interval for A/B measurement; 0 (default) leaves
+/// thread priority untouched.
 pub(crate) fn opt_record_priority() -> u8 {
     *RECORD_PRIORITY.get_or_init(|| {
         let mode = record_priority_mode(luna_core::config::env_var("OPT_RECORD_PRIORITY").as_deref());
-        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LUNA_OPT_RECORD_PRIORITY)");
+        tracing::info!(
+            mode,
+            "perf: title recording threads at HIGHEST priority (LUNA_OPT_RECORD_PRIORITY)"
+        );
         mode
     })
 }
 
-/// [`opt_record_priority`]'s mode, read once.
 static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
 
-/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
-/// a title list), else 0, without reading it: a report line asks this and
-/// says nothing of the setting before the title has recorded anything.
+/// Returns [`opt_record_priority`] if already initialized, else 0 without reading env.
 pub(crate) fn record_priority_if_read() -> u8 {
     RECORD_PRIORITY.get().copied().unwrap_or(0)
 }
 
-/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: see
-/// [`opt_record_priority`].
 fn record_priority_mode(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => 1,
@@ -93,30 +34,10 @@ fn record_priority_mode(value: Option<&str>) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
-    use std::ffi::OsStr;
-
-    #[test]
-    fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
-    }
-
-    #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
-            assert!(
-                !flag_on(Some(OsStr::new(v))),
-                "{v:?} should turn the flag off"
-            );
-        }
-    }
+    use super::record_priority_mode;
 
     #[test]
     fn record_priority_is_opt_in() {
-        use super::record_priority_mode;
         for (v, mode) in [
             (None, 0),
             (Some(""), 0),

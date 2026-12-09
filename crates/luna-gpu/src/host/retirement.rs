@@ -488,7 +488,7 @@ pub(super) fn host_ram_floor_from(value: Option<&str>) -> u64 {
 /// physical RAM: always when the floor is off or RAM could not be asked
 /// (an unanswerable host counts as room, as in Kelvaroq's gate).
 pub(super) fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
-    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+    floor_mb == 0 || avail.is_none_or(|a| (a >> 20) >= floor_mb)
 }
 
 /// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
@@ -1039,8 +1039,13 @@ pub(super) fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
+    send_or_drop_reaper(batch_bytes, release_done);
+}
+
+/// Offloads a settled release batch to the bounded async reaper when within
+/// budget; otherwise drops inline.
+fn send_or_drop_reaper(batch_bytes: usize, batch: Vec<ReleaseEntry>) {
+    if batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
@@ -1048,7 +1053,7 @@ pub(super) fn bury(finished: u64) {
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
+            ) = tx.try_send((batch_bytes, batch))
             {
                 if bytes != 0 {
                     REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -1059,7 +1064,7 @@ pub(super) fn bury(finished: u64) {
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
-    drop(release_done);
+    drop(batch);
 }
 
 /// Synchronously drops all settled objects in BOTH `RETIRED` and
@@ -1110,31 +1115,14 @@ pub(super) fn bury_inline(finished: u64) {
     drop(release_done);
 }
 
-/// Immediately offloads an already-settled release-only object to `larp-reaper`
-/// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
+/// Immediately offloads an already-settled release-only object to the async
+/// reaper when within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    if bytes <= REAPER_BYTE_BUDGET && reaper_tx().is_some() {
+        send_or_drop_reaper(bytes, vec![(0, bytes, Box::new(object))]);
+    } else {
+        drop(object);
     }
-    drop(object);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

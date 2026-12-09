@@ -955,11 +955,10 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
         // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
-        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
-            if bytes != 0 {
+        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size))
+            && bytes != 0 {
                 t.pool_release(u64::from(bytes));
             }
-        }
     } else if n >= w {
         // 0x140121CD4: the old in-place memory (in place -> whole).
         slot.set_requested(w);
@@ -1124,12 +1123,11 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
             let owner = slot.texture();
             let given = release_whole(memory(owner), size).or((!small(size)).then_some(size));
             set_memory(owner, 0);
-            if let Some(bytes) = given {
-                if bytes != 0 {
+            if let Some(bytes) = given
+                && bytes != 0 {
                     // 0x14516B69D
                     t.pool_release(u64::from(bytes));
                 }
-            }
         }
     }
     // SAFETY: as above; `tex_mip_slot_push_free_q(texinfo)`.
@@ -1851,7 +1849,7 @@ struct Measures {
 /// `to` is writable for `len` bytes.
 unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize, what: &str) {
     let slice = image.row_bytes as usize * image.rows as usize;
-    let slices = if slice != 0 { image.bytes.len() / slice } else { 0 };
+    let slices = image.bytes.len().checked_div(slice).unwrap_or(0);
     if image.row_bytes != m.row || image.rows != m.rows || slices < m.depth as usize {
         warn(Warn::LoadedImage, || {
             format!(
@@ -1994,7 +1992,7 @@ extern "system" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *c
     // SAFETY: as above; the title's caller passes images of the plain size.
     unsafe {
         let bytes = (*layout).slice as usize * (*layout).depth as usize;
-        if to as *const u8 != from && bytes != 0 {
+        if !std::ptr::eq(to, from) && bytes != 0 {
             std::ptr::copy_nonoverlapping(from, to, bytes);
         }
     }

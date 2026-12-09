@@ -767,7 +767,6 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(luna_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
-        return;
     }
     #[cfg(feature = "diagnostics")]
     if what < 3 {
@@ -1819,27 +1818,37 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
+    let in_place_retired = {
+        let mut guard = heap_slots();
+        if let Some(s) = guard.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
+            let mut retired_holds = Vec::new();
+            let mut retired_spans = Vec::new();
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    retired_holds.push(old);
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    retired_spans.push(old);
                 }
             }
-            return;
+            Some((retired_holds, retired_spans))
+        } else {
+            None
         }
+    };
+    if let Some((retired_holds, retired_spans)) = in_place_retired {
+        if !retired_holds.is_empty() || !retired_spans.is_empty() {
+            crate::host::retire((retired_holds, retired_spans));
+        }
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
@@ -1876,13 +1885,19 @@ impl Drop for Remake {
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+            let mut retired = Vec::new();
+            {
+                let mut s = heap_slots();
+                if let Some(s) = s.as_mut() {
+                    for h in &stale {
+                        if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                            retired.push(old);
+                        }
                     }
                 }
+            }
+            if !retired.is_empty() {
+                crate::host::retire(retired);
             }
         }
         for handle in now {
@@ -1912,16 +1927,20 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
+    let mut retired = Vec::new();
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                retired.push(old);
             }
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
+    if !retired.is_empty() {
+        crate::host::retire(retired);
+    }
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }

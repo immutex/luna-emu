@@ -580,11 +580,10 @@ mod player {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
-                        if !STOPPING.load(Ordering::Acquire) {
+                    if let Err(e) = unsafe { play(&device, &name) }
+                        && !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
-                    }
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(

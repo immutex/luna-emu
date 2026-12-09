@@ -1203,15 +1203,12 @@ fn show_controls(s: &State) {
         .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(keep)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        status = format!("...{tail}");
+        let start = if keep == 0 {
+            status.len()
+        } else {
+            status.char_indices().rev().nth(keep - 1).map_or(0, |(i, _)| i)
+        };
+        status = format!("...{}", &status[start..]);
     }
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());

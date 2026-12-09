@@ -686,7 +686,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
                     let _ = dialog.SetFolder(&item);
                 }
             }
-            let parent = (owner != 0).then(|| HWND(owner as *mut core::ffi::c_void));
+            let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
             if let Err(e) = dialog.Show(parent) {
                 if e.code() == HRESULT::from_win32(ERROR_CANCELLED) {
                     return Ok(None);
