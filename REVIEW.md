@@ -1369,11 +1369,23 @@ new caller file name); `apps/luna/src/mips.rs` 3292 → ~85 (13 children).
 Full `tools/verify.ps1` VERIFY OK (1,661 tests) after pass 3; release
 redeployed (sites/opt splits rotate `TRANSLATOR_DIGEST`).
 
-**Remaining >2500-line files (next sequence, seams recorded):**
-`dlssfg.rs` (3252), `shadow.rs` (4121 — impl Shadow chunks), `host.rs`
-(impl Host #2/#3 remain inline). `opt/tests.rs` (5766) is test-only by
-design. Each gets the same treatment: one file, one commit, three builds
-green before moving on.
+**Pass 4 (same day):** `dlssfg.rs` 3252 → ~140 (16 children via `#[path]`,
+matching lib.rs's loading style); `shadow.rs` 4127 → ~290 (27 children:
+both impl Shadow blocks by method theme + all free clusters);
+`host.rs` 1243 → ~260 (impl Host #1/#2 + fault cluster: 6 children). This
+exhausts the original §16 sequence. Full verify VERIFY OK (1,661 tests)
+after pass 4; release redeployed.
+
+**Remaining >2500-line files (next tranche, measured):**
+`host/flights.rs` (3143), `draw/state_record.rs` (3081),
+`descriptors/stage.rs` (2961), `gameinput/playstation.rs` (2915),
+`luna-formats/xma.rs` (2808), `modules/dstorage.rs` (2792),
+`luna-shader/ir.rs` (2772), `emit/lower/alu.rs` (2679), `modules/xmem.rs`
+(2631), `luna-game/hooks.rs` (2609), `descriptors/heap.rs` (2567),
+`upload/watch.rs` (2559), `luna-shader/structure.rs` (2518),
+`diag/passrec.rs` (2504). Test-only by design: `opt/tests.rs` (5766),
+`emit/buffer_tests.rs` (3044). Each gets the same treatment: one file, one
+commit, three builds green before moving on.
 
 ## Appendix A — inventory (measured)
 
