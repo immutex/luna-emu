@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod benchroute;
 #[path = "input/firstperson.rs"]
 pub mod firstperson;
 mod host;
