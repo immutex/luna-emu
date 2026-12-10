@@ -99,8 +99,12 @@ impl super::Shadow {
         }
         let mut runs = Vec::new();
         merge_piece(now, held, title, 0, &mut runs);
-        held.copy_from_slice(now);
-        store_runs(start + at, title, &runs)
+        // The snapshot takes the card's bytes only where they reached title
+        // memory ([`take_stored`]), as it does not where it could not be read.
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        take_stored(held, now, 0, &failed);
+        stored
     }
 
     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted

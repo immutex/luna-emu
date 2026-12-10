@@ -210,8 +210,10 @@ impl super::Shadow {
                 let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
-                // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                // Only the runs the GPU changed ([`merge_piece`]). The last
+                // landing of the range: a run not stored stays in the copy
+                // alone, as where title memory is not there to read.
+                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a

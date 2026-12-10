@@ -150,22 +150,58 @@ pub(super) fn merge_piece(
 /// write to a guarded block anywhere waits for. A stretch of values the
 /// card changed in some bytes and not others (floats whose high byte
 /// stays) is a run every few bytes ([`STORED`] counts them). The bytes
-/// stored.
-pub(super) fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+/// stored; the runs not wholly stored (title memory not writable there,
+/// `crate::host::write_mapped`) are added to `failed`, in order.
+pub(super) fn store_runs(
+    start: usize,
+    bytes: &[u8],
+    runs: &[(usize, usize)],
+    failed: &mut Vec<(usize, usize)>,
+) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
     };
+    let mut stored = 0;
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+                stored += n;
+            } else {
+                failed.push((a, n));
+            }
         }
     });
-    let stored: usize = runs.iter().map(|&(_, n)| n).sum();
     #[cfg(feature = "diagnostics")]
     for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
+}
+
+/// A relay's reference (`held`, the stretch of the copy's reference that
+/// starts at offset `from` of the merged stretch) takes what the card wrote
+/// (`now`), except where a run of the merge could not be stored (`failed`,
+/// offsets in the merged stretch, in order): there it keeps what it held,
+/// so the card's bytes still differ from it and the next merge that looks
+/// at the piece (a later flight's relay while a flight declares the range,
+/// or a card copy's landing) stores them again. Once the range is done
+/// with, a PC copy's snapshot goes, and bytes still not stored are lost.
+pub(super) fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize)]) {
+    let end = from + held.len();
+    let mut at = from;
+    for &(a, n) in failed {
+        let (a, b) = (a.max(from), (a + n).min(end));
+        if a >= b {
+            continue;
+        }
+        if at < a {
+            held[at - from..a - from].copy_from_slice(&now[at - from..a - from]);
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        held[at - from..].copy_from_slice(&now[at - from..]);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,

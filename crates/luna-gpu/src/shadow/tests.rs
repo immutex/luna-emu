@@ -483,3 +483,57 @@ fn next_batch_and_run_batch_drain_claimed_and_count_individual_jobs() {
     assert!(next_batch(&mut batches).is_none());
     assert!(batches.is_empty());
 }
+
+/// A relay's reference takes the card's bytes where their run was
+/// stored and keeps its own where it was not, also for a part that
+/// starts inside the merged stretch or cuts a failed run.
+#[test]
+fn a_reference_keeps_its_bytes_where_the_store_failed() {
+    let now: Vec<u8> = (0..32).map(|i| 100 + i).collect();
+    let mut held = vec![0u8; 32];
+    take_stored(&mut held, &now, 0, &[(4, 4), (20, 2)]);
+    for (i, &b) in held.iter().enumerate() {
+        let failed = (4..8).contains(&i) || (20..22).contains(&i);
+        assert_eq!(b, if failed { 0 } else { now[i] }, "byte {i}");
+    }
+    // A part of the stretch from offset 6 on (offsets 6..16).
+    let mut held = vec![0u8; 10];
+    take_stored(&mut held, &now[6..16], 6, &[(4, 4), (14, 8)]);
+    assert_eq!(held, [0, 0, 108, 109, 110, 111, 112, 113, 0, 0]);
+    // Nothing failed: the whole of it.
+    let mut held = vec![0u8; 32];
+    take_stored(&mut held, &now, 0, &[]);
+    assert_eq!(held, now);
+}
+
+/// A store into memory that cannot be written says so; one into our
+/// own memory says it is whole.
+#[test]
+fn a_store_into_memory_not_there_is_reported() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let bytes = [7u8; 64];
+    // SAFETY: memory of the test's own, reserved and then committed in part.
+    unsafe {
+        let region = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE);
+        assert!(!region.is_null());
+        assert!(!VirtualAlloc(region, 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+        let at = region.cast::<u8>();
+        assert!(crate::host::write_mapped(at, bytes.as_ptr(), 64));
+        assert_eq!(std::slice::from_raw_parts(at, 64), &bytes);
+        // Across the end of the committed page: its last 32 bytes are
+        // written, the reserved page's are not, and it is not whole.
+        assert!(!crate::host::write_mapped(
+            at.add(0x1000 - 32),
+            bytes.as_ptr(),
+            64
+        ));
+        assert!(!crate::host::write_mapped(
+            at.add(0x1000),
+            bytes.as_ptr(),
+            64
+        ));
+        assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
+    }
+}

@@ -97,7 +97,7 @@ use changed::changed_runs;
 pub(crate) use changed::merged_stats;
 use flights::{
     Flights, HAS_SNAPS, NOT_WATCHED, PIECE, POOL, Pending, SNAPS, first_difference, give_back,
-    last_difference, locked, merge_piece, pooled, store_runs,
+    last_difference, locked, merge_piece, pooled, store_runs, take_stored,
 };
 #[cfg(feature = "diagnostics")]
 use flights::{GAPS, SNAP_STATS, STORED};
