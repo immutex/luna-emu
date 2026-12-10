@@ -226,6 +226,150 @@ fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
 }
 
 #[test]
+fn only_committed_memory_that_is_no_view_is_other_memory() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE,
+    };
+    assert_eq!(piece_of(MEM_COMMIT, MEM_MAPPED), Piece::View);
+    // A thread's stack, a heap.
+    assert_eq!(piece_of(MEM_COMMIT, MEM_PRIVATE), Piece::Other);
+    assert_eq!(piece_of(MEM_RESERVE, MEM_MAPPED), Piece::Hole);
+    assert_eq!(piece_of(MEM_RESERVE, MEM_PRIVATE), Piece::Hole);
+    assert_eq!(piece_of(MEM_FREE, 0), Piece::Hole);
+}
+
+#[test]
+fn a_block_with_a_page_of_other_memory_in_it_is_other_memory() {
+    let b = BLOCK;
+    // A view, then another allocation, then a view.
+    let regions = [
+        (10 * b, 12 * b, Piece::View),
+        (12 * b, 14 * b, Piece::Other),
+        (14 * b, 16 * b, Piece::View),
+    ];
+    assert_eq!(
+        block_runs(10, 16, &regions),
+        [
+            (10, 12, Piece::View),
+            (12, 14, Piece::Other),
+            (14, 16, Piece::View)
+        ]
+    );
+    // Regions that meet inside a block: the block is the later kind.
+    let regions = [
+        (10 * b, 11 * b + 4096, Piece::View),
+        (11 * b + 4096, 13 * b, Piece::Other),
+    ];
+    assert_eq!(
+        block_runs(10, 13, &regions),
+        [(10, 11, Piece::View), (11, 13, Piece::Other)]
+    );
+    // A view with a hole in a block stays a view for `protect_run` to
+    // try, and what no region names is a hole.
+    let regions = [
+        (10 * b, 10 * b + 4096, Piece::Hole),
+        (10 * b + 4096, 11 * b, Piece::View),
+    ];
+    assert_eq!(
+        block_runs(10, 12, &regions),
+        [(10, 11, Piece::View), (11, 12, Piece::Hole)]
+    );
+    // Regions that reach outside the run are cut to it.
+    assert_eq!(
+        block_runs(10, 12, &[(0, 100 * b, Piece::View)]),
+        [(10, 12, Piece::View)]
+    );
+    assert_eq!(block_runs(10, 10, &[]), []);
+}
+
+/// Against real memory: a view with another allocation right behind it,
+/// guarded as one run. The view's blocks are made read-only and noted;
+/// the other allocation keeps its protection and is in no set.
+#[test]
+fn a_run_from_a_view_into_other_memory_guards_the_view_alone() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx, PAGE_READONLY,
+        PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+    let half = 4 * BLOCK;
+    let protection = |at: usize| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        info.Protect
+    };
+    // SAFETY: memory of this test's own, given back below.
+    unsafe {
+        let mapping = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            half as u32,
+            std::ptr::null(),
+        );
+        assert!(!mapping.is_null());
+        // An address with room for both: found by reserving it, then
+        // given back and taken again as a view and an allocation (another
+        // thread may take it in between, so a few tries).
+        let mut placed = None;
+        for _ in 0..64 {
+            let base =
+                VirtualAlloc(std::ptr::null(), 2 * half, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, half, base as *const _);
+            if view.Value.is_null() {
+                continue;
+            }
+            let other = VirtualAlloc(
+                (base + half) as *const _,
+                half,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            if other.is_null() {
+                UnmapViewOfFile(view);
+                continue;
+            }
+            placed = Some(base);
+            break;
+        }
+        let base = placed.expect("a view with an allocation right behind it");
+        let first = base / BLOCK;
+        assert_eq!(
+            pieces(first, first + 8),
+            [
+                (first, first + 4, Piece::View),
+                (first + 4, first + 8, Piece::Other)
+            ]
+        );
+
+        let mut g = empty_guards();
+        protect_views(&mut g, first, first + 8);
+        assert_eq!(
+            g.protected.iter().copied().collect::<Vec<_>>(),
+            (first..first + 4).collect::<Vec<_>>()
+        );
+        assert_eq!(g.clean, g.protected);
+        assert!(g.absent.is_empty());
+        assert_eq!(protection(base), PAGE_READONLY);
+        assert_eq!(protection(base + half), PAGE_READWRITE);
+        // Still written like any memory of its owner's.
+        ((base + half) as *mut u8).write_volatile(1);
+
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: base as *mut _,
+        });
+        VirtualFree((base + half) as *mut _, 0, MEM_RELEASE);
+        CloseHandle(mapping);
+    }
+}
+
+#[test]
 fn first_missing_and_missing_runs_match_reference() {
     let full: BTreeSet<usize> = (100..200).collect();
     assert_eq!(first_missing(&full, 100, 200), 200);
