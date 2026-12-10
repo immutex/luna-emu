@@ -1132,6 +1132,25 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -1188,6 +1207,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             tags.push(abi::ResourceTag::new(bare, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*bare_size)));
             once!(info, size = ?bare_size, "Streamline: the frame without the interface tagged (drawn as the window's picture)");
         }
+        // Where the picture is in the back buffer: all of it, or the middle
+        // with bars where the window's aspect differs (`planes::aspect_viewport`).
+        // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+        // bars included, so they miss the picture and every edge that moves
+        // gets a halo in the generated frames (a 2560x1440 swap chain on a
+        // 3440x1440 monitor: each vector 1.34x too wide).
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
+        tags.push(abi::ResourceTag::new(
+            std::ptr::null_mut(),
+            abi::BUFFER_BACKBUFFER,
+            abi::VALID_UNTIL_PRESENT,
+            picture,
+        ));
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1206,6 +1238,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
@@ -1216,6 +1249,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             abi::BUFFER_DEPTH,
             abi::BUFFER_MOTION_VECTORS,
             abi::BUFFER_HUDLESS_COLOR,
+            abi::BUFFER_BACKBUFFER,
         ]
         .map(|kind| {
             abi::ResourceTag::new(
@@ -1490,6 +1524,42 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT {
+            TopLeftX: (2560.0 - w) / 2.0,
+            TopLeftY: 0.0,
+            Width: w,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 72.0,
+            Width: 2560.0,
+            Height: 1296.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(
+            picture_extent(&v),
+            abi::Extent {
+                top: 72,
+                left: 0,
+                width: 2560,
+                height: 1296
+            }
+        );
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
