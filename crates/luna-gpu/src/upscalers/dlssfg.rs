@@ -95,6 +95,8 @@ mod giveup;
 mod inputs;
 #[path = "dlssfg/lists.rs"]
 mod lists;
+#[path = "dlssfg/midframe.rs"]
+mod midframe;
 #[path = "dlssfg/pacing.rs"]
 mod pacing;
 #[path = "dlssfg/present.rs"]
@@ -117,6 +119,7 @@ pub(crate) use dispatched::{discard_recording, dispatched, submitted, texture};
 pub use generator::{Generator, ask, ask_generator, offered, status};
 pub(crate) use giveup::Over;
 pub(crate) use inputs::Dispatched;
+pub(crate) use midframe::graphics_submitted;
 #[cfg(feature = "diagnostics")]
 pub(crate) use pacing::report;
 pub(crate) use pacing::{asked_count, before_resize};
@@ -134,6 +137,9 @@ mod dlssg_version_tests;
 #[cfg(test)]
 #[path = "dlssfg/give_up_tests.rs"]
 mod give_up_tests;
+#[cfg(test)]
+#[path = "dlssfg/midframe_tests.rs"]
+mod midframe_tests;
 #[cfg(test)]
 #[path = "dlssfg/pacing_tests.rs"]
 mod pacing_tests;

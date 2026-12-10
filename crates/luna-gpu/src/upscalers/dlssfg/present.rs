@@ -4,12 +4,14 @@ use super::generator::*;
 use super::giveup::*;
 use super::inputs::*;
 use super::lists::*;
+use super::midframe::{MIDFRAME_LISTS, MIDFRAME_TARGET, midframe_on};
 use super::pacing::*;
 use super::presentings::*;
 use super::running::*;
 use super::versions::*;
 use super::view::*;
 use super::*;
+use std::sync::atomic::Ordering::Release;
 
 /// Inputs gathered so far are let go: no present takes them.
 pub(super) fn forget_inputs() {
@@ -526,7 +528,18 @@ pub(crate) fn present(
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0), ShowFrom::Title);
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);

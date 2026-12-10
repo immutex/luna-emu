@@ -3,6 +3,7 @@ use super::dispatched::*;
 use super::giveup::*;
 use super::inputs::*;
 use super::lists::*;
+use super::midframe::MIDFRAME_TARGET;
 use super::view::*;
 use super::*;
 
@@ -72,6 +73,8 @@ pub(super) struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     pub(super) anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    pub(super) mid: super::midframe::Midframe,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -117,6 +120,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: super::midframe::Midframe::new(),
         })
     }
 
@@ -312,6 +316,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     pub(super) fn catch_up(&mut self, host: &Host) {
+        MIDFRAME_TARGET.store(0, std::sync::atomic::Ordering::Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
