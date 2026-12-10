@@ -4,8 +4,8 @@ use super::*;
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`luna_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`luna_game::prompts::use_bound_keys`). Right-stick directions include the
+/// keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(luna_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -45,6 +45,16 @@ pub(super) fn bound_keys_of(cfg: &Bindings) -> Vec<(luna_core::pad::PadControl, 
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -83,6 +93,10 @@ pub(super) fn bound_keys_of(cfg: &Bindings) -> Vec<(luna_core::pad::PadControl, 
             C::RightTrigger,
             then(vec![VK_LBUTTON], &[cfg.right_trigger_vk]),
         ),
+        (C::RightStickUp, cfg.right_stick_up.clone()),
+        (C::RightStickDown, cfg.right_stick_down.clone()),
+        (C::RightStickLeft, cfg.right_stick_left.clone()),
+        (C::RightStickRight, cfg.right_stick_right.clone()),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),

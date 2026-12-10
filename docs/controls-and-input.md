@@ -17,7 +17,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** | Right Stick |
+| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F10 → Controls)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
@@ -65,7 +65,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `LARP_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:

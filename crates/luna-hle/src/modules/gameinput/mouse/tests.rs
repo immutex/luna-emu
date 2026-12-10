@@ -544,6 +544,10 @@ fn default_bindings() -> Bindings {
         move_right: vec![b'D'],
         handbrake_vk: 0x20,
         right_stick_mouse_vk: 0x12,
+        right_stick_up: vec![b'I'],
+        right_stick_down: vec![b'K'],
+        right_stick_left: vec![b'J'],
+        right_stick_right: vec![b'L'],
         walk_vks: Vec::new(),
         horn_vks: Vec::new(),
         radio_vks: Vec::new(),
@@ -581,8 +585,10 @@ fn prompts_get_the_keys_that_drive_each_control() {
     assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
     assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
     assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-    // The mouse is the right stick: no keys, so its prompts stay a stick.
-    assert!(keys_of(&bound, C::RightStickUp).is_empty());
+    assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+    assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+    assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+    assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
 }
 
 #[test]
@@ -686,7 +692,21 @@ fn melee_alias_and_mouse_button_trigger_binds() {
     let map = parse_ini_text("melee = Mouse4\n");
     let b = build_bindings(&map);
     assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
-    // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
+    // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+    // no longer also presses the LB fallback (the weapon wheel).
+    let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+    assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    assert_eq!(
+        eval_buttons(&b, &[], MB_X2, false, false, false),
+        RIGHT_SHOULDER
+    );
+    // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+    use luna_core::pad::PadControl as C;
+    let bound = bound_keys_of(&b);
+    assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+    assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+    assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+    // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
     let map = parse_ini_text("rt = Mouse4\n");
     let b = build_bindings(&map);
     assert_eq!(b.right_trigger_vk, 0x05);
@@ -867,6 +887,43 @@ fn auto_center_mode_parses_all_aliases_and_normalizes_right_stick() {
     assert_eq!(AutoCenterMode::parse("invalid"), None);
 
     assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
+
+    let defaults = build_bindings(&HashMap::new());
+    assert_eq!(
+        keyboard_right_stick(&defaults, &[ks(b'I')], 0, false),
+        (0.0, 1.0)
+    );
+    assert_eq!(
+        keyboard_right_stick(&defaults, &[ks(b'K')], 0, false),
+        (0.0, -1.0)
+    );
+    assert_eq!(
+        keyboard_right_stick(&defaults, &[ks(b'J')], 0, false),
+        (-1.0, 0.0)
+    );
+    assert_eq!(
+        keyboard_right_stick(&defaults, &[ks(b'L')], 0, false),
+        (1.0, 0.0)
+    );
+    let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+    assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+    let custom = build_bindings(&parse_ini_text(
+        "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+    ));
+    assert_eq!(
+        keyboard_right_stick(&custom, &[ks(b'U')], 0, false),
+        (0.0, 1.0)
+    );
+    assert_eq!(
+        keyboard_right_stick(&custom, &[ks(b'K')], 0, false),
+        (1.0, 0.0)
+    );
+
+    // A mouse button bound to a direction moves the stick like a key.
+    let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+    assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+    assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
     let (dx, dy) = normalize_unit_circle(1.0, 1.0);
     assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
 }
@@ -1072,7 +1129,7 @@ fn pilot_seat_keys_map_to_console_pad_flight_controls() {
     for vk in [0x65, b'K'] {
         let held = [ks(b'W'), ks(vk)];
         assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-        assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
     }
     // Helicopter: climb and pitch forward together, without mouse input.
     assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -2267,11 +2324,11 @@ fn flight_claimed_mouse_trigger_and_ijkl_do_not_bleed_into_throttle_or_camera() 
 
     // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
     assert_eq!(
-        ijkl_right_stick(&[ks(b'I')], false, &cfg.flight),
+        keyboard_right_stick(&cfg, &[ks(b'I')], 0, false),
         (0.0, 1.0)
     );
-    assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-    assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-    assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-    assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+    assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+    assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+    assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
 }

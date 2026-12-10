@@ -100,6 +100,14 @@ pub(super) fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)

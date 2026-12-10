@@ -122,23 +122,31 @@ pub(super) fn trigger_for_seat(
     if held { 1.0 } else { 0.0 }
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
-/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
-/// do not spin the camera.
-pub(super) fn ijkl_right_stick(
+/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
+/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
+/// buttons count too, like every other binding. While flying, any key claimed
+/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
+/// aircraft controls do not spin the camera.
+pub(super) fn keyboard_right_stick(
+    cfg: &Bindings,
     keys: &[KeyState],
+    mb: u32,
     flying: bool,
-    flight: &FlightBinds,
 ) -> (f32, f32) {
-    let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks
+            .iter()
+            .any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk))
+        {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
@@ -336,10 +344,10 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {

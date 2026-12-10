@@ -68,6 +68,11 @@ pub(super) struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     pub(super) right_stick_mouse_vk: u8,
+    /// Keyboard fallback for the right stick (default I/K/J/L).
+    pub(super) right_stick_up: Vec<u8>,
+    pub(super) right_stick_down: Vec<u8>,
+    pub(super) right_stick_left: Vec<u8>,
+    pub(super) right_stick_right: Vec<u8>,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     pub(super) walk_vks: Vec<u8>,
