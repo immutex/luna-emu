@@ -7,6 +7,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The `FfxApiResourceState` reported by the title for `depth` and `vectors`.
+    pub depth_state: u32,
+    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
