@@ -118,6 +118,12 @@ pub(super) struct Record {
     pub(super) shown_hashes: Option<Arc<Hashes>>,
     /// The first level of the last change opened.
     pub(super) target: u32,
+    /// The first level the title last requested (`range.first` at hand-out,
+    /// updated on each [`set_levels`]). While `requested_target < target`,
+    /// `[requested_target, target)` was skipped by an earlier cap and never
+    /// read; even if the cap later relaxes, [`set_levels`] keeps `first`
+    /// clamped at `target` until the title drops to `requested >= target`.
+    pub(super) requested_target: u32,
     /// Changes not complete, oldest first.
     pub(super) changes: VecDeque<Change>,
     pub(super) next_change: u64,

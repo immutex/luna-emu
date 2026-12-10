@@ -176,6 +176,10 @@ pub(super) fn levels_of(r: &Record) -> u32 {
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    with_mips(|m| hand_out_in(m, range, max_tex_dim()))
+}
+
+fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
     add(
         if range.kind == Kind::Whole {
             HANDED_WHOLE
@@ -199,6 +203,7 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
+        requested_target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
@@ -206,23 +211,17 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
-    let first = {
-        let cap = max_tex_dim();
-        let first = effective_first_with_cap(&record, range.first, cap);
-        record.target = first;
-        first
-    };
+    let first = effective_first_with_cap(&record, range.first, max_dim);
+    record.target = first;
     let capped = first > range.first;
-    with_mips(|m| {
-        open_change(
-            &mut m.store,
-            &mut record,
-            first,
-            (first, mips.max(first)),
-            capped,
-        );
-        insert(m, record)
-    })
+    open_change(
+        &mut m.store,
+        &mut record,
+        first,
+        (first, mips.max(first)),
+        capped,
+    );
+    insert(m, record)
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -287,32 +286,34 @@ pub(super) fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    let precreate = with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            premise(kind, || format!("set_levels({handle:#x}, {first})"));
-            return None;
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else {
-            return None;
-        };
-        let before = r.target;
-        let capped_first = effective_first_with_cap(r, first, max_tex_dim());
-        let capped = capped_first > first;
-        add(if first < before { GROWN } else { SHRUNK }, 1);
-        let fresh = open_change(
-            &mut m.store,
-            r,
-            capped_first,
-            (capped_first, before.max(capped_first)),
-            capped,
-        );
-        // Shrinks issue no storage reads (`read_done` never runs), so pre-create
-        // the host texture here outside `with_mips` instead of stalling `mips_send`.
-        (first >= before).then_some(fresh).flatten()
-    });
+    let precreate = with_mips(|m| set_levels_in(m, handle, first, max_tex_dim()));
     if let Some(hosted) = precreate {
         let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
+}
+
+fn set_levels_in(m: &mut Mips, handle: u64, requested: u32, max_dim: u32) -> Option<Arc<Hosted>> {
+    if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+        premise(kind, || format!("set_levels({handle:#x}, {requested})"));
+        return None;
+    }
+    let r = record_in(&mut m.slots, handle).ok()?;
+    let prev_requested = r.requested_target;
+    let before = r.target;
+    let mut first = effective_first_with_cap(r, requested, max_dim);
+    // Keep any unread gap `[prev_requested, before)` closed if the cap later
+    // relaxes: the title assumes `[prev_requested, mips)` is already resident
+    // and will not read `[prev_requested, before)`.
+    if prev_requested < before && first < before {
+        first = before;
+    }
+    r.requested_target = requested;
+    let capped = first > requested;
+    add(if first < before { GROWN } else { SHRUNK }, 1);
+    let fresh = open_change(&mut m.store, r, first, (first, before.max(first)), capped);
+    // Shrinks issue no storage reads (`read_done` never runs), so pre-create
+    // the host texture here outside `with_mips` instead of stalling `mips_send`.
+    (requested >= before).then_some(fresh).flatten()
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -487,7 +488,10 @@ pub fn release(handle: u64) {
 
 #[cfg(test)]
 mod max_tex_dim_tests {
-    use super::{clamped_first_mip, combine_max_tex_dim, parse_max_tex_dim};
+    use super::{Content, Kind, Range, issued, record_in, release, wants_reads, with_mips};
+    use super::{
+        clamped_first_mip, combine_max_tex_dim, hand_out_in, parse_max_tex_dim, set_levels_in,
+    };
 
     #[test]
     fn parse_max_tex_dim_values() {
@@ -561,5 +565,324 @@ mod max_tex_dim_tests {
             clamped_first_mip(4096, 4096, 1, 0, 512, false, false, false),
             0
         );
+    }
+
+    fn test_range_4k_bc7_inplace(
+        first: u32,
+        path: u32,
+        index: u32,
+    ) -> (Range, luna_formats::texture::Layout) {
+        use luna_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM;
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4096,
+            height: 4096,
+            depth: 1,
+            mips: 13,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .expect("4096x4096 BC7 13-mip layout");
+        let mut desc = [0u32; 14];
+        desc[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        desc[4] = 4096;
+        desc[6] = 4096;
+        desc[7] = (13 << 16) | 1;
+        desc[8] = DXGI_FORMAT_BC7_UNORM.0 as u32;
+        desc[9] = 1;
+        desc[11] = 0x100 | Swizzle::SW_64KB_S.0;
+        let range = Range {
+            kind: Kind::InPlace,
+            texinfo: 0x1000,
+            class: 0x2000,
+            desc,
+            first,
+            size: layout.size,
+            cpu_read: false,
+            shifted: false,
+            content: Some(Content { path, index }),
+        };
+        (range, layout)
+    }
+
+    fn simulate_title_read(
+        handle: u64,
+        layout: &luna_formats::texture::Layout,
+        read_levels: std::ops::Range<u32>,
+    ) {
+        if read_levels.is_empty() || !wants_reads(handle) {
+            return;
+        }
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            let c = r.changes.back_mut().expect("open change");
+            if c.found || c.new.0 >= c.new.1 {
+                return;
+            }
+            for level in
+                c.new.0.max(read_levels.start)..c.new.1.min(read_levels.end).min(layout.desc.mips)
+            {
+                c.done.insert((level, 0));
+            }
+        });
+    }
+
+    #[test]
+    fn inplace_growth_stays_clamped_across_cap_recovery_until_unread_gap_closes() {
+        for (i, recovered_cap) in [2048u32, 0u32].into_iter().enumerate() {
+            let (range, layout) = test_range_4k_bc7_inplace(1, 0xdead_1000 + i as u32, 1);
+            let handle = with_mips(|m| hand_out_in(m, &range, 1024));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 1);
+                let c = r.changes.back().expect("initial change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 13));
+                assert!(c.capped);
+            });
+            simulate_title_read(handle, &layout, 1..13);
+            issued(handle);
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                if let Some((shown_first, ..)) = &r.shown {
+                    assert_eq!(*shown_first, 2);
+                    assert!(r.shown_whole);
+                }
+            });
+
+            // Governor recovers (`1024 -> 2048` or `1024 -> 0`), title grows `1 -> 0`
+            // reading ONLY mip 0 while assuming mip 1 was already resident.
+            with_mips(|m| set_levels_in(m, handle, 0, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(
+                    r.target, 2,
+                    "must stay clamped at mip 2 while unread gap [1, 2) exists"
+                );
+                assert_eq!(r.requested_target, 0);
+                let c = r.changes.back().expect("growth change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 2));
+                assert!(c.capped);
+            });
+            simulate_title_read(handle, &layout, 0..1);
+            issued(handle);
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                if let Some((shown_first, ..)) = &r.shown {
+                    assert_eq!(*shown_first, 2, "must never install uninitialized mip 1");
+                    assert!(r.shown_whole);
+                }
+            });
+
+            // Title drops `0 -> 2` (zero reads), closing the unread gap (`requested_target == target == 2`).
+            with_mips(|m| set_levels_in(m, handle, 2, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 2);
+                let c = r.changes.back().expect("drop change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 2));
+                assert!(!c.capped);
+            });
+            issued(handle);
+
+            // Now growing `2 -> 0` resumes normally (`(1, 2)` under 2048, `(0, 2)` under 0).
+            let expected_first = if recovered_cap == 2048 { 1 } else { 0 };
+            with_mips(|m| set_levels_in(m, handle, 0, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, expected_first);
+                assert_eq!(r.requested_target, 0);
+                let c = r.changes.back().expect("resumed growth change");
+                assert_eq!(c.first, expected_first);
+                assert_eq!(c.new, (expected_first, 2));
+                assert_eq!(c.capped, expected_first > 0);
+            });
+            simulate_title_read(handle, &layout, 0..2);
+            issued(handle);
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                if let Some((shown_first, ..)) = &r.shown {
+                    assert_eq!(*shown_first, expected_first);
+                    assert!(r.shown_whole);
+                }
+            });
+
+            release(handle);
+        }
+    }
+
+    #[test]
+    fn inplace_drop_after_cap_recovery_never_expands_into_unread_mips() {
+        for (i, recovered_cap) in [2048u32, 0u32].into_iter().enumerate() {
+            let (range, layout) = test_range_4k_bc7_inplace(0, 0xdead_2000 + i as u32, 1);
+            let handle = with_mips(|m| hand_out_in(m, &range, 1024));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 0);
+                let c = r.changes.back().expect("initial change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 13));
+                assert!(c.capped);
+            });
+            simulate_title_read(handle, &layout, 0..13);
+            issued(handle);
+
+            // Governor recovers (`1024 -> 2048` or `1024 -> 0`), title drops `0 -> 1` with 0 reads.
+            with_mips(|m| set_levels_in(m, handle, 1, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(
+                    r.target, 2,
+                    "drop 0 -> 1 must NEVER expand into unread mip 1"
+                );
+                assert_eq!(r.requested_target, 1);
+                let c = r.changes.back().expect("drop change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 2));
+                assert!(c.capped);
+                assert_eq!(c.open, 0);
+            });
+            issued(handle);
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert!(r.changes.is_empty());
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 1);
+                if let Some((shown_first, ..)) = &r.shown {
+                    assert_eq!(
+                        *shown_first, 2,
+                        "must not install 2048x2048 texture with blank mip 1"
+                    );
+                    assert!(r.shown_whole);
+                }
+            });
+
+            // A subsequent `1 -> 0` growth while mip 1 is still unread also stays clamped at 2.
+            with_mips(|m| set_levels_in(m, handle, 0, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 0);
+                let c = r.changes.back().expect("clamped growth change");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 2));
+                assert!(c.capped);
+            });
+            simulate_title_read(handle, &layout, 0..1);
+            issued(handle);
+
+            // Dropping `0 -> 2` closes the unread gap so later growths can safely restore mips.
+            with_mips(|m| set_levels_in(m, handle, 2, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 2);
+                assert_eq!(r.requested_target, 2);
+                let c = r.changes.back().expect("gap-closing drop");
+                assert_eq!(c.first, 2);
+                assert_eq!(c.new, (2, 2));
+                assert!(!c.capped);
+            });
+            issued(handle);
+
+            with_mips(|m| set_levels_in(m, handle, 1, recovered_cap));
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                assert_eq!(r.target, 1);
+                assert_eq!(r.requested_target, 1);
+                let c = r.changes.back().expect("uncapped growth after gap closed");
+                assert_eq!(c.first, 1);
+                assert_eq!(c.new, (1, 2));
+                assert!(!c.capped);
+            });
+            simulate_title_read(handle, &layout, 1..2);
+            issued(handle);
+            with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).expect("live record");
+                if let Some((shown_first, ..)) = &r.shown {
+                    assert_eq!(*shown_first, 1);
+                    assert!(r.shown_whole);
+                }
+            });
+
+            release(handle);
+        }
+    }
+
+    #[test]
+    fn inplace_tightened_drop_creates_gap_that_recovers_only_after_gap_closes() {
+        let (range, layout) = test_range_4k_bc7_inplace(0, 0xdead_3000, 1);
+        let handle = with_mips(|m| hand_out_in(m, &range, 0));
+        simulate_title_read(handle, &layout, 0..13);
+        issued(handle);
+
+        // Governor tightens to 1024 while title drops `0 -> 1`: target drops to mip 2,
+        // creating unread gap [1, 2).
+        with_mips(|m| set_levels_in(m, handle, 1, 1024));
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            assert_eq!(r.target, 2);
+            assert_eq!(r.requested_target, 1);
+            let c = r.changes.back().expect("tightened drop");
+            assert_eq!(c.first, 2);
+            assert_eq!(c.new, (2, 2));
+            assert!(c.capped);
+        });
+        issued(handle);
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            if let Some((shown_first, ..)) = &r.shown {
+                assert_eq!(*shown_first, 2);
+                assert!(r.shown_whole);
+            }
+        });
+
+        // Governor relaxes to 0, title grows `1 -> 0`: stays clamped at mip 2.
+        with_mips(|m| set_levels_in(m, handle, 0, 0));
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            assert_eq!(r.target, 2);
+            assert_eq!(r.requested_target, 0);
+            let c = r.changes.back().expect("clamped growth");
+            assert_eq!(c.first, 2);
+            assert_eq!(c.new, (2, 2));
+            assert!(c.capped);
+        });
+        simulate_title_read(handle, &layout, 0..1);
+        issued(handle);
+
+        // Title drops `0 -> 2`, closing the gap; subsequent `2 -> 0` expands normally.
+        with_mips(|m| set_levels_in(m, handle, 2, 0));
+        issued(handle);
+
+        with_mips(|m| set_levels_in(m, handle, 0, 0));
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            assert_eq!(r.target, 0);
+            assert_eq!(r.requested_target, 0);
+            let c = r.changes.back().expect("uncapped growth");
+            assert_eq!(c.first, 0);
+            assert_eq!(c.new, (0, 2));
+            assert!(!c.capped);
+        });
+        simulate_title_read(handle, &layout, 0..2);
+        issued(handle);
+        with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).expect("live record");
+            if let Some((shown_first, ..)) = &r.shown {
+                assert_eq!(*shown_first, 0);
+                assert!(r.shown_whole);
+            }
+        });
+
+        release(handle);
     }
 }

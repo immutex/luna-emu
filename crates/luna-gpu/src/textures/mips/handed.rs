@@ -51,6 +51,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: 0,
+        requested_target: 0,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
