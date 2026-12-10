@@ -371,10 +371,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        let copy_positions = from_range.is_some() && range.is_some();
+        let (pre_targets, pre_len) = pre_copy_uav_targets(
+            &from_resource,
+            &resource,
+            copy_positions.then_some(&ready.copies._pool),
+        );
+        let pre_barriers = pre_targets.map(|r| uav_barrier_for(r));
         l.noted_barrier();
-        // SAFETY: an open list; both structures live while the list holds them.
+        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+        // live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         let copied_pool = need_copy && from_range.is_some() && range.is_some();

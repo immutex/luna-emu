@@ -996,6 +996,32 @@ pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Deduplicated resources that need a UAV barrier ahead of
+/// `CopyRaytracingAccelerationStructure` and its accompanying positions-pool
+/// copy dispatch in `copied`: always `from`, `dest` when distinct from `from`
+/// (ordering against prior reads/writes to a reused destination buffer on the
+/// same list), and `pool` when the positions copy dispatch runs (RAW/WAR on
+/// the copies pool).
+pub(super) fn pre_copy_uav_targets<'a, T: PartialEq>(
+    from: &'a T,
+    dest: &'a T,
+    pool: Option<&'a T>,
+) -> ([&'a T; 3], usize) {
+    let mut out = [from, from, from];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
+}
+
 pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1181,5 +1207,31 @@ mod record_tests {
             0x21,
             tlas_sig_11
         ));
+    }
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        use super::pre_copy_uav_targets;
+
+        // Distinct AS buffers + positions copy: barriers all three in one batch.
+        let (targets, len) = pre_copy_uav_targets(&1u32, &2, Some(&3));
+        let got: Vec<u32> = targets[..len].iter().map(|t| **t).collect();
+        assert_eq!(got, vec![1, 2, 3]);
+
+        // Distinct AS buffers without positions copy: barriers source and destination.
+        let none: Option<&u32> = None;
+        let (targets, len) = pre_copy_uav_targets(&1u32, &2, none);
+        let got: Vec<u32> = targets[..len].iter().map(|t| **t).collect();
+        assert_eq!(got, vec![1, 2]);
+
+        // Suballocated source and destination in the same buffer + positions copy: deduplicates AS buffer.
+        let (targets, len) = pre_copy_uav_targets(&1u32, &1, Some(&3));
+        let got: Vec<u32> = targets[..len].iter().map(|t| **t).collect();
+        assert_eq!(got, vec![1, 3]);
+
+        // Same AS buffer and no positions copy: single barrier.
+        let (targets, len) = pre_copy_uav_targets(&1u32, &1, none);
+        let got: Vec<u32> = targets[..len].iter().map(|t| **t).collect();
+        assert_eq!(got, vec![1]);
     }
 }
