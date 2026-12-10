@@ -139,6 +139,7 @@ impl super::Decoder {
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || carry.samples.iter().any(|sample| !sample.is_finite())
             || (0..self.channels).any(|c| {
                 let len = usize::from(carry.block_len[c]);
                 !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()

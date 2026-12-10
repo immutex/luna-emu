@@ -1236,3 +1236,23 @@ fn next_frame_stops_on_end_sentinel_before_start() {
     assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
     assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
 }
+
+#[test]
+fn resume_rejects_non_finite_samples_without_clobbering_state() {
+    let mut dec = Decoder::new(1, 48_000);
+    let valid = Carry {
+        block_len: [128, 128],
+        samples: vec![0.125; FRAME_SAMPLES / 2],
+    };
+    assert!(dec.resume(&valid));
+    let before = dec.carry();
+
+    let mut bad = valid;
+    bad.samples[0] = f32::NAN;
+    assert!(!dec.resume(&bad));
+    assert_eq!(dec.carry(), before);
+
+    bad.samples[0] = f32::INFINITY;
+    assert!(!dec.resume(&bad));
+    assert_eq!(dec.carry(), before);
+}
