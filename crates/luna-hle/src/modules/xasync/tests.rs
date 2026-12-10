@@ -1213,3 +1213,91 @@ fn scheduled_work_runs_once_for_its_own_call_and_a_refused_schedule_is_not_run()
     assert_eq!(WORK_RUNS.load(Ordering::SeqCst), 1);
     XTaskQueueCloseHandle(q);
 }
+
+#[test]
+fn complete_call_uses_captured_callback_after_block_callback_is_cleared() {
+    extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+        S_OK
+    }
+    extern "system" fn on_complete(block: *mut AsyncBlock) {
+        // SAFETY: `context` points to `hits` for the duration of this test.
+        let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+        hits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let hits = AtomicUsize::new(0);
+    let q = manual_queue();
+    let mut block = Box::new(AsyncBlock {
+        queue: q,
+        context: (&raw const hits).cast_mut().cast(),
+        callback: Some(on_complete),
+        internal: [0; 4],
+    });
+    assert_eq!(
+        XAsyncBegin(
+            &mut *block,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            Some(noop_provider)
+        ),
+        S_OK
+    );
+    XAsyncComplete(&mut *block, S_OK, 0);
+    assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+
+    // Clearing `block.callback` after terminal status is published must not
+    // suppress or race with the already-queued completion routine.
+    block.callback = None;
+    assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    XTaskQueueCloseHandle(q);
+}
+
+#[test]
+fn complete_call_retains_queue_reference_across_status_publish() {
+    extern "system" fn close_queue_on_cleanup(op: u32, data: *const ProviderData) -> HRESULT {
+        if op == OP_CLEANUP {
+            // SAFETY: `data` and `block` are live during `OP_CLEANUP`.
+            let block = unsafe { (*data).block };
+            let q = unsafe { (*block).queue };
+            // Closing the caller's only handle before `status.store` and
+            // `queue.submit` must not free `Queue` because `complete_call`
+            // already retained its own `Arc<Queue>` reference.
+            XTaskQueueCloseHandle(q);
+            unsafe { (*block).callback = None };
+        }
+        S_OK
+    }
+    extern "system" fn on_complete(block: *mut AsyncBlock) {
+        // SAFETY: `context` points to `hits` for the duration of this test.
+        let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+        hits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let mut q: *const Queue = std::ptr::null();
+    // Immediate work and completion ports (mode 3).
+    assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+
+    let hits = AtomicUsize::new(0);
+    let mut block = Box::new(AsyncBlock {
+        queue: q,
+        context: (&raw const hits).cast_mut().cast(),
+        callback: Some(on_complete),
+        internal: [0; 4],
+    });
+    assert_eq!(
+        XAsyncBegin(
+            &mut *block,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            Some(close_queue_on_cleanup),
+        ),
+        S_OK
+    );
+    XAsyncComplete(&mut *block, S_OK, 0);
+    assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
