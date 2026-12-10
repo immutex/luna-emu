@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) struct Entry {
+pub(super) struct Entry<S = Arc<Shadow>> {
     pub(super) end: u64,
-    pub(super) shadow: Option<Arc<Shadow>>,
+    pub(super) shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     pub(super) taken: bool,
@@ -209,6 +209,19 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
         .any(|(_, e)| e.end > start)
 }
 
+pub(super) fn insert_entry<S>(
+    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    key: (u64, usize),
+    entry: Entry<S>,
+    told: &mut u64,
+    stale: &mut Vec<S>,
+) {
+    if let Some(old) = map.insert(key, entry) {
+        *told = (*told).max(old.end);
+        stale.extend(old.shadow);
+    }
+}
+
 pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
@@ -259,7 +272,8 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert(
+        insert_entry(
+            &mut map,
             (start, resource),
             Entry {
                 end,
@@ -268,9 +282,9 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 upload,
                 object,
             },
-        ) {
-            told = told.max(old.end);
-        }
+            &mut told,
+            &mut stale,
+        );
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.

@@ -588,3 +588,102 @@ fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
         "past the largest piece the copy is the committed one"
     );
 }
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use super::lookup1::unregister_from;
+use super::registry::{Entry, insert_entry};
+
+struct TrackDrop(Arc<AtomicBool>);
+
+impl Drop for TrackDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
+    Entry {
+        end,
+        shadow,
+        taken: false,
+        upload: false,
+        object: None,
+    }
+}
+
+#[test]
+fn unregister_retires_shadow_after_releasing_buffers_lock() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let table = RwLock::new(BTreeMap::from([(
+        (0x1000, 0x2000),
+        test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))),
+    )]));
+
+    let mut changed_range = None;
+    let mut retired = None;
+    unregister_from(
+        || table.write().unwrap(),
+        0x2000,
+        0x1000,
+        |start, end| {
+            assert!(
+                table.try_read().is_err(),
+                "stage::changed must still run while BUFFERS write lock is held"
+            );
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "shadow must not drop under BUFFERS write lock"
+            );
+            changed_range = Some((start, end));
+        },
+        |shadow| {
+            assert!(
+                table.try_write().is_ok(),
+                "BUFFERS write lock must be released before retiring shadow"
+            );
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "shadow must reach retire alive"
+            );
+            retired = Some(shadow);
+        },
+    );
+
+    assert_eq!(changed_range, Some((0x1000, 0x1400)));
+    assert!(retired.is_some());
+    assert!(table.read().unwrap().is_empty());
+    assert!(!dropped.load(Ordering::SeqCst));
+    drop(retired);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn insert_entry_collects_replaced_shadow_for_retirement() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut map = BTreeMap::from([(
+        (0x4000, 0x5000),
+        test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))),
+    )]);
+    let mut told = 0x4400;
+    let mut stale = Vec::new();
+
+    insert_entry(
+        &mut map,
+        (0x4000, 0x5000),
+        test_entry(0x4400, None),
+        &mut told,
+        &mut stale,
+    );
+
+    assert_eq!(told, 0x4800);
+    assert_eq!(stale.len(), 1);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "replaced shadow must not drop inline under BUFFERS.write()"
+    );
+    drop(stale);
+    assert!(dropped.load(Ordering::SeqCst));
+}
