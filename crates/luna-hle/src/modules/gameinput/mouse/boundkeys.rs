@@ -1,0 +1,91 @@
+use super::binds::*;
+use super::store::*;
+use super::*;
+
+/// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
+/// or the defaults), first choice first: what the key-cap prompts show
+/// (`luna_game::prompts::use_bound_keys`). The right stick's directions are
+/// the mouse and are left out, so their prompts keep the stick's picture.
+pub fn bound_keys() -> Vec<(luna_core::pad::PadControl, Vec<u8>)> {
+    let cfg = load_config();
+    bound_keys_of(&cfg)
+}
+
+pub(super) fn bound_keys_of(cfg: &Bindings) -> Vec<(luna_core::pad::PadControl, Vec<u8>)> {
+    use luna_core::pad::PadControl as C;
+    // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
+    const VK_LBUTTON: u8 = 0x01;
+    const VK_RBUTTON: u8 = 0x02;
+    const VK_MBUTTON: u8 = 0x04;
+    const VK_XBUTTON1: u8 = 0x05;
+    const VK_XBUTTON2: u8 = 0x06;
+
+    // In the order `load_config` binds them, which puts a control's named
+    // action (sprint, enter_vehicle, interact, ...) before its extra keys.
+    let keys = |bit: u32| -> Vec<u8> {
+        let mut found: Vec<u8> = Vec::new();
+        for &(vk, bound) in &cfg.buttons {
+            if bound == bit && !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found
+    };
+    let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
+        for &vk in more {
+            if vk != 0 && !first.contains(&vk) {
+                first.push(vk);
+            }
+        }
+        first
+    };
+    let mouse_claimed = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || cfg.focus_vks.contains(&vk)
+            || cfg.walk_vks.contains(&vk)
+            || cfg.left_drag_vks.contains(&vk)
+            || cfg.right_drag_vks.contains(&vk)
+    };
+    let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
+        if mouse_claimed(vk) {
+            first
+        } else {
+            then(first, &[vk])
+        }
+    };
+    vec![
+        (C::Menu, keys(MENU)),
+        (C::View, keys(VIEW)),
+        (C::A, keys(A)),
+        (C::B, keys(B)),
+        (C::X, keys(X)),
+        (C::Y, keys(Y)),
+        (C::Up, keys(UP)),
+        (C::Down, keys(DOWN)),
+        (C::Left, keys(LEFT)),
+        (C::Right, keys(RIGHT)),
+        (
+            C::LeftShoulder,
+            then_mouse(keys(LEFT_SHOULDER), VK_XBUTTON1),
+        ),
+        (
+            C::RightShoulder,
+            then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2),
+        ),
+        (C::LeftStick, keys(LEFT_STICK)),
+        (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
+        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
+        (
+            C::LeftTrigger,
+            then(vec![VK_RBUTTON], &[cfg.left_trigger_vk]),
+        ),
+        (
+            C::RightTrigger,
+            then(vec![VK_LBUTTON], &[cfg.right_trigger_vk]),
+        ),
+        (C::LeftStickUp, cfg.move_up.clone()),
+        (C::LeftStickDown, cfg.move_down.clone()),
+        (C::LeftStickLeft, cfg.move_left.clone()),
+        (C::LeftStickRight, cfg.move_right.clone()),
+    ]
+}
