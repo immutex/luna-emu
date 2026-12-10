@@ -310,8 +310,8 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     // Provably read-only layer root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`) get
     // DATA_STATIC_WHILE_SET_AT_EXECUTE.
     for slot in [
-        larp_shader::emit::SLOT_STRIDES,
-        larp_shader::emit::SLOT_SHIFTS,
+        luna_shader::emit::SLOT_STRIDES,
+        luna_shader::emit::SLOT_SHIFTS,
     ] {
         assert_eq!(
             super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
@@ -331,9 +331,9 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     for slot in [
         0u8,
         3,
-        larp_shader::emit::SLOT_MEMORY,
-        larp_shader::emit::sites::SLOT_RTAS,
-        larp_shader::emit::sites::SLOT_RTAS + 1,
+        luna_shader::emit::SLOT_MEMORY,
+        luna_shader::emit::sites::SLOT_RTAS,
+        luna_shader::emit::sites::SLOT_RTAS + 1,
     ] {
         assert_eq!(
             super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
@@ -344,10 +344,10 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     // numeric slot with `SLOT_STRIDES` or `SLOT_SHIFTS`.
     for slot in [
         0u8,
-        larp_shader::emit::SLOT_STRIDES,
-        larp_shader::emit::SLOT_SHIFTS,
-        larp_shader::emit::SLOT_FAULTS,
-        larp_shader::emit::sites::SLOT_RT_COUNTS,
+        luna_shader::emit::SLOT_STRIDES,
+        luna_shader::emit::SLOT_SHIFTS,
+        luna_shader::emit::SLOT_FAULTS,
+        luna_shader::emit::sites::SLOT_RT_COUNTS,
         crate::rt::SLOT_POOL,
     ] {
         assert_eq!(
@@ -362,20 +362,20 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         (D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8),
         (
             D3D12_ROOT_PARAMETER_TYPE_SRV,
-            larp_shader::emit::SLOT_STRIDES,
+            luna_shader::emit::SLOT_STRIDES,
         ),
         (
             D3D12_ROOT_PARAMETER_TYPE_SRV,
-            larp_shader::emit::SLOT_SHIFTS,
+            luna_shader::emit::SLOT_SHIFTS,
         ),
         (
             D3D12_ROOT_PARAMETER_TYPE_SRV,
-            larp_shader::emit::SLOT_MEMORY,
+            luna_shader::emit::SLOT_MEMORY,
         ),
         (D3D12_ROOT_PARAMETER_TYPE_SRV, 1u8),
         (
             D3D12_ROOT_PARAMETER_TYPE_UAV,
-            larp_shader::emit::SLOT_FAULTS,
+            luna_shader::emit::SLOT_FAULTS,
         ),
     ]
     .map(|(kind, slot)| D3D12_ROOT_PARAMETER1 {
