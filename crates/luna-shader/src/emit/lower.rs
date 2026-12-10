@@ -23,6 +23,9 @@ use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 #[path = "lower/alu.rs"]
 mod alu;
 mod analysis;
+/// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
+#[path = "lower/dot.rs"]
+mod dot;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
