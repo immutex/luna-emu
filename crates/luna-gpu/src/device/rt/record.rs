@@ -600,9 +600,34 @@ pub(super) fn record_jobs(
     passes
 }
 
-/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
+/// D3D12's (and the title's build descriptions') AS build flags.
+pub(super) const ALLOW_UPDATE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
 pub(super) const ALLOW_COMPACTION: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+pub(super) const PREFER_FAST_TRACE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+pub(super) const PREFER_FAST_BUILD: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+pub(super) const PERFORM_UPDATE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
+/// Normalizes title AS build flags for host D3D12: static / non-updating BLASes
+/// (including rehydrated world geometry) use `PREFER_FAST_TRACE` (clearing
+/// `PREFER_FAST_BUILD`, as D3D12 forbids combining the two), while TLASes and
+/// `ALLOW_UPDATE` / `PERFORM_UPDATE` dynamic BLASes keep their original flags.
+///
+/// Applied uniformly in `header()` (shared by `prebuild()`, `built()`, and
+/// `rehydrated()`) and after stripping `PERFORM_UPDATE` in `rehydrated()`, so
+/// prebuild sizes and actual builds always agree.
+pub(super) fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    let mut f = flags & 0x3F;
+    if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
+    }
+    f
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -1233,5 +1258,57 @@ mod record_tests {
         let (targets, len) = pre_copy_uav_targets(&1u32, &1, none);
         let got: Vec<u32> = targets[..len].iter().map(|t| **t).collect();
         assert_eq!(got, vec![1]);
+    }
+
+    #[test]
+    fn prefer_fast_trace_applies_only_to_static_blases_and_never_combines_fast_build() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+            effective_build_flags,
+        };
+
+        // Static / rehydrated BLASes get PREFER_FAST_TRACE and clear PREFER_FAST_BUILD.
+        assert_eq!(effective_build_flags(false, 0), PREFER_FAST_TRACE);
+        assert_eq!(
+            effective_build_flags(false, PREFER_FAST_BUILD),
+            PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            effective_build_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD),
+            ALLOW_COMPACTION | PREFER_FAST_TRACE
+        );
+        // Never combine PREFER_FAST_TRACE | PREFER_FAST_BUILD, and drop title bits above 0x3F.
+        for raw in 0u32..=0x3F {
+            let out = effective_build_flags(false, raw | 0xFF00);
+            assert_eq!(out & !0x3F, 0);
+            if raw & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                assert_eq!(
+                    out & (PREFER_FAST_TRACE | PREFER_FAST_BUILD),
+                    PREFER_FAST_TRACE,
+                    "raw={raw:#x} produced illegal flag combo {out:#x}"
+                );
+            } else {
+                assert_eq!(out, raw);
+            }
+        }
+        // Dynamic / updatable BLASes (`ALLOW_UPDATE` or `PERFORM_UPDATE`) stay untouched.
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | PREFER_FAST_BUILD),
+            ALLOW_UPDATE | PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD),
+            ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD
+        );
+        // TLASes (rebuilt every frame) stay untouched (still masked to 0x3F).
+        assert_eq!(
+            effective_build_flags(true, PREFER_FAST_BUILD),
+            PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_build_flags(true, 0), 0);
+        assert_eq!(
+            effective_build_flags(true, 0xFF00 | PREFER_FAST_BUILD),
+            PREFER_FAST_BUILD
+        );
     }
 }

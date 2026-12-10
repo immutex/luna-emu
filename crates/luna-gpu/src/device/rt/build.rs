@@ -228,7 +228,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = effective_build_flags(job.top, job.flags & !PERFORM_UPDATE);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -666,9 +666,11 @@ pub(super) fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
+    let top = kind == 0;
+    let flags = effective_build_flags(top, flags);
     Ok(Header {
-        top: kind == 0,
-        flags: flags & 0x3F,
+        top,
+        flags,
         count,
         descs,
     })
