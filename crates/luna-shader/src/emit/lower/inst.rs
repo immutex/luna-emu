@@ -59,7 +59,7 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }

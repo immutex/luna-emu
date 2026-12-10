@@ -56,6 +56,27 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Whether every host-wave meeting of a split wave64 program is kept, disabling the
+/// `lds_left_out` optimization that leaves out a meeting where its dataflow believes no LDS
+/// write lies since the halves last met. That drop is unsound when the analysis misses a
+/// cross-half dependency, which leaves one host wave reading stale LDS the other half should
+/// have supplied (RT-resolve dark-area glow and similar). Off by default (stock behaviour: the
+/// drop stays on); `LARP_LDS_MEET_ALL=1` forces every meeting, as the Darner translator does
+/// (it has no such drop). Slower but correct where the drop is wrong.
+pub fn lds_meet_all_enabled() -> bool {
+    pub(super) static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| resolve_lds_meet_all(crate::env_var("LDS_MEET_ALL").ok()))
+}
+
+/// `1`/`on` (trimmed, case-insensitive) enables [`lds_meet_all_enabled`]; anything else,
+/// or unset, leaves the `lds_left_out` drop on.
+pub(super) fn resolve_lds_meet_all(raw: Option<String>) -> bool {
+    raw.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on")
+    })
+}
+
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 pub(super) static HOST_NVIDIA: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -446,4 +467,28 @@ pub(crate) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lds_meet_all_parses_only_1_and_on() {
+        for (raw, want) in [
+            (None, false),
+            (Some(String::new()), false),
+            (Some("0".into()), false),
+            (Some("off".into()), false),
+            (Some("yes".into()), false),
+            (Some("2".into()), false),
+            (Some("1".into()), true),
+            (Some(" 1 ".into()), true),
+            (Some("on".into()), true),
+            (Some("ON".into()), true),
+            (Some(" On ".into()), true),
+        ] {
+            assert_eq!(resolve_lds_meet_all(raw), want);
+        }
+    }
 }

@@ -109,7 +109,8 @@ impl<'a> Lower<'a> {
                 .as_ref()
                 .is_some_and(|(_, meet)| meet[b].start)
             {
-                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                let left =
+                    self.lds_left.start.get(b).copied().unwrap_or(false) && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -134,7 +135,8 @@ impl<'a> Lower<'a> {
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
-                let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
+                let left =
+                    self.lds_left.exit.get(b).copied().unwrap_or(false) && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
