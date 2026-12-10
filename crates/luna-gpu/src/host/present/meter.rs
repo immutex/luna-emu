@@ -472,7 +472,7 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let text = format!(
-            " | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
+            " | Luna {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
             build_name()
         );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();

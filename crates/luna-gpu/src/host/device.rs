@@ -350,7 +350,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 
 /// Where the GPUs larp supports are listed.
 pub(super) const SUPPORTED_GPUS: &str =
-    "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
+    "https://github.com/immutex/luna-emu/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -708,7 +708,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
         }
         tracing::info!(
             build = build_name(),
-            "LarpCity (github.com/larpcity/larp): larp build {}",
+            "Luna (github.com/immutex/luna-emu): luna build {}",
             build_name()
         );
         let native = !on_wine();

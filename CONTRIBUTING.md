@@ -13,7 +13,7 @@ Thank you for helping improve `larp`! Because this project moves fast across Win
    cargo build --release -p luna
    ```
    Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
-5. **Respect `blobs.rs` scoping (PR #376).** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
+5. **Respect `blobs.rs` scoping.** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
 6. **Pure LF on Linux scripts.** All files under `linux/` must use LF line endings and pass `bash -n`.
 7. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
 

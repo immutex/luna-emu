@@ -181,7 +181,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; LarpCity settings export (F10 menu). Share this file and import it with\n\
+        "; Luna settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",

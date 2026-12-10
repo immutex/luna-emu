@@ -1,9 +1,9 @@
-# AGENTS.md — Contributor & AI Agent Rules for `larpcity/larp`
+# AGENTS.md — Contributor & AI Agent Rules for `immutex/luna-emu`
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
 ## 1. Hard Invariants (Never Violate)
-- **PR #376 PSO blob scoping (`crates/luna-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
+- **PSO blob scoping (`crates/luna-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
 - **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`.
 - **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
 - **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
@@ -13,18 +13,17 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
   - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/luna-shader/`, `shaders/`, or `crates/luna-gpu/src/shader/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/luna-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `luna_shader::sources()` (`crates/luna-shader/src/lib.rs`) so stale translations are never silently reused.
 
 ## 2. Issues & Bug Reports (NEVER Create Duplicates)
-- **Start at the grouped backlog (issue 2714):** Check issue 2714 (*Backlog: open issues grouped into fixes*) before claiming work or filing a new issue. When closing or merging duplicates, name it in code format (`` `#2714` ``), never as a link (see [docs/backlog-maintenance.md](docs/backlog-maintenance.md)).
-- **Updating the backlogs:** Don't edit the `#2714` or `#2704` descriptions. Claims, list fixes and *Backlog update* comments, and who may post each, are in [docs/backlog-maintenance.md](docs/backlog-maintenance.md).
-- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R larpcity/larp --state all --search "<keywords>"`).
+- **Search existing issues first:** Check for an existing issue on the same symptom before claiming work or filing a new one. When closing or merging duplicates, name the canonical issue in code format (for example `` `#123` ``), never as a link.
+- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R immutex/luna-emu --state all --search "<keywords>"`).
 - **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
-- **Required fields for bug reports:** Exact **LARP version/commit**, **cache state (`fresh cache` vs `existing cache` from which prior version)**, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\luna.exe zip-logs` (plus `LARP_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
+- **Required fields for bug reports:** Exact **Luna version/commit**, **cache state (`fresh cache` vs `existing cache` from which prior version)**, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\luna.exe zip-logs` (plus `LARP_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
-- **Check `#2704` and existing PRs first:** Check **[#2704](https://github.com/larpcity/larp/issues/2704)** (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
+- **Check existing PRs first:** Search open PRs (`gh pr list -R immutex/luna-emu --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
   1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
-  2. `goal:pipeline-caching` — Reliable pipeline/blob caching & fewer rebuilds (preserving PR #376)
+  2. `goal:pipeline-caching` — Reliable pipeline/blob caching & fewer rebuilds (preserving per-adapter/driver/PIX blob scoping)
   3. `goal:stability-crashes` — Fixing crashes, hangs, watchdogs, DXGI device removals, and VRAM/RAM leaks
   4. `goal:frame-pacing-perf` — Measurable CPU/GPU frame-time p99 & hitch reductions (backed by before/after A/B numbers)
   5. `goal:visual-accuracy` — Fixing confirmed shadow/lighting/reflection/upscaler bugs (with before/after screenshots)

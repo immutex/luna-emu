@@ -7,7 +7,7 @@
 //! whatever the places are then: the pipeline samples through other samplers,
 //! with no error. The pipeline workers' order differs from run to run, so a
 //! first start was right and the next ones showed blocky shadows and dark
-//! skin (gamingwithhomie/larp #1554, #1607; Linux: #1007).
+//! skin in later builds.
 //!
 //! Measured on an RTX 5080, driver 617.42: a compute pipeline loaded from its
 //! blob read 0.800 for 0.500 with one to thirty other samplers made before
@@ -26,7 +26,7 @@
 //! are as before.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
+//! GPL-3.0-or-later) and its Wine version.
 
 use luna_core::LockOrPoison as _;
 use std::sync::{Mutex, OnceLock};

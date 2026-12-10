@@ -3,7 +3,7 @@
 ## Supported builds
 
 Security fixes land on `main` and in the official releases at
-[github.com/gamingwithhomie/larp/releases](https://github.com/gamingwithhomie/larp/releases).
+[github.com/immutex/luna-emu/releases](https://github.com/immutex/luna-emu/releases).
 Source builds from other branches or forks, community launchers, and repacks are
 not covered by this policy.
 
@@ -56,7 +56,7 @@ copy. Report those to the upstream project or vendor.
 ## Verifying a download
 
 Official assets are the files attached to a release at
-[github.com/gamingwithhomie/larp/releases](https://github.com/gamingwithhomie/larp/releases).
+[github.com/immutex/luna-emu/releases](https://github.com/immutex/luna-emu/releases).
 PR test artifacts are not releases and are not supported builds.
 
 Release notes may list a SHA-256 for the archive, and GitHub shows a digest for
@@ -70,7 +70,7 @@ bugs or malware.
 GitHub may also publish a **release attestation** for an asset. Verify it with
 `gh release verify-asset <tag> <asset>`; if your CLI does not have that command,
 pass the release predicate explicitly:
-`gh attestation verify <asset> --repo gamingwithhomie/larp --predicate-type https://in-toto.io/attestation/release/v0.2`.
+`gh attestation verify <asset> --repo immutex/luna-emu --predicate-type https://in-toto.io/attestation/release/v0.2`.
 A release attestation binds an asset to a release; it does not establish a
 reproducible build or a particular builder.
 
