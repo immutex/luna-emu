@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use luna_pipeline::{Cache, Converter};
+use luna_pipeline::{Cache, CacheKey, Converter};
 use luna_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use luna_shader::resource::RootIndexedView;
 use luna_shader::{HwStage, RootType};
@@ -139,6 +139,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn id(&self) -> &'static str {
         self.id
     }
+    fn cache_key(&self, input: &[u8]) -> CacheKey {
+        CacheKey::xxh3(self, input)
+    }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
         // `direct_constants`.
@@ -161,6 +164,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
+
+#[cfg(test)]
+#[test]
+fn shader_converter_uses_xxh3_without_changing_framed_inputs() {
+    let converter = Translate {
+        id: "shader.dxil",
+        translate: |_: &[u8]| -> Result<HostShader, String> { unreachable!() },
+        ran: AtomicBool::new(false),
+        failed: std::sync::Mutex::new(None),
+    };
+    let input = [vec![0x5a; KEYED], b"synthetic container".to_vec()].concat();
+    assert_eq!(
+        converter.cache_key(&input),
+        CacheKey::xxh3(&converter, &input)
+    );
+    assert_ne!(
+        converter.cache_key(&input),
+        CacheKey::new(&converter, &input)
+    );
+    assert!(!converter.ran.load(Ordering::Relaxed));
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
