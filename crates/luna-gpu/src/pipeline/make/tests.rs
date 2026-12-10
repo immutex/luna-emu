@@ -217,6 +217,7 @@ fn graphics(stores: [bool; 2]) -> Pending {
     let shaders = [("mesh", stores[0]), ("pixel", stores[1])].map(|(stage, stores)| {
         Arc::new(Shader {
             stage,
+            cull: false,
             hash: stage.to_owned(),
             full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
             container: Default::default(),
@@ -236,6 +237,7 @@ fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
     let shaders = programs.iter().map(|&(stage, hash, stores)| {
         Arc::new(Shader {
             stage,
+            cull: false,
             hash: hash.to_owned(),
             full_hash: *blake3::hash(hash.as_bytes()).as_bytes(),
             container: Default::default(),
@@ -284,6 +286,7 @@ fn only_new_draws_that_store_nothing_may_be_skipped() {
 fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pending> {
     let shader = Arc::new(Shader {
         stage,
+        cull: false,
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
@@ -329,6 +332,7 @@ fn queue_makes_asked_first_then_compute_then_graphics() {
 fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
     Arc::new(Shader {
         stage,
+        cull: false,
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
@@ -1723,6 +1727,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
     let make_shader = |name: &str, bytes: usize| {
         Arc::new(Shader {
             stage: "compute",
+            cull: false,
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             stores_any: OnceLock::new(),
@@ -1765,6 +1770,7 @@ fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
     // skipped PSO must NOT claim or suppress `shared_shader` for the resident PSO.
     let shared_shader = Arc::new(Shader {
         stage: "vertex",
+        cull: false,
         hash: "shared-vs".to_owned(),
         full_hash: *blake3::hash(b"shared-vs").as_bytes(),
         stores_any: OnceLock::new(),

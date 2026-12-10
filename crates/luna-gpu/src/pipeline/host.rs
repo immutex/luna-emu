@@ -2609,6 +2609,7 @@ mod direct_tests {
         let shader = |stage, host, lists| {
             Arc::new(Shader {
                 stage,
+                cull: false,
                 hash: stage.to_owned(),
                 full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
                 stores_any: OnceLock::new(),
