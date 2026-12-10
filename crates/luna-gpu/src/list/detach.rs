@@ -1,3 +1,5 @@
+use luna_core::RwLockOrPoison as _;
+
 use super::access::*;
 use super::counts::*;
 use super::create::*;
@@ -246,8 +248,9 @@ pub(super) fn cut_with(
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-pub(super) static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
+pub(super) static WAITED: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
+    std::sync::RwLock::new(None);
+static HAS_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 pub(super) fn waited_at(wait: &ValueWait) {
@@ -255,17 +258,31 @@ pub(super) fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let mut waited = WAITED.lock_or_poison();
+    let start = address as u64 & !7;
+    let end = address as u64 + bytes as u64;
+    if HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
+        let waited = WAITED.read_or_poison();
+        if let Some(words) = waited.as_ref()
+            && (start..end).step_by(8).all(|word| words.contains(&word))
+        {
+            return;
+        }
+    }
+    let mut waited = WAITED.write_or_poison();
     let words = waited.get_or_insert_with(Default::default);
-    for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
+    for word in (start..end).step_by(8) {
         words.insert(word);
     }
+    HAS_WAITED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
 /// ([`WAITED`]).
 pub(super) fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock_or_poison();
+    if !HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let waited = WAITED.read_or_poison();
     let Some(words) = waited.as_ref() else {
         return false;
     };
