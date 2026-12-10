@@ -149,6 +149,26 @@ pub(super) fn buffer_view_ok_with_limit(
             .is_some_and(|end| end <= width && end <= end_limit)
 }
 
+/// Bytes a typed buffer view reaches past the last element the title gave
+/// it, within its host copy ([`elements_inside`] still bounds it there; owned
+/// copies are whole 64 KiB). The console does not stop a typed access at the
+/// view's last element: `CS_GenerateRayCoords` (022eb4531da1421b) appends
+/// 80 x 46 ray-tile blocks to a two-class list of 80 x 45 entries a class, and
+/// the classified reconstructions (d9978c76c746d809, 982f3cccd5c04294) read
+/// them back by group. When every block is one class (open sky), 80 entries
+/// land past the view. Dropped on the host (and read back as zeros), their
+/// blocks were never rebuilt and kept the fog and clouds of two frames before:
+/// squares in the sky while the camera turns.
+pub(super) const VIEW_SLACK: u64 = 4096;
+
+/// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
+pub(super) fn with_slack(count: u32, element: u64) -> u32 {
+    if element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A

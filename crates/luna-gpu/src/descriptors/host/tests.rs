@@ -278,6 +278,18 @@ fn a_swept_3d_float_texture_uav_stays_a_3d_float_uav() {
 }
 
 #[test]
+fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
+    // The fog's two-class ray-tile list: 7200 R32 entries, 80 written past them.
+    let count = with_slack(7200, 4);
+    assert!(count >= 7280);
+    // Still bounded by the host copy: a 64 KiB owned copy, and a copy of the view's size.
+    assert_eq!(elements_inside(0, count, 4, 1 << 16), count);
+    assert_eq!(elements_inside(0, count, 4, 28800), 7200);
+    // An empty view stays empty.
+    assert_eq!(with_slack(0, 4), 0);
+}
+
+#[test]
 fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
     // The world-entry view of our logs and #2297: raw, 0 elements, well
     // inside its 182452224-byte host copy.

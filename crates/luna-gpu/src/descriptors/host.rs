@@ -53,7 +53,7 @@ use validate::buffer_view_ok_with_limit;
 use validate::made_how;
 use validate::{
     buffer_view_ok, elements_inside, left_null, null_buffer, raw_buffer_elements, refusal,
-    typeless_as_float,
+    typeless_as_float, with_slack,
 };
 
 /// Logs `what` the first time it happens.
