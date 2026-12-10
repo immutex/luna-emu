@@ -146,12 +146,13 @@ fn is_path(value: &str) -> bool {
     value.contains(['\\', '/']) || value.as_bytes().get(1) == Some(&b':')
 }
 
-/// `launch ...`: the run's options, and the `LARP_*` variables set, by name
-/// and value except where the value is a path.
+/// `launch ...`: the run's options, and the `LARP_*`/`LUNA_*` variables set, by name
+/// and value except where the value is a path. (The fork reads `LUNA_*` first,
+/// `LARP_*` as fallback; both are listed as set.)
 fn launch_line(options: &str, env: &[(String, String)]) -> String {
     let mut vars: Vec<String> = env
         .iter()
-        .filter(|(name, _)| name.starts_with("LARP_"))
+        .filter(|(name, _)| name.starts_with("LARP_") || name.starts_with("LUNA_"))
         .map(|(name, value)| {
             if is_path(value) {
                 format!("{name}=<path>")
@@ -162,7 +163,7 @@ fn launch_line(options: &str, env: &[(String, String)]) -> String {
         .collect();
     vars.sort();
     let vars = if vars.is_empty() {
-        "no LARP_* variable set".to_owned()
+        "no LARP_*/LUNA_* variable set".to_owned()
     } else {
         vars.join(" ")
     };
@@ -565,7 +566,7 @@ mod tests {
                 "os             version unknown",
                 "cpu            model unknown",
                 "memory         unknown",
-                "launch         no option; no LARP_* variable set",
+                "launch         no option; no LARP_*/LUNA_* variable set",
             ]
         );
     }
