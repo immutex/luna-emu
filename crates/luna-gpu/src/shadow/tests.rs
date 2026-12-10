@@ -547,3 +547,44 @@ fn relief_takes_the_shortest_idle_wait_and_does_not_ask_for_free_memory() {
     assert_eq!(idle_wait_ms(false, || 30_000), 30_000);
     assert_eq!(idle_wait_ms(false, || 2_000), 2_000);
 }
+
+/// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+/// fits a piece is placed and nothing is committed for it; only a copy
+/// past the largest piece (32 MiB) falls to the committed buffer.
+/// Skipped without a D3D12 device.
+#[test]
+fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain device creation on the default adapter.
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        eprintln!("no D3D12 device: skipped");
+        return;
+    }
+    let device = device.expect("a device");
+    for size in [1u64 << 16, 3 << 16, 32 << 20] {
+        let mut committed = false;
+        let buffer = super::upcopy::uploaded_buffer(&device, size, || {
+            committed = true;
+            None
+        });
+        let buffer = buffer.expect("a placed copy");
+        assert!(
+            !committed,
+            "a copy of {size} bytes is placed, not committed"
+        );
+        assert!(super::upcopy::UPLOADED_PLACED.load(Ordering::Relaxed));
+        // SAFETY: a live buffer.
+        assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+    }
+    let mut committed = false;
+    let none = super::upcopy::uploaded_buffer(&device, (32 << 20) + (1 << 16), || {
+        committed = true;
+        None
+    });
+    assert!(
+        committed && none.is_none(),
+        "past the largest piece the copy is the committed one"
+    );
+}

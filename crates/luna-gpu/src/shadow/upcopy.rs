@@ -28,12 +28,23 @@ impl super::Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed (or queued for GPU tail/full
-    /// zeroing when placed in a reused slab range), that no CPU maps;
-    /// counted apart from the copies of memory the GPU owns.
+    /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
+    /// in the card's memory of the object's size on 64 KiB that no CPU
+    /// maps, counted apart from the copies of memory the GPU owns.
     /// Returns `(shadow, needs_zero_bytes)`.
+    ///
+    /// Fallback placement is a piece of one of the layer's card heaps
+    /// (`crate::heaps`, pieces up to 32 MiB), not a committed buffer of its
+    /// own: a committed buffer is a kernel allocation, and at a world's
+    /// first frame the recording threads make thousands of these copies
+    /// (about 5,900, 1.1 s of their time, in one measured run). A piece is
+    /// not zeroed, which this copy does not need: every byte of the object
+    /// goes up to it ahead of the submission that first uses it
+    /// ([`first_sends`]). What differs from a committed buffer is the
+    /// copy's tail past the object to the next 64 KiB, and a copy that got
+    /// no upload memory ([`no_upload`], said). A copy too large for a
+    /// piece, or one the device refuses to place, is committed and
+    /// zeroed, as before.
     pub(super) fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<(Shadow, u64)> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -58,7 +69,10 @@ impl super::Shadow {
             }
             buffer
         } else {
-            host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?
+            let host = host()?;
+            uploaded_buffer(&host.device, size, || {
+                host.uav_buffer(crate::hostmem::Pool::Copies, size)
+            })?
         };
         crate::host::name(&buffer, || {
             format!("buffer object {start:#x}+{len:#x}, uploaded")
@@ -125,5 +139,38 @@ impl super::Shadow {
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+}
+
+/// Whether an uploaded copy was placed in a heap ([`Shadow::uploaded_copy`]),
+/// and whether one got no first upload since ([`no_upload`], said once).
+pub(super) static UPLOADED_PLACED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(super) static UPLOADED_UNFILLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The buffer of an uploaded copy of `size` bytes
+/// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+/// and `committed`'s only when no piece is to be had (a copy past the
+/// largest piece, or a device that refuses to place it).
+pub(super) fn uploaded_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: u64,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    let placed = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    match placed {
+        Some(buffer) => {
+            UPLOADED_PLACED.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(buffer)
+        }
+        None => committed(),
     }
 }

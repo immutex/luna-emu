@@ -1,3 +1,4 @@
+use super::upcopy::{UPLOADED_PLACED, UPLOADED_UNFILLED};
 use super::*;
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -579,6 +580,18 @@ pub(super) fn owned_upload_bufobj_written(
 pub(super) fn no_upload(shadow: &Shadow) {
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
+        // A placed copy is not zeroed: with no first upload its bytes are
+        // whatever its piece held (`Shadow::uploaded_copy`).
+        if UPLOADED_PLACED.load(Ordering::Relaxed)
+            && !UPLOADED_UNFILLED.swap(true, Ordering::Relaxed)
+        {
+            tracing::error!(
+                start = format_args!("{:#x}", shadow.start),
+                len = shadow.len,
+                "buffer objects: an uploaded copy got no first upload, no upload memory; if it is placed its bytes \
+                 are a former buffer's, not zeros (said once)"
+            );
+        }
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::warn!(
             start = format_args!("{:#x}", shadow.start),
