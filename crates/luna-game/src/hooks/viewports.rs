@@ -131,6 +131,20 @@ pub struct UpscalerMode {
     /// (after the one that commits the settings), called only by the
     /// reset.
     pub reset_sizes: Function,
+    /// The title's own temporal upscaler's (TAA2, pick 6) render size, its
+    /// object's slot 0x50: `(this, *width, *height, output width, output
+    /// height)`, the output size times its scale clamped to 0.2..1, a
+    /// scale its slot 0x48 sets to 0.6667 just before. The frame reset has
+    /// just put the output size times the title's render scale
+    /// (`advancedGraphics.scalingMode`) in `*width` and `*height`, and this
+    /// writes over them: on this path the render scale has no effect.
+    pub own_render_size: Function,
+    /// The same object's size it resolves to, its slot 0x58, with the same
+    /// arguments: the output size times the larger of 0.6667 and its
+    /// scale on a Series X (1.0 in place of 0.6667 on a Series S), so that a
+    /// Series X's picture is resolved at two thirds of the output and
+    /// stretched to it. FidelityFX's slot 0x58 gives the output size.
+    pub own_resolve_size: Function,
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,

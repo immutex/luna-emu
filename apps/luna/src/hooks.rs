@@ -44,7 +44,9 @@ pub use titlesettings::{
 pub(crate) use uipool::ui_pool_bytes_for_layout;
 pub use uipool::{ui_pool_for_resolution, ultrawide_output};
 pub(crate) use upscaler::title_tls_block;
-pub use upscaler::{camera_source, frame_reset_for_hud, upscaler_mode, upscaler_mode_pick_only};
+pub use upscaler::{
+    camera_source, frame_reset_for_hud, own_upscaler_sizes, upscaler_mode, upscaler_mode_pick_only,
+};
 pub use video::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use voicelines::speech;

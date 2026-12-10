@@ -557,6 +557,18 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
             rip_relative: &[],
         },
+        // vmovss xmm0, [rcx+0x90].
+        own_render_size: Function {
+            rva: 0x7E_9440,
+            entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // vmovss xmm1, [rcx+0x94].
+        own_resolve_size: Function {
+            rva: 0x7E_9380,
+            entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.
