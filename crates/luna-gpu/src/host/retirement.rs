@@ -1573,9 +1573,17 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
+        assert!(
+            super::super::clock::removal_context()
+                .contains("retirement entries queued for numbered submissions now 0;")
+        );
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
+        assert!(
+            super::super::clock::removal_context()
+                .contains("retirement entries queued for numbered submissions now 2;")
+        );
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
@@ -1587,6 +1595,10 @@ mod execute_own_retirement_tests {
         bury(11);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
+        assert!(
+            super::super::clock::removal_context()
+                .contains("retirement entries queued for numbered submissions now 0;")
+        );
 
         // Unwind inside guarded scope releases pending items without stranding when idle.
         let unwound = Arc::new(AtomicBool::new(false));
