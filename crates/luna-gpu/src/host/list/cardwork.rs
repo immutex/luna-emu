@@ -216,12 +216,18 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
+    if (t < 32u) part[t] += part[t + 32u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 16u) part[t] += part[t + 16u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 8u) part[t] += part[t + 8u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 4u) part[t] += part[t + 4u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 2u) part[t] += part[t + 2u];
+    GroupMemoryBarrierWithGroupSync();
     if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
+    uint4 all = part[0] + part[1];
     uint hw = piece * 4u;
     if (compare != 0u) {
         uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);

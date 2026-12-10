@@ -30,10 +30,10 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::record_uav_barriers_for_shadows(
+                    &list,
+                    owned.iter().map(|send| send.copy.as_ref()),
+                );
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     send.spans.for_each(|at, offset, len| {

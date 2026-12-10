@@ -244,9 +244,12 @@ impl Host {
                     .ok()
                 };
                 let now = std::time::Instant::now();
+                let held_watched =
+                    cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
                 Some(CardClock {
                     fences: [fence()?, fence()?],
                     host: self.fences.clone(),
+                    held_watched,
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
                         idle: [Some(now); 2],
@@ -269,12 +272,14 @@ impl Host {
                 {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
-                let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new()
-                    .name(name)
-                    .spawn(move || card_clock_held(clock, queue))
-                {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                if clock.held_watched {
+                    let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
+                    if let Err(e) = std::thread::Builder::new()
+                        .name(name)
+                        .spawn(move || card_clock_held(clock, queue))
+                    {
+                        tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                    }
                 }
             }
         });

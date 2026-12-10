@@ -214,6 +214,10 @@ pub(super) struct CardClock {
     /// The host's own fence per host queue ([`Host::fences`]), which a
     /// queue's wait for the other names.
     pub(super) host: [ID3D12Fence; 2],
+    /// Whether `card_clock_held` watcher threads are active (only needed when
+    /// `diagnostics` feature or `tracing::Level::DEBUG` is enabled, since
+    /// `CARD_CLOCK_US[3..6]` are logged only at `tracing::debug!`).
+    pub(super) held_watched: bool,
     pub(super) state: Mutex<ClockState>,
     /// Per queue: a signal was sent.
     pub(super) sent: [std::sync::Condvar; 2],
@@ -348,7 +352,9 @@ pub(super) fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         if state.sent[queue] == target && state.idle[queue].is_none() {
             let now = std::time::Instant::now();
             state.idle[queue] = Some(now);
-            clock_both(&mut state);
+            if clock.held_watched {
+                clock_both(&mut state);
+            }
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
             }
