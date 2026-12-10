@@ -436,6 +436,11 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Read-mostly mirror of `State::by_object` keys (updated only under `STATE`)
+/// so non-arena `make()` and `ended()` calls skip locking `STATE`.
+static LIVE_OBJECTS: std::sync::LazyLock<RwLock<crate::host::FastMap<usize, u64>>> =
+    std::sync::LazyLock::new(|| RwLock::new(crate::host::FastMap::default()));
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -685,6 +690,7 @@ impl State {
         }
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
+            LIVE_OBJECTS.write_or_poison().remove(&p.object);
         }
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
@@ -772,8 +778,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     }
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
-        // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        // ended since: that piece is not its any more. Fast-reject outside
+        // `STATE` for the common non-arena buffer creation path.
+        if LIVE_OBJECTS.read_or_poison().contains_key(&object)
+            && let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -848,6 +856,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        LIVE_OBJECTS.write_or_poison().insert(object, address);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -878,6 +887,12 @@ pub fn unmade(address: u64) {
 /// piece's address: the compute graph's).
 pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
+        return;
+    }
+    if !LIVE_OBJECTS.read_or_poison().contains_key(&object) {
+        if crate::pager::in_arena(system, 1) {
+            add(ENDED_NO_PIECE, 1);
+        }
         return;
     }
     let mut g = state();
