@@ -204,11 +204,13 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u32, alignment: 
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    // SAFETY: the title passes one of our lists; single-threaded while recording.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock_or_poison().push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    list.uploads.push(block);
+    if list.host.is_some() {
+        list.state.upload_block(at as u64, size);
+    }
     at
 }
 

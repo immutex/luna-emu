@@ -30,9 +30,12 @@ pub(super) struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    pub(super) uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Command lists are recorded by one thread at a time (same invariant as
+    /// `earlier`, `gate`, `cut`, `detach`, and `reset`), so these avoid
+    /// per-call OS mutex overhead.
+    pub(super) uploads: Vec<Vec<u8>>,
     pub(super) host: Option<crate::host::HostList>,
-    pub(super) state: std::sync::Mutex<crate::draw::State>,
+    pub(super) state: crate::draw::State,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     pub(super) earlier: Vec<Part>,
@@ -88,12 +91,20 @@ pub(crate) fn with_state(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    let Some(list) = host_list(this) else { return };
+    if this.is_null() {
+        return;
+    }
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: the title passes one of our lists; a command list is recorded
+    // by one thread at a time and `host` / `state` are disjoint fields.
+    let Some(list) = (unsafe { (*ptr).host.as_ref() }) else {
+        return;
+    };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock_or_poison());
+    // SAFETY: disjoint from `host`; single-threaded per list while recording.
+    let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -106,10 +117,12 @@ pub(crate) fn tables_done(lists: &[This]) {
         if this.is_null() {
             continue;
         }
-        // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
+        let ptr = this.cast_mut().cast::<List>();
+        // SAFETY: the title passes our lists, closed during submission.
+        let list = unsafe { &*ptr };
         if !waits_in(list) {
-            list.state.lock_or_poison().tables_done();
+            // SAFETY: disjoint field, closed list during submission.
+            unsafe { (*std::ptr::addr_of_mut!((*ptr).state)).tables_done() };
         }
     }
 }
@@ -178,9 +191,10 @@ pub(crate) fn with_recording<R>(
     {
         return None;
     }
-    // SAFETY: one of our lists, by its table.
-    let list = unsafe { &*this.cast::<List>() };
-    let host = list.host.as_ref()?;
-    let mut state = list.state.lock_or_poison();
-    Some(f(host, &mut state))
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: one of our lists, by its table; single-threaded while recording.
+    let host = unsafe { (*ptr).host.as_ref() }?;
+    // SAFETY: disjoint field from `host`.
+    let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    Some(f(host, state))
 }

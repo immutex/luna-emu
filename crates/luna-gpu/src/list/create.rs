@@ -69,7 +69,7 @@ pub(super) fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            state
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -124,33 +124,29 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     let _zone = luna_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock_or_poison().clear();
+    // SAFETY: the title passes one of our lists, and neither records
+    // into it nor submits it during its reset.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
-        list.taken
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        list.worked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
-        list.open_events
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-    with_state(this, |host, state| {
+    list.earlier.clear();
+    list.gate.clear();
+    list.taken
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    list.worked
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+    list.open_events
+        .get_mut()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if let Some(host) = list.host.as_ref() {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
+        list.state.reset(pipeline);
+    }
     S_OK
 }
 
