@@ -240,7 +240,14 @@ fn summarize(log: &str) -> Result<String> {
             }
             if let Some(code) = line
                 .strip_prefix("title exited with ")
-                .and_then(|code| code.trim().parse::<i32>().ok())
+                .map(str::trim)
+                // `run` prints the `u32` code; older logs may hold it signed.
+                .and_then(|code| {
+                    code.parse::<u32>()
+                        .map(|code| code as i32)
+                        .or_else(|_| code.parse::<i32>())
+                        .ok()
+                })
             {
                 exit = Some(code);
             }
