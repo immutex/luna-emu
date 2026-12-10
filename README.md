@@ -10,7 +10,7 @@ This repository contains no game files, game code, or game assets. Luna is not a
 
 ## Luna compared with Larp
 
-Measured on the same machine (RTX 5060 8 GB, Ryzen 5 5500X3D, 32 GB RAM), same game folder, same settings (Series S profile, DLSS balanced, frame generation 4x), one profiling run each on 2026-12-10. Only gameplay frames count (over 1,000 draws per frame). The upstream run was its first ever on this machine, so its caches were cold. The routes driven differ, so treat the FPS gap as indicative rather than exact.
+Measured on the same machine (RTX 5060 8 GB, Ryzen 5 5500X3D, 32 GB RAM), same game folder, same settings (Series S profile, DLSS balanced, frame generation 2x), one profiling run each on 2026-12-10. Only gameplay frames count (over 1,000 draws per frame). The upstream run was its first ever on this machine, so its caches were cold. The routes driven differ, so treat the FPS gap as indicative rather than exact.
 
 | Metric | Larp (upstream) | Luna |
 |---|---|---|
@@ -19,7 +19,6 @@ Measured on the same machine (RTX 5060 8 GB, Ryzen 5 5500X3D, 32 GB RAM), same g
 | CPU time preparing a frame | 13.1 ms | 4.3 ms |
 | Peak VRAM in use | 6,382 MB | 6,169 MB |
 | Frame generation timer resets | 86 | 5 |
-| Pipelines compiled without a cached blob at startup | 58,656 (first run) | 0 (warm cache) |
 | Binary size | 18.4 MB | 16.9 MB |
 | Tests in the tree | 1,357 | 1,705 |
 | Largest source file | 19,697 lines | 2,599 lines |
@@ -73,7 +72,6 @@ Check the bundle before sharing. It redacts common profile paths, but look at fi
 | [Environment variables](docs/environment-variables.md) | Every `LARP_*` and `LUNA_*` switch |
 | [Benchmark route](docs/benchmark-route.md) | The fixed flight and how to measure a lap |
 | [Releases](docs/releases.md) | Which package to download, verifying a download |
-| [FAQ](docs/faq.md) | Short answers to frequent questions |
 
 ## Legal
 

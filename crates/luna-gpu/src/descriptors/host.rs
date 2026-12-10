@@ -450,7 +450,7 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// The descriptor-stripe mode (`LARP_DESCRIPTOR_STRIPES`), read once per
 /// process: heap creation used to re-read the environment (two lookups with
 /// the legacy-prefix fallback) per heap. Default 2 (hashed, 16384 locks:
-/// the bench in `tools/descriptor_locks.rs` measured ~0 contended try-locks
+/// a standalone lock benchmark measured ~0 contended try-locks
 /// in mode 2 vs mode 0's tens of thousands on strided patterns); 0 keeps the
 /// original 64 low-bit locks, 1 hashes into 1024. An unrecognized or
 /// non-Unicode value falls back to 0, the original mapping.
