@@ -59,6 +59,7 @@ pub(crate) use hostcfg::TEST_HOST_WAVE;
 #[cfg(test)]
 pub(crate) use hostcfg::TEST_PS_KEEP_WATERFALL;
 pub(crate) use hostcfg::host_max_wave;
+#[cfg(test)]
 pub(crate) use hostcfg::ps_keep_waterfall_for;
 #[cfg(test)]
 pub(crate) use hostcfg::resolve_host_float_bits;
