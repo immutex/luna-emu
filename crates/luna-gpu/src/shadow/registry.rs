@@ -264,6 +264,30 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 })
                 .map(|(k, _)| *k)
                 .collect();
+            if take.is_some() {
+                // Diagnostic (sampled): title buffers this taken
+                // registration overlaps but does not replace.
+                let kept_over: Vec<(u64, u64)> = map
+                    .range(..(end, 0))
+                    .rev()
+                    .take(256)
+                    .filter(|(k, e)| e.end > start && !e.taken && k.1 != resource)
+                    .map(|(k, e)| (k.0, e.end))
+                    .collect();
+                if !kept_over.is_empty() {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            taken = format_args!("{start:#x}+{len:#x}"),
+                            kept = ?kept_over
+                                .iter()
+                                .map(|&(s, e)| format!("{s:#x}+{:#x}", e - s))
+                                .collect::<Vec<_>>(),
+                            "shadow: a taken registration overlaps title buffers it does not replace"
+                        );
+                    }
+                }
+            }
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
@@ -294,8 +318,16 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .filter(|(k, e)| e.end > start && e.taken && k.1 != resource)
                 .map(|(k, _)| *k)
                 .collect();
+            static SAID: AtomicU64 = AtomicU64::new(0);
             for key in over {
                 if let Some(entry) = map.remove(&key) {
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            taken = format_args!("{:#x}+{:#x}", key.0, entry.end - key.0),
+                            over = format_args!("{start:#x}+{len:#x}"),
+                            "shadow: a registration over a taken buffer lets the taken entry go"
+                        );
+                    }
                     crate::descriptor::stage::changed(key.0, entry.end);
                     crate::regions::untake(key.0 as usize);
                     stale.extend(entry.shadow);

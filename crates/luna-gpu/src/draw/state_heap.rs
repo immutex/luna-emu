@@ -633,6 +633,32 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        // Diagnostic (sampled): a direct dispatch asking for an absurd
+        // number of groups — the level-change stall's signature. The grid
+        // comes from the title's own call, so recording it names the
+        // program whose inputs (read back, or from a copy) went wrong.
+        {
+            let groups: u64 = [x, y, z].iter().map(|n| u64::from(*n)).product();
+            if groups > 1_000_000 {
+                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let name = p
+                    .stages
+                    .first()
+                    .map(|s| s.shader.hash.clone())
+                    .unwrap_or_default();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(&name) && seen.len() < 64 {
+                    seen.push(name.clone());
+                    drop(seen);
+                    tracing::warn!(
+                        grid = format_args!("{x}x{y}x{z}"),
+                        pipeline = %name,
+                        threads,
+                        "dispatch: huge grid asked"
+                    );
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]

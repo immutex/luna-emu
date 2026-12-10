@@ -99,5 +99,24 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    let out = lookup(address, len, end).map(Found::Shared);
+    // Diagnostic (sampled): asks resolving to a taken buffer's copy read
+    // bytes that are never refreshed from title memory. Said a few times
+    // with the asker, for the level-change stall hunts.
+    if let Some(Found::Shared(s)) = &out
+        && s.taken
+    {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                len,
+                copy_start = format_args!("{:#x}", s.start),
+                copy_len = s.len,
+                asker = %std::panic::Location::caller(),
+                "shadow: an ask resolved to a taken buffer's copy"
+            );
+        }
+    }
+    out
 }

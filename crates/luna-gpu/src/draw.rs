@@ -1988,6 +1988,61 @@ impl State {
             why("arguments outside title buffers");
             return false;
         };
+        // Diagnostic (sampled): an indirect record asking for an absurd
+        // amount of work, the title's bytes and its host copy's side by
+        // side — the level-change stall's dispatch counts. Said once per
+        // pipeline.
+        {
+            let mut words = [0u8; 16];
+            if crate::host::read_title(arguments as *const u8, &mut words) {
+                let w: [u32; 4] = std::array::from_fn(|i| {
+                    u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                let asked: u64 = match kind {
+                    DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
+                    DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
+                    _ => 0,
+                };
+                if asked > 1_000_000 {
+                    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                    let name = p
+                        .stages
+                        .first()
+                        .map(|s| s.shader.hash.clone())
+                        .unwrap_or_default();
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !seen.contains(&name) && seen.len() < 64 {
+                        seen.push(name.clone());
+                        drop(seen);
+                        let mut copy_words = [0u8; 16];
+                        let copy = crate::shadow::find(arguments, 16).map(|s| {
+                            let ok = s.peek(arguments, &mut copy_words);
+                            (
+                                ok,
+                                s.window(),
+                                s.owned(),
+                                s.fed(),
+                                s.uploaded(),
+                                s.taken(),
+                                s.span(),
+                            )
+                        });
+                        let cw: [u32; 4] = std::array::from_fn(|i| {
+                            u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
+                        });
+                        tracing::warn!(
+                            kind,
+                            arguments = format_args!("{arguments:#x}"),
+                            title = ?w,
+                            copy = ?cw,
+                            copy_class = ?copy,
+                            pipeline = %name,
+                            "indirect: huge work asked"
+                        );
+                    }
+                }
+            }
+        }
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),

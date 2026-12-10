@@ -101,6 +101,29 @@ impl super::Shadow {
         self.window
     }
 
+    /// Whether the copy is of a taken buffer (`crate::wcheap`).
+    pub(crate) fn taken(&self) -> bool {
+        self.taken
+    }
+
+    /// Diagnostic peek (rate-limited callers only): the copy's CPU-mapped
+    /// bytes at `address` into `out`, if the copy has a CPU mapping there.
+    /// A racing read is accepted: the caller compares title memory against
+    /// it after the fact.
+    pub(crate) fn peek(&self, address: u64, out: &mut [u8]) -> bool {
+        let Some(at) = self.offset_in(address) else {
+            return false;
+        };
+        if self.data.is_null() || at as usize + out.len() > self.len as usize {
+            return false;
+        }
+        // SAFETY: bounds checked above, inside this copy's mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.add(at as usize), out.as_mut_ptr(), out.len())
+        };
+        true
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start
