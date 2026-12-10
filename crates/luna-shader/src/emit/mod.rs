@@ -1017,11 +1017,20 @@ fn widen_with(
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| crate::env_var_os("MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if *ON.get_or_init(|| edge_flags_asked(crate::env_var_os("MESH_EDGE_FLAGS").as_deref())) {
         0x1FF
     } else {
         0x3FF
     }
+}
+
+/// Whether `LARP_MESH_EDGE_FLAGS`'s value asks for the edge flags: `1`,
+/// with the spaces around it that cmd keeps (`set LARP_MESH_EDGE_FLAGS=1 &&
+/// ...` stores `"1 "`).
+fn edge_flags_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| v.trim() == "1")
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
@@ -1323,4 +1332,22 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod edge_flag_switch_tests {
+    use std::ffi::OsStr;
+
+    use super::edge_flags_asked;
+
+    #[test]
+    fn the_edge_flags_are_asked_for_by_1_with_the_spaces_cmd_keeps() {
+        for value in ["1", "1 ", " 1", "1\r"] {
+            assert!(edge_flags_asked(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["", "0", "0 ", "2", "11"] {
+            assert!(!edge_flags_asked(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(!edge_flags_asked(None));
+    }
 }
