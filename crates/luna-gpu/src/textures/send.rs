@@ -249,11 +249,13 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
     let mut shows = Vec::new();
     let mut buffers = Vec::new();
     let mut arenas = Vec::new();
+    let mut gpu_holds = Vec::new();
     // SAFETY: the list's last submission finished; live textures and
     // upload buffers (retired below, held until then), footprints and
     // subresources inside them.
     enum WaveCopy {
         Upload { dst: usize, op: usize },
+        GpuUpload { dst: usize, op: usize },
         Copy { src: usize, dst: usize, op: usize },
     }
     let sent = unsafe {
@@ -295,6 +297,39 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
+                            }
+                            WaveCopy::GpuUpload { dst, op } => {
+                                let Op::GpuUpload {
+                                    subresource,
+                                    prepared,
+                                    ..
+                                } = &ops[op]
+                                else {
+                                    continue;
+                                };
+                                crate::detile_gpu::record(&list, prepared);
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(seen[dst].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                        SubresourceIndex: *subresource,
+                                    },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&prepared.output),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                        PlacedFootprint: prepared.footprint,
+                                    },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                // The arena can hold another mip in this list or a
+                                // later submission; each segment starts in common.
+                                list.ResourceBarrier(&[transition(
+                                    &prepared.output,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
                             }
                             WaveCopy::Copy { src, dst, op } => {
                                 let Op::Copy { subresources, .. } = &ops[op] else {
@@ -352,6 +387,27 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                         wave_writes.insert(i);
                         wave_ops.push(WaveCopy::Upload { dst: i, op: op_idx });
+                    }
+                    Op::GpuUpload { into, prepared, .. } => {
+                        if let Some(a) = prepared.arena {
+                            arenas.push(a);
+                        }
+                        gpu_holds.push(prepared.clone());
+                        let Some(i) = find(&mut seen, &mut seen_idx, into) else {
+                            continue;
+                        };
+                        if wave_reads.contains(&i) {
+                            flush_wave(
+                                &seen,
+                                &mut barriers,
+                                &mut wave_ops,
+                                &mut wave_reads,
+                                &mut wave_writes,
+                            );
+                        }
+                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        wave_writes.insert(i);
+                        wave_ops.push(WaveCopy::GpuUpload { dst: i, op: op_idx });
                     }
                     Op::Copy { from, into, .. } => {
                         let (Some(f), Some(i)) = (
@@ -430,6 +486,7 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
     // Until this submission has finished (it is counted started).
     crate::texevents::sent_uploads(number, &arenas);
     retire_unique_upload_buffers(buffers);
+    retire(gpu_holds);
     drop(seen);
     drop(ops);
     let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();

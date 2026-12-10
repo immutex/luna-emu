@@ -304,6 +304,7 @@ pub fn landed(into: Destination, ok: bool) {
                 image.as_ref(),
                 DETILED_BYTES,
                 true,
+                false,
             );
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
@@ -335,6 +336,7 @@ pub fn landed(into: Destination, ok: bool) {
                 image.as_ref(),
                 DETILED_BYTES,
                 kept_check(),
+                true,
             );
             (id, d, shape, new, origin)
         }
@@ -369,6 +371,7 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
+        queue(d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }

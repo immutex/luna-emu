@@ -190,6 +190,7 @@ mod skinstat;
 pub mod textures;
 pub(crate) use textures::heap as texheap;
 pub use textures::{events as texevents, mips, streamed};
+mod detile_gpu;
 #[cfg(feature = "diagnostics")]
 #[path = "diag/pickwatch.rs"]
 mod pickwatch;

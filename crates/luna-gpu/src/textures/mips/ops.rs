@@ -14,6 +14,12 @@ pub(crate) enum Op {
         copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         arena: Option<usize>,
     },
+    /// Raw tiled bytes detiled by compute into a copy-ready footprint.
+    GpuUpload {
+        into: Arc<Hosted>,
+        subresource: u32,
+        prepared: crate::detile_gpu::Prepared,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy {

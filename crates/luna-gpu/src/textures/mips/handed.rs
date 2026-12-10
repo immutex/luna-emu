@@ -82,6 +82,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 None,
                 LOADED_BYTES,
                 false,
+                false,
             );
             let layout = shape.layout();
             let slices = if layout.desc.dimension == luna_formats::texture::Dimension::Tex3d {
