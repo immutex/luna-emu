@@ -392,7 +392,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+        // can be folded to zero dimensions by downstream shader converters (#4979).
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
