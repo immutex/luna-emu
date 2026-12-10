@@ -109,7 +109,7 @@ impl Host {
     pub(super) fn own_pair(&self) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
+        let made: windows::core::Result<Prelude> = again_on_oom(|| unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator = self
                     .device
@@ -123,7 +123,7 @@ impl Host {
                 list.Close()?;
                 Ok((allocator, list))
             })()
-        };
+        });
         match made {
             Ok(pair) => Some(pair),
             Err(e) => {

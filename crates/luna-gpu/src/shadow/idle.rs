@@ -41,6 +41,14 @@ pub(super) fn batch_shadow_chunks<T>(
     }
 }
 
+/// How long a window has to have been idle before [`let_go_idle`] lets it
+/// go: the shortest wait when the host refused memory a moment ago
+/// (`crate::host::relieve`), whatever the PC's free memory says (`by_ram`,
+/// not asked then).
+pub(super) fn idle_wait_ms(relieving: bool, by_ram: impl FnOnce() -> u64) -> u64 {
+    if relieving { 2_000 } else { by_ram() }
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
@@ -48,7 +56,9 @@ pub(crate) fn let_go_idle() {
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = idle_wait_ms(crate::host::relieving(), || {
+        crate::host::ram_idle_ms(crate::host::available_physical_ram())
+    });
     // With the card's memory at its target, a window whose copy is in
     // it goes after the shortest wait, whatever the PC's memory says.
     let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());

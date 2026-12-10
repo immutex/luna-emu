@@ -1,5 +1,5 @@
 use super::changed::changed_runs_scalar;
-use super::idle::{batch_shadow_chunks, windows_held};
+use super::idle::{batch_shadow_chunks, idle_wait_ms, windows_held};
 use super::winlookup::{LOOSE_LEN, window_of};
 use super::*;
 
@@ -536,4 +536,14 @@ fn a_store_into_memory_not_there_is_reported() {
         ));
         assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
     }
+}
+
+#[test]
+fn relief_takes_the_shortest_idle_wait_and_does_not_ask_for_free_memory() {
+    assert_eq!(
+        idle_wait_ms(true, || panic!("free memory is not asked for under relief")),
+        2_000
+    );
+    assert_eq!(idle_wait_ms(false, || 30_000), 30_000);
+    assert_eq!(idle_wait_ms(false, || 2_000), 2_000);
 }
