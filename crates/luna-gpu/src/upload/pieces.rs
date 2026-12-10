@@ -537,9 +537,9 @@ impl State {
         None
     }
 
-    /// A buffer of `slots` slots, `size` bytes, its host copy over its
-    /// slots' addresses; `large` with all its units free.
-    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+    /// Reserves `slots` contiguous slots under `STATE` so the D3D12 buffer can
+    /// be created without holding `STATE`.
+    fn reserve_slots(&mut self, slots: u32) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -551,54 +551,35 @@ impl State {
             );
             return None;
         };
-        let host = crate::host::host()?;
-        // A large buffer is a reserved one where the host can (module
-        // comment): in the common state, as a committed one is.
-        let sparse = if large {
-            let sparse = crate::sparse::Sparse::new(
-                size,
-                CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                crate::sparse::Class::Geometry,
-            );
-            if sparse.is_none() {
-                crate::sparse::whole(crate::sparse::Class::Geometry);
+        for s in slot..slot + slots {
+            self.taken[s as usize] = true;
+        }
+        Some(slot)
+    }
+
+    fn unreserve_slots(&mut self, slot: u32, slots: u32) {
+        for s in slot..slot + slots {
+            if let Some(t) = self.taken.get_mut(s as usize) {
+                *t = false;
             }
-            sparse
-        } else {
-            None
-        };
-        let resource = match &sparse {
-            Some(s) => {
-                crate::host::note_buffer(
-                    "streamed geometry's pieces, reserved",
-                    s.resource(),
-                    size,
-                );
-                Some(s.resource().clone())
-            }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
-        };
-        let Some(resource) = resource else {
-            add(NO_BUFFER, 1);
-            said_once(
-                &SAID_BUFFER,
-                "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)",
-            );
-            return None;
-        };
+        }
+    }
+
+    /// Installs a buffer created outside `STATE` into its reserved `slot..slot+slots`.
+    fn install_buffer(
+        &mut self,
+        slot: u32,
+        slots: u32,
+        size: u64,
+        large: bool,
+        resource: ID3D12Resource,
+        sparse: Option<Arc<crate::sparse::Sparse>>,
+    ) {
         let start = slot_address(slot);
-        crate::host::name(&resource, || {
-            format!(
-                "pieces {start:#x}+{size:#x}, {}",
-                if large { "large" } else { "a piece's own" }
-            )
-        });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write_or_poison();
             for s in slot..slot + slots {
-                self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
                     *e = Some(shadow.clone());
                 }
@@ -622,53 +603,19 @@ impl State {
             self.own_made += 1;
             add(OWN_MADE, 1);
         }
-        Some(slot)
     }
 
-    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
-    /// it holds of a reserved buffer. `None` too (counted with no buffer)
-    /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
-            let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
-            return Some((slot, 0, None));
-        }
-        let n = (len / UNIT) as u32;
-        let mut found = None;
+    /// Tries to reserve `n` units in an existing large buffer under `STATE`.
+    fn reserve_units(&mut self, n: u32) -> Option<(u32, u32, Option<Arc<crate::sparse::Sparse>>)> {
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else {
                 continue;
             };
             if let Some(first) = free.take(n) {
-                found = Some((slot, first));
-                break;
+                return Some((slot, first, b.sparse.clone()));
             }
         }
-        let (slot, first) = match found {
-            Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, free.take(n)?)
-            }
-        };
-        let offset = u64::from(first) * UNIT;
-        let b = self.buffers.get_mut(&slot)?;
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    if let Some(free) = b.free.as_mut() {
-                        free.give(first, n);
-                    }
-                    add(NO_BUFFER, 1);
-                    return None;
-                }
-            },
-            None => None,
-        };
-        Some((slot, offset, span))
+        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -715,6 +662,118 @@ impl State {
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes, and the staging arena index (none for an own buffer).
 type Cut = (ID3D12Resource, u64, *mut u8, Option<usize>);
+
+/// Creates the D3D12 buffer for a piece slot outside `STATE` so driver
+/// allocations (`CreateReservedResource` / `CreateCommittedResource`) never
+/// block `pieces::take()` during submission preparation.
+fn create_buffer_unlocked(
+    slot: u32,
+    size: u64,
+    large: bool,
+) -> Option<(ID3D12Resource, Option<Arc<crate::sparse::Sparse>>)> {
+    let host = crate::host::host()?;
+    // A large buffer is a reserved one where the host can (module
+    // comment): in the common state, as a committed one is.
+    let sparse = if large {
+        let sparse = crate::sparse::Sparse::new(
+            size,
+            CHUNK,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+            crate::sparse::Class::Geometry,
+        );
+        if sparse.is_none() {
+            crate::sparse::whole(crate::sparse::Class::Geometry);
+        }
+        sparse
+    } else {
+        None
+    };
+    let resource = match &sparse {
+        Some(s) => {
+            crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+            Some(s.resource().clone())
+        }
+        None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+    };
+    let Some(resource) = resource else {
+        add(NO_BUFFER, 1);
+        said_once(
+            &SAID_BUFFER,
+            "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)",
+        );
+        return None;
+    };
+    let start = slot_address(slot);
+    crate::host::name(&resource, || {
+        format!(
+            "pieces {start:#x}+{size:#x}, {}",
+            if large { "large" } else { "a piece's own" }
+        )
+    });
+    Some((resource, sparse))
+}
+
+/// Reserves room for a piece of `len` bytes, creating any new D3D12 buffer or
+/// `Sparse::span` outside `STATE` so driver allocations never stall submissions.
+fn acquire_room(len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    if len > OWN {
+        let size = (len + TAIL).next_multiple_of(1 << 16);
+        let slots = size.div_ceil(LARGE) as u32;
+        let slot = state()
+            .get_or_insert_with(State::default)
+            .reserve_slots(slots)?;
+        let Some((resource, sparse)) = create_buffer_unlocked(slot, size, false) else {
+            state()
+                .get_or_insert_with(State::default)
+                .unreserve_slots(slot, slots);
+            return None;
+        };
+        state()
+            .get_or_insert_with(State::default)
+            .install_buffer(slot, slots, size, false, resource, sparse);
+        return Some((slot, 0, None));
+    }
+    let n = (len / UNIT) as u32;
+    let (slot, first, sparse) = {
+        let existing = state().get_or_insert_with(State::default).reserve_units(n);
+        match existing {
+            Some(found) => found,
+            None => {
+                let slot = state()
+                    .get_or_insert_with(State::default)
+                    .reserve_slots(1)?;
+                let Some((resource, sparse)) = create_buffer_unlocked(slot, LARGE, true) else {
+                    state()
+                        .get_or_insert_with(State::default)
+                        .unreserve_slots(slot, 1);
+                    return None;
+                };
+                let mut g = state();
+                let s = g.get_or_insert_with(State::default);
+                s.install_buffer(slot, 1, LARGE, true, resource, sparse.clone());
+                let first = s.buffers.get_mut(&slot)?.free.as_mut()?.take(n)?;
+                (slot, first, sparse)
+            }
+        }
+    };
+    let offset = u64::from(first) * UNIT;
+    let span = match sparse {
+        Some(sparse) => match sparse.span(offset, len) {
+            Some(span) => Some(span),
+            None => {
+                if let Some(s) = state().as_mut()
+                    && let Some(free) = s.buffers.get_mut(&slot).and_then(|b| b.free.as_mut())
+                {
+                    free.give(first, n);
+                }
+                add(NO_BUFFER, 1);
+                return None;
+            }
+        },
+        None => None,
+    };
+    Some((slot, offset, span))
+}
 
 /// `len` bytes of upload memory via `crate::staging::Staging`: the buffer,
 /// offset, CPU mapping, and staging arena index. `STATE` protects the table
@@ -794,11 +853,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let settled_drop;
-    let (address, id) = {
+    let settled_drop = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        settled_drop = s.settle();
+        let settled = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -827,10 +885,23 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
-            add(REFUSED, 1);
-            return None;
-        };
+        settled
+    };
+    if !settled_drop.is_empty() {
+        crate::host::reap_now(0, settled_drop);
+    }
+    let Some((slot, offset, span)) = acquire_room(plen) else {
+        add(REFUSED, 1);
+        return None;
+    };
+    let (address, id) = {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        // Made again by another thread while the buffer was created unlocked.
+        if let Some(&old) = s.by_object.get(&object) {
+            s.release(old);
+            add(REMADE, 1);
+        }
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
@@ -859,9 +930,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         LIVE_OBJECTS.write_or_poison().insert(object, address);
         (address, id)
     };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
