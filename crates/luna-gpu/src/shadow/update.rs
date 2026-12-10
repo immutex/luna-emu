@@ -349,6 +349,20 @@ impl super::Shadow {
     pub(super) fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // A subrange now inside a taken buffer that is not this copy's own
+        // (at an upscaler level change's frame reset, DLSS took buffers over
+        // parts of this range): the title bytes there are not this buffer's
+        // GPU bytes, and copying them in (then merging them back over the
+        // taken buffer's mirror) corrupts both. Skip the copy; the range
+        // stays stale in this copy until its own buffer is re-registered.
+        if !self.fed
+            && self.uploaded.is_none()
+            && crate::regions::taken_meeting(from, to - from)
+                .iter()
+                .any(|&s| s != start)
+        {
+            return 0;
+        }
         #[cfg(feature = "diagnostics")]
         if from < to {
             crate::regions::read(from, to);
