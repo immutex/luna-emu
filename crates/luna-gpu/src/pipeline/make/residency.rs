@@ -14,6 +14,7 @@ pub(super) const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 pub(super) const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 pub(super) const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
+pub(super) static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 pub(super) static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -76,6 +77,24 @@ pub(super) fn apply_drawn_commit_sample(
             true
         }
     }
+}
+
+/// Count only candidates subject to the commit guard. An ordinary draw on every
+/// stride boundary of the overall graphics counter used to suppress every sample.
+pub(super) fn retain_built_graphics(
+    guarded: bool,
+    builds: &AtomicU64,
+    low: &AtomicBool,
+    refresh: impl FnOnce(),
+) -> bool {
+    if !guarded || low.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = builds.fetch_add(1, Ordering::Relaxed);
+    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
+        refresh();
+    }
+    !low.load(Ordering::Relaxed)
 }
 
 pub(super) fn refresh_drawn_commit_guard() {

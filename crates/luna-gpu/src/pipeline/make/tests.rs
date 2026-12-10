@@ -740,6 +740,40 @@ fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
 }
 
 #[test]
+fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let builds = AtomicU64::new(0);
+    let low = AtomicBool::new(false);
+    // Guarded builds take the odd slots, ordinary draws all even slots.
+    // The last guarded completion samples low headroom before retaining its PSO.
+    for i in 1..=super::residency::DRAWN_COMMIT_CHECK_STRIDE {
+        let keep = super::residency::retain_built_graphics(true, &builds, &low, || {
+            low.store(true, Ordering::Relaxed)
+        });
+        assert_eq!(keep, i < super::residency::DRAWN_COMMIT_CHECK_STRIDE);
+        assert!(!super::residency::retain_built_graphics(
+            false,
+            &builds,
+            &low,
+            || { panic!("ordinary draw sampled") }
+        ));
+    }
+    assert_eq!(
+        builds.load(Ordering::Relaxed),
+        super::residency::DRAWN_COMMIT_CHECK_STRIDE
+    );
+
+    // A second speculative build already in flight sees the pause at completion.
+    let keep =
+        super::residency::retain_built_graphics(true, &builds, &low, || panic!("already paused"));
+    let unasked = pending("pixel", "background");
+    assert!(unasked.release_if_unasked(keep));
+    let demanded = pending("pixel", "a draw asked during the build");
+    demanded.asked.store(1, Ordering::Relaxed);
+    assert!(!demanded.release_if_unasked(keep));
+}
+
+#[test]
 fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
     assert!(parse_keep_drawn_pipelines(None));
     assert!(parse_keep_drawn_pipelines(Some("")));
