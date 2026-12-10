@@ -9,6 +9,12 @@ pub(super) static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 /// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !luna_hle::opt_fence_wait() {
@@ -102,7 +108,12 @@ extern "system" fn fence_wait_detour(
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
-            luna_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1)
+            luna_hle::wait_on_address(
+                addr as *const c_void,
+                (&raw const observed).cast(),
+                8,
+                FENCE_WAIT_TIMEOUT_MS,
+            )
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
@@ -173,4 +184,17 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
         hooks.constant_alignments.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FENCE_WAIT_TIMEOUT_MS;
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
 }
