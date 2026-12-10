@@ -147,14 +147,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 pub(crate) struct Translated {
     pub(crate) host: luna_shader::emit::HostShader,
     pub(crate) used: Vec<luna_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`program_store_flags`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// Whether it can store through raw addresses ([`program_store_flags`]);
     /// true when its code is not known.
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// ([`program_store_flags`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -167,7 +167,7 @@ impl Shader {
     /// Whether its code can store anything a later pass, a later frame or
     /// the title's CPU may read: a store or atomic to a buffer, to title
     /// memory by address, or to a texture through unordered access
-    /// ([`stores`], [`stores_by_address`], [`stores_images`]); true when its
+    /// ([`program_store_flags`]); true when its
     /// code is not known. From the translation when that is made, else from
     /// the console programs alone, so asking makes no translation.
     pub(crate) fn stores_anything(&self) -> bool {
@@ -574,14 +574,15 @@ fn container_stores(container: &[u8]) -> bool {
     programs_store(&programs)
 }
 
-/// Whether any of `programs` can store anything ([`stores`],
-/// [`stores_by_address`], [`stores_images`]); true for none, as
+/// Whether any of `programs` can store anything ([`program_store_flags`]);
+/// true for none, as
 /// [`native_half`] counts it.
 fn programs_store(programs: &[luna_shader::NativeProgram]) -> bool {
     programs.is_empty()
-        || programs
-            .iter()
-            .any(|p| stores(p) || stores_by_address(p) || stores_images(p))
+        || programs.iter().any(|p| {
+            let (s, a, i) = program_store_flags(p);
+            s || a || i
+        })
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -590,9 +591,18 @@ fn native_half(
     programs: Vec<luna_shader::NativeProgram>,
 ) -> Translated {
     use luna_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for p in &programs {
+        let (s, a, i) = program_store_flags(p);
+        stores |= s;
+        stores_by_address |= a;
+        stores_images |= i;
+    }
+    if programs.is_empty() {
+        stores = true;
+        stores_by_address = true;
+        stores_images = true;
+    }
     let threads = programs.iter().find_map(|p| match p.io {
         luna_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -643,69 +653,59 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &luna_shader::NativeProgram) -> bool {
+/// The three store flags of one console program in a single GFX10 decode
+/// pass (cold translation decodes every program once per pipeline anyway;
+/// three passes tripled that):
+/// - `stores`: buffer, typed-buffer, scalar-memory, flat or global store or
+///   atomic (excluding scratch), an indirect jump, or undecodable code.
+///   Stores to textures (image instructions) and to the program's own
+///   scratch memory do not count: neither reaches a buffer's host copy.
+/// - `stores_by_address`: scalar-memory, flat or global store or atomic
+///   (excluding scratch), an indirect jump, or undecodable code: writes
+///   through a raw address (title memory by address, `memory.rs`).
+/// - `stores_images`: image store or atomic, or undecodable code.
+fn program_store_flags(program: &luna_shader::NativeProgram) -> (bool, bool, bool) {
     use luna_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                    stores_by_address = true;
+                }
+            }
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    stores = true;
+                    stores_by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    stores_images = true;
+                }
+            }
+            _ => {}
         }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &luna_shader::NativeProgram) -> bool {
-    use luna_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg)
-            && i.name()
-                .is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &luna_shader::NativeProgram) -> bool {
-    use luna_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+        if stores && stores_by_address && stores_images {
+            break;
         }
-    })
+    }
+    (stores, stores_by_address, stores_images)
 }
 
 #[repr(C)]
@@ -1324,5 +1324,193 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod store_flags_tests {
+    use luna_shader::gfx10::{Encoding, decode};
+    use luna_shader::{HwStage, NativeProgram, native::StageIo};
+
+    use super::program_store_flags;
+
+    fn ref_stores(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global => name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }),
+                Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            }
+        })
+    }
+
+    fn ref_stores_by_address(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }),
+                Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            }
+        })
+    }
+
+    fn ref_stores_images(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            matches!(i.encoding, Encoding::Mimg)
+                && i.name()
+                    .is_none_or(|n| n.contains("store") || n.contains("atomic"))
+        })
+    }
+
+    fn program_of(words: &[u32]) -> NativeProgram {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code,
+        }
+    }
+
+    #[test]
+    fn unified_store_flags_match_three_separate_checks() {
+        const S_ENDPGM: u32 = (0x17F << 23) | (0x001 << 16);
+        const S_MOV_B32: u32 = (0x17D << 23) | (0x003 << 8) | 0x80;
+        const S_SETPC_B64: u32 = (0x17D << 23) | (0x020 << 8);
+        const S_SWAPPC_B64: u32 = (0x17D << 23) | (0x021 << 8);
+
+        let mubuf_load = [(0x38 << 26) | (0x00c << 18), 0];
+        let mubuf_store = [(0x38 << 26) | (0x01c << 18), 0];
+        let mtbuf_store = [(0x3A << 26) | (0x004 << 16), 0];
+        let smem_load = [0x3D << 26, 0];
+        let smem_store = [(0x3D << 26) | (0x010 << 18), 0];
+        let smem_scratch_store = [(0x3D << 26) | (0x015 << 18), 0];
+        let global_load = [(0x37 << 26) | (2 << 14) | (0x00c << 18), 0];
+        let global_store = [(0x37 << 26) | (2 << 14) | (0x01c << 18), 0];
+        let scratch_store = [(0x37 << 26) | (1 << 14) | (0x01c << 18), 0];
+        let mimg_load = [0x3C << 26, 0];
+        let mimg_store = [(0x3C << 26) | (0x008 << 18), 0];
+        let unknown_mubuf = [(0x38 << 26) | (0x07f << 18), 0];
+        let unknown_mimg = [(0x3C << 26) | (0x07f << 18), 0];
+
+        let samples: &[(&[u32], (bool, bool, bool))] = &[
+            (&[S_MOV_B32, S_ENDPGM], (false, false, false)),
+            (
+                &[mubuf_load[0], mubuf_load[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[mubuf_store[0], mubuf_store[1], S_ENDPGM],
+                (true, false, false),
+            ),
+            (
+                &[mtbuf_store[0], mtbuf_store[1], S_ENDPGM],
+                (true, false, false),
+            ),
+            (
+                &[smem_load[0], smem_load[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[smem_store[0], smem_store[1], S_ENDPGM],
+                (true, true, false),
+            ),
+            (
+                &[smem_scratch_store[0], smem_scratch_store[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[global_load[0], global_load[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[global_store[0], global_store[1], S_ENDPGM],
+                (true, true, false),
+            ),
+            (
+                &[scratch_store[0], scratch_store[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[mimg_load[0], mimg_load[1], S_ENDPGM],
+                (false, false, false),
+            ),
+            (
+                &[mimg_store[0], mimg_store[1], S_ENDPGM],
+                (false, false, true),
+            ),
+            (
+                &[
+                    mubuf_store[0],
+                    mubuf_store[1],
+                    mimg_store[0],
+                    mimg_store[1],
+                    S_ENDPGM,
+                ],
+                (true, false, true),
+            ),
+            (&[S_SETPC_B64], (true, true, false)),
+            (&[S_SWAPPC_B64, S_ENDPGM], (true, true, false)),
+            (
+                &[unknown_mubuf[0], unknown_mubuf[1], S_ENDPGM],
+                (true, false, false),
+            ),
+            (
+                &[unknown_mimg[0], unknown_mimg[1], S_ENDPGM],
+                (false, false, true),
+            ),
+            // Truncated / undecodable (runs past end without s_endpgm)
+            (&[S_MOV_B32], (true, true, true)),
+        ];
+
+        for &(words, expected) in samples {
+            let prog = program_of(words);
+            let actual = program_store_flags(&prog);
+            let reference = (
+                ref_stores(&prog),
+                ref_stores_by_address(&prog),
+                ref_stores_images(&prog),
+            );
+            assert_eq!(actual, reference, "mismatch for {words:x?}");
+            assert_eq!(actual, expected, "unexpected flags for {words:x?}");
+        }
+
+        // Unaligned byte length -> decode error -> (true, true, true).
+        let mut unaligned = program_of(&[S_ENDPGM]);
+        unaligned.code.push(0);
+        assert_eq!(program_store_flags(&unaligned), (true, true, true));
+        assert_eq!(
+            program_store_flags(&unaligned),
+            (
+                ref_stores(&unaligned),
+                ref_stores_by_address(&unaligned),
+                ref_stores_images(&unaligned)
+            )
+        );
     }
 }
