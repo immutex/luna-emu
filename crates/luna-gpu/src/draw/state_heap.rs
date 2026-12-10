@@ -588,6 +588,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -712,5 +713,19 @@ impl State {
         };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
+    }
+}
+
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    if let Some(wait) = pipeline
+        .stages
+        .first()
+        .and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash))
+    {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU")
+        });
     }
 }
