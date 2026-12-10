@@ -100,7 +100,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -131,7 +131,7 @@ pub(crate) use build::{built, copied, prebuild, rehydrated};
 #[cfg(feature = "diagnostics")]
 pub(crate) use passes::report;
 #[cfg(test)]
-use passes::{COPY, TRIANGLES};
+use passes::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES};
 #[cfg(test)]
 use pool::{OwnedRange, Range};
 pub(crate) use pool::{SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot};
@@ -195,7 +195,7 @@ mod live_parts_tests {
 
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
-        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+        use super::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
 
         let loop_pos = TRIANGLES
             .find("for (uint t = id.x;")
@@ -219,7 +219,7 @@ mod live_parts_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -233,7 +233,7 @@ mod live_parts_tests {
 
     #[test]
     fn copy_shader_uses_structured_uav_and_compiles() {
-        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
+        use super::{COPY, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, ID3DBlob, PCSTR, s};
 
         assert!(COPY.contains("RWStructuredBuffer<uint>"));
         assert!(!COPY.contains("RWByteAddressBuffer"));
@@ -251,7 +251,7 @@ mod live_parts_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -261,6 +261,48 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn all_internal_rt_shaders_compile_at_optimization_level3() {
+        use super::{
+            COPY, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR,
+            POSITIONS, TRIANGLES, s,
+        };
+
+        for (name, src) in [
+            ("DECODE", DECODE),
+            ("POSITIONS", POSITIONS),
+            ("INSTANCES", INSTANCES),
+            ("TRIANGLES", TRIANGLES),
+            ("COPY", COPY),
+        ] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source strings and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{name} failed to compile at O3: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(
+                unsafe { blob.GetBufferSize() } > 0,
+                "{name} produced empty DXBC"
+            );
+        }
     }
 
     #[test]

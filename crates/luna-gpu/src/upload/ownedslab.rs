@@ -811,6 +811,46 @@ mod tests {
         assert_eq!(placed + committed, 200_000);
     }
 
+    #[test]
+    fn slabs_mutex_is_released_across_heap_creation() {
+        let c = counts();
+        let slabs = TestSlabs::<u32>::new(c);
+        let placed = slabs
+            .place(ALIGN, || {
+                assert!(
+                    slabs.state.try_lock().is_ok(),
+                    "SLABS mutex must not be held during CreateHeap"
+                );
+                Some(42)
+            })
+            .unwrap();
+        assert_eq!((placed.0, placed.1), (42, 0));
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[test]
+    fn concurrent_heap_creation_reuses_winner_without_double_counting_kept() {
+        let c = counts();
+        let slabs = TestSlabs::<u32>::new(c);
+        let mut winner_placed = None;
+        let loser_placed = slabs
+            .place(ALIGN, || {
+                // Simulate a second thread racing to create and install heap #100 while
+                // this thread is unlocked inside CreateHeap.
+                winner_placed = slabs.place(ALIGN, || Some(100));
+                Some(200)
+            })
+            .unwrap();
+        let winner_placed = winner_placed.unwrap();
+        // Both placements land in heap #100 at disjoint ALIGN offsets, and heap #200
+        // is dropped without adding to `kept`.
+        assert_eq!((winner_placed.0, winner_placed.1), (100, 0));
+        assert_eq!((loser_placed.0, loser_placed.1), (100, ALIGN));
+        assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
     /// Free-list reuse packs short-lived copies into holes while forever
     /// copies settle, keeping `kept` strictly within `may_grow` (`<= 2*live + SLACK + HEAP`).
     #[test]
