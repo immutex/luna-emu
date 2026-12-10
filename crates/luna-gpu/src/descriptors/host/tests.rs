@@ -1,3 +1,6 @@
+use super::init::{is_buffer_slot_set, null_fill_block_size, null_fill_count};
+use super::stores::sampler_in_views;
+use super::views::raw_window;
 use super::*;
 
 #[test]

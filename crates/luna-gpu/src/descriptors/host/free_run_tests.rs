@@ -1,4 +1,4 @@
-use super::{free_run, search_order};
+use super::freerun::{free_run, search_order};
 
 fn ring(taken: &str) -> Vec<bool> {
     taken.bytes().map(|b| b == b'x').collect()
