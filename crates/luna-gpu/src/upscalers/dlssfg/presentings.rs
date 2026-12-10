@@ -304,8 +304,9 @@ impl Presenting {
             // SAFETY: our swap chain, whose current buffer a list on the queue writes.
             unsafe { self.swap_chain.Present(0, flags) }
         };
-        crate::host::presented(result);
-        PRESENTED.fetch_add(1, Relaxed);
+        if crate::host::presented(result) {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated
