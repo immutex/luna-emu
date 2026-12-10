@@ -1407,6 +1407,51 @@ pass-1 tree), 1,479 tests (48 ignored), 189 files with
 `#[cfg(test)]`, 2,537 `#[cfg` sites, 78 `#[allow(` (9 clippy categories
 blanket-allowed in `Cargo.toml:52-62` — narrow per-crate as §3.7).
 
+### 16.6 Pass 6: upstream sync round 2 + profiling/logging parity (2026-12-10)
+
+Upstream `larpcity/larp` re-checked (baseline `0d7bfe4b`, then re-fetched
+mid-round; new merges #5289/#5291/#5292/#5265 absorbed where applicable).
+Ports landed, one commit each, in order:
+
+- Merged commits: reload label (#4885), gfx movie end-tag (#5233), settings
+  title-values (#4406), net blocked-lookup clearing (#5128), PE SizeOfImage
+  (#5173), loader bounded compare + storage free-space (#4659/#5065), RT local
+  shadows next-start (#5260), blank start variable (#5152), pipeline cache
+  sync/reject-empty (#4355), xgamesave torn manifest (#5264) + kill-at-any-step
+  tests (#5133), staged-descriptor clearing (#5145).
+- Open PRs: mip0 UAV getDimensions (#5255), card-times switch words (#5283),
+  Intel CPU names (#5162), window-visibility barrier (#5243), Streamline
+  barred-picture extent (#5193), NGX-refuse DLSS fallback (#5174), dsp
+  non-finite silence (#5132), count-only-taken presents (#5120), shadow relay
+  taken-only-stored (#5122), host OOM relieve/retry (#5124), loader clwb
+  page-bounded (#5126), PE shared-ordinal exports (#5127), Ultimate unlock
+  (#5228), BFV detour pair all-or-none (#5125), stale-taken heap-pass skip
+  (#5071), uploaded copies as card-heap pieces (#5119), view-heap clamp/headroom
+  telemetry (#5085), F10 paint fast paths (#5165), SM 6.6 test skip (#5275),
+  SECURITY.md (#5025, fork-adapted), benchmark flight (#5014), rect-GS cache
+  (#5103 rect half; root-signature half pre-existing in fork), CI action pins
+  ci.yml (#5010), reflections at GI ultra (#5225), measure fixes
+  (#5274/#5280/#5281/#5282/#5289/#5292), queue-report tool port (#5270/#5284
+  included), NOS horn doc (#5265).
+- Log header parity (fork gap, found by audit): `apps/luna/src/report/header.rs`
+  prints the aligned build/exe/os/cpu/memory/launch lines startup-report
+  parses (fork previously filled only Profile), and luna-gpu prints the `gpu`
+  adapter line at device creation. Bench-route log lines and frame-report
+  window flow verified against fork diag present-report/card-times formats;
+  `tools/verify.ps1` now also runs the python tool tests + workflow-pin guard.
+
+Deferred with reasons: Anti-Lag 2 (#5248 + its base feature - fork has no
+Anti-Lag at all; needs an AMD decision), mouse cursor under Proton (#5184 -
+Proton-surface surgery, untestable here, fork ships no linux/ tree),
+#5118/#5266 (fork has no `linux/`), #5291 pr-groups (tool absent), prompts-auto
+#3135 + #5215 (still blocked on in-game validation), big perf PRs #5238/#5060/
+#5242/#5104 (still blocked on review + hardware A/B).
+
+Fork adaptations worth noting: #5014's deliberate-fault test uses an aligned
+null deref (rustc 1.98 debug UB checks panic on the misaligned read first);
+#5225's digest-tag assert dropped (fork digest is `rules_for`, fed inline);
+#5103's root-signature cache was already in the fork (structural BLAKE3 key).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
