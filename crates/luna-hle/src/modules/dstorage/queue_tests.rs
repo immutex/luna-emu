@@ -359,7 +359,9 @@ static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
 fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
     let _guard = SCRATCH_TEST_LOCK.lock_or_poison();
-    assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+    // Baseline-relative: scheduler workers of other tests retain scratch for
+    // the process's life; this test's own threads must return to it.
+    let retained_at_start = RETAINED_BYTES.load(Ordering::Acquire);
     // 1. A failed read (returning Err mid-use) returns the scratch buffer safely via Drop,
     // and oversized requests never retain or increment RETAINED_BYTES.
     std::thread::spawn(|| {
@@ -395,9 +397,6 @@ fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
 
     // 2. Process-wide byte budget caps total retained memory across many worker threads
     // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
-    // Baseline-relative: dstorage worker threads of other tests retain scratch
-    // for the process's life, so the count need only return to where it was.
-    let retained_base = RETAINED_BYTES.load(Ordering::Acquire);
     let threads = 20usize;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
@@ -425,7 +424,7 @@ fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
         h.join().unwrap();
     }
     // After all worker threads exit, WorkerScratch::drop releases their retained bytes.
-    assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_base);
+    assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_at_start);
 }
 
 #[test]
@@ -1028,6 +1027,9 @@ fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
 
 #[test]
 fn file_read_completes_after_title_releases_file_handle() {
+    // Real read: scheduler workers retain scratch; serialize against the
+    // scratch-budget test's process-global accounting.
+    let _guard = SCRATCH_TEST_LOCK.lock_or_poison();
     let path =
         std::env::temp_dir().join(format!("luna-dstorage-file-addref-{}", std::process::id()));
     let expected: Vec<u8> = (0..64u8)
@@ -1086,6 +1088,7 @@ fn file_read_completes_after_title_releases_file_handle() {
 
 #[test]
 fn closing_queue_and_closed_enqueue_release_file_reference() {
+    let _guard = SCRATCH_TEST_LOCK.lock_or_poison();
     let path =
         std::env::temp_dir().join(format!("luna-dstorage-file-close-{}", std::process::id()));
     std::fs::write(&path, [0x5Au8; 64]).unwrap();
