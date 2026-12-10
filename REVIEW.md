@@ -1539,3 +1539,11 @@ Checked against fork markers, not ported yet:
   rewrites (10k lines deleted) against runtime-coupled fork replacements
   (heap-variant builds); upstream sources cannot be dropped in safely.
   Revisit per-shader with in-game RT captures.
+- **#5573 affine reset allocators**: RADV/VkCommandPool high-water
+  inflation fix; on Windows D3D12 cross-thread allocator reuse has no
+  equivalent pool inflation, and fork's global `FREE` pool plus
+  `trim_idle` aging (#4460-equivalent) already bounds retention.
+  Revisit only for Linux/RADV parity work.
+- **#5559 insertq native thunk**: only matters on hosts without SSE4a
+  (Intel); this machine's Ryzen executes `insertq` natively, so the
+  fault-and-patch path cannot be exercised or validated here.
