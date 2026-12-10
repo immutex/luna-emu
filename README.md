@@ -4,6 +4,9 @@
 
 # Luna
 
+[![CI](https://github.com/immutex/luna-emu/actions/workflows/ci.yml/badge.svg)](https://github.com/immutex/luna-emu/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
 Luna is a compatibility layer that runs an Xbox Series title natively on Windows, from game files you supply yourself. It is a fork of LarpCity's larp compatibility layer. The fork tracks upstream, ports its fixes and pull requests, and keeps the code reorganized into smaller files with a larger test suite.
 
 This repository contains no game files, game code, or game assets. Luna is not affiliated with or endorsed by any game developer or publisher, including Microsoft. The project exists to study how the console graphics and system APIs map to their PC equivalents, for interoperability and education. Run it only with games you lawfully own.
