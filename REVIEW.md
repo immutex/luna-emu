@@ -1517,3 +1517,7 @@ Checked against fork markers, not ported yet:
   `v_mbcnt` identity + lane-independence proof). Shape tests port cleanly,
   but mesh correctness needs a GPU run (upstream measured on RTX 4080);
   defer until validation is possible.
+- **#5459 lane-pair webs + partial-wave f16 sum**: fixes four compute
+  refusals on 64-lane (AMD/RADV) hosts; byte-identical DXIL on wave32 here,
+  and the wave64 paths cannot be validated on this NVIDIA machine. Defer
+  until an AMD validation run is possible.
