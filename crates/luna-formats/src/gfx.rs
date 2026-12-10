@@ -833,8 +833,8 @@ mod tests {
     #[test]
     fn a_shape_tag_too_short_for_an_id_names_no_shape() {
         // The empty shape's id would otherwise be read from the next tag's
-        // header, which reads as 7.
-        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[0; 7])]);
+        // header, which reads as 0.
+        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[])]);
 
         let parsed = Movie::parse(&movie).unwrap();
 
