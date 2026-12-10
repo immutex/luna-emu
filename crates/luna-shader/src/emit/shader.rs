@@ -821,6 +821,35 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On Windows AMD RDNA 1 (`LARP_PS_KEEP_WATERFALL`), `resource.rs` keeps
+        // the console's own bounded waterfall loops for pixel shaders. As a
+        // safety net, scalarize any residual non-uniform texture/sampler heap
+        // handle in pixel shaders (`nonuniform=false`) so `amdxc64.dll` never
+        // emits a WQM waterfall loop on implicit-LOD sampling. Raw buffers
+        // (`props.0 & 0xFF == 11`, e.g. `size_view_handle`) stay untouched.
+        let is_raw_buffer = !sampler && (props.0 & 0xFF) == 11;
+        let (index, nonuniform) = if super::lower::ps_keep_waterfall_enabled()
+            && self.pixel
+            && nonuniform
+            && !is_raw_buffer
+        {
+            let index = if !matches!(index, V::Const(_)) {
+                self.flags |= flags::WAVE_OPS;
+                self.op(
+                    block,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    self.t.i32,
+                    118,
+                    &[index],
+                )
+            } else {
+                index
+            };
+            (index, false)
+        } else {
+            (index, nonuniform)
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1663,6 +1692,89 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn ps_keep_waterfall_override_table() {
+        use super::super::lower::ps_keep_waterfall_for;
+        assert!(!ps_keep_waterfall_for(false, None));
+        assert!(ps_keep_waterfall_for(true, None));
+        assert!(ps_keep_waterfall_for(false, Some("1")));
+        assert!(ps_keep_waterfall_for(false, Some(" on ")));
+        assert!(ps_keep_waterfall_for(false, Some("TRUE")));
+        assert!(!ps_keep_waterfall_for(true, Some("0")));
+        assert!(!ps_keep_waterfall_for(true, Some("off")));
+        assert!(!ps_keep_waterfall_for(true, Some("false")));
+        assert!(ps_keep_waterfall_for(true, Some("invalid")));
+    }
+
+    #[test]
+    fn ps_keep_waterfall_safety_net_targets_pixel_non_raw_handles_only() {
+        use super::super::lower::TEST_PS_KEEP_WATERFALL;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_PS_KEEP_WATERFALL.set(None);
+            }
+        }
+        let _reset = Reset;
+
+        let run_case = |enabled: bool, pixel: bool, sampler: bool, props: (u32, u32)| {
+            TEST_PS_KEEP_WATERFALL.set(Some(enabled));
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let mut s = Shader::new(pixel);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32t = s.t.i32;
+            let dyn_idx = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+            let (_, ops) = recording(|| {
+                s.heap_handle(b, dyn_idx, sampler, true, props);
+            });
+            let handles = HEAP_HANDLES.with(|h| h.take());
+            (handles, ops, s.flags)
+        };
+
+        // Enabled + pixel + Texture2D SRV (kind 2): scalarized & nonuniform cleared.
+        let (handles, ops, flags) = run_case(true, true, false, (2, 0));
+        assert_eq!(handles, vec![(false, false)]);
+        assert!(
+            ops.iter().any(|op| op == "waveReadLaneFirst.i32"),
+            "{ops:?}"
+        );
+        assert_ne!(flags & flags::WAVE_OPS, 0);
+
+        // Enabled + pixel + sampler: scalarized & nonuniform cleared.
+        let (handles, ops, _) = run_case(true, true, true, (14, 0));
+        assert_eq!(handles, vec![(true, false)]);
+        assert!(
+            ops.iter().any(|op| op == "waveReadLaneFirst.i32"),
+            "{ops:?}"
+        );
+
+        // Enabled + pixel + raw buffer (kind 11): untouched.
+        let (handles, ops, flags) = run_case(true, true, false, (11, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(
+            !ops.iter().any(|op| op == "waveReadLaneFirst.i32"),
+            "{ops:?}"
+        );
+        assert_eq!(flags & flags::WAVE_OPS, 0);
+
+        // Enabled + compute + Texture2D SRV: untouched.
+        let (handles, ops, _) = run_case(true, false, false, (2, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(
+            !ops.iter().any(|op| op == "waveReadLaneFirst.i32"),
+            "{ops:?}"
+        );
+
+        // Disabled + pixel + Texture2D SRV: untouched.
+        let (handles, ops, _) = run_case(false, true, false, (2, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(
+            !ops.iter().any(|op| op == "waveReadLaneFirst.i32"),
+            "{ops:?}"
+        );
     }
 }
 

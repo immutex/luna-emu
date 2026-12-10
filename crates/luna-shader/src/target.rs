@@ -25,6 +25,9 @@ pub struct CompileTarget {
     /// a diagnostics and a release build would otherwise share cache entries
     /// whose translations differ.
     pub loop_report: bool,
+    /// Whether pixel shaders keep the console's waterfall loops
+    /// (`emit::ps_keep_waterfall_enabled`, RDNA 1 hang avoidance).
+    pub ps_keep_waterfall: bool,
     pub switches: Vec<(String, Option<Vec<u8>>)>,
 }
 
@@ -56,6 +59,7 @@ impl CompileTarget {
             loop_limit: emit::loop_limit(),
             shader_opt: emit::shader_opt(),
             loop_report: emit::loop_report(),
+            ps_keep_waterfall: emit::ps_keep_waterfall_enabled(),
             switches,
         }
     }
@@ -74,7 +78,7 @@ impl CompileTarget {
         ]);
         hash.update(&self.host_float_bits.to_le_bytes());
         hash.update(&self.shader_opt.to_le_bytes());
-        hash.update(&[u8::from(self.loop_report)]);
+        hash.update(&[u8::from(self.loop_report), u8::from(self.ps_keep_waterfall)]);
         hash.update(&(self.switches.len() as u64).to_le_bytes());
         for (name, value) in &self.switches {
             hash.update(&(name.len() as u64).to_le_bytes());
@@ -118,6 +122,7 @@ mod tests {
             loop_limit: 1 << 20,
             shader_opt: 0xff,
             loop_report: false,
+            ps_keep_waterfall: false,
             switches: vec![
                 ("LUNA_SHADER_OPT".into(), None),
                 ("LUNA_LOOP_REPORT".into(), Some(b"0".to_vec())),
@@ -136,6 +141,14 @@ mod tests {
             fp,
             mutated.fingerprint(),
             "loop_report must change the fingerprint"
+        );
+
+        let mut mutated = base.clone();
+        mutated.ps_keep_waterfall = true;
+        assert_ne!(
+            fp,
+            mutated.fingerprint(),
+            "ps_keep_waterfall must change the fingerprint"
         );
 
         let mut mutated = base.clone();

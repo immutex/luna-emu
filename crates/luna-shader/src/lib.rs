@@ -71,6 +71,7 @@ pub const SWITCHES: &[&str] = &[
     "LUNA_HOST_FLOAT",
     "LUNA_LOOP_REPORT",
     "LUNA_MESH_EDGE_FLAGS",
+    "LUNA_PS_KEEP_WATERFALL",
     "LUNA_SHADER_LOOP_LIMIT",
     "LUNA_SHADER_OPT",
 ];

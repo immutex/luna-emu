@@ -31,6 +31,18 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Whether [`luna_shader::emit::ps_keep_waterfall_enabled`] defaults on:
+/// only on Windows AMD GPUs without native `SV_Barycentrics` (RDNA 1 / RX 5000),
+/// where `amdxc64.dll` hangs (`0x887A0006`) on pixel-shader
+/// `createHandleFromHeap(..., nonUniform=true)` feeding implicit-LOD samples (#417).
+pub(super) fn ps_keep_waterfall_default_for(
+    is_amd: bool,
+    wine: bool,
+    missing_barycentrics: bool,
+) -> bool {
+    is_amd && !wine && missing_barycentrics
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -781,11 +793,25 @@ pub(super) fn create() -> windows::core::Result<Host> {
         super::caps::report(&device, adapter.as_ref());
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`luna_shader::emit::USER_ZERO`), and opt-in NVIDIA float forms (`LARP_HOST_FLOAT`).
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map(|d| d.VendorId);
+        let nvidia = vendor == Some(0x10de);
+        let amd = vendor == Some(0x1002);
         luna_shader::emit::set_host_nvidia(nvidia);
+        let ps_keep_waterfall_default = ps_keep_waterfall_default_for(
+            amd,
+            crate::host::on_wine(),
+            barycentrics_supported(&device) == Some(false),
+        );
+        luna_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+        if luna_shader::emit::ps_keep_waterfall_enabled() {
+            tracing::info!(
+                default = ps_keep_waterfall_default,
+                "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
+            );
+        }
         if nvidia && luna_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = luna_shader::emit::host_float_bits(),
@@ -1209,4 +1235,20 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
         "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
          16368 MB of its own memory, budget not given by the system"
     );
+
+    #[test]
+    fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
+        for is_amd in [false, true] {
+            for wine in [false, true] {
+                for missing_barycentrics in [false, true] {
+                    let expected = is_amd && !wine && missing_barycentrics;
+                    assert_eq!(
+                        ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
+                        expected,
+                        "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
+                    );
+                }
+            }
+        }
+    }
 }

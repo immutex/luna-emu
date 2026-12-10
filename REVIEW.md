@@ -1482,13 +1482,14 @@ exact numbers in §§1–4; pass-2 re-verification ledger in §13.5.
 
 Checked against fork markers, not ported yet:
 
-- **#5409 pieces `FreeRuns`** (size-class indexed free runs + reserve/install
-  split + `LIVE_OBJECTS` mirror in `upload/pieces.rs`): allocator-core
-  restructure (~460 lines upstream). Fork pre-image shapes match
-  (`new_buffer`/`room`/`take_units`), but the outside-lock creation split
-  touches the pieces lock discipline fork-side; needs a staged port with
-  the equivalence test, not a wholesale copy. The other three #5409 pieces
-  (poolheap packing, hudless caches, fillclose batching) landed.
+- **#5409 pieces `FreeRuns` stage 2** (reserve/install split +
+  `LIVE_OBJECTS` mirror in `upload/pieces.rs`): stage 1 (indexed free runs
+  replacing linear scans, equivalence-tested) landed. The remaining
+  outside-lock buffer creation (`create_buffer_unlocked`/`acquire_room`)
+  restructures the pieces lock discipline on the submission thread; needs
+  a staged port with in-game A/B, not a wholesale copy. The other three
+  #5409 pieces (poolheap packing, hudless caches, fillclose batching)
+  landed.
 - **#5405 filled mip levels** (`LARP_FILLED_LEVELS`, keep-last-complete):
   deep rework of change completion in mips/texevents plus a new
   `gpu_readback` module; fork mips split (`textures/mips/*`) has diverged.

@@ -81,6 +81,58 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
+/// (`true` only on Windows AMD GPUs without native `SV_Barycentrics`, i.e.
+/// RDNA 1 / RX 5000).
+pub(super) static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PS_KEEP_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets the host default for [`ps_keep_waterfall_enabled`].
+pub fn set_ps_keep_waterfall_default(on: bool) {
+    PS_KEEP_WATERFALL_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pixel shaders keep the console's own bounded waterfall loops instead
+/// of collapsing `offset_at` loops into `createHandleFromHeap(..., nonUniform=true)`.
+///
+/// On Windows AMD RDNA 1 (`amdxc64.dll`), `createHandleFromHeap(..., nonUniform=true)`
+/// feeding implicit-LOD `dx.op.sample` / `sampleBias` triggers a WQM waterfall
+/// deadlock (`DXGI_ERROR_DEVICE_HUNG` `0x887A0006`, `PAGE FAULT: NONE`, #417).
+/// Keeping the console's bounded waterfall loop keeps `nonUniform=false` with
+/// pixel-exact per-lane sampling. Default ON on Windows AMD without native
+/// `SV_Barycentrics` (RDNA 1), OFF elsewhere, overrideable via
+/// `LARP_PS_KEEP_WATERFALL=0|1`.
+pub fn ps_keep_waterfall_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_KEEP_WATERFALL.get() {
+        return v;
+    }
+    ps_keep_waterfall_for(
+        PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
+        crate::env_var_os("PS_KEEP_WATERFALL")
+            .and_then(|v| v.to_str().map(str::to_owned))
+            .as_deref(),
+    )
+}
+
+pub(crate) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            true
+        }
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            false
+        }
+        _ => default,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`f16_rtz_native`] on or off, whatever the environment and host.

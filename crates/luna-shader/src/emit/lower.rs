@@ -56,7 +56,10 @@ pub(super) use analysis::{
 pub(super) use hostcfg::ONLY_DATA;
 #[cfg(test)]
 pub(crate) use hostcfg::TEST_HOST_WAVE;
+#[cfg(test)]
+pub(crate) use hostcfg::TEST_PS_KEEP_WATERFALL;
 pub(crate) use hostcfg::host_max_wave;
+pub(crate) use hostcfg::ps_keep_waterfall_for;
 #[cfg(test)]
 pub(crate) use hostcfg::resolve_host_float_bits;
 #[cfg(test)]
@@ -71,7 +74,8 @@ use hostcfg::{
 use hostcfg::{TEST_HOST_NATIVE_F16, TEST_HOST_NVIDIA, TEST_USER_ZERO, user_zero_for};
 pub use hostcfg::{
     f16_rtz_native, host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32,
-    host_waves_of_64, set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
+    host_waves_of_64, ps_keep_waterfall_enabled, set_host_max_wave, set_host_nvidia,
+    set_host_uses_native_f16, set_ps_keep_waterfall_default,
 };
 pub(super) use hostcfg::{
     lane_reads, made_on, reads_mask_as_data, with_console_branches, with_idle_lds_reads,
