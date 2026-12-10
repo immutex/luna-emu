@@ -603,6 +603,201 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Truncate (unsigned) or sign-extend (signed) a 24-bit integer operand for `v_mul/mad_*24`.
+    pub(super) fn trunc24(&mut self, a: V, signed: bool) -> V {
+        if let Some(k) = self.s.m.i32_k(a) {
+            let v = if signed {
+                (((k << 8) as i32) >> 8) as u32
+            } else {
+                k & 0x00FF_FFFF
+            };
+            return self.s.m.i32(v);
+        }
+        let c = self.cur;
+        if signed {
+            let sh = self.s.m.i32(8);
+            let t = self.s.m.bin(c, Bin::Shl, a, sh);
+            self.s.m.bin(c, Bin::AShr, t, sh)
+        } else {
+            let mask = self.s.m.i32(0x00FF_FFFF);
+            self.s.m.bin(c, Bin::And, a, mask)
+        }
+    }
+
+    /// Fast 0-4 op integer bit tests for constant `v_cmp_class_f32/f16` masks,
+    /// bit-exact across all IEEE-754 bit patterns (including sNaN, qNaN, denorms, ±0).
+    pub(super) fn cmp_class_const(&mut self, x: V, f16: bool, raw_mask: u32) -> Option<V> {
+        let c = self.cur;
+        let m = raw_mask & 0x3FF;
+        let (sign_bit, abs_mask, inf, min_norm, quiet_bit) = if f16 {
+            (0x8000u32, 0x7FFFu32, 0x7C00u32, 0x0400u32, 0x0200u32)
+        } else {
+            (
+                0x8000_0000u32,
+                0x7FFF_FFFFu32,
+                0x7F80_0000u32,
+                0x0080_0000u32,
+                0x0040_0000u32,
+            )
+        };
+        let emit_abs = |l: &mut Self| {
+            let km = l.s.m.i32(abs_mask);
+            l.s.m.bin(c, Bin::And, x, km)
+        };
+        // Direct fast forms (including the most common inverted predicates without trailing Xor).
+        match m {
+            0x000 => return Some(self.s.m.bool(false)),
+            0x3FF => return Some(self.s.m.bool(true)),
+            0x3FC => {
+                // !NaN: abs <= inf
+                let a = emit_abs(self);
+                let ki = self.s.m.i32(inf);
+                return Some(self.s.m.cmp(c, pred::IULE, a, ki));
+            }
+            0x1F8 => {
+                // finite (!Inf & !NaN): abs < inf
+                let a = emit_abs(self);
+                let ki = self.s.m.i32(inf);
+                return Some(self.s.m.cmp(c, pred::IULT, a, ki));
+            }
+            0x1FB => {
+                // !Inf: abs != inf
+                let a = emit_abs(self);
+                let ki = self.s.m.i32(inf);
+                return Some(self.s.m.cmp(c, pred::NE, a, ki));
+            }
+            0x39F => {
+                // !±0: abs != 0
+                let a = emit_abs(self);
+                let kz = self.s.m.i32(0);
+                return Some(self.s.m.cmp(c, pred::NE, a, kz));
+            }
+            _ => {}
+        }
+        let emit_pos = |l: &mut Self, mask: u32| -> Option<V> {
+            let abs = |l: &mut Self| {
+                let km = l.s.m.i32(abs_mask);
+                l.s.m.bin(c, Bin::And, x, km)
+            };
+            let range = |l: &mut Self, v: V, lo: u32, len: u32, inclusive: bool| {
+                let shifted = if lo == 0 {
+                    v
+                } else {
+                    let klo = l.s.m.i32(lo);
+                    l.s.m.bin(c, Bin::Sub, v, klo)
+                };
+                let klen = l.s.m.i32(len);
+                l.s.m.cmp(
+                    c,
+                    if inclusive { pred::IULE } else { pred::IULT },
+                    shifted,
+                    klen,
+                )
+            };
+            Some(match mask {
+                0x003 => {
+                    // NaN: abs > inf
+                    let a = abs(l);
+                    let ki = l.s.m.i32(inf);
+                    l.s.m.cmp(c, pred::IUGT, a, ki)
+                }
+                0x002 => {
+                    // qNaN: abs >= (inf | quiet_bit)
+                    let a = abs(l);
+                    let kq = l.s.m.i32(inf | quiet_bit);
+                    l.s.m.cmp(c, pred::IUGE, a, kq)
+                }
+                0x001 => {
+                    // sNaN: abs in [inf + 1 .. inf + quiet_bit)
+                    let a = abs(l);
+                    range(l, a, inf + 1, quiet_bit - 1, false)
+                }
+                0x204 => {
+                    // ±Inf: abs == inf
+                    let a = abs(l);
+                    let ki = l.s.m.i32(inf);
+                    l.s.m.cmp(c, pred::EQ, a, ki)
+                }
+                0x207 => {
+                    // Inf | NaN: abs >= inf
+                    let a = abs(l);
+                    let ki = l.s.m.i32(inf);
+                    l.s.m.cmp(c, pred::IUGE, a, ki)
+                }
+                0x060 => {
+                    // ±0: abs == 0
+                    let a = abs(l);
+                    let kz = l.s.m.i32(0);
+                    l.s.m.cmp(c, pred::EQ, a, kz)
+                }
+                0x040 => {
+                    // +0: x == 0
+                    let kz = l.s.m.i32(0);
+                    l.s.m.cmp(c, pred::EQ, x, kz)
+                }
+                0x020 => {
+                    // -0: x == sign_bit
+                    let ks = l.s.m.i32(sign_bit);
+                    l.s.m.cmp(c, pred::EQ, x, ks)
+                }
+                0x200 => {
+                    // +Inf: x == inf
+                    let ki = l.s.m.i32(inf);
+                    l.s.m.cmp(c, pred::EQ, x, ki)
+                }
+                0x004 => {
+                    // -Inf: x == sign_bit | inf
+                    let ki = l.s.m.i32(sign_bit | inf);
+                    l.s.m.cmp(c, pred::EQ, x, ki)
+                }
+                0x108 => {
+                    // ±Normal: abs in [min_norm .. inf)
+                    let a = abs(l);
+                    range(l, a, min_norm, inf - min_norm, false)
+                }
+                0x090 => {
+                    // ±Denorm: abs in [1 .. min_norm)
+                    let a = abs(l);
+                    range(l, a, 1, min_norm - 1, false)
+                }
+                0x0F0 => {
+                    // ±0 | ±Denorm: abs < min_norm
+                    let a = abs(l);
+                    let km = l.s.m.i32(min_norm);
+                    l.s.m.cmp(c, pred::IULT, a, km)
+                }
+                0x30C => {
+                    // ±Normal | ±Inf: abs in [min_norm ..= inf]
+                    let a = abs(l);
+                    range(l, a, min_norm, inf - min_norm, true)
+                }
+                0x1C0 => range(l, x, 0, inf, false), // +0 | +Denorm | +Normal
+                0x3C0 => range(l, x, 0, inf, true),  // +0 | +Denorm | +Normal | +Inf
+                0x180 => range(l, x, 1, inf - 1, false), // +Denorm | +Normal
+                0x380 => range(l, x, 1, inf, false), // +Denorm | +Normal | +Inf
+                0x100 => range(l, x, min_norm, inf - min_norm, false), // +Normal
+                0x080 => range(l, x, 1, min_norm - 1, false), // +Denorm
+                0x0C0 => range(l, x, 0, min_norm, false), // +0 | +Denorm
+                0x038 => range(l, x, sign_bit, inf, false), // -0 | -Denorm | -Normal
+                0x03C => range(l, x, sign_bit, inf, true), // -0 | -Denorm | -Normal | -Inf
+                0x018 => range(l, x, sign_bit + 1, inf - 1, false), // -Denorm | -Normal
+                0x01C => range(l, x, sign_bit + 1, inf, false), // -Denorm | -Normal | -Inf
+                0x008 => range(l, x, sign_bit | min_norm, inf - min_norm, false), // -Normal
+                0x010 => range(l, x, sign_bit + 1, min_norm - 1, false), // -Denorm
+                0x030 => range(l, x, sign_bit, min_norm, false), // -0 | -Denorm
+                _ => return None,
+            })
+        };
+        if let Some(r) = emit_pos(self, m) {
+            return Some(r);
+        }
+        if let Some(inv) = emit_pos(self, 0x3FF ^ m) {
+            let yes = self.s.m.bool(true);
+            return Some(self.s.m.bin(c, Bin::Xor, inv, yes));
+        }
+        None
+    }
+
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
     pub(super) fn is_nan_f32(&mut self, f: V) -> V {

@@ -79,20 +79,9 @@ impl<'a> super::Lower<'a> {
             }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (a, b) = if name == "v_mul_i32_i24" {
-                    let sh = k(self, 8);
-                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                    let a = self.s.m.bin(c, Bin::AShr, a, sh);
-                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                    let b = self.s.m.bin(c, Bin::AShr, b, sh);
-                    (a, b)
-                } else {
-                    let mask24 = k(self, 0x00FF_FFFF);
-                    (
-                        self.s.m.bin(c, Bin::And, a, mask24),
-                        self.s.m.bin(c, Bin::And, b, mask24),
-                    )
-                };
+                let signed = name == "v_mul_i32_i24";
+                let a = self.trunc24(a, signed);
+                let b = self.trunc24(b, signed);
                 self.s.m.bin(c, Bin::Mul, a, b)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
@@ -179,20 +168,9 @@ impl<'a> super::Lower<'a> {
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (a, b) = if name == "v_mad_i32_i24" {
-                    let sh = k(self, 8);
-                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                    let a = self.s.m.bin(c, Bin::AShr, a, sh);
-                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                    let b = self.s.m.bin(c, Bin::AShr, b, sh);
-                    (a, b)
-                } else {
-                    let mask24 = k(self, 0x00FF_FFFF);
-                    (
-                        self.s.m.bin(c, Bin::And, a, mask24),
-                        self.s.m.bin(c, Bin::And, b, mask24),
-                    )
-                };
+                let signed = name == "v_mad_i32_i24";
+                let a = self.trunc24(a, signed);
+                let b = self.trunc24(b, signed);
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
