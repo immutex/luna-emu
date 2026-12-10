@@ -98,6 +98,147 @@ pub unsafe fn detour(
     unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
 }
 
+/// One detour of a group placed all or none ([`detour_all`]): what
+/// [`detour`] takes.
+pub struct Detour<'a> {
+    pub target: usize,
+    pub displaced: &'a [u8],
+    pub rip_relative: &'a [usize],
+    pub hook: usize,
+    pub original: &'a AtomicUsize,
+}
+
+/// What became of a group of detours placed all or none.
+#[derive(Debug)]
+pub enum Placed {
+    /// Every detour of the group is in place.
+    All,
+    /// None is: the group's `index`-th was refused (`error`), before
+    /// anything was written when the code is not the code named, else after
+    /// every one placed before it was taken out again (its bytes read back
+    /// as they were, its `original` 0 again).
+    None { index: usize, error: DetourError },
+    /// The `index`-th was refused (`error`) and the `broken`-th, placed
+    /// before it, could not be taken out: the image holds part of the
+    /// group. The title must not run.
+    Broken {
+        index: usize,
+        error: DetourError,
+        broken: usize,
+    },
+}
+
+/// Places every detour of `group` ([`detour`]) or none. Each one's length,
+/// displacements and code are checked first, before anything is written;
+/// then they are placed in order, and when one is refused all placed
+/// before it are taken out, the last first, each read back
+/// ([`Placed::Broken`] if one does not read as it was). For detours that
+/// only work together.
+///
+/// The check before the first write ends in the same state the taking out
+/// does, so no test tells them apart. What it saves is the moment between:
+/// a group that is going to be refused never has a jump written into the
+/// title's code and removed again, which taking out cannot undo for a
+/// thread that ran it meanwhile.
+/// A detour taken out keeps its relay's room in our page (a few dozen
+/// bytes, never used again).
+///
+/// # Safety
+/// As [`detour`]'s, for every detour of the group.
+pub unsafe fn detour_all(group: &[Detour<'_>]) -> Placed {
+    for (index, d) in group.iter().enumerate() {
+        // SAFETY: the caller's: each target is mapped code that long.
+        if let Err(error) = unsafe { preflight(d) } {
+            return Placed::None { index, error };
+        }
+    }
+    // SAFETY: the caller's, for each detour; taking out writes back the
+    // bytes compared before.
+    let placed = all_or_none(
+        group,
+        |d| unsafe { detour(d.target, d.displaced, d.rip_relative, d.hook, d.original) },
+        |d| unsafe { undetour(d) },
+    );
+    match placed {
+        Ok(()) => Placed::All,
+        Err((index, error, None)) => Placed::None { index, error },
+        Err((index, error, Some(broken))) => Placed::Broken {
+            index,
+            error,
+            broken,
+        },
+    }
+}
+
+/// What [`detour`] checks before it writes anything.
+///
+/// # Safety
+/// `d.target` is mapped code of `d.displaced.len()` bytes or more.
+unsafe fn preflight(d: &Detour<'_>) -> Result<(), DetourError> {
+    let len = d.displaced.len();
+    if !(5..=MAX_DISPLACED).contains(&len) {
+        return Err(DetourError::Length(len));
+    }
+    if let Some(&at) = d.rip_relative.iter().find(|&&at| at + 4 > len) {
+        return Err(DetourError::Displacement(at));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(d.target as *const u8, len) } != d.displaced {
+        return Err(DetourError::OtherCode(d.target));
+    }
+    Ok(())
+}
+
+/// `place` for each of `items` in order; at the first refused, `undo` for
+/// each placed before it, the last first. The refused one's place, its
+/// error, and the first undo that failed (in the order they ran), if one
+/// did.
+fn all_or_none<T, E>(
+    items: &[T],
+    mut place: impl FnMut(&T) -> Result<(), E>,
+    mut undo: impl FnMut(&T) -> bool,
+) -> Result<(), (usize, E, Option<usize>)> {
+    for (index, item) in items.iter().enumerate() {
+        if let Err(error) = place(item) {
+            let mut broken = None;
+            for (done, item) in items[..index].iter().enumerate().rev() {
+                if !undo(item) {
+                    broken.get_or_insert(done);
+                }
+            }
+            return Err((index, error, broken));
+        }
+    }
+    Ok(())
+}
+
+/// Takes the detour `d`, placed, out: its displaced bytes go back over the
+/// jump, and its `original` is 0 again. Whether the function's first bytes
+/// read as they were.
+///
+/// # Safety
+/// `d` was placed by [`detour`]; no thread is executing its bytes or can
+/// reach the hook through them.
+unsafe fn undetour(d: &Detour<'_>) -> bool {
+    let len = d.displaced.len();
+    // SAFETY: the function's first bytes, by contract, made writable for
+    // the write and given their protection back.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(d.target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(d.displaced.as_ptr(), d.target as *mut u8, len);
+        VirtualProtect(d.target as *const _, len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), d.target as *const _, len);
+        let whole = std::slice::from_raw_parts(d.target as *const u8, len) == d.displaced;
+        if whole {
+            d.original.store(0, Ordering::Release);
+        }
+        whole
+    }
+}
+
 unsafe fn detour_in(
     pages_pool: &Mutex<Vec<(usize, usize)>>,
     target: usize,
@@ -627,6 +768,143 @@ mod tests {
             );
             assert_eq!(global.read_unaligned(), 7);
 
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// All or none: a refusal takes out what was placed, the last first; a
+    /// take-out that fails is said with the first one that did.
+    #[test]
+    fn all_or_none_takes_out_what_was_placed_and_says_a_broken_take_out() {
+        let mut log = Vec::new();
+        let r = all_or_none(
+            &[0, 1, 2, 3],
+            |&i| if i == 2 { Err("no") } else { Ok(()) },
+            |&i| {
+                log.push(i);
+                true
+            },
+        );
+        assert_eq!(r, Err((2, "no", None)));
+        assert_eq!(log, [1, 0]);
+        let r = all_or_none(
+            &[0, 1, 2],
+            |&i| if i == 2 { Err("no") } else { Ok(()) },
+            |&i| i != 1,
+        );
+        assert_eq!(r, Err((2, "no", Some(1))));
+        let mut undone = false;
+        assert_eq!(
+            all_or_none(
+                &[0, 1],
+                |_| Ok::<(), ()>(()),
+                |_| {
+                    undone = true;
+                    true
+                }
+            ),
+            Ok(())
+        );
+        assert!(!undone);
+    }
+
+    /// Code that is not the code named refuses the group before anything is
+    /// written; a detour refused after others were placed leaves those
+    /// functions as they were, running as before.
+    #[test]
+    fn detour_all_places_none_when_one_is_refused() {
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn hook(x: u32) -> u32 {
+            x + 1000
+        }
+        // lea eax, [rcx + 1] / nop / nop / ret: five bytes of whole instructions, then the ret.
+        let code = [0x8d, 0x41, 0x01, 0x90, 0x90, 0xc3];
+        let displaced = &code[..5];
+        // SAFETY: memory and code of the test's own; a read-only view of a
+        // section, whose protection cannot be raised, for a detour whose
+        // compare passes and whose write is refused.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>().add(0x100), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), mem, PAGE);
+            let (first, second) = (mem as usize, mem as usize + 0x100);
+            let func: extern "system" fn(u32) -> u32 = std::mem::transmute(first);
+            let item = |target, original| Detour {
+                target,
+                displaced,
+                rip_relative: &[],
+                hook: hook as *const () as usize,
+                original,
+            };
+
+            // Other code at the second: nothing is written.
+            let other = [0x90u8; 5];
+            let group = [
+                item(first, &FIRST),
+                Detour {
+                    displaced: &other,
+                    ..item(second, &SECOND)
+                },
+            ];
+            assert!(matches!(
+                detour_all(&group),
+                Placed::None {
+                    index: 1,
+                    error: DetourError::OtherCode(_)
+                }
+            ));
+            assert_eq!(std::slice::from_raw_parts(first as *const u8, 5), displaced);
+            assert_eq!(FIRST.load(Ordering::Acquire), 0);
+
+            // The second's write refused: the first is taken out again.
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!mapping.is_null());
+            let rw = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PAGE);
+            assert!(!rw.Value.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), rw.Value.cast::<u8>(), code.len());
+            assert_ne!(UnmapViewOfFile(rw), 0);
+            let ro = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE);
+            assert!(!ro.Value.is_null());
+            let group = [item(first, &FIRST), item(ro.Value as usize, &SECOND)];
+            assert!(matches!(
+                detour_all(&group),
+                Placed::None {
+                    index: 1,
+                    error: DetourError::Protect(_)
+                }
+            ));
+            assert_eq!(std::slice::from_raw_parts(first as *const u8, 5), displaced);
+            assert_eq!(
+                FIRST.load(Ordering::Acquire),
+                0,
+                "the taken-out detour's original is unset"
+            );
+            assert_eq!(func(5), 6, "the function runs as it was");
+
+            // Both writable: both placed.
+            let group = [item(first, &FIRST), item(second, &SECOND)];
+            assert!(matches!(detour_all(&group), Placed::All));
+            assert_eq!(func(5), 1005);
+
+            assert_ne!(UnmapViewOfFile(ro), 0);
+            assert_ne!(CloseHandle(mapping), 0);
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
     }
