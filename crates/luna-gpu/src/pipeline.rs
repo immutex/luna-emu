@@ -1324,7 +1324,7 @@ mod stream_tests {
                 size: 24,
                 stream: subobject.as_ptr(),
             };
-            let mut out: This = std::ptr::null_mut();
+            let mut out: crate::object::This = std::ptr::null_mut();
             let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
             assert_eq!(hr, 0, "offset {offset}: expected S_OK");
             assert!(!out.is_null());
