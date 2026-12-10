@@ -114,12 +114,19 @@ impl super::Shadow {
         let Some(at) = self.offset_in(address) else {
             return false;
         };
-        if self.data.is_null() || at as usize + out.len() > self.len as usize {
+        // An owned copy's bytes live behind `direct_data` (GPU-upload
+        // mapping), a mirrored one's behind `data`.
+        let base = if !self.data.is_null() {
+            self.data
+        } else {
+            self.direct_data
+        };
+        if base.is_null() || at as usize + out.len() > self.len as usize {
             return false;
         }
         // SAFETY: bounds checked above, inside this copy's mapping.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at as usize), out.as_mut_ptr(), out.len())
+            std::ptr::copy_nonoverlapping(base.add(at as usize), out.as_mut_ptr(), out.len())
         };
         true
     }

@@ -1998,38 +1998,55 @@ impl State {
                 let w: [u32; 4] = std::array::from_fn(|i| {
                     u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
                 });
-                let asked: u64 = match kind {
-                    DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
-                    DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
-                    _ => 0,
+                let asked_of = |w: &[u32; 4]| -> u64 {
+                    match kind {
+                        DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
+                        DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
+                        _ => 0,
+                    }
                 };
-                if asked > 1_000_000 {
-                    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let asked = asked_of(&w);
+                let mut copy_words = [0u8; 16];
+                let copy = crate::shadow::find(arguments, 16).map(|s| {
+                    let ok = s.peek(arguments, &mut copy_words);
+                    (
+                        ok,
+                        s.window(),
+                        s.owned(),
+                        s.fed(),
+                        s.uploaded(),
+                        s.taken(),
+                        s.span(),
+                    )
+                });
+                let cw: [u32; 4] = std::array::from_fn(|i| {
+                    u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                if asked > 1_000_000 || asked_of(&cw) > 1_000_000 {
+                    static SEEN: std::sync::Mutex<Vec<(String, u64)>> =
+                        std::sync::Mutex::new(Vec::new());
                     let name = p
                         .stages
                         .first()
                         .map(|s| s.shader.hash.clone())
                         .unwrap_or_default();
+                    let frame = crate::frame::current();
                     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                    if !seen.contains(&name) && seen.len() < 64 {
-                        seen.push(name.clone());
+                    let full = seen.len() >= 512;
+                    let fresh = match seen.iter_mut().find(|(n, _)| *n == name) {
+                        Some((_, last)) if frame.saturating_sub(*last) > 600 => {
+                            *last = frame;
+                            true
+                        }
+                        Some(_) => false,
+                        None if !full => {
+                            seen.push((name.clone(), frame));
+                            true
+                        }
+                        None => false,
+                    };
+                    if fresh {
                         drop(seen);
-                        let mut copy_words = [0u8; 16];
-                        let copy = crate::shadow::find(arguments, 16).map(|s| {
-                            let ok = s.peek(arguments, &mut copy_words);
-                            (
-                                ok,
-                                s.window(),
-                                s.owned(),
-                                s.fed(),
-                                s.uploaded(),
-                                s.taken(),
-                                s.span(),
-                            )
-                        });
-                        let cw: [u32; 4] = std::array::from_fn(|i| {
-                            u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
-                        });
                         tracing::warn!(
                             kind,
                             arguments = format_args!("{arguments:#x}"),

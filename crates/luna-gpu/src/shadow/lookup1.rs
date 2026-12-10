@@ -105,6 +105,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     // with the asker, for the level-change stall hunts.
     if let Some(Found::Shared(s)) = &out
         && s.taken
+        && !std::panic::Location::caller().file().contains("copies.rs")
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
