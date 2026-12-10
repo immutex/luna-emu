@@ -33,6 +33,7 @@ pub(super) fn coalesce_pending_blocks(
     heap_start: usize,
     cards_own: &[(usize, usize)],
     max_block: u64,
+    max_gap: u64,
 ) -> (Vec<Pending>, Vec<Block>) {
     let mut trimmed = Vec::with_capacity(pending.len());
     for p in pending {
@@ -65,26 +66,51 @@ pub(super) fn coalesce_pending_blocks(
         |_, _| {},
     );
     spans.sort_unstable_by_key(|p| p.at);
-    let blocks = group_sorted_spans(&spans, heap_start, cards_own, max_block);
+    let blocks = group_sorted_spans(&spans, heap_start, cards_own, max_block, max_gap);
     (spans, blocks)
 }
 
 /// Groups strictly disjoint, ascending-sorted [`Pending`] spans into contiguous
-/// [`Block`]s, merging strictly touching spans (`gap == 0`) up to `max_block`
-/// bytes per block without pulling live title memory across unrelated gaps.
+/// [`Block`]s, merging strictly touching spans (`gap == 0`) and bridging gaps
+/// of at most `max_gap` bytes (outside `cards_own`, so the gap's live title
+/// bytes pack fills at send time never overwrite card-owned ranges), up to
+/// `max_block` bytes per block and [`MAX_BRIDGED_GAP_BYTES`] bridged in all;
+/// narrow gaps (<= 64 B) reserve the top quarter of that budget so pools of
+/// small writes are not starved by a few wide bridges.
 pub(super) fn group_sorted_spans(
     spans: &[Pending],
-    _heap_start: usize,
-    _cards_own: &[(usize, usize)],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
     max_block: u64,
+    max_gap: u64,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::with_capacity(spans.len().min(256));
+    let mut bridged_total: u64 = 0;
+    let mut bridged_large: u64 = 0;
+    let large_budget = MAX_BRIDGED_GAP_BYTES * 3 / 4;
     for (idx, &s) in spans.iter().enumerate() {
         if let Some(cur) = blocks.last_mut() {
             let cur_end = cur.at + cur.len;
             let gap = s.at - cur_end;
             let merged_len = (s.at + s.len) - cur.at;
-            if gap == 0 && merged_len <= max_block {
+            let bridge = gap > 0
+                && max_gap > 0
+                && gap <= max_gap
+                && merged_len <= max_block
+                && disjoint(
+                    heap_start + cur_end as usize,
+                    heap_start + s.at as usize,
+                    cards_own,
+                )
+                && bridged_total + gap <= MAX_BRIDGED_GAP_BYTES
+                && (gap <= 64 || bridged_large + gap <= large_budget);
+            if (gap == 0 && merged_len <= max_block) || bridge {
+                if bridge {
+                    bridged_total += gap;
+                    if gap > 64 {
+                        bridged_large += gap;
+                    }
+                }
                 cur.len = merged_len;
                 cur.span_end = idx + 1;
                 continue;
@@ -142,11 +168,13 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
     };
 
     if !pending.is_empty() {
+        let max_gap = if coalesce_on() { COALESCE_GAP } else { 0 };
         let (mut spans, mut blocks) = coalesce_pending_blocks(
             pending,
             heap_start,
             &cards_own,
             crate::staging::ARENA_PIECE_MOST,
+            max_gap,
         );
 
         // Allocate one contiguous staging cut per block and immediately mark it
@@ -170,6 +198,7 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
                             heap_start,
                             &cards_own,
                             crate::staging::ARENA_PIECE_MOST,
+                            max_gap,
                         );
                     } else {
                         let rem_start = blocks[next_block].span_start;
@@ -179,6 +208,7 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
                             heap_start,
                             &cards_own,
                             crate::staging::ARENA_PIECE_MOST,
+                            max_gap,
                         );
                         let base = spans.len();
                         spans.extend(tail_spans);
@@ -219,6 +249,37 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
         drop(made);
 
         pack_slice_entries(&allocated, |(b, p)| (*b, p.data), &spans, &slab, heap_start);
+
+        // Upload memory ran out (`make` refused) with blocks unallocated:
+        // their spans were already drained from the feed, so put them back
+        // ahead of whatever announced since (chronological order preserved:
+        // their slab bytes are prepended to the feed's slab and offsets
+        // remapped), for the next send to retry.
+        if next_block < blocks.len() {
+            let rem_start = blocks[next_block].span_start;
+            let remaining: Vec<Pending> = spans[rem_start..].to_vec();
+            if !remaining.is_empty() {
+                let min_off = remaining
+                    .iter()
+                    .map(|p| p.slab_off)
+                    .min()
+                    .unwrap_or(slab.len());
+                let mut feed = feed();
+                let base = feed.slab.len();
+                feed.slab.extend_from_slice(&slab[min_off..]);
+                let mut requeued: Vec<Pending> = remaining
+                    .into_iter()
+                    .map(|p| Pending {
+                        slab_off: base + (p.slab_off - min_off),
+                        ..p
+                    })
+                    .collect();
+                let newer = std::mem::take(&mut feed.pending);
+                feed.pending.append(&mut requeued);
+                feed.pending.extend(newer);
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
 
         direct.reserve(allocated.len());
         for (block, piece) in allocated {

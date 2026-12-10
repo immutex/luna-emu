@@ -87,23 +87,59 @@ pub fn written(address: usize, len: usize, event: Event) {
     };
     let heap_end = heap.end;
     let (start, from, to) = (heap.start, address.max(heap.start), end.min(heap_end));
+    let mut made: Option<Made> = None;
     if from < to {
         let pieces: OutsidePieces = crate::regions::gaps(from, to, &feed.cards_own).collect();
         let mut kept = 0;
         for (a, b) in pieces {
-            feed.stage_pending(start, a, b);
-            kept += b - a;
-            count(2 * event as usize, 1);
-            count(2 * event as usize + 1, (b - a) as u64);
-            // With the check: the differing runs this covers are stated.
-            #[cfg(feature = "diagnostics")]
-            if let Feed {
-                follow,
-                model: Some(model),
-                ..
-            } = &mut *feed
-            {
-                follow.stated(a, b, event, model, start);
+            let n = b - a;
+            // Snapshot-and-coalesce while the buffered metadata and scratch
+            // stay under their caps; past them (or with coalescing off) the
+            // piece stages immediately (`queue`, as `fill` does), so the
+            // snapshot never grows without bound between sends.
+            let mut queued_now = false;
+            if coalesce_on() && !pending_over_cap(feed.pending.len(), feed.slab.len(), n) {
+                feed.stage_pending(start, a, b);
+                queued_now = true;
+            } else {
+                loop {
+                    match feed.queue(start, heap_end, a, b, &mut made) {
+                        Ok(()) => {
+                            queued_now = true;
+                            break;
+                        }
+                        Err(want) => {
+                            drop(feed);
+                            drop(made.take());
+                            match want.make() {
+                                Some(m) => {
+                                    made = Some(m);
+                                    feed = super::feed::feed();
+                                }
+                                None => {
+                                    no_upload_memory();
+                                    feed = super::feed::feed();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if queued_now {
+                kept += n;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, n as u64);
+                // With the check: the differing runs this covers are stated.
+                #[cfg(feature = "diagnostics")]
+                if let Feed {
+                    follow,
+                    model: Some(model),
+                    ..
+                } = &mut *feed
+                {
+                    follow.stated(a, b, event, model, start);
+                }
             }
         }
         let passed = to - from;
@@ -113,6 +149,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
     }
     drop(feed);
+    drop(made);
     count(HELD_US, held.elapsed().as_micros() as u64);
 }
 

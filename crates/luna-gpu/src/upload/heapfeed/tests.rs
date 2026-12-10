@@ -940,7 +940,7 @@ fn coalesce_pending_blocks_merges_out_of_order_and_gaps_exact() {
     add(&mut pending, 256, &[4u8; 32]); // gap [160..256] -> separate block!
 
     let cards_own = vec![(BASE + 200, BASE + 220)];
-    let (spans, blocks) = coalesce_pending_blocks(pending, BASE, &cards_own, 1 << 20);
+    let (spans, blocks) = coalesce_pending_blocks(pending, BASE, &cards_own, 1 << 20, 0);
     assert_eq!(
         blocks.len(),
         3,
@@ -968,6 +968,7 @@ fn coalesce_pending_blocks_merges_out_of_order_and_gaps_exact() {
         BASE,
         &[],
         150,
+        super::feed::COALESCE_GAP,
     );
     assert_eq!(spans_cap.len(), 2);
     assert_eq!(blocks_cap.len(), 2);
@@ -1031,7 +1032,8 @@ fn coalesce_pending_blocks_merges_out_of_order_and_gaps_exact() {
             }
         }
 
-        let (spans, blocks) = coalesce_pending_blocks(pending_r, BASE, &own, 4096);
+        let (spans, blocks) =
+            coalesce_pending_blocks(pending_r, BASE, &own, 4096, super::feed::COALESCE_GAP);
         // Apply coalesced blocks to `card_got` (filling gaps from `title_mem`).
         for b in &blocks {
             let mut cursor = b.at as usize;
@@ -1100,4 +1102,57 @@ fn write_direct_pieces_skips_cards_own_and_writes_exact_offsets() {
     assert_eq!(&gpu[2560..3072], &title[2560..3072]);
     assert!(gpu[3072..].iter().all(|&b| b == 0xAA));
     wc_sfence();
+}
+
+#[test]
+fn pending_over_cap_bounds_count_and_scratch_independently() {
+    assert!(!pending_over_cap(0, 0, 16));
+    assert!(!pending_over_cap(MAX_PENDING_WRITES - 1, 0, 16));
+    assert!(pending_over_cap(MAX_PENDING_WRITES, 0, 16));
+    assert!(!pending_over_cap(0, SCRATCH_CAP - 16, 16));
+    assert!(pending_over_cap(0, SCRATCH_CAP - 15, 16));
+    assert!(pending_over_cap(0, SCRATCH_CAP, 1));
+}
+
+#[test]
+fn bridged_gaps_stop_at_the_total_budget_and_skip_cards_own() {
+    const BASE: usize = 0x20_0000;
+    let span = |at: u64, len: u64, slab_off: usize| Pending { at, len, slab_off };
+
+    // A 512 B gap outside cards_own bridges; a gap crossing cards_own and a
+    // 513 B gap do not.
+    let own = vec![(BASE + 2000, BASE + 2100)];
+    let pending = vec![
+        span(0, 100, 0),
+        span(612, 100, 100),  // gap 512 -> bridges
+        span(2000, 100, 200), // gap 1288 -> separate (also crosses own)
+        span(2212, 100, 300), // gap 112 crossing own [2000,2100)?? no: gap [2100,2212) outside own.. bridges if <=512
+        span(2825, 100, 400), // gap 513 -> separate
+    ];
+    let (_spans, blocks) = coalesce_pending_blocks(pending, BASE, &own, 1 << 20, COALESCE_GAP);
+    assert_eq!(blocks.len(), 3, "blocks: {blocks:?}");
+    assert_eq!((blocks[0].at, blocks[0].len), (0, 712));
+    // The [2000,2100) span lies wholly in cards_own: trimmed before grouping.
+    assert_eq!((blocks[1].at, blocks[1].len), (2212, 100));
+    assert_eq!((blocks[2].at, blocks[2].len), (2825, 100));
+
+    // A gap intersecting cards_own never bridges.
+    let own2 = vec![(BASE + 150, BASE + 250)];
+    let pending2 = vec![span(0, 100, 0), span(400, 100, 100)];
+    let (_s2, blocks2) = coalesce_pending_blocks(pending2, BASE, &own2, 1 << 20, COALESCE_GAP);
+    assert_eq!(blocks2.len(), 2);
+
+    // The bridged total stops at MAX_BRIDGED_GAP_BYTES: 1200 writes of 16 B
+    // separated by 512 B gaps bridge the first 1024 gaps (512 KiB) and split
+    // after that.
+    let many: Vec<Pending> = (0..1200)
+        .map(|i| span(i * 528, 16, (i * 16) as usize))
+        .collect();
+    let (_s3, blocks3) = coalesce_pending_blocks(many, BASE, &[], 1 << 22, COALESCE_GAP);
+    assert!(
+        blocks3.len() > 2,
+        "bridging must stop at the total gap budget: {} blocks",
+        blocks3.len()
+    );
+    assert!(blocks3[0].len > 100_000, "first block bridges many gaps");
 }

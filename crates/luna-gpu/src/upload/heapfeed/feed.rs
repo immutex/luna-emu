@@ -38,6 +38,42 @@ pub(super) struct Block {
 /// Maximum byte capacity kept in the recycled host-RAM snapshot slab across sends.
 pub(super) const SLAB_KEEP_CAP: usize = 16 << 20;
 
+/// Maximum byte gap between two pending spans bridged into one staging block
+/// (the gap's bytes are taken from title memory at pack time, only outside
+/// [`cards_own`]): one sequential staging copy instead of two.
+pub(super) const COALESCE_GAP: u64 = 512;
+/// Maximum cached-RAM scratch buffered before announcements fall back to the
+/// immediate staging queue (`pending_over_cap`).
+pub(super) const SCRATCH_CAP: usize = 4 << 20;
+/// Maximum buffered small writes: the count is capped separately from the
+/// payload bytes so metadata stays bounded however small the writes are.
+pub(super) const MAX_PENDING_WRITES: usize = 8192;
+/// Maximum total gap bytes bridged across one flush batch.
+pub(super) const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+
+/// Whether small fed-heap writes snapshot-and-coalesce (`pending`/`slab`)
+/// instead of staging immediately: on unless `LARP_HEAP_COALESCE` is
+/// `0`/`off`/`false`/`no`.
+pub(super) fn coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !luna_core::config::env_var_os("HEAP_COALESCE").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
+/// Whether a small write of `next` bytes must go staging-immediate instead of
+/// the snapshot: the buffered metadata (write count) or the snapshot scratch
+/// (payload bytes) would exceed its cap. Both bounded independently of how
+/// small the writes are.
+pub(super) fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
+    pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
+}
+
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
 /// bytes were taken, whatever threads announce.
