@@ -771,6 +771,20 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Single-entry cache of the last resolved texture in this call so
+    /// consecutive subresource/mip barriers on the same texture skip repeated
+    /// `host_side` / `copies` / `depth_and_unordered` lookups. Keyed by the
+    /// resource and whether the entry needs its twin: a twin-less resolution
+    /// must not serve a twin-needing entry.
+    last_tex: Option<(
+        usize,
+        bool,
+        usize,
+        *mut std::ffi::c_void,
+        bool,
+        bool,
+        Option<std::sync::Arc<crate::resource::Twin>>,
+    )>,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -796,6 +810,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.last_tex = None;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -979,31 +994,52 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some(backing) = crate::resource::host_side(resource, r.needs_twin()) else {
-            self.refused += 1;
-            return;
-        };
-        let copy = &backing.copy;
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
-        }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let needs_twin = r.needs_twin();
+        let (at, raw, depth_unordered, has_twin, twin) =
+            if let Some((cached, cached_needs, at, raw, du, has_twin, ref twin)) = self.last_tex
+                && cached == r.resource
+                && cached_needs == needs_twin
+            {
+                (at, raw, du, has_twin, twin.clone())
+            } else {
+                let Some(backing) = crate::resource::host_side(resource, needs_twin) else {
+                    self.refused += 1;
+                    return;
+                };
+                let copy = &backing.copy;
+                // A texture of the layer's own (an object at a loaded handle,
+                // `crate::resource::HostTexture::rest`): its uses move it.
+                if copy.rest().is_some() {
+                    return;
+                }
+                let du = crate::resource::depth_and_unordered(resource);
+                let raw = copy.texture.as_raw();
+                let at = match self
+                    .copies
+                    .iter()
+                    .position(|c| std::sync::Arc::ptr_eq(c, copy))
+                {
+                    Some(at) => at,
+                    None => {
+                        self.copies.push(copy.clone());
+                        self.copies.len() - 1
+                    }
+                };
+                let has_twin = backing.has_twin();
+                self.last_tex = Some((
+                    r.resource,
+                    needs_twin,
+                    at,
+                    raw,
+                    du,
+                    has_twin,
+                    backing.twin.clone(),
+                ));
+                (at, raw, du, has_twin, backing.twin)
+            };
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
-        let at = match self
-            .copies
-            .iter()
-            .position(|c| std::sync::Arc::ptr_eq(c, copy))
-        {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
-        };
-        if backing.has_twin() {
+        if has_twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
@@ -1013,7 +1049,7 @@ impl Read {
                 access: r.access,
             });
         }
-        if let Some(twin) = backing.twin {
+        if let Some(twin) = twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS
                 && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
@@ -1029,7 +1065,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource: raw,
             sub: r.sub,
             flags: r.flags,
         });
@@ -1384,6 +1420,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
+        read.last_tex = None;
         read.twins.clear();
         read.orders_indirect
     })
