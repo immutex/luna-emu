@@ -220,6 +220,14 @@ pub(crate) fn load() {
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
+/// Whether entries changed since the file was read or last written: the
+/// blobs' sweep saves it even when the list of creations did not change
+/// ([`super::blobs::save_soon`]), so that the names learned by passing the
+/// listed pipelines over reach the next start before the process ends.
+pub(crate) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
