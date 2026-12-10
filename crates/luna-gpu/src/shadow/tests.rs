@@ -1,3 +1,6 @@
+use super::changed::changed_runs_scalar;
+use super::idle::{batch_shadow_chunks, windows_held};
+use super::winlookup::{LOOSE_LEN, window_of};
 use super::*;
 
 #[test]

@@ -1,4 +1,4 @@
-use super::window_reach;
+use super::winlookup::window_reach;
 use crate::regions::{take, touches_taken, untake};
 
 /// Whether an ask through a window would be said as reading a taken

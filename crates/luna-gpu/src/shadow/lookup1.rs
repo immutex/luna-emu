@@ -1,0 +1,65 @@
+use super::lookup2::*;
+use super::*;
+
+/// The title released it; lists that still hold its copy keep it alive.
+pub(crate) fn unregister(resource: usize, start: u64) {
+    let mut map = buffers_mut();
+    // Another buffer or a window answers for its range from now on (told
+    // under the lock).
+    if let Some(entry) = map.remove(&(start, resource)) {
+        crate::descriptor::stage::changed(start, entry.end);
+    }
+}
+
+/// The title buffer holding `address`, as (start, length), without making
+/// its copy (diagnostics: which buffer a dropped program's root view names).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end > address)
+        .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// The copy of the innermost title buffer holding `[address, address +
+/// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
+/// (a root view: the caller reads on to the copy's end).
+#[track_caller]
+pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    found(address, len).map(Found::shared)
+}
+
+/// [`find`], with the copy as the calling thread has it ([`Found`]): for an
+/// ask that uses the copy and lets it go.
+#[track_caller]
+pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+    let end = address.checked_add(len.max(1))?;
+    // A piece's address (`crate::pieces`): its buffer's host copy object.
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address).map(Found::Shared);
+    }
+    // An address of the streaming allocator's arena reaching the card with
+    // no piece: answered as any title memory, and counted with its asker.
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    // The fed heap, asked about by the thread before, the table as it was
+    // then: the same copy, with no lock taken.
+    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(Found::Kept(copy));
+    }
+    // Not answered: the answers the table's change has ended go, with
+    // their copies, whatever this ask finds.
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.iter().any(|k| k.opened != opened) {
+            kept.retain(|k| k.opened == opened);
+        }
+    });
+    lookup(address, len, end).map(Found::Shared)
+}
