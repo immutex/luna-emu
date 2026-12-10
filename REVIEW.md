@@ -1376,16 +1376,25 @@ both impl Shadow blocks by method theme + all free clusters);
 exhausts the original §16 sequence. Full verify VERIFY OK (1,661 tests)
 after pass 4; release redeployed.
 
-**Remaining >2500-line files (next tranche, measured):**
-`host/flights.rs` (3143), `draw/state_record.rs` (3081),
-`descriptors/stage.rs` (2961), `gameinput/playstation.rs` (2915),
-`luna-formats/xma.rs` (2808), `modules/dstorage.rs` (2792),
-`luna-shader/ir.rs` (2772), `emit/lower/alu.rs` (2679), `modules/xmem.rs`
-(2631), `luna-game/hooks.rs` (2609), `descriptors/heap.rs` (2567),
-`upload/watch.rs` (2559), `luna-shader/structure.rs` (2518),
-`diag/passrec.rs` (2504). Test-only by design: `opt/tests.rs` (5766),
-`emit/buffer_tests.rs` (3044). Each gets the same treatment: one file, one
-commit, three builds green before moving on.
+**Pass 5 (same day):** the whole measured tranche —
+`host/flights.rs` 3143 → ~110, `draw/state_record.rs` 3081 → 12 (single
+`impl State` by method theme; originally-`pub(super)` methods use
+`pub(in crate::draw)` where return types are draw-private),
+`descriptors/stage.rs` 2961 → ~190, `gameinput/playstation.rs` 2915 → ~70,
+`luna-formats/xma.rs` 2808 → ~35, `modules/dstorage.rs` 2792 → ~95,
+`luna-shader/ir.rs` 2772 → ~50, `emit/lower/alu.rs` 2679 → ~20,
+`modules/xmem.rs` 2631 → ~60, `luna-game/hooks.rs` 2609 → ~40,
+`descriptors/heap.rs` 2567 → ~110, `upload/watch.rs` 2559 → ~70,
+`luna-shader/structure.rs` 2518 → ~55, `diag/passrec.rs` 2504 → ~70.
+One fix commit: full-workspace verify caught two narrowed/dropped parent
+re-exports from splits (`view_slot_freeing` pub path for luna-hle,
+`SettingsManager` alias for luna-hle settings) — restored. Full verify
+VERIFY OK (1,661 tests) after pass 5; release redeployed (ir/structure/alu
+splits rotate `TRANSLATOR_DIGEST`).
+
+**Remaining >2500-line files:** none in production code — only the two
+test-only files by design: `opt/tests.rs` (5766), `emit/buffer_tests.rs`
+(3044). The next-largest production files are all under 2,500 lines.
 
 ## Appendix A — inventory (measured)
 
