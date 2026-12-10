@@ -115,6 +115,13 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
                 len as usize,
                 std::panic::Location::caller(),
             );
+            // The window's bytes over a taken buffer are title memory's, not
+            // the GPU's: serving them builds views from stale descriptor
+            // words (at a DLSS level change, taken buffers land inside live
+            // descriptor-table ranges and every such view drove ~180 ms of
+            // garbage GPU work a frame). Refuse the ask instead: the view
+            // goes null and the frame flows.
+            return None;
         }
         note(shadow);
         return Some(shadow.clone());
@@ -141,10 +148,11 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
+    // its bytes there title memory's (counted). That is wrong for an ask
+    // that reads them: an ask inside a buffer gets the buffer's copy
     // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
+    // so an ask whose reach meets the taken buffer is refused (null view)
+    // rather than served the window's stale bytes there.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -162,6 +170,7 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
                 len as usize,
                 std::panic::Location::caller(),
             );
+            return None;
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
