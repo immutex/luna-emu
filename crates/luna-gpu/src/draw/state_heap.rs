@@ -751,7 +751,7 @@ impl State {
     }
 }
 
-fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+pub(crate) fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
     if let Some(wait) = pipeline
         .stages
         .first()

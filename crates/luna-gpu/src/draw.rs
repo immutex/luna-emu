@@ -753,6 +753,7 @@ use roots::{
     Arg, DirectMemo, Sent, constants_in_place, direct_bytes, refresh_root_srv, root_at,
     root_srv_at, root_view, view_bias,
 };
+pub(crate) use state_heap::order_compute_output;
 #[cfg(feature = "diagnostics")]
 use tail::split_report;
 use tail::{
@@ -881,6 +882,11 @@ impl Drop for State {
 }
 
 impl State {
+    /// The title pipeline bound on this list (0 where none is).
+    pub(crate) fn bound_pipeline(&self) -> usize {
+        self.pipeline
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.

@@ -49,7 +49,14 @@ pub(super) extern "system" fn execute_indirect(
         };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
+            if kind == DISPATCH {
+                // The distant-window emissive cull's indirect form: order
+                // its writes before later work on this list, as a direct
+                // dispatch is ordered (`crate::draw::State::dispatch`).
+                if ran && let Some(p) = crate::pipeline::host_pipeline(s.bound_pipeline() as This) {
+                    crate::draw::order_compute_output(list, p);
+                }
+            } else {
                 s.queried(list, ran);
             }
         });
