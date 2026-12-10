@@ -82,6 +82,9 @@ pub(super) fn work(scheduler: &'static Scheduler) {
             luna_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {

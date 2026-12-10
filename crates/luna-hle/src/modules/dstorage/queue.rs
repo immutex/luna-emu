@@ -75,7 +75,7 @@ pub(super) struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    pub(super) reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    pub(super) reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     pub(super) statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -84,16 +84,16 @@ pub(super) struct Lane {
     pub(super) closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory and our own objects; file sources
+// and status arrays count their references atomically, and title buffers stay
+// valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 pub(super) struct Job {
     pub(super) lane: u64,
     pub(super) seq: u64,
-    pub(super) request: Request,
+    pub(super) request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     pub(super) into: Option<Destination>,
     pub(super) staging: u64,

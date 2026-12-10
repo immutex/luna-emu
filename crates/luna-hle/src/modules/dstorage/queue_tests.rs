@@ -395,6 +395,9 @@ fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
 
     // 2. Process-wide byte budget caps total retained memory across many worker threads
     // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
+    // Baseline-relative: dstorage worker threads of other tests retain scratch
+    // for the process's life, so the count need only return to where it was.
+    let retained_base = RETAINED_BYTES.load(Ordering::Acquire);
     let threads = 20usize;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
@@ -422,7 +425,7 @@ fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
         h.join().unwrap();
     }
     // After all worker threads exit, WorkerScratch::drop releases their retained bytes.
-    assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+    assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_base);
 }
 
 #[test]
@@ -542,7 +545,8 @@ fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
         for item in 0..4 {
             let mut request = test_req(16, 0);
             request.tag = (batch * 4 + item) as u64;
-            lane.unsubmitted.push(Command::Read(request, None));
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(request), None));
         }
         if id == 1 {
             let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
@@ -607,9 +611,11 @@ fn repeated_submit_preserves_status_boundaries_and_releases_status_ownership() {
     lanes.lanes.insert(1, Lane::new(0, 8));
     for _ in 0..3 {
         let lane = lanes.lanes.get_mut(&1).unwrap();
-        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
         lane.unsubmitted.push(test_status(array, 0));
-        lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
         lane.unsubmitted.push(test_status(array, 1));
         lanes.submit(1);
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
@@ -649,7 +655,10 @@ fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         .get_mut(&id)
         .unwrap()
         .unsubmitted
-        .push(Command::Read(test_req(source_size, 0), None));
+        .push(Command::Read(
+            QueuedRequest::new(test_req(source_size, 0)),
+            None,
+        ));
     lanes.submit(id);
 }
 
@@ -1004,4 +1013,147 @@ fn enqueue_on_closed_queue_releases_mip_destination() {
     );
     luna_gpu::mips::release(handle);
     release(q);
+}
+
+fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut raw = std::ptr::null_mut();
+    assert_eq!(
+        open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw),
+        S_OK
+    );
+    raw.cast()
+}
+
+#[test]
+fn file_read_completes_after_title_releases_file_handle() {
+    let path =
+        std::env::temp_dir().join(format!("luna-dstorage-file-addref-{}", std::process::id()));
+    let expected: Vec<u8> = (0..64u8)
+        .map(|b| b.wrapping_mul(3).wrapping_add(7))
+        .collect();
+    std::fs::write(&path, &expected).unwrap();
+
+    let file = open_file_for_test(&path);
+    // SAFETY: newly created file with refcount 1.
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+    let q = queue_for_test();
+    let array = status_array_for_test(1);
+    let mut out = [0u8; 32];
+    let req = Request {
+        options: 0,
+        destination: out.as_mut_ptr().cast(),
+        _page_offset: 0,
+        destination_size: out.len() as u32,
+        source: file.cast(),
+        offset: 16,
+        source_size: out.len() as u32,
+        intermediate_size: 0,
+        tag: 0,
+        name: std::ptr::null(),
+    };
+    enqueue_request(q, &req);
+    // SAFETY: queue now holds a second reference on `file`.
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+
+    // Title drops its own reference immediately after enqueueing, before Submit.
+    assert_eq!(release::<File>(file), 1);
+
+    enqueue_status(q, array, 0);
+    submit(q);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !is_complete(array, 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "file read did not complete in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    assert_eq!(status_result(array, 0), S_OK);
+    assert_eq!(&out[..], &expected[16..48]);
+    // `open_file` opens without `FILE_SHARE_DELETE`; immediate removal proves
+    // the worker released the last `IDStorageFile` reference and closed its
+    // OS handles before publishing status completion.
+    std::fs::remove_file(&path).unwrap();
+
+    release(array);
+    release(q);
+}
+
+#[test]
+fn closing_queue_and_closed_enqueue_release_file_reference() {
+    let path =
+        std::env::temp_dir().join(format!("luna-dstorage-file-close-{}", std::process::id()));
+    std::fs::write(&path, [0x5Au8; 64]).unwrap();
+    let file = open_file_for_test(&path);
+
+    let make_req = |options: u64, source_size: u32| Request {
+        options,
+        destination: std::ptr::null_mut(),
+        _page_offset: 0,
+        destination_size: source_size,
+        source: file.cast(),
+        offset: 0,
+        source_size,
+        intermediate_size: 0,
+        tag: 0,
+        name: std::ptr::null(),
+    };
+
+    // 1. Unsubmitted file read dropped by `close(q)` releases its reference.
+    let q1 = queue_for_test();
+    enqueue_request(q1, &make_req(0, 16));
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+    close(q1);
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+    release(q1);
+
+    // 2. Submitted-but-unstarted file read dropped by `close(q)` releases its reference.
+    let q2 = queue_for_test();
+    let scheduler = scheduler().unwrap();
+    let source_size = {
+        let mut lanes = scheduler.lock();
+        lanes.staged += 1;
+        u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+    };
+    enqueue_request(q2, &make_req(0, source_size));
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+    {
+        let mut lanes = scheduler.lock();
+        // SAFETY: test holds `q2` until `release(q2)`.
+        let q_id = unsafe { (*q2).state.id };
+        lanes.submit(q_id);
+        assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+    }
+    close(q2);
+    {
+        let mut lanes = scheduler.lock();
+        lanes.staged -= 1;
+        scheduler.work.notify_all();
+    }
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+    release(q2);
+
+    // 3. Enqueueing onto an already-closed queue releases its reference immediately.
+    let q3 = queue_for_test();
+    close(q3);
+    enqueue_request(q3, &make_req(0, 16));
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+    // 4. Memory-source and unsupported-option requests do not touch `file`'s refcount.
+    let q4 = queue_for_test();
+    enqueue_request(q4, &make_req(MEMORY_SOURCE, 16));
+    enqueue_request(q4, &make_req(PAGE_DESTINATION, 16));
+    enqueue_request(q4, &make_req(1 << 23, 16));
+    assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+    close(q4);
+    release(q3);
+    release(q4);
+
+    assert_eq!(release::<File>(file), 0);
+    std::fs::remove_file(&path).unwrap();
 }

@@ -27,7 +27,7 @@ pub(super) enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`luna_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -60,7 +60,7 @@ pub(super) extern "system" fn enqueue_request(this: QueueRef, request: *const Re
     let into = request
         .address_destination()
         .map(|(at, len)| luna_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 pub(super) extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {

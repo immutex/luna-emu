@@ -145,7 +145,8 @@ pub(super) fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     // request completes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
