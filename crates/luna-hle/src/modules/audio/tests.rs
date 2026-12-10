@@ -1074,3 +1074,108 @@ fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
     assert_eq!(started.id(), id);
     assert_ne!(started.id(), std::thread::current().id());
 }
+
+#[test]
+fn step_output_address_rejects_u32_overflow_wraparound() {
+    assert_eq!(step_output_address(0x1_0000, 0), Some(0x1_0000));
+    assert_eq!(
+        step_output_address(0x1_0000, 3),
+        Some(0x1_0000 + 3 * BLOCK_BYTES as u32)
+    );
+    // Previously `(base as usize + write * BLOCK_BYTES) as u32` wrapped around u32::MAX.
+    assert_eq!(step_output_address(0xFFFF_FE00, 2), None);
+    assert_eq!(step_output_address(0xFFFF_FF00, 1), None);
+
+    let _serial = lock(&CONTEXT_TESTS);
+    let (mut base_ptr, mut base_apu) = (std::ptr::null_mut(), 0);
+    assert_eq!(ApuAlloc(&mut base_ptr, &mut base_apu, 0x200, 256, 1), S_OK);
+    let mut words = [0u32; 16];
+    let context = Context(words.as_mut_ptr());
+    // Output size = 2 blocks, write block = 1, valid output buffer = 1.
+    context.set(0, (2 << 22) | (1 << 27));
+    context.set(1, 1 << 31);
+    context.set(7, 0xFFFF_FF00);
+    context.set(9, 0);
+
+    let mut voice = Voice {
+        decoder: None,
+        pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
+        scratch: Vec::new(),
+        frame_buf: Vec::new(),
+        skip: 0,
+        ended: true,
+        trace: Trace {
+            since: Instant::now(),
+            produced: 0,
+            frames: 0,
+            bad_frames: 0,
+            peak: 0,
+            ended_ms: None,
+        },
+    };
+    let ring = Mutex::new(Taken::default());
+    assert!(!step(context, &mut voice, &ring));
+    assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+    // SAFETY: `base_ptr` still holds 0x200 zeroed bytes.
+    assert!(
+        unsafe { std::slice::from_raw_parts(base_ptr.cast::<u8>(), 0x200) }
+            .iter()
+            .all(|&b| b == 0)
+    );
+    ApuFree(base_ptr);
+}
+
+#[test]
+fn write_notification_rejects_unaligned_and_tail_out_of_bounds() {
+    let _serial = lock(&CONTEXT_TESTS);
+    let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+    assert_eq!(ApuAlloc(&mut ptr, &mut apu, 10, 16, 1), S_OK);
+    let read = |ptr: *mut c_void| -> [u8; 10] {
+        let mut buf = [0u8; 10];
+        // SAFETY: 10 bytes owned by this allocation until `ApuFree`.
+        unsafe { std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), 10) };
+        buf
+    };
+
+    assert!(!write_notification(0));
+    // Unaligned offset inside the block is rejected without writing.
+    assert!(!write_notification(apu + 1));
+    assert_eq!(read(ptr), [0; 10]);
+    // Tail write `apu + 8..apu + 12` overflows `size == 10` by 2 bytes: rejected.
+    assert!(!write_notification(apu + 8));
+    assert_eq!(read(ptr), [0; 10]);
+
+    // Aligned 4-byte write completely inside the block succeeds.
+    assert!(write_notification(apu + 4));
+    let bytes = read(ptr);
+    assert_eq!(&bytes[..4], &[0, 0, 0, 0]);
+    assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
+    assert_eq!(&bytes[8..10], &[0, 0]);
+
+    ApuFree(ptr);
+    assert!(!write_notification(apu + 4));
+}
+
+#[test]
+fn retained_heap_slice_survives_concurrent_apu_free() {
+    let _serial = lock(&CONTEXT_TESTS);
+    let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+    assert_eq!(ApuAlloc(&mut ptr, &mut apu, 512, 16, 1), S_OK);
+
+    let slice = heap_slice(apu, BLOCK_BYTES).expect("live slice inside block");
+    let weak = Arc::downgrade(&slice._backing);
+
+    // Concurrent `ApuFree` unregisters the APU mapping and returns the address
+    // range immediately, while the backing host buffer stays alive until `slice` drops.
+    ApuFree(ptr);
+    assert_eq!(ApuMapVirtualAddress(ptr), 0);
+    assert!(ApuMapApuAddress(apu).is_null());
+    assert!(weak.upgrade().is_some());
+
+    let payload = [0x5Au8; BLOCK_BYTES];
+    slice.write_at(0, &payload);
+    assert_eq!(slice.as_bytes(), &payload);
+
+    drop(slice);
+    assert!(weak.upgrade().is_none());
+}
