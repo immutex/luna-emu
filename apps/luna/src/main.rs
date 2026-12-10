@@ -344,6 +344,9 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_name();
+            // The real executable path, captured before `LARP_HOST_NAME`
+            // masks it: the advisor's fix command names it in full.
+            let own_exe = std::env::current_exe().ok();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
@@ -368,7 +371,7 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                advisor::check(heap, own_exe.as_deref());
                 mods::load_all(host);
             }
             // Started by itself (as Steam starts it), with no launcher to keep the log:

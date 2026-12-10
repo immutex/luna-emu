@@ -8,7 +8,7 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
     if luna_core::config::env_var_result("NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -18,7 +18,7 @@ pub fn check(heap: Option<Option<u32>>) {
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("{}", luna_core::i18n::text("advisor.nv_heap_warn"));
-        eprintln!("{}", luna_core::i18n::text("advisor.nv_heap_fix"));
+        eprintln!("{}", heap_fix_for(own_exe));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -31,7 +31,24 @@ pub fn check(heap: Option<Option<u32>>) {
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _own_exe: Option<&std::path::Path>) {}
+
+/// The shader-heap fix command, naming the real executable in full (an
+/// administrator PowerShell starts in `System32`, where a bare name is not
+/// found), preferring `own_exe` captured before `LARP_HOST_NAME` masks
+/// `current_exe` ([`crate::host_name`]).
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let exe = own_exe
+        .map(|p| p.display().to_string())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+        })
+        .unwrap_or_else(|| "luna.exe".to_owned());
+    luna_core::i18n::format("advisor.nv_heap_fix", &[&exe])
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -169,6 +186,16 @@ mod tests {
         assert_eq!(
             parse_smbios_ram_below_rated(&unterminated),
             Some((2133, 3200))
+        );
+    }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Luna\bin\luna.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(
+            cmd.ends_with(r"D:\Games\Luna\bin\luna.exe nv-profile --mb 2048"),
+            "{cmd}"
         );
     }
 }
