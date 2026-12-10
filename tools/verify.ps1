@@ -29,4 +29,14 @@ cargo test -p luna-gpu --lib fence 2>$null | Select-Object -Last 2
 cargo test -p luna-shader --test sources 2>$null | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { Write-Host "TARGETED FAILED"; exit 1 }
 
+Write-Host "== python tools (measure, frame-report, queue-report, workflow pins) =="
+python -m unittest discover -s tools/measure/tests
+if ($LASTEXITCODE -ne 0) { Write-Host "MEASURE FAILED"; exit 1 }
+python -m unittest discover -s tools/frame-report
+if ($LASTEXITCODE -ne 0) { Write-Host "FRAME-REPORT FAILED"; exit 1 }
+python -m unittest discover -s tools/queue-report
+if ($LASTEXITCODE -ne 0) { Write-Host "QUEUE-REPORT FAILED"; exit 1 }
+python .github/tests/test_workflow_pins.py
+if ($LASTEXITCODE -ne 0) { Write-Host "WORKFLOW PINS FAILED"; exit 1 }
+
 Write-Host "VERIFY OK"
