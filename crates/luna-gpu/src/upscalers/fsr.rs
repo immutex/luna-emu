@@ -319,8 +319,31 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         header: Header::new(ffx::CREATE_UPSCALE_VERSION),
         version: version.unwrap_or(0),
     };
+    let mut override_desc = (library == ffx::Library::Amd)
+        .then(|| std::env::var("LARP_FSR_VERSION").ok())
+        .flatten()
+        .and_then(|want| {
+            let available = ffx::versions(library, ffx::CREATE_UPSCALE);
+            match_version_override(&want, &available).map(|(id, selected)| {
+                tracing::info!(
+                    requested = want.trim(),
+                    selected = %selected,
+                    id = format_args!("{id:#x}"),
+                    "FSR: overriding upscaler version (LARP_FSR_VERSION)"
+                );
+                ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version_id: id,
+                }
+            })
+        });
     if version.is_some() {
+        if let Some(ref mut ov) = override_desc {
+            version_desc.header.next = &mut ov.header;
+        }
         backend.header.next = &mut version_desc.header;
+    } else if let Some(ref mut ov) = override_desc {
+        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header {
@@ -609,9 +632,53 @@ pub(crate) fn report(frames: f64) -> String {
     )
 }
 
+fn match_version_override<'a>(
+    want: &str,
+    available: &'a [(u64, String)],
+) -> Option<(u64, &'a str)> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    available
+        .iter()
+        .find(|(_, name)| {
+            name == want
+                || name
+                    .strip_prefix(want)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .map(|(id, name)| (*id, name.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{match_version_override, parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn fsr_version_override_matches_exact_or_major_minor_prefix() {
+        let versions = vec![
+            (0x412, "4.1.2".to_string()),
+            (0x316, "3.1.6".to_string()),
+            (0x234, "2.3.4".to_string()),
+        ];
+        assert_eq!(
+            match_version_override("4", &versions),
+            Some((0x412, "4.1.2"))
+        );
+        assert_eq!(
+            match_version_override(" 3.1 ", &versions),
+            Some((0x316, "3.1.6"))
+        );
+        assert_eq!(
+            match_version_override("3.1.6", &versions),
+            Some((0x316, "3.1.6"))
+        );
+        assert_eq!(match_version_override("", &versions), None);
+        assert_eq!(match_version_override("   ", &versions), None);
+        assert_eq!(match_version_override("31", &versions), None);
+        assert_eq!(match_version_override("5", &versions), None);
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {
