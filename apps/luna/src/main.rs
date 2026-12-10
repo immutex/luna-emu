@@ -29,6 +29,7 @@ mod mods;
 mod nvheap_auto;
 #[path = "nvidia/nvprofile.rs"]
 mod nvprofile;
+mod own_log;
 mod pieces;
 #[path = "run/run.rs"]
 mod run;
@@ -370,6 +371,9 @@ fn main() -> Result<()> {
                 advisor::check(heap);
                 mods::load_all(host);
             }
+            // Started by itself (as Steam starts it), with no launcher to keep the log:
+            // keep it in the package's logs\play.log, as the launchers do.
+            own_log::keep();
             header::print(&run_options(
                 unimplemented,
                 strict,
