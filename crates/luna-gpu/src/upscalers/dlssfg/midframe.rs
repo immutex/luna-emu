@@ -23,10 +23,16 @@ impl Drop for Presenting {
 /// single graphics queue, and off on native Windows).
 pub(super) fn midframe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match luna_core::config::env_var_result("FG_MIDFRAME") {
-        Ok(v) if v.trim() == "1" => true,
-        Ok(v) if v.trim() == "0" => false,
-        _ => crate::host::on_wine(),
+    *ON.get_or_init(|| {
+        let on = match luna_core::config::env_var_result("FG_MIDFRAME") {
+            Ok(v) if v.trim() == "1" => true,
+            Ok(v) if v.trim() == "0" => false,
+            _ => crate::host::on_wine(),
+        };
+        if on {
+            tracing::info!("frame generation: GPU-work-midpoint pacing on (LARP_FG_MIDFRAME)");
+        }
+        on
     })
 }
 
