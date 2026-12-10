@@ -344,7 +344,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            barrier_uav_fence: &fixed.barrier_uav_fence,
             src0: None,
             console_lanes,
             split_lds,

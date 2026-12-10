@@ -1840,3 +1840,254 @@ mod walked_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod uav_fence_tests {
+    use super::{Fixed, Parts, barrier_mode, lower, writes_uav};
+    use crate::gfx10::{Cache, Fields};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::resource::Site;
+    use crate::{io, ir, resource, structure};
+    use std::collections::HashSet;
+
+    fn flat(lds: bool) -> Fields {
+        Fields::Flat {
+            dst: None,
+            addr: None,
+            data: None,
+            saddr: None,
+            offset: 0,
+            lds,
+            cache: Cache::default(),
+        }
+    }
+
+    #[test]
+    fn global_flat_stores_and_atomics_request_uav_fence() {
+        let fields = flat(false);
+        assert!(writes_uav(&fields, "global_store_dword"));
+        assert!(writes_uav(&fields, "global_atomic_add"));
+        assert!(!writes_uav(&fields, "global_load_dword"));
+        assert!(!writes_uav(&fields, "flat_store_dword"));
+        assert!(!writes_uav(&fields, "scratch_store_dword"));
+
+        assert_eq!(
+            barrier_mode(writes_uav(&fields, "global_store_dword")),
+            1 | 2 | 8
+        );
+        assert_eq!(
+            barrier_mode(writes_uav(&fields, "global_load_dword")),
+            1 | 8
+        );
+    }
+
+    #[test]
+    fn lds_backed_flat_store_does_not_request_uav_fence() {
+        assert!(!writes_uav(&flat(true), "global_store_dword"));
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | (byte_off & 0x1F_FFFF),
+        ]
+    }
+    const fn buffer_load_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x0C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const fn buffer_atomic_add(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x32 << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const fn global_store_dword(vaddr: u8, vdata: u8) -> [u32; 2] {
+        [
+            0x37 << 26 | 0x1C << 18 | 2 << 14,
+            0x7D << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+    const fn global_load_dword(vdst: u8, vaddr: u8) -> [u32; 2] {
+        [
+            0x37 << 26 | 0x0C << 18 | 2 << 14,
+            (vdst as u32) << 24 | 0x7D << 16 | vaddr as u32,
+        ]
+    }
+
+    #[test]
+    fn per_barrier_uav_fences_preserve_hazards_and_drop_unneeded() {
+        let make_cs = |body: &[u32]| -> (HashSet<Site>, Vec<u8>) {
+            // Table param at user_data 4 (s[4:5]):
+            //   off 0  (dwords 0..4): SRV  -> loaded into s[8:11]
+            //   off 16 (dwords 4..8): UAV0 -> loaded into s[12:15]
+            //   off 32 (dwords 8..12): UAV1 -> loaded into s[16:19]
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+            words.extend_from_slice(&s_load_dwordx4_off(12, 4, 16));
+            words.extend_from_slice(&s_load_dwordx4_off(16, 4, 32));
+            words.extend_from_slice(body);
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 4,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 8,
+                        lower_bound: 1,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let fixed = Fixed::new(&parts);
+            let mut dxil = lower(&parts).expect("lower").dxil;
+            #[cfg(windows)]
+            if let Some(path) = crate::emit::validator::Validator::default_path()
+                && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+            {
+                assert!(
+                    val.validate(&mut dxil).is_ok(),
+                    "barrier-fenced CS DXIL must validate"
+                );
+            }
+            (fixed.barrier_uav_fence, dxil)
+        };
+
+        // Case 1: SRV load -> s_barrier -> UAV0 store: no UAV write reaches the barrier.
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&buffer_load_dword(1, 8, 0));
+        c1.push(S_BARRIER);
+        c1.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        let (fences1, _) = make_cs(&c1);
+        assert!(
+            fences1.is_empty(),
+            "barrier before any UAV store needs no UAV fence"
+        );
+
+        // Case 2: SRV load -> B1 -> UAV0 store -> B2 -> UAV0 load -> UAV1 store:
+        // only B2 bridges a UAV write.
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&buffer_load_dword(1, 8, 0));
+        c2.push(S_BARRIER);
+        c2.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        c2.push(S_BARRIER);
+        c2.extend_from_slice(&buffer_load_dword(2, 12, 0));
+        c2.extend_from_slice(&buffer_store_dword(2, 16, 0));
+        let (fences2, _) = make_cs(&c2);
+        assert_eq!(fences2.len(), 1, "only B2 bridges a UAV write");
+
+        // Case 3: Inter-workgroup release: UAV0 store -> s_barrier -> UAV1 atomic.
+        let mut c3 = Vec::new();
+        c3.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        c3.push(S_BARRIER);
+        c3.extend_from_slice(&buffer_atomic_add(1, 16, 0));
+        let (fences3, _) = make_cs(&c3);
+        assert_eq!(
+            fences3.len(),
+            1,
+            "barrier before release atomic must fence UAVs"
+        );
+
+        // Case 4: Flat global_store -> s_barrier -> global_load.
+        let mut c4 = Vec::new();
+        c4.extend_from_slice(&global_store_dword(0, 1));
+        c4.push(S_BARRIER);
+        c4.extend_from_slice(&global_load_dword(2, 0));
+        let (fences4, _) = make_cs(&c4);
+        assert_eq!(
+            fences4.len(),
+            1,
+            "flat global_store across barrier must fence"
+        );
+
+        // Case 5: Loop backedge: loop { UAV0 load -> UAV0 store -> s_barrier }.
+        let mut c5 = Vec::new();
+        c5.extend_from_slice(&buffer_load_dword(1, 12, 0));
+        c5.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        c5.push(S_BARRIER);
+        // s_branch -6 (loops back to buffer_load_dword: 2+2+1+1 = 6 dwords back)
+        c5.push(0xBF82_0000 | ((-6i16 as u16) as u32));
+        let (fences5, _) = make_cs(&c5);
+        assert_eq!(fences5.len(), 1, "loop backedge barrier must fence UAV");
+    }
+}
