@@ -3,7 +3,9 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::{Host, fail, finished, keep_small, retire, transition};
+use crate::host::{
+    Host, fail, finished, keep_small, retire, retire_unique_upload_buffers, transition,
+};
 
 /// Ahead of submission `number`'s lists: what waits in
 /// `crate::texevents`. The slots showing textures whose memory was
@@ -164,9 +166,7 @@ fn texture_drain(
             own_buffers.push(buffer);
         }
     }
-    if !own_buffers.is_empty() {
-        retire(own_buffers);
-    }
+    retire_unique_upload_buffers(own_buffers);
     crate::texevents::sent_uploads(number, &sent_arenas);
     for handle in drained.mirrors {
         crate::descriptor::mirror_now(handle);
@@ -429,17 +429,14 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
     keep_small(number, (lease, list), Vec::new());
     // Until this submission has finished (it is counted started).
     crate::texevents::sent_uploads(number, &arenas);
-    if !buffers.is_empty() {
-        retire(buffers);
-    }
+    retire_unique_upload_buffers(buffers);
     drop(seen);
     drop(ops);
-    for (handle, _) in shows {
-        let slots = crate::texevents::slots_showing(handle);
-        crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+    let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+    let slots = crate::texevents::slots_showing_batch(&handles);
+    crate::mips::remade(slots.len() as u64);
+    for slot in slots {
+        crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
     }
 }
 

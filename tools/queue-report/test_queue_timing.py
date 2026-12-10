@@ -48,6 +48,29 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(lines, "2026-01-01T12:00:00-03:00", "2026-01-01T12:00:01-03:00")
 
+    def test_powershell_round_trip_bounds_select_what_frame_report_selects(self):
+        # frame_report also takes the seven fractional digits of PowerShell's ToString('o'); the log has six.
+        def line(stamp, draws=1):
+            return (f"\x1b[2m{stamp}\x1b[0m  INFO framewaits: per frame over 2 frames, "
+                    f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: 1")
+        lines = [line("2026-01-01T23:59:59.999999Z"), line("2026-01-02T00:00:00.000000Z"),
+                 line("2026-01-02T00:00:00.000001Z")]
+        for start, end, first in (
+            ("2026-01-02T07:59:59.9999999+08:00", "2026-01-02T00:00:00.0000010Z", 1),
+            ("2026-01-02T00:00:00.0000000Z", "2026-01-02T00:00:00.0000001Z", 1),
+            ("2026-01-02T00:00:00.0000001Z", "2026-01-02T00:00:00.0000011Z", 2),
+        ):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(summarize(lines, start, end)["histogram_frames"], 2)
+                self.assertEqual(summarize(lines[first:first + 1], start, end)["histogram_frames"], 2)
+        # A zoned bound is not compared as written: three hours west, the line three hours later is the one.
+        late = [line("2026-01-02T09:00:00.000000Z", 3), line("2026-01-02T12:00:00.000000Z")]
+        result = summarize(late, "2026-01-02T09:00:00.0000000-03:00", "2026-01-02T09:00:01.0000000-03:00")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["records_per_frame"], 1)
+        with self.assertRaises(ValueError):
+            summarize(late[:1], "2026-01-02T09:00:00.0000000-03:00", "2026-01-02T09:00:01.0000000-03:00")
+
     def test_changed_layout(self):
         with self.assertRaises(ValueError):
             summarize([histogram(2, "1 " * 49, "0")], "2026", "2027")

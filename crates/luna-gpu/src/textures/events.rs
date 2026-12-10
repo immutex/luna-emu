@@ -130,8 +130,8 @@ pub(crate) use held::{Hold, due, hold, slot_made};
 pub(crate) use hosted::{Hosted, Maker};
 pub(crate) use linger::{
     flips_took, freed_held, handle_released, handle_sent, handle_shows, linger, linger_over,
-    lingered, ours, record_as_made, released, slot_freed, slot_returning, slots_showing, tried,
-    unmapped, upload_memory,
+    lingered, ours, record_as_made, released, slot_freed, slot_returning, slots_showing_batch,
+    tried, unmapped, upload_memory,
 };
 pub(crate) use lookup::{Miss, lookup, not_held, not_shown, unshown};
 #[cfg(feature = "diagnostics")]
