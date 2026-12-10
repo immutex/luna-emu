@@ -661,6 +661,36 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        // Diagnostic (sampled): the level-change stall's exploding
+        // dispatches, with everything they bind. Said a few times per
+        // pipeline for the hunt.
+        #[cfg(feature = "diagnostics")]
+        {
+            const WATCHED: [&str; 9] = [
+                "2da4beb386509b77",
+                "2f03a2df10503cef",
+                "811d22a5c9d794db",
+                "a25ed0e3d4d521ba",
+                "8f9eb68d0c6dd5cf",
+                "4518151afe8c6c09",
+                "3cf39f4495b908d0",
+                "481d8caa494c661c",
+                "a76402b7158613cf",
+            ];
+            if let Some(stage) = p.stages.first()
+                && WATCHED.contains(&stage.shader.hash.as_str())
+            {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                    tracing::warn!(
+                        grid = format_args!("{x}x{y}x{z}"),
+                        pipeline = %stage.shader.hash,
+                        bindings = %self.op_text(format!("dispatch {x}x{y}x{z}"), true),
+                        "dispatch: watched pipeline"
+                    );
+                }
+            }
+        }
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
