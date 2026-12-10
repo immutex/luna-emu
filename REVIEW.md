@@ -1355,15 +1355,25 @@ Also fixed in passing: a working-set flake in
 `a_resident_run_takes_no_region_slot` (re-asked resident run may legitimately
 return a shorter end under load).
 
+**Pass 3 (same day):** `emit/bitcode/opt.rs` 4088 → 547 (`impl Module` →
+`opt/{driver,i64pair,analysis,fold1,simplify,bounds,fold2,fixed,merge,dead,
+usage,coalesce}.rs`); `upload/heapfeed.rs` 3993 → ~90;
+`pipeline/make.rs` 3942 → 73 (13 children + 3 extracted test mods);
+`emit/sites.rs` 3824 → 96 (9 children); `apps/luna/src/hooks.rs` 3800 → ~55
+(18 children, renamed to avoid fn/module collisions); `textures/mips.rs`
+3719 → ~285 (17 children); `descriptors/host.rs` 3713 → ~520 (both HostHeap
+impls: 18 children; `once`/`once_debug` macros moved to parent);
+`mouse.rs` 3593 → ~85 (24 children); `host/present.rs` 3335 → ~80 (12
+children + 7 extracted test mods; one meter test expectation updated for the
+new caller file name); `apps/luna/src/mips.rs` 3292 → ~85 (13 children).
+Full `tools/verify.ps1` VERIFY OK (1,661 tests) after pass 3; release
+redeployed (sites/opt splits rotate `TRANSLATOR_DIGEST`).
+
 **Remaining >2500-line files (next sequence, seams recorded):**
-`emit/bitcode/opt.rs` (4088), `upload/heapfeed.rs` (3993),
-`pipeline/make.rs` (3942), `emit/sites.rs` (3824), `apps hooks.rs` (3800),
-`textures/mips.rs` (3719), `descriptors/host.rs` (3713 — second HostHeap impl
-cluster remains), `mouse.rs` (3593), `host/present.rs` (3333), apps
-`mips.rs` (3292), `dlssfg.rs` (3252), `shadow.rs` (4121 — impl Shadow
-chunks), `host.rs` (impl Host #2/#3 remain inline). `opt/tests.rs` (5766) is
-test-only by design. Each gets the same treatment: one file, one commit,
-three builds green before moving on.
+`dlssfg.rs` (3252), `shadow.rs` (4121 — impl Shadow chunks), `host.rs`
+(impl Host #2/#3 remain inline). `opt/tests.rs` (5766) is test-only by
+design. Each gets the same treatment: one file, one commit, three builds
+green before moving on.
 
 ## Appendix A — inventory (measured)
 
