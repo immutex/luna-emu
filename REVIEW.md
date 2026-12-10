@@ -1508,3 +1508,12 @@ Checked against fork markers, not ported yet:
   matching the invariant `earlier`/`gate` already relied on.
 - **Anti-Lag 2 (#5248)**: fork has no Anti-Lag; needs the user's AMD
   decision. Skipped per standing instruction.
+- **Input features #5331 (Enter account select), #5333 (Back routing in
+  inspection), #5336 (Western PC controls)**: all three need in-game
+  comparison (upstream itself marks it pending); #5331 also builds on the
+  #3135 live-prompt machinery fork has not ported. Revisit with captures.
+- **Prompt system #3135 (merged upstream)**: fork prompts predate the live
+  auto-switch design; porting needs in-game validation of prompt swaps
+  across devices/screens. Blocks #5331 and prompt-icon PRs (#5215/#5365/#5444).
+- **#5394 (PR-body malware scan workflows)**: fork CI is deliberately lean
+  (single guard script); the workflow family does not map onto it.
