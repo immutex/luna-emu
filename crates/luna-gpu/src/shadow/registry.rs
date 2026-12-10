@@ -294,19 +294,34 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::host::retire(stale);
     }
     if take.is_some() {
-        let windows = {
-            let loose = LOOSE.lock_or_poison();
-            loose
-                .range((start.saturating_sub(WINDOW), 0)..(end, 0))
+        // Windows over the taken range: their bytes there are not the taken
+        // buffer's (see `Shadow::copy`). Let them go and tell their whole
+        // range changed, so views made over them are made again (over a
+        // fresh window, or refused where they cross the taken buffer)
+        // instead of reading the old copy's stale bytes there forever.
+        // Holders keep the copy alive; only the table's answer goes.
+        let gone: Vec<(u64, u64)> = {
+            let mut loose = LOOSE.lock_or_poison();
+            let keys: Vec<(u64, u64)> = loose
+                .range((start.saturating_sub(WINDOW * 16), 0)..(end, 0))
                 .filter(|(k, _)| k.0 + k.1 > start)
-                .count()
+                .map(|(k, _)| *k)
+                .collect();
+            for key in &keys {
+                loose.remove(key);
+            }
+            if !keys.is_empty() {
+                LOOSE_LEN.store(loose.len(), Ordering::Release);
+            }
+            keys
         };
-        for _ in 0..windows {
+        for &(win_start, win_len) in &gone {
             crate::regions::refused(
                 crate::regions::Refused::WindowBefore,
                 start as usize,
                 len as usize,
             );
+            crate::descriptor::stage::changed(win_start, win_start + win_len);
         }
     }
 }

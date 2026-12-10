@@ -147,7 +147,7 @@ use uploads::{
 pub(crate) use winlookup::near;
 #[cfg(feature = "diagnostics")]
 pub(crate) use winlookup::window_cover;
-use winlookup::{LOOSE, WINDOW};
+use winlookup::{LOOSE, LOOSE_LEN, WINDOW};
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {

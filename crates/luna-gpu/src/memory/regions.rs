@@ -436,6 +436,22 @@ impl OwnedIndex {
             .collect()
     }
 
+    fn taken_ranges_meeting(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return Vec::new();
+            }
+            if snap.taken_count == 1 {
+                return vec![(snap.taken_min, snap.taken_max)];
+            }
+        }
+        meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|r| (r.0, r.1))
+            .collect()
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -917,6 +933,11 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// The taken buffers sharing a byte with `[at, at + len)`, as (start, end).
+pub(crate) fn taken_ranges_meeting(at: usize, len: usize) -> Vec<(usize, usize)> {
+    OWNED.taken_ranges_meeting(at, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the

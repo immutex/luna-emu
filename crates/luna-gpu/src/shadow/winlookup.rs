@@ -120,7 +120,15 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
             // words (at a DLSS level change, taken buffers land inside live
             // descriptor-table ranges and every such view drove ~180 ms of
             // garbage GPU work a frame). Refuse the ask instead: the view
-            // goes null and the frame flows.
+            // goes null and the frame flows. The window goes too, its whole
+            // range told changed (`crate::shadow::registry` on a take), so
+            // views made over it earlier are made again instead of reading
+            // its stale bytes over the taken buffer forever; asks that do
+            // not cross the taken buffer remake it fresh.
+            map.remove(&(start, len));
+            LOOSE_LEN.store(map.len(), Ordering::Release);
+            drop(map);
+            crate::descriptor::stage::changed(start, start + len);
             return None;
         }
         note(shadow);

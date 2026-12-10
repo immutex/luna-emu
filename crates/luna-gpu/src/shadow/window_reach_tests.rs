@@ -1,5 +1,6 @@
+use super::update::foreign_taken_parts;
 use super::winlookup::window_reach;
-use crate::regions::{take, touches_taken, untake};
+use crate::regions::{take, taken_ranges_meeting, touches_taken, untake};
 
 /// Whether an ask through a window would be said as reading a taken
 /// buffer, as `loose` decides it.
@@ -74,4 +75,44 @@ fn a_sized_ask_into_a_buffer_taken_later_reaches_it() {
     // One that ends below the buffer does not.
     assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
     assert!(untake(taken as usize));
+}
+
+#[test]
+fn taken_ranges_meeting_reports_the_taken_buffer() {
+    const BASE: usize = 0x7e00_0200_0000;
+    assert!(taken_ranges_meeting(BASE, 0x1000).is_empty());
+    assert!(take(BASE + 0x400, 0x800));
+    assert_eq!(
+        taken_ranges_meeting(BASE, 0x1000),
+        vec![(BASE + 0x400, BASE + 0xc00)]
+    );
+    // An ask below it meets nothing.
+    assert!(taken_ranges_meeting(BASE, 0x400).is_empty());
+    assert!(untake(BASE + 0x400));
+    assert!(taken_ranges_meeting(BASE, 0x1000).is_empty());
+}
+
+/// `Shadow::copy` puts the parts of its range inside foreign taken buffers
+/// to 0 instead of leaving the bytes that were there before the take: the
+/// parts are its own taken buffer's excluded, and clipped to the range.
+#[test]
+fn foreign_taken_parts_clips_and_skips_own() {
+    let taken = [(0x1000usize, 0x2000usize), (0x3000, 0x3400)];
+    assert_eq!(
+        foreign_taken_parts(0x1800, 0x3800, &taken, 0x3000),
+        vec![(0x1800, 0x2000)]
+    );
+    assert_eq!(
+        foreign_taken_parts(0x0, 0x800, &taken, 0x1000),
+        Vec::<(usize, usize)>::new()
+    );
+    assert_eq!(
+        foreign_taken_parts(0x0, 0x4000, &taken, 0x9999),
+        vec![(0x1000, 0x2000), (0x3000, 0x3400)]
+    );
+    // A taken buffer over the whole range.
+    assert_eq!(
+        foreign_taken_parts(0x1800, 0x1c00, &taken, 0x9999),
+        vec![(0x1800, 0x1c00)]
+    );
 }
