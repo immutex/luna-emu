@@ -2,12 +2,12 @@ use super::*;
 
 impl Module {
     /// Per function: what a call of it does.
-    pub(super) fn effects(&self) -> Vec<Effect> {
+    pub(crate) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
     }
 
     /// The blocks reached from the entry.
-    pub(super) fn reached(&self) -> Vec<bool> {
+    pub(crate) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];
         if self.blocks.is_empty() {
             return seen;

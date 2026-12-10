@@ -539,7 +539,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
 
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
     /// run of the shader (arithmetic, handles, inputs, constant buffers,
     /// resource sizes).
