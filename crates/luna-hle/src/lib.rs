@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod benchroute;
+pub mod cpureport;
 #[path = "input/firstperson.rs"]
 pub mod firstperson;
 mod host;

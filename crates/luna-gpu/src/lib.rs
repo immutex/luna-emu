@@ -60,6 +60,10 @@ pub mod copyback;
 #[cfg(feature = "diagnostics")]
 #[path = "diag/copystat.rs"]
 mod copystat;
+/// Set once a reported second averaged 3,000+ draws a frame: the heavy scene
+/// began (read by cpu report and dstorage's prefetch list).
+pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[path = "upscalers/dlss.rs"]
 pub mod dlss;
 #[path = "upscalers/dlssfg.rs"]

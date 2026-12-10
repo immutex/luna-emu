@@ -427,6 +427,9 @@ impl Meter {
                 ],
                 busy,
             ) = std::mem::take(&mut self.headline).figures();
+            if draws >= 3000.0 {
+                crate::HEAVY_SCENE_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
