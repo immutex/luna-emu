@@ -240,13 +240,118 @@ impl Piece {
     }
 }
 
+/// Size-class indexed free-run allocator for a large buffer (`UNITS < 2^20`).
+/// Preserves exact lowest-address first-fit semantics while avoiding O(F)
+/// linear scans across fragmented free runs under `STATE`.
+struct FreeRuns {
+    by_addr: BTreeMap<u32, u32>,
+    /// Bucket `c` holds starting addresses of runs with `2^c <= len < 2^(c+1)`.
+    by_class: [std::collections::BTreeSet<u32>; 21],
+    /// Bitmask of non-empty buckets in `by_class`.
+    non_empty: u32,
+}
+
+impl FreeRuns {
+    fn full(units: u32) -> Self {
+        let mut s = Self {
+            by_addr: BTreeMap::new(),
+            by_class: std::array::from_fn(|_| std::collections::BTreeSet::new()),
+            non_empty: 0,
+        };
+        s.insert_run(0, units);
+        s
+    }
+
+    #[inline]
+    fn class(len: u32) -> usize {
+        (len.ilog2() as usize).min(20)
+    }
+
+    fn insert_run(&mut self, first: u32, len: u32) {
+        self.by_addr.insert(first, len);
+        let c = Self::class(len);
+        self.by_class[c].insert(first);
+        self.non_empty |= 1u32 << c;
+    }
+
+    fn remove_run(&mut self, first: u32, len: u32) {
+        self.by_addr.remove(&first);
+        let c = Self::class(len);
+        self.by_class[c].remove(&first);
+        if self.by_class[c].is_empty() {
+            self.non_empty &= !(1u32 << c);
+        }
+    }
+
+    /// Takes `n` units from the lowest-address free run with `len >= n`.
+    /// `n == 0` takes nothing and answers the lowest free run's start, as
+    /// the map scan it replaces did.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return self.by_addr.keys().next().copied();
+        }
+        let min_c = Self::class(n);
+        let mask = self.non_empty & (!0u32 << min_c);
+        if mask == 0 {
+            return None;
+        }
+        // Every run in buckets `c > min_c` has `len >= 2^(min_c + 1) > n`, so
+        // its minimum address is `by_class[c].first()` in O(1).
+        let mut best: Option<u32> = None;
+        let mut higher = mask & !(1u32 << min_c);
+        while higher != 0 {
+            let c = higher.trailing_zeros() as usize;
+            higher &= higher - 1;
+            if let Some(&addr) = self.by_class[c].first() {
+                best = Some(best.map_or(addr, |b| b.min(addr)));
+            }
+        }
+        // In bucket `min_c`, only check runs below `best` (if any).
+        if mask & (1u32 << min_c) != 0 {
+            let iter = match best {
+                Some(limit) => self.by_class[min_c].range(..limit),
+                None => self.by_class[min_c].range(..),
+            };
+            for &addr in iter {
+                if self.by_addr.get(&addr).is_some_and(|&len| len >= n) {
+                    best = Some(addr);
+                    break;
+                }
+            }
+        }
+        let first = best?;
+        let len = *self.by_addr.get(&first)?;
+        self.remove_run(first, len);
+        if len > n {
+            self.insert_run(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Returns `[first, first + n)` and coalesces with adjacent free runs.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.by_addr.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove_run(a, len);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.by_addr.get(&(first + n)).copied() {
+            self.remove_run(first + n, len);
+            n += len;
+        }
+        self.insert_run(first, n);
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<Box<FreeRuns>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -380,7 +485,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -495,7 +600,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| Box::new(FreeRuns::full(UNITS)));
         self.buffers.insert(
             slot,
             Buffer {
@@ -530,7 +635,7 @@ impl State {
             let Some(free) = b.free.as_mut() else {
                 continue;
             };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -540,7 +645,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -550,7 +655,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -644,32 +749,6 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
             "pieces: released idle upload arenas"
         );
     }
-}
-
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
-}
-
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1662,6 +1741,67 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock_or_poison()).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod free_runs_tests {
+    use std::collections::BTreeMap;
+
+    use super::FreeRuns;
+
+    #[test]
+    fn free_runs_matches_linear_first_fit_reference() {
+        let total = 4096u32;
+        let mut fast = FreeRuns::full(total);
+        let mut linear = BTreeMap::from([(0u32, total)]);
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..2000 {
+            if live.is_empty() || next() % 3 != 0 {
+                let n = ((next() % 128) + 1) as u32;
+                let ref_ans = linear
+                    .iter()
+                    .find(|&(_, &len)| len >= n)
+                    .map(|(&f, &l)| (f, l));
+                let ref_first = ref_ans.map(|(f, l)| {
+                    linear.remove(&f);
+                    if l > n {
+                        linear.insert(f + n, l - n);
+                    }
+                    f
+                });
+                let fast_first = fast.take(n);
+                assert_eq!(fast_first, ref_first);
+                if let Some(first) = fast_first {
+                    live.push((first, n));
+                }
+            } else {
+                let idx = (next() as usize) % live.len();
+                let (mut first, mut n) = live.swap_remove(idx);
+                fast.give(first, n);
+                if let Some((&a, &len)) = linear.range(..first).next_back()
+                    && a + len == first
+                {
+                    linear.remove(&a);
+                    first = a;
+                    n += len;
+                }
+                if let Some(&len) = linear.get(&(first + n)) {
+                    linear.remove(&(first + n));
+                    n += len;
+                }
+                linear.insert(first, n);
+            }
+            assert_eq!(fast.by_addr, linear);
         }
     }
 }
