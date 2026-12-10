@@ -201,6 +201,7 @@ fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pendi
     let shader = Arc::new(Shader {
         stage,
         hash: name.to_owned(),
+        full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         container: vec![0xab; bytes],
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -244,6 +245,7 @@ fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
     Arc::new(Shader {
         stage,
         hash: name.to_owned(),
+        full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         container: Default::default(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -1636,6 +1638,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
         Arc::new(Shader {
             stage: "compute",
             hash: name.to_owned(),
+            full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             container: vec![1u8; bytes],
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1676,6 +1679,7 @@ fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
     let shared_shader = Arc::new(Shader {
         stage: "vertex",
         hash: "shared-vs".to_owned(),
+        full_hash: *blake3::hash(b"shared-vs").as_bytes(),
         container: vec![0xcd; 2048],
         translated: OnceLock::new(),
         quad: OnceLock::new(),

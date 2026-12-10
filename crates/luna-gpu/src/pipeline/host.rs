@@ -984,14 +984,37 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
             let ps = picked.get(1);
             let vs = &picked[0].host.dxil;
-            match luna_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back")
+            // The rect geometry stage depends only on the vertex and pixel programs'
+            // exact content and the pixel's quad variant, so a non-replaced result is
+            // cached by those full hashes. Replaced stages are never cached or served
+            // from the cache: replacements vary by name.
+            let replaced = picked[0].replaced || ps.is_some_and(|t| t.replaced);
+            let key = (
+                stages[0].0.full_hash,
+                stages.get(1).map(|(shader, _, _)| shader.full_hash),
+                stages.get(1).is_some_and(|&(_, _, quad)| quad),
+            );
+            let cached = (!replaced)
+                .then(|| rect_gs_cache().read_or_poison().get(&key).cloned())
+                .flatten();
+            if let Some(cached) = cached {
+                rect_gs = Some(cached);
+            } else {
+                match luna_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+                    Ok(gs) => {
+                        let gs: Arc<[u8]> = Arc::from(gs);
+                        if !replaced {
+                            remember_rect_gs(key, gs.clone());
+                        }
+                        rect_gs = Some(gs);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back")
+                    }
                 }
             }
         }
@@ -1031,7 +1054,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 root_blob,
@@ -1457,6 +1480,32 @@ fn mesh_pipeline(
 /// description at.
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
+}
+
+type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
+type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
+const RECT_GS_CACHE_LIMIT: usize = 4096;
+
+fn rect_gs_cache() -> &'static RectGsCache {
+    static CACHE: OnceLock<RectGsCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_rect_gs(key: RectGsKey, shader: Arc<[u8]>) {
+    let mut cache = rect_gs_cache().write_or_poison();
+    insert_rect_gs(&mut cache, key, shader, RECT_GS_CACHE_LIMIT);
+}
+
+fn insert_rect_gs(
+    cache: &mut HashMap<RectGsKey, Arc<[u8]>>,
+    key: RectGsKey,
+    shader: Arc<[u8]>,
+    limit: usize,
+) {
+    if cache.len() >= limit && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, shader);
 }
 
 /// Structural hash of a versioned D3D12 root-signature description (computed
@@ -2372,6 +2421,7 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
+                full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
                 container: Vec::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),
