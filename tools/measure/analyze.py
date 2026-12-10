@@ -61,11 +61,12 @@ DEVICE_REMOVED_MARKERS = (
     "dxgi_error_device_removed",
     "0x887a0005",
     "0x887a0006",
+    # DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_HUNG as signed exit codes (0x887A0004 is UNSUPPORTED).
     "-2005270523",
-    "-2005270524",
+    "-2005270522",
 )
 CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -825,6 +826,7 @@ def _run(argv: list[str]) -> int:
     summary = summary or {}
 
     intervals: list[float] = []
+    times: list[float] = []
     csv_seconds: float | None = None
     csv_error = None
     if csv_path.is_file():

@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import support
@@ -225,6 +226,21 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(md_path.is_file())
         support.assert_valid_report(self, json.loads(report_path.read_text(encoding="utf-8")))
 
+    def test_unreadable_csv_still_writes_a_report(self):
+        # PresentMon can still hold the CSV open (a sharing violation on Windows).
+        real = analyze.read_text
+
+        def read_text(path):
+            if path.name.endswith(".presentmon.csv"):
+                raise PermissionError(13, "The process cannot access the file", str(path))
+            return real(path)
+
+        with mock.patch.object(analyze, "read_text", read_text):
+            code, report, _, _ = self.run_case()
+        self.assertEqual(code, 2)
+        self.assertIsNotNone(report)
+        self.assertIn("csv_unreadable", report["flags"])
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -275,6 +291,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
+
+    def test_device_hung_exit_code_is_device_removal(self):
+        # 0x887A0006 DXGI_ERROR_DEVICE_HUNG, the code docs/troubleshooting-and-crashes.md lists for a hang.
+        summary = support.make_summary(title_exit_code=-2005270522)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270522")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_unsupported_is_no_device_removal(self):
+        # 0x887A0004 DXGI_ERROR_UNSUPPORTED was listed in place of DEVICE_HUNG.
+        summary = support.make_summary(title_exit_code=-2005270524)
+        _, report, _, _ = self.run_case(summary=summary)
+        self.assertNotIn("device_removed", report["flags"])
 
     def test_device_removal_exit_code_in_log(self):
         log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270523")
