@@ -153,9 +153,8 @@ impl super::HostHeap {
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
             (
-                buffer,
                 gpu,
-                std::sync::Arc::new(Shifts::new(data as *mut u32)),
+                std::sync::Arc::new(Shifts::new(buffer, data as *mut u32)),
             )
         });
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -257,7 +256,7 @@ impl super::HostHeap {
         );
         if !sampler {
             VIEW_HEAP_USAGE.record_heap(requested_count, h.count, h.dynamic);
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::super::stage::use_region(
                 &h.heap,
                 h.cpu,
