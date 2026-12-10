@@ -405,6 +405,7 @@ pub(super) fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> S
 /// is: a long session slows as the shapes of placed views fill and new
 /// placed views then become entries under [`VIEWS`]' lock.
 pub(crate) fn fill_line() {
+    super::host::usage_line();
     use std::sync::atomic::Ordering::Relaxed;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !due(&NEXT, crate::host::now_ms(), 300_000) {

@@ -163,6 +163,7 @@ impl Mine {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
                 heap.next.fetch_sub(BLOCK, Relaxed);
+                STAGED_FULL.fetch_add(1, Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(

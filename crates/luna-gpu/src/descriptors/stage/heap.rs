@@ -49,6 +49,39 @@ unsafe impl Sync for Heap {}
 /// (`super::super::host::HostHeap::new`).
 pub(super) static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 
+/// Times [`Heap::slot`] hit the staged-region ceiling and fell back to a
+/// per-list single slot (tracked in all builds for view-heap headroom sizing).
+pub(super) static STAGED_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// Point-in-time occupancy of the shader-visible staged-views region (`STAGED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegionUsage {
+    pub(crate) slots: u32,
+    pub(crate) handed_out: u32,
+    /// Free-list length when `heap.free` was uncontended at sample time.
+    pub(crate) free_list: Option<u32>,
+    /// Times staging ran out of slots and fell back to single slots.
+    pub(crate) full_fallbacks: u64,
+}
+
+/// Lock-tolerant snapshot of staged-region occupancy for periodic telemetry.
+pub(crate) fn region_usage() -> Option<RegionUsage> {
+    let heap = heap()?;
+    let slots = heap.slots;
+    let handed_out = heap.next.load(Relaxed).min(slots);
+    let free_list = heap
+        .free
+        .try_lock()
+        .ok()
+        .map(|f| f.len().min(slots as usize) as u32);
+    Some(RegionUsage {
+        slots,
+        handed_out,
+        free_list,
+        full_fallbacks: STAGED_FULL.load(Relaxed),
+    })
+}
+
 /// Staging slots `base..base + slots` of the
 /// shader-visible view heap `heap` (its slot 0 at `cpu`, `step` bytes
 /// apart) hold the staged views; its table of raw view shifts is

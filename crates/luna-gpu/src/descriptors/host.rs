@@ -536,6 +536,182 @@ pub(super) fn title_end(size: u32) -> u32 {
 pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Load-before-store monotonic max so multi-threaded recording paths hit a
+/// shared L1 read and only issue an atomic RMW when a new high-water mark is
+/// reached.
+#[inline]
+fn raise_max_u32(slot: &std::sync::atomic::AtomicU32, val: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if val > slot.load(Relaxed) {
+        slot.fetch_max(val, Relaxed);
+    }
+}
+
+/// Lock-free telemetry for shader-visible view heaps across all builds
+/// (including non-`diagnostics` releases), measuring title-slot high-water
+/// marks, clamped writes/draws past `title_end` (NVIDIA 1M portable cap,
+/// #4456), and actual `SINGLES` peak occupancy.
+struct ViewHeapUsage {
+    requested: std::sync::atomic::AtomicU32,
+    limit: std::sync::atomic::AtomicU32,
+    singles_total: std::sync::atomic::AtomicU32,
+    highest_write_plus1: std::sync::atomic::AtomicU32,
+    highest_draw_plus1: std::sync::atomic::AtomicU32,
+    highest_clamped_plus1: std::sync::atomic::AtomicU32,
+    clamped_writes: std::sync::atomic::AtomicU64,
+    clamped_draws: std::sync::atomic::AtomicU64,
+    singles_peak_used: std::sync::atomic::AtomicU32,
+    singles_refused: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewHeapUsageSnapshot {
+    requested: u32,
+    limit: u32,
+    singles_total: u32,
+    highest_write: Option<u32>,
+    highest_draw: Option<u32>,
+    highest_clamped: Option<u32>,
+    clamped_writes: u64,
+    clamped_draws: u64,
+    singles_peak_used: u32,
+    singles_refused: u64,
+}
+
+impl ViewHeapUsage {
+    const fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        Self {
+            requested: AtomicU32::new(0),
+            limit: AtomicU32::new(0),
+            singles_total: AtomicU32::new(0),
+            highest_write_plus1: AtomicU32::new(0),
+            highest_draw_plus1: AtomicU32::new(0),
+            highest_clamped_plus1: AtomicU32::new(0),
+            clamped_writes: AtomicU64::new(0),
+            clamped_draws: AtomicU64::new(0),
+            singles_peak_used: AtomicU32::new(0),
+            singles_refused: AtomicU64::new(0),
+        }
+    }
+
+    fn record_heap(&self, requested: u32, limit: u32, singles_total: u32) {
+        raise_max_u32(&self.requested, requested);
+        raise_max_u32(&self.limit, limit);
+        raise_max_u32(&self.singles_total, singles_total);
+    }
+
+    #[inline]
+    fn record_mirror(&self, index: u32, limit: u32, for_draw: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot_plus1 = index.saturating_add(1);
+        if for_draw {
+            raise_max_u32(&self.highest_draw_plus1, slot_plus1);
+        } else {
+            raise_max_u32(&self.highest_write_plus1, slot_plus1);
+        }
+        if index >= limit {
+            raise_max_u32(&self.highest_clamped_plus1, slot_plus1);
+            if for_draw {
+                self.clamped_draws.fetch_add(1, Relaxed);
+            } else {
+                self.clamped_writes.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn record_singles_used(&self, used: u32) {
+        raise_max_u32(&self.singles_peak_used, used);
+    }
+
+    #[inline]
+    fn record_singles_refused(&self) {
+        self.singles_refused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ViewHeapUsageSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        ViewHeapUsageSnapshot {
+            requested: self.requested.load(Relaxed),
+            limit: self.limit.load(Relaxed),
+            singles_total: self.singles_total.load(Relaxed),
+            highest_write: self.highest_write_plus1.load(Relaxed).checked_sub(1),
+            highest_draw: self.highest_draw_plus1.load(Relaxed).checked_sub(1),
+            highest_clamped: self.highest_clamped_plus1.load(Relaxed).checked_sub(1),
+            clamped_writes: self.clamped_writes.load(Relaxed),
+            clamped_draws: self.clamped_draws.load(Relaxed),
+            singles_peak_used: self.singles_peak_used.load(Relaxed),
+            singles_refused: self.singles_refused.load(Relaxed),
+        }
+    }
+}
+
+static VIEW_HEAP_USAGE: ViewHeapUsage = ViewHeapUsage::new();
+
+fn format_opt_slot(slot: Option<u32>) -> String {
+    slot.map_or_else(|| "none".to_owned(), |s| s.to_string())
+}
+
+fn format_usage_line(
+    s: ViewHeapUsageSnapshot,
+    staged: Option<super::stage::RegionUsage>,
+) -> String {
+    let singles_pct = if s.singles_total > 0 {
+        f64::from(s.singles_peak_used) * 100.0 / f64::from(s.singles_total)
+    } else {
+        0.0
+    };
+    let staged_part = match staged {
+        Some(st) => {
+            let pct = if st.slots > 0 {
+                f64::from(st.handed_out) * 100.0 / f64::from(st.slots)
+            } else {
+                0.0
+            };
+            let live = match st.free_list {
+                Some(free) => format!("live ~{}", st.handed_out.saturating_sub(free)),
+                None => "live n/a".to_owned(),
+            };
+            format!(
+                "staged handed out {} of {} ({pct:.1}%, {live}, full {})",
+                st.handed_out, st.slots, st.full_fallbacks
+            )
+        }
+        None => "staged unavailable".to_owned(),
+    };
+    format!(
+        "view heap: title slots highest write {} / draw {} of {} (requested {}; clamped: {} writes, {} draws, max {}); \
+         singles peak {} of {} ({singles_pct:.1}%, refused {}); {staged_part}",
+        format_opt_slot(s.highest_write),
+        format_opt_slot(s.highest_draw),
+        s.limit,
+        s.requested,
+        s.clamped_writes,
+        s.clamped_draws,
+        format_opt_slot(s.highest_clamped),
+        s.singles_peak_used,
+        s.singles_total,
+        s.singles_refused,
+    )
+}
+
+/// Logs shader-visible view heap headroom and clamp telemetry once a minute in
+/// all builds.
+pub(crate) fn usage_line() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !super::viewsmeta::due(&NEXT, crate::host::now_ms(), 60_000) {
+        return;
+    }
+    let snap = VIEW_HEAP_USAGE.snapshot();
+    if snap.requested == 0 {
+        return;
+    }
+    let text = format_usage_line(snap, super::stage::region_usage());
+    tracing::info!("{text}");
+}
+
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;

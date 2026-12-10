@@ -31,6 +31,9 @@ impl super::HostHeap {
                 DEVICE_WRITES[1].fetch_add(1, Relaxed);
             }
         }
+        if !self.sampler {
+            VIEW_HEAP_USAGE.record_mirror(index, self.count, for_draw);
+        }
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.

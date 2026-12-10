@@ -1427,3 +1427,95 @@ fn supported_typed_buffer_views_stay_available() {
         ));
     }
 }
+
+#[test]
+fn view_heap_usage_tracks_high_water_marks_clamps_and_singles() {
+    let u = ViewHeapUsage::new();
+    u.record_heap(1_245_184, 606_782, SINGLES);
+    // Smaller auxiliary heap must not overwrite the main title heap metadata.
+    u.record_heap(1_024, 1_024, 1_024);
+
+    // Initial state distinguishes "none seen" from slot 0.
+    let initial = u.snapshot();
+    assert_eq!(initial.requested, 1_245_184);
+    assert_eq!(initial.limit, 606_782);
+    assert_eq!(initial.singles_total, SINGLES);
+    assert_eq!(initial.highest_write, None);
+    assert_eq!(initial.highest_draw, None);
+    assert_eq!(initial.highest_clamped, None);
+    let init_line = format_usage_line(initial, None);
+    assert!(
+        init_line.contains("highest write none / draw none of 606782"),
+        "{init_line}"
+    );
+    assert!(
+        init_line.contains("clamped: 0 writes, 0 draws, max none"),
+        "{init_line}"
+    );
+    assert!(init_line.contains("staged unavailable"), "{init_line}");
+
+    // Slot 0 write and in-bounds draw update high-water marks without clamping.
+    u.record_mirror(0, 606_782, false);
+    u.record_mirror(500_000, 606_782, true);
+    u.record_mirror(123, 606_782, true); // lower index must not regress max
+    let mid = u.snapshot();
+    assert_eq!(mid.highest_write, Some(0));
+    assert_eq!(mid.highest_draw, Some(500_000));
+    assert_eq!(mid.highest_clamped, None);
+    assert_eq!(mid.clamped_writes, 0);
+    assert_eq!(mid.clamped_draws, 0);
+
+    // Boundary slot (`== limit`) and past-limit slots increment clamped counts independently.
+    u.record_mirror(606_782, 606_782, false);
+    u.record_mirror(700_000, 606_782, false);
+    u.record_mirror(650_000, 606_782, true);
+    u.record_singles_used(10_673);
+    u.record_singles_used(4_000); // lower occupancy must not regress peak
+    u.record_singles_refused();
+
+    let snap = u.snapshot();
+    assert_eq!(snap.highest_write, Some(700_000));
+    assert_eq!(snap.highest_draw, Some(650_000));
+    assert_eq!(snap.highest_clamped, Some(700_000));
+    assert_eq!(snap.clamped_writes, 2);
+    assert_eq!(snap.clamped_draws, 1);
+    assert_eq!(snap.singles_peak_used, 10_673);
+    assert_eq!(snap.singles_refused, 1);
+
+    let line = format_usage_line(
+        snap,
+        Some(super::super::stage::RegionUsage {
+            slots: STAGED,
+            handed_out: 65_536,
+            free_list: Some(25_536),
+            full_fallbacks: 0,
+        }),
+    );
+    assert!(
+        line.contains("highest write 700000 / draw 650000 of 606782"),
+        "{line}"
+    );
+    assert!(
+        line.contains("requested 1245184; clamped: 2 writes, 1 draws, max 700000"),
+        "{line}"
+    );
+    assert!(
+        line.contains("singles peak 10673 of 131072 (8.1%, refused 1)"),
+        "{line}"
+    );
+    assert!(
+        line.contains("staged handed out 65536 of 262144 (25.0%, live ~40000, full 0)"),
+        "{line}"
+    );
+
+    let contended = format_usage_line(
+        snap,
+        Some(super::super::stage::RegionUsage {
+            slots: STAGED,
+            handed_out: 65_536,
+            free_list: None,
+            full_fallbacks: 3,
+        }),
+    );
+    assert!(contended.contains("live n/a, full 3"), "{contended}");
+}

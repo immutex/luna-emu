@@ -38,6 +38,7 @@ impl super::HostHeap {
         if !sampler {
             probe_view_limit();
         }
+        let requested_count = count;
         let null = if sampler {
             0
         } else {
@@ -255,6 +256,7 @@ impl super::HostHeap {
             "host descriptor heap: its slots made null"
         );
         if !sampler {
+            VIEW_HEAP_USAGE.record_heap(requested_count, h.count, h.dynamic);
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::super::stage::use_region(
                 &h.heap,

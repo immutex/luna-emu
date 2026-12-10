@@ -40,6 +40,7 @@ impl super::HostHeap {
                     "dynamic descriptor slots: no free run, what asked for it is not made"
                 );
             }
+            VIEW_HEAP_USAGE.record_singles_refused();
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -56,8 +57,10 @@ impl super::HostHeap {
         taken[first..first + n].fill(true);
         self.free
             .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let free_now = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        VIEW_HEAP_USAGE.record_singles_used(self.dynamic.saturating_sub(free_now));
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
+        drawstat::free_left(free_now);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
