@@ -116,7 +116,7 @@ pub(crate) use livestats::owned_in;
 pub(crate) use livestats::{taken_copies, uploaded_copies};
 #[cfg(feature = "diagnostics")]
 pub(crate) use lookup1::extent;
-pub(crate) use lookup1::{find, found, unregister};
+pub(crate) use lookup1::{find, found, has_registered, unregister};
 use mapped::mapped_read;
 pub(crate) use mapped::{MAPPED, MAPPED_READ, RACE, race};
 pub(crate) use nullpage::{in_null_page, view_extent, zeros};

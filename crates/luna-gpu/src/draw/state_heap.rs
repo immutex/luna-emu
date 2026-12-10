@@ -80,6 +80,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -163,7 +166,23 @@ impl State {
                 )
             });
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let was_written = written_slots.binary_search(&index).is_ok();
+            let prev_watch = _before.as_ref().map(|p| p.watch);
+            let skip_stale_taken = super::picks::resolve_stale_taken_skip(
+                &mut picks.stale_taken_skipped,
+                index,
+                was_written,
+                prev_watch,
+                |from, to| {
+                    crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize)
+                },
+                |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
+            );
+            let view = if skip_stale_taken {
+                None
+            } else {
+                handle.and_then(|handle| host.mirror(index, handle, true))
+            };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -208,7 +227,8 @@ impl State {
                 _ => None,
             };
             #[cfg(feature = "diagnostics")]
-            if let Some((written, seq_then, ended_then)) = swept
+            if !skip_stale_taken
+                && let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
                 && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
                 && !written
