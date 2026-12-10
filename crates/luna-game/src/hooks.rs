@@ -24,7 +24,7 @@ pub use copyback::{
 pub use heapglobals::{FrameHeapGlobals, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use hookstructs::{FenceWait, Hooks};
 pub use load::{Load, PiecesCalls, PiecesGlobals};
-pub use mipcounts::{LodScale, MipCounts, ReadbackCalls, StreamPager};
+pub use mipcounts::{LodScale, MipCounts, ReadbackCalls, SettingsManager, StreamPager};
 pub use pieces::Pieces;
 pub use speech::{AudioMixUnlock, Speech};
 pub use streamed::{StreamedChunks, WatchedRings, WcHeapWrites};

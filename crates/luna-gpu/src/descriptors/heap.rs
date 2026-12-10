@@ -70,8 +70,7 @@ pub(crate) use rtv::{create_dsv, create_rtv};
 #[cfg(test)]
 pub(crate) use shaderheaps::test_view_heap;
 pub use shaderheaps::view_slot_freed;
-#[allow(unused_imports)]
-pub(crate) use shaderheaps::view_slot_freeing;
+pub use shaderheaps::view_slot_freeing;
 #[cfg(any(feature = "diagnostics", test))]
 use shaderheaps::{SAMPLERS, SHADER_VISIBLE};
 pub(crate) use shaderheaps::{
