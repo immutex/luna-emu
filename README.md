@@ -88,6 +88,8 @@ If you hit an issue not covered above, generate a log archive. Before sharing, c
 
 Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/larpcity/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
 
+For security issues, do **not** open a public issue with exploit details; see **[SECURITY.md](SECURITY.md)** for the private reporting path and download verification.
+
 ---
 
 ## What's Added in LarpCity (Up to v1.1.11 / v1.1.11-amd)

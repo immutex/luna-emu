@@ -47,4 +47,16 @@ The label is per file when a release ships different builds (e.g. the NVIDIA zip
 
 ## Verifying a download
 
-Every release lists the SHA-256 of its zips and of `bin\luna.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+Release notes may list a SHA-256 for the archive, and GitHub shows a digest for each uploaded asset. Hash the downloaded archive before extracting it: the ZIP hash is not the hash of `bin\luna.exe` inside it.
+
+PowerShell:
+
+```powershell
+Get-FileHash .\the-file.zip -Algorithm SHA256
+```
+
+Linux:
+
+```bash
+sha256sum the-file.zip
+```
