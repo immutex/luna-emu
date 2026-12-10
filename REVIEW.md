@@ -1524,17 +1524,30 @@ Checked against fork markers, not ported yet:
   until an AMD validation run is possible.
 - **#5477 unified root signatures (non-AMD)**: 906-line pipeline restructure
   (canonical sampler registers + 3 shared root signatures + mixed-length
-  constant diffing in `draw.rs`). Stage A (canonical `s<idx>` sampler regs in
-  DXIL + bespoke `ShaderRegister`) is self-consistent alone but has no
-  benefit without Stage B, and Stage B needs a fork-native map of upstream's
-  monolith `pipeline/host.rs` onto fork's split `pipeline/` modules plus
-  in-game validation (root-arg persistence bugs are silent corruption).
-  Revisit with a playtest slot.
+  constant diffing in `draw.rs`). Ported fork-adapted and validated
+  2026-12-10, then reverted whole: full-corpus `translate --pipelines`
+  against old/new exes showed identical translation outcomes but 8,314 new
+  `CreatePipelineState` E_INVALIDARG failures on this machine (RTX 5060,
+  driver 621.47; PR author measured success on 617.42). Isolation runs
+  pinned it to canonical static-sampler registers in DXIL/PSV0 themselves
+  (unified off, old flags, double-lower-only, PSV0/dx.resources
+  register-sorting all still failed; sequential emit restored the old
+  baseline exactly): this driver rejects non-dense static sampler registers
+  at PSO creation. Revisit only if a later driver accepts them (retest:
+  `translate --pipelines` failure count must return to the old baseline).
 - **#5478 mesh lowering + t252 shift packing + IR passes**: 9,877 lines; the
   t252 piece (pack raw-view shifts into `t252` bits 28..29, drop the
   `SLOT_SHIFTS` load) is interleaved with the mesh-lowering rework and a new
   `known_u32_max` bounds analysis, so it cannot be sliced cleanly. Needs a
-  dedicated multi-commit port with corpus DXIL A/B per stage.
+  dedicated multi-commit port with corpus DXIL A/B per stage. Reassessed
+  2026-12-10: fork's `emit/bitcode/opt.rs` has since split (subfolder) and
+  gained fork additions, so even the opt-pass hunks do not apply; port
+  hunk-by-hunk with upstream's interpreter tests (`buffer_tests.rs` +2,224
+  lines) alongside, validating IR-count deltas against the corpus baseline
+  (40,632,602 IR instructions, 26,148 programs) before any in-game A/B.
+- **#5629 FG midpoint pacer**: DONE (fork-adapted `dlssfg/midframe.rs`).
+  Default off on native Windows; opt in with `LARP_FG_MIDFRAME=1`, promote
+  only on A/B confirmation (see `docs/environment-variables.md`).
 - **#5475 RT replacement shaders at -O3**: wholesale replacement-shader
   rewrites (10k lines deleted) against runtime-coupled fork replacements
   (heap-variant builds); upstream sources cannot be dropped in safely.
