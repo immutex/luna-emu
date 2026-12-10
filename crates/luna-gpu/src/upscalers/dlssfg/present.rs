@@ -83,6 +83,75 @@ pub(super) fn switch(
     wanted
 }
 
+/// The picture without the interface (`crate::hudless`) that a generator
+/// which moves all it is given gets in place of the title's `kept`, so the
+/// interface can be put back over its frames, unmoved
+/// ([`crate::mvfg::interface`]). [`takes_hudless`] decides.
+fn bare_picture<'a>(
+    hudless: Option<&'a ID3D12Resource>,
+    kept: &ID3D12Resource,
+    ready: impl FnOnce() -> bool,
+) -> Option<&'a ID3D12Resource> {
+    // SAFETY: live resources.
+    hudless.filter(|h| unsafe { takes_hudless(&h.GetDesc(), &kept.GetDesc(), ready) })
+}
+
+/// Whether the picture without the interface (`hudless`) goes to the
+/// generator in place of the title's (`kept`). The two must have the same
+/// size and format, because the pass that puts the interface back reads
+/// them at the same pixels. `ready` says whether that pass can run. It is
+/// asked last, because its first call compiles the pass's shader.
+fn takes_hudless(
+    hudless: &D3D12_RESOURCE_DESC,
+    kept: &D3D12_RESOURCE_DESC,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    (hudless.Width, hudless.Height, hudless.Format) == (kept.Width, kept.Height, kept.Format)
+        && ready()
+}
+
+#[cfg(test)]
+#[test]
+fn takes_hudless_only_when_it_matches_the_picture_and_the_interface_pass_can_run() {
+    use std::cell::Cell;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    let kept = D3D12_RESOURCE_DESC {
+        Width: 3840,
+        Height: 2160,
+        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+        ..Default::default()
+    };
+    assert!(takes_hudless(&kept, &kept, || true));
+    assert!(!takes_hudless(&kept, &kept, || false));
+
+    let asked = Cell::new(false);
+    let ask = || {
+        asked.set(true);
+        true
+    };
+    for other in [
+        D3D12_RESOURCE_DESC {
+            Width: 1920,
+            ..kept
+        },
+        D3D12_RESOURCE_DESC {
+            Height: 1080,
+            ..kept
+        },
+        D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ..kept
+        },
+    ] {
+        assert!(!takes_hudless(&other, &kept, ask));
+    }
+    assert!(
+        !asked.get(),
+        "a picture that does not match must not compile the interface pass"
+    );
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -300,12 +369,9 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        let ditto = context.library() == crate::ffx::Library::Ditto;
+                        let ready = || ditto && crate::mvfg::interface_ready();
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -340,10 +406,16 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // MVFG moves all it is given, the interface too. As with
+                        // DittoSR, it is given the picture without the interface,
+                        // and the interface is put back over each generated frame,
+                        // unmoved ([`crate::mvfg::interface`]).
+                        let ready = crate::mvfg::interface_ready;
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -354,6 +426,23 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare)
+                            && let Err(why) = crate::mvfg::interface(
+                                list,
+                                &pictures.kept,
+                                bare,
+                                &pictures.generated,
+                                size,
+                                format,
+                            )
+                        {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!(
+                                    "MVFG frame generation: the interface not put back ({why})"
+                                );
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
