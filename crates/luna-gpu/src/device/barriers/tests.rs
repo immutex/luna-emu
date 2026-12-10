@@ -554,3 +554,75 @@ fn warp_accepts_scoped_enhanced_twin_barriers() {
             .expect("D3D12 list with scoped enhanced twin barriers closes cleanly");
     }
 }
+
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn clamp_before_buffer_barrier_closes_cleanly_on_d3d12() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    // SAFETY: plain D3D12 device, buffer, and enhanced-barrier command list smoke test.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
+        let device = device.expect("device");
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf,
+            )
+            .expect("CreateCommittedResource");
+        let buf = buf.expect("buffer");
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .expect("CreateCommandAllocator");
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .expect("CreateCommandList");
+        let list7: ID3D12GraphicsCommandList7 = list.cast().expect("ID3D12GraphicsCommandList7");
+        let barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(SYNC_ALL as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(SYNC_COMPUTE_SHADING as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ACCESS_COMMON as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(ACCESS_SHADER_RESOURCE as i32),
+            pResource: std::mem::transmute_copy(&buf),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &barrier,
+            },
+        };
+        list7.Barrier(&[group]);
+        list7
+            .Close()
+            .expect("list7.Close() failed after clamp_before buffer barrier");
+    }
+}

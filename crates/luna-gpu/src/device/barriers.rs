@@ -86,9 +86,10 @@
 #[cfg(feature = "diagnostics")]
 use luna_core::LockOrPoison as _;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -1526,6 +1527,99 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Whether `shadow` may be placed in the aliased pool heap (`crate::poolheap`),
+/// where another resource can share the same heap memory; targeted buffer or
+/// UAV barriers on `shadow.buffer` alone would not order aliasing neighbors, so
+/// callers fall back to a global/NULL barrier.
+pub(crate) fn shadow_in_poolheap(shadow: &crate::shadow::Shadow) -> bool {
+    if !crate::cardmem::share_pool() || !shadow.owned() || shadow.window() {
+        return false;
+    }
+    let (start, len) = shadow.span();
+    crate::regions::pool_range_of(start as usize).is_some()
+        || !crate::regions::in_taken(start as usize, len as usize)
+}
+
+/// Records targeted legacy UAV barriers for the deduplicated set of
+/// `shadow.buffer` resources in `shadows`. Falls back to a single NULL UAV
+/// barrier if any shadow may reside in the aliased pool heap
+/// ([`shadow_in_poolheap`]).
+pub(crate) fn record_uav_barriers_for_shadows<'a>(
+    list: &ID3D12GraphicsCommandList,
+    shadows: impl IntoIterator<Item = &'a crate::shadow::Shadow>,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    };
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut seen: Vec<*mut core::ffi::c_void> = Vec::new();
+    let mut any_pooled = false;
+    for shadow in shadows {
+        if shadow_in_poolheap(shadow) {
+            any_pooled = true;
+            break;
+        }
+        let raw = shadow.buffer.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            barriers.push(crate::host::uav_barrier_for(&shadow.buffer));
+        }
+    }
+    if any_pooled {
+        // SAFETY: an open list; NULL UAV barrier orders all UAV writes including aliased pool heaps.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+        return;
+    }
+    if !barriers.is_empty() {
+        // SAFETY: an open list; every resource borrowed by `barriers` is held live by `shadows`.
+        unsafe {
+            list.ResourceBarrier(&barriers);
+        }
+    }
+}
+
+/// Records a targeted buffer barrier on `resource` before the indirect-argument
+/// clamp compute shader reads it (`crate::indirect::bound_split` /
+/// `record_check`): syncs any prior writer of the indirect argument buffer to
+/// `SYNC_COMPUTE_SHADING` / `ACCESS_SHADER_RESOURCE` without widening every
+/// normal `SYNC_EXECUTE_INDIRECT` title barrier.
+pub(crate) fn clamp_before(list: &HostList, resource: &ID3D12Resource) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| {
+            "wait (ours, before a clamp): buffer sync ALL>COMPUTE_SHADING access COMMON>SHADER_RESOURCE"
+                .to_owned()
+        });
+        recorded(list, stats::SITE_CLAMP_BEFORE);
+        crate::passes::by(stats::SITE_CLAMP_BEFORE);
+    }
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(SYNC_ALL as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(SYNC_COMPUTE_SHADING as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(ACCESS_COMMON as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(ACCESS_SHADER_RESOURCE as i32),
+        // SAFETY: borrowed pointer; the barrier never releases it and `resource` outlives `Barrier`.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: &barrier,
+        },
+    };
+    // SAFETY: an open list; `barrier` and `resource` live through the call.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -2171,6 +2265,7 @@ pub(crate) mod stats {
     pub(crate) const SYNC_420: usize = 23;
     pub(crate) const SITE_CLAMP_AFTER: usize = 24;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    pub(crate) const SITE_CLAMP_BEFORE: usize = 35;
     pub(crate) const UNORDERED_INDIRECT: usize = 25;
     pub(crate) const UNORDERED_OTHER: usize = 26;
     pub(crate) const ANY_ACCESS: usize = 27;
@@ -2180,7 +2275,7 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
