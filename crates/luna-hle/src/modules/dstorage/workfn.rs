@@ -1,0 +1,69 @@
+use super::command::*;
+use super::queue::*;
+use super::request::*;
+use super::workers::*;
+
+/// Staging bytes a request holds while it runs: what it buffers between
+/// the file and the destination. Plain file reads have a bounce buffer too;
+/// zlib before BCPack also holds the inflated source alongside the input.
+pub(super) fn staging_bytes(request: &Request) -> u64 {
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
+}
+
+/// Notifies `luna_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding the scheduler lock.
+pub(super) fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        luna_gpu::mips::landed(into, false);
+    }
+}
+
+/// Ends a queue: what was not started is dropped, and this waits for the
+/// reads already running (they write title memory).
+pub(super) fn close_lane(id: u64) {
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut dropped = Vec::new();
+    let mut lanes = scheduler.lock();
+    let Lanes {
+        lanes: queues,
+        destinations,
+        ..
+    } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
+        return;
+    };
+    lane.closed = true;
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
+    }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
+    lane.statuses.clear(); // releases their arrays
+    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes = scheduler
+            .finished
+            .wait(lanes)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    lanes.lanes.remove(&id);
+    scheduler.finished.notify_all();
+    drop(lanes);
+    for into in dropped {
+        luna_gpu::mips::landed(into, false);
+    }
+}
