@@ -679,66 +679,106 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// Coalesces contiguous `(tile, tiles, heap_offset)` runs within one
+/// `(resource, heap)` group. For NULL unmaps (`has_heap == false`), adjacent
+/// resource tile runs merge directly; for heap maps, adjacent resource tiles
+/// whose heap offsets are also contiguous merge.
+fn coalesce_runs(runs: &mut Vec<(u32, u32, u32)>, has_heap: bool) {
+    if runs.len() <= 1 {
+        return;
+    }
+    let mut w = 0usize;
+    for r in 1..runs.len() {
+        let (tile, tiles, off) = runs[r];
+        let contiguous_res = runs[w].0.checked_add(runs[w].1) == Some(tile);
+        let contiguous_heap = !has_heap || runs[w].2.checked_add(runs[w].1) == Some(off);
+        if contiguous_res && contiguous_heap {
+            runs[w].1 += tiles;
+        } else {
+            w += 1;
+            runs[w] = (tile, tiles, off);
+        }
+    }
+    runs.truncate(w + 1);
+}
+
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
+/// with contiguous tile runs coalesced into single region/range entries.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| {
+    #[derive(Default)]
+    struct Scratch {
+        runs: Vec<(u32, u32, u32)>,
+        coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+        sizes: Vec<D3D12_TILE_REGION_SIZE>,
+        flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+        offsets: Vec<u32>,
+        counts: Vec<u32>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
+    }
+    let group_key = |o: &Op| {
         (
             o.resource.as_raw() as usize,
             o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize),
         )
     };
-    ops.sort_by_key(key);
-    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = group
-            .iter()
-            .map(|o| D3D12_TILED_RESOURCE_COORDINATE {
-                X: o.tile,
-                Y: 0,
-                Z: 0,
-                Subresource: 0,
-            })
-            .collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> = group
-            .iter()
-            .map(|o| D3D12_TILE_REGION_SIZE {
-                NumTiles: o.tiles,
-                UseBox: false.into(),
-                ..Default::default()
-            })
-            .collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| {
-                if o.heap.is_some() {
-                    D3D12_TILE_RANGE_FLAG_NONE
-                } else {
-                    D3D12_TILE_RANGE_FLAG_NULL
-                }
-            })
-            .collect();
-        let offsets: Vec<u32> = group
-            .iter()
-            .map(|o| o.heap.as_ref().map_or(0, |h| h.1))
-            .collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
+    ops.sort_unstable_by_key(|o| (group_key(o), o.tile));
+    SCRATCH.with_borrow_mut(|s| {
+        for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
+            let has_heap = group[0].heap.is_some();
+            s.runs.clear();
+            s.runs.extend(
+                group
+                    .iter()
+                    .map(|o| (o.tile, o.tiles, o.heap.as_ref().map_or(0, |h| h.1))),
             );
+            coalesce_runs(&mut s.runs, has_heap);
+            let flag = if has_heap {
+                D3D12_TILE_RANGE_FLAG_NONE
+            } else {
+                D3D12_TILE_RANGE_FLAG_NULL
+            };
+            s.coords.clear();
+            s.sizes.clear();
+            s.flags.clear();
+            s.offsets.clear();
+            s.counts.clear();
+            for &(tile, tiles, off) in &s.runs {
+                s.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    X: tile,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                });
+                s.sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: tiles,
+                    UseBox: false.into(),
+                    ..Default::default()
+                });
+                s.flags.push(flag);
+                s.offsets.push(off);
+                s.counts.push(tiles);
+            }
+            let n = s.runs.len() as u32;
+            // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
+            // in the buffer and the heap ranges in the heap (pieces of it).
+            unsafe {
+                queue.UpdateTileMappings(
+                    &group[0].resource,
+                    n,
+                    Some(s.coords.as_ptr()),
+                    Some(s.sizes.as_ptr()),
+                    group[0].heap.as_ref().map(|h| &h.0),
+                    n,
+                    Some(s.flags.as_ptr()),
+                    Some(s.offsets.as_ptr()),
+                    Some(s.counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
         }
-    }
+    });
 }
 
 /// A class's counts for the ray-tracing report.
@@ -809,7 +849,18 @@ mod span_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_PRESSURE_US, IDLE_US, idle_timeout_us};
+    use super::{IDLE_PRESSURE_US, IDLE_US, coalesce_runs, idle_timeout_us};
+
+    #[test]
+    fn coalesce_runs_merges_contiguous_null_and_heap_tiles() {
+        let mut null_runs = vec![(0, 16, 0), (16, 16, 0), (32, 16, 0), (64, 16, 0)];
+        coalesce_runs(&mut null_runs, false);
+        assert_eq!(null_runs, vec![(0, 48, 0), (64, 16, 0)]);
+
+        let mut heap_runs = vec![(0, 16, 100), (16, 16, 116), (32, 16, 200), (48, 16, 216)];
+        coalesce_runs(&mut heap_runs, true);
+        assert_eq!(heap_runs, vec![(0, 32, 100), (32, 32, 200)]);
+    }
 
     #[test]
     fn idle_timeout_shortens_under_vram_pressure() {
