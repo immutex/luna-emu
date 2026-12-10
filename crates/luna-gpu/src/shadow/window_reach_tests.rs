@@ -140,3 +140,40 @@ fn a_mirrored_registration_over_a_taken_buffer_lets_it_go() {
     );
     assert!(!touches_taken(taken as usize, 0x2000));
 }
+
+/// A taken registration over a live mirrored buffer's range (the proxy
+/// allocator handing the range out again at a DLSS level change) leaves
+/// the mirrored entry standing, and asks inside the overlap find it, not
+/// the taken copy whose bytes are never refreshed.
+#[test]
+fn a_taken_registration_over_a_mirrored_buffer_leaves_it_holding() {
+    const BASE: u64 = 0x7e00_0400_0000;
+    super::registry::insert(
+        0xE010,
+        BASE + 0x800,
+        0x3000,
+        super::registry::Registered::Mirrored,
+    );
+    assert!(take((BASE + 0x1000) as usize, 0x2000));
+    super::registry::insert(
+        0xE011,
+        BASE + 0x1000,
+        0x2000,
+        super::registry::Registered::Taken(true),
+    );
+    let map = super::registry::buffers();
+    // Inside the overlap: the mirrored buffer holds, not the taken one.
+    assert_eq!(
+        super::nullpage::holding(&map, BASE + 0x1800, BASE + 0x1900),
+        Some((BASE + 0x800, 0xE010))
+    );
+    let (key, _, _) = super::nullpage::holding_span(&map, BASE + 0x1800, BASE + 0x1900)
+        .expect("a holder for the overlap ask");
+    assert_eq!(key, (BASE + 0x800, 0xE010));
+    // An ask held by both still finds the mirrored buffer.
+    assert_eq!(
+        super::nullpage::holding(&map, BASE + 0x1000, BASE + 0x3000),
+        Some((BASE + 0x800, 0xE010))
+    );
+    assert!(untake((BASE + 0x1000) as usize));
+}

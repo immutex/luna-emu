@@ -248,11 +248,20 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             crate::bufobj::registered_over(start as usize, len as usize);
         }
         if take.is_some() || uploaded {
+            // A taken registration evicts only taken entries: a non-taken
+            // entry it overlaps is a live title buffer the proxy allocator
+            // was handed memory over (`regions::take` cannot see mirrored
+            // buffers), and it is never re-registered when this lands, so
+            // evicting it would leave its views reading the taken copy's
+            // never-refreshed bytes forever. Holder resolution prefers
+            // non-taken entries (`holding_span`), so keeping both is safe.
             let over: Vec<(u64, usize)> = map
                 .range(..(end, 0))
                 .rev()
                 .take(256)
-                .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
+                .filter(|(k, e)| {
+                    e.end > start && (k.1 != resource || uploaded) && (uploaded || e.taken)
+                })
                 .map(|(k, _)| *k)
                 .collect();
             for key in over {

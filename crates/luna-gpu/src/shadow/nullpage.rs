@@ -82,13 +82,30 @@ pub(super) fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Loca
 }
 
 /// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
+/// finds it, among the 64 that start at or below `address`. A non-taken
+/// holder wins over a taken one: overlapping entries of both classes
+/// arise when a taken buffer was registered over a live title buffer's
+/// range (its release was never seen, so the title buffer was never
+/// re-registered either), and the taken copy's bytes are never refreshed
+/// from title memory — the title buffer's are.
 pub(super) fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k)
+    let mut taken = None;
+    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        if e.end >= end {
+            if e.taken {
+                taken.get_or_insert(*k);
+                continue;
+            }
+            // A taken holder first (nearer start) loses to this one only
+            // when it started strictly inside this buffer's range; at the
+            // same start the first holder in table order stands, as before.
+            return Some(match taken {
+                Some(t) if t.0 == k.0 => t,
+                _ => *k,
+            });
+        }
+    }
+    taken
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -119,23 +136,38 @@ pub(super) fn holding_span(
     address: u64,
     end: u64,
 ) -> Option<((u64, usize), u64, u64)> {
+    let until = || {
+        map.range((
+            std::ops::Bound::Excluded((address, usize::MAX)),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
+    };
     let mut from = None;
     let mut passed = 0;
+    let mut taken: Option<(u64, usize)> = None;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-        let from = *from.get_or_insert(k.0);
-        if e.end >= end {
-            let until = map
-                .range((
-                    std::ops::Bound::Excluded((address, usize::MAX)),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+        let first = *from.get_or_insert(k.0);
+        if e.end >= end && !e.taken {
+            // As [`holding`]: a taken holder at the same start stands.
+            if let Some(t) = taken
+                && t.0 == k.0
+            {
+                return Some((t, address, address + 1));
+            }
+            return Some((*k, first.max(passed), until()));
+        }
+        if e.end >= end && taken.is_none() {
+            taken = Some(*k);
         }
         passed = passed.max(e.end);
     }
-    None
+    // A taken holder: the span covers this ask alone. A later non-taken
+    // entry below it might cover a shorter ask at a nearby address, so
+    // no wider span guarantees the same holder (kept answers are only
+    // taken for fed entries, which are never taken, so this costs none).
+    taken.map(|k| (k, address, address + 1))
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
