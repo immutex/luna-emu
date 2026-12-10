@@ -262,19 +262,22 @@ pub(super) fn direct_uav_copy(size: u64) -> Option<(ID3D12Resource, *mut u8, u64
 }
 
 /// Copies `[src, src + len)` from title memory into write-combined `dst`,
-/// zeroing if unreadable.
+/// zeroing if unreadable. Parts inside foreign taken buffers are put to 0
+/// after the copy (`regions::zero_foreign_taken`).
 pub(super) fn copy_title_to_direct(src: u64, dst: *mut u8, len: usize) {
     if len == 0 {
         return;
     }
-    if crate::safecopy::copy_known(src as *const u8, dst, len) {
-        return;
+    if !crate::safecopy::copy_known(src as *const u8, dst, len) {
+        // SAFETY: `dst` points to `len` writable bytes of mapped `GPU_UPLOAD` memory.
+        let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        if !crate::host::read_title(src as *const u8, into) {
+            into.fill(0);
+        }
     }
     // SAFETY: `dst` points to `len` writable bytes of mapped `GPU_UPLOAD` memory.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-    if !crate::host::read_title(src as *const u8, into) {
-        into.fill(0);
-    }
+    crate::regions::zero_foreign_taken(into, src as usize, src as usize);
 }
 
 /// Direct `GPU_UPLOAD` write for a non-readback `taken` or `bufobj` shadow:
@@ -294,6 +297,11 @@ pub(super) fn owned_upload_direct(shadow: &Arc<Shadow>, why: Upload) {
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
+                crate::regions::zero_foreign_taken(
+                    &mut beside,
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
                 // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
                 wc_sfence();
@@ -338,6 +346,14 @@ pub(super) fn owned_upload_direct_bufobj_written(
         let readable =
             crate::safecopy::copy_known(shadow.start as *const u8, cur.as_mut_ptr(), len)
                 || crate::host::read_title(shadow.start as *const u8, cur);
+        if readable {
+            // Zeroed before the diff, so the mirror holds what the card holds.
+            crate::regions::zero_foreign_taken(
+                &mut cur[..len],
+                shadow.start as usize,
+                shadow.start as usize,
+            );
+        }
         let mut mirror = shadow.bufobj_mirror.lock_or_poison();
         let dirty_len: usize;
         if !readable {
@@ -461,6 +477,13 @@ pub(super) fn owned_upload_bufobj_written(
             let (cur, spans) = &mut *cell.borrow_mut();
             cur.resize(len, 0);
             let readable = crate::host::read_title(shadow.start as *const u8, cur);
+            if readable {
+                crate::regions::zero_foreign_taken(
+                    &mut cur[..len],
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
+            }
             let mut mirror = shadow.bufobj_mirror.lock_or_poison();
             if !readable {
                 if let Some(old) = mirror.take() {
@@ -633,6 +656,11 @@ pub(super) fn owned_upload_held(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
+                crate::regions::zero_foreign_taken(
+                    &mut beside,
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
             }
@@ -641,6 +669,11 @@ pub(super) fn owned_upload_held(
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
+                crate::regions::zero_foreign_taken(
+                    into,
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -652,11 +685,22 @@ pub(super) fn owned_upload_held(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
+                crate::regions::zero_foreign_taken(
+                    &mut beside,
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
+            } else {
+                crate::regions::zero_foreign_taken(
+                    into,
+                    shadow.start as usize,
+                    shadow.start as usize,
+                );
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;

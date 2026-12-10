@@ -1,6 +1,5 @@
-use super::update::foreign_taken_parts;
 use super::winlookup::window_reach;
-use crate::regions::{take, taken_ranges_meeting, touches_taken, untake};
+use crate::regions::{foreign_taken_parts, take, taken_ranges_meeting, touches_taken, untake};
 
 /// Whether an ask through a window would be said as reading a taken
 /// buffer, as `loose` decides it.

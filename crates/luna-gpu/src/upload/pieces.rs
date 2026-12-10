@@ -998,6 +998,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
+    // Parts inside foreign taken buffers are that buffer's initial
+    // (recycled) bytes, not this piece's data: put them to 0.
+    crate::regions::zero_foreign_taken(into, system, system);
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s

@@ -940,6 +940,46 @@ pub(crate) fn taken_ranges_meeting(at: usize, len: usize) -> Vec<(usize, usize)>
     OWNED.taken_ranges_meeting(at, len)
 }
 
+/// The parts of `[from, to)` inside taken buffers that are not the copy's
+/// own (whose start is `own_start`), clipped to the range, in the order
+/// given. Title bytes there are a taken buffer's initial data, not the
+/// bytes of the buffer being filled: fills put 0 there instead (the
+/// level-change stall: views read recycled contents as data — dispatch
+/// counts among it).
+pub(crate) fn foreign_taken_parts(
+    from: usize,
+    to: usize,
+    taken: &[(usize, usize)],
+    own_start: usize,
+) -> Vec<(usize, usize)> {
+    taken
+        .iter()
+        .filter(|&&(s, _)| s != own_start)
+        .filter_map(|&(s, e)| {
+            let (a, b) = (s.max(from), e.min(to));
+            (a < b).then_some((a, b))
+        })
+        .collect()
+}
+
+/// Zeroes the parts of `buf` (title `[start, start + buf.len())`) inside
+/// taken buffers other than the one at `own_start`: a fill from title
+/// memory puts a taken buffer's initial (recycled) bytes there, not the
+/// filled buffer's data.
+pub(crate) fn zero_foreign_taken(buf: &mut [u8], start: usize, own_start: usize) {
+    if buf.is_empty() {
+        return;
+    }
+    for (a, b) in foreign_taken_parts(
+        start,
+        start + buf.len(),
+        &taken_ranges_meeting(start, buf.len()),
+        own_start,
+    ) {
+        buf[a - start..b - start].fill(0);
+    }
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.

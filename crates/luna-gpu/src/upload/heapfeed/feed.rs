@@ -258,16 +258,21 @@ pub(super) fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 pub(super) fn take(src: usize, dst: *mut u8, len: usize) {
-    if crate::safecopy::copy_known(src as *const u8, dst, len) {
-        return;
+    if !crate::safecopy::copy_known(src as *const u8, dst, len) {
+        count(FAULTED, 1);
+        // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
+        // by this thread under the feed's lock.
+        let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        if !crate::host::read_title(src as *const u8, into) {
+            into.fill(0);
+        }
     }
-    count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // Parts inside taken buffers are a taken buffer's initial (recycled)
+    // bytes, not the heap's: put them to 0 rather than feed them to views
+    // of the heap (`regions::zero_foreign_taken`).
+    // SAFETY: `dst` is mapped upload memory of `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-    if !crate::host::read_title(src as *const u8, into) {
-        into.fill(0);
-    }
+    crate::regions::zero_foreign_taken(into, src, usize::MAX);
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same

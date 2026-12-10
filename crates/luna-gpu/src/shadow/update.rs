@@ -365,7 +365,7 @@ impl super::Shadow {
         // left a frame at 180-330 ms of GPU work that way). The parts
         // outside taken buffers are copied as usual.
         let foreign: Vec<(usize, usize)> = if !self.fed && self.uploaded.is_none() {
-            foreign_taken_parts(
+            crate::regions::foreign_taken_parts(
                 from,
                 to,
                 &crate::regions::taken_ranges_meeting(from, to - from),
@@ -401,23 +401,4 @@ impl super::Shadow {
         }
         copied
     }
-}
-
-/// The parts of `[from, to)` inside taken buffers that are not the copy's
-/// own (whose start is `own_start`), clipped to the range, in the order
-/// given.
-pub(super) fn foreign_taken_parts(
-    from: usize,
-    to: usize,
-    taken: &[(usize, usize)],
-    own_start: usize,
-) -> Vec<(usize, usize)> {
-    taken
-        .iter()
-        .filter(|&&(s, _)| s != own_start)
-        .filter_map(|&(s, e)| {
-            let (a, b) = (s.max(from), e.min(to));
-            (a < b).then_some((a, b))
-        })
-        .collect()
 }
