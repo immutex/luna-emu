@@ -168,6 +168,7 @@ pub(super) fn detile(
     offset: u64,
     bytes: &[u8],
     cpu: bool,
+    capped: bool,
     image: Option<&(luna_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
@@ -209,7 +210,9 @@ pub(super) fn detile(
             }
         }
     }
-    if pieces.is_empty() {
+    // A capped change's read may cover only levels the cap skipped: no
+    // pieces then is not misplaced (`new.0 > shift`: it starts past level 0).
+    if pieces.is_empty() && !(capped && new.0 > shift) {
         d.misplaced = true;
         return d;
     }

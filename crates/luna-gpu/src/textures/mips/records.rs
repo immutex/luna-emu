@@ -9,6 +9,108 @@ use super::store::*;
 use super::types::*;
 use super::*;
 
+const MIN_MAX_TEX_DIM: u32 = 64;
+
+fn parse_max_tex_dim(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "unlimited" | "uncapped"
+        )
+    {
+        return 0;
+    }
+    trimmed
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v > 0)
+        .map_or(0, |v| v.max(MIN_MAX_TEX_DIM))
+}
+
+/// Optional explicit streamed mip dimension ceiling (`LARP_MAX_TEX_DIM`, off by default).
+fn env_max_tex_dim() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let cap = luna_core::config::env_var("MAX_TEX_DIM")
+            .as_deref()
+            .map_or(0, parse_max_tex_dim);
+        if cap > 0 {
+            tracing::info!(
+                max_dim = cap,
+                "mip handles: opted into streamed mip dimension cap (LARP_MAX_TEX_DIM={cap})"
+            );
+        }
+        cap
+    })
+}
+
+/// The tighter non-zero cap of explicit `LARP_MAX_TEX_DIM` and the dynamic
+/// VRAM pressure governor's cap.
+fn combine_max_tex_dim(env_cap: u32, auto_cap: u32) -> u32 {
+    match (env_cap, auto_cap) {
+        (0, 0) => 0,
+        (0, auto_cap) => auto_cap,
+        (env_cap, 0) => env_cap,
+        (env_cap, auto_cap) => env_cap.min(auto_cap),
+    }
+}
+
+/// Active streamed mip dimension ceiling combining `LARP_MAX_TEX_DIM` and
+/// the dynamic VRAM pressure governor.
+fn max_tex_dim() -> u32 {
+    combine_max_tex_dim(env_max_tex_dim(), crate::cardmem::auto_max_tex_dim())
+}
+
+/// The starting mip level clamped so the texture at it fits `max_dim` in
+/// both dimensions (`requested_first` unchanged when uncapped or exempt:
+/// cpu-read, shifted, 3D, or single-mip textures).
+#[allow(clippy::too_many_arguments)]
+fn clamped_first_mip(
+    width: u32,
+    height: u32,
+    mips: u32,
+    requested_first: u32,
+    max_dim: u32,
+    cpu_read: bool,
+    shifted: bool,
+    is_3d: bool,
+) -> u32 {
+    if max_dim == 0 || cpu_read || shifted || is_3d || mips <= 1 {
+        return requested_first;
+    }
+    let mut first = requested_first.min(mips.saturating_sub(1));
+    while first + 1 < mips {
+        let w = width.checked_shr(first).unwrap_or(0).max(1);
+        let h = height.checked_shr(first).unwrap_or(0).max(1);
+        if w <= max_dim && h <= max_dim {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
+fn effective_first_with_cap(r: &Record, requested_first: u32, max_dim: u32) -> u32 {
+    if max_dim == 0 {
+        return requested_first;
+    }
+    let Some(shape) = crate::texevents::handle_shape(&r.key, 0) else {
+        return requested_first;
+    };
+    let d = &shape.layout().desc;
+    clamped_first_mip(
+        d.width,
+        d.height,
+        d.mips,
+        requested_first,
+        max_dim,
+        r.range.cpu_read,
+        r.range.shifted,
+        d.dimension == luna_formats::texture::Dimension::Tex3d,
+    )
+}
+
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own. Returns the newly allocated (non-found) `Hosted` so
@@ -19,6 +121,7 @@ pub(super) fn open_change(
     r: &mut Record,
     first: u32,
     new: (u32, u32),
+    capped: bool,
 ) -> Option<Arc<Hosted>> {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name {
@@ -51,6 +154,7 @@ pub(super) fn open_change(
         id,
         first,
         new,
+        capped,
         shape,
         hosted,
         open: 0,
@@ -102,12 +206,20 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
+    let first = {
+        let cap = max_tex_dim();
+        let first = effective_first_with_cap(&record, range.first, cap);
+        record.target = first;
+        first
+    };
+    let capped = first > range.first;
     with_mips(|m| {
         open_change(
             &mut m.store,
             &mut record,
-            range.first,
-            (range.first, mips.max(range.first)),
+            first,
+            (first, mips.max(first)),
+            capped,
         );
         insert(m, record)
     })
@@ -184,8 +296,16 @@ pub fn set_levels(handle: u64, first: u32) {
             return None;
         };
         let before = r.target;
+        let capped_first = effective_first_with_cap(r, first, max_tex_dim());
+        let capped = capped_first > first;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        let fresh = open_change(&mut m.store, r, first, (first, before.max(first)));
+        let fresh = open_change(
+            &mut m.store,
+            r,
+            capped_first,
+            (capped_first, before.max(capped_first)),
+            capped,
+        );
         // Shrinks issue no storage reads (`read_done` never runs), so pre-create
         // the host texture here outside `with_mips` instead of stalling `mips_send`.
         (first >= before).then_some(fresh).flatten()
@@ -363,4 +483,83 @@ pub fn release(handle: u64) {
         }
         free(m, handle);
     });
+}
+
+#[cfg(test)]
+mod max_tex_dim_tests {
+    use super::{clamped_first_mip, combine_max_tex_dim, parse_max_tex_dim};
+
+    #[test]
+    fn parse_max_tex_dim_values() {
+        assert_eq!(parse_max_tex_dim("0"), 0);
+        assert_eq!(parse_max_tex_dim("off"), 0);
+        assert_eq!(parse_max_tex_dim("uncapped"), 0);
+        assert_eq!(parse_max_tex_dim(""), 0);
+        assert_eq!(parse_max_tex_dim("2048"), 2048);
+        assert_eq!(parse_max_tex_dim(" 1024 "), 1024);
+        assert_eq!(parse_max_tex_dim("512"), 512);
+        assert_eq!(parse_max_tex_dim("16"), 64);
+        assert_eq!(parse_max_tex_dim("junk"), 0);
+    }
+
+    #[test]
+    fn combine_takes_the_tighter_nonzero_cap() {
+        assert_eq!(combine_max_tex_dim(0, 0), 0);
+        assert_eq!(combine_max_tex_dim(0, 1024), 1024);
+        assert_eq!(combine_max_tex_dim(2048, 0), 2048);
+        assert_eq!(combine_max_tex_dim(2048, 1024), 1024);
+        assert_eq!(combine_max_tex_dim(512, 2048), 512);
+    }
+
+    #[test]
+    fn clamped_first_mip_walks_down_until_the_texture_fits() {
+        // 4096x2048, 12 mips: cap 2048 -> level 1 (2048x1024); cap 512 -> level 3 (512x256).
+        assert_eq!(
+            clamped_first_mip(4096, 2048, 12, 0, 2048, false, false, false),
+            1
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 2048, 12, 0, 512, false, false, false),
+            3
+        );
+        // Already fits: unchanged. Requested level kept when deeper than the cap needs.
+        assert_eq!(
+            clamped_first_mip(1024, 1024, 11, 0, 2048, false, false, false),
+            0
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 2048, 12, 2, 2048, false, false, false),
+            2
+        );
+        // Never past the last level.
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 4, 0, 64, false, false, false),
+            3
+        );
+    }
+
+    #[test]
+    fn clamped_first_mip_exemptions() {
+        // Uncapped, cpu-read, shifted, 3D and single-mip textures keep the request.
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 12, 0, 0, false, false, false),
+            0
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 12, 0, 512, true, false, false),
+            0
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 12, 0, 512, false, true, false),
+            0
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 12, 0, 512, false, false, true),
+            0
+        );
+        assert_eq!(
+            clamped_first_mip(4096, 4096, 1, 0, 512, false, false, false),
+            0
+        );
+    }
 }

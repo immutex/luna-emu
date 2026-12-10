@@ -76,6 +76,10 @@ pub(super) struct Change {
     /// The title levels it brings, `[from, to)`: those the handle did not
     /// hold before it (none for a drop).
     pub(super) new: (u32, u32),
+    /// Whether `first` was clamped down the mip chain (`first > requested`) by
+    /// the tex-dim cap when this change opened: detiling then does not flag a
+    /// read covering only the skipped top levels as misplaced.
+    pub(super) capped: bool,
     /// The texture of its levels; none where the layout library does not
     /// know the description, or the host makes no such texture.
     pub(super) shape: Option<Arc<Shape>>,

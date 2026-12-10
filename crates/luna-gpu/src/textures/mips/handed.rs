@@ -78,6 +78,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 0,
                 bytes,
                 false,
+                false,
                 None,
                 LOADED_BYTES,
                 false,

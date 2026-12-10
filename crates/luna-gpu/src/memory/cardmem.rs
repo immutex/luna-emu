@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -282,6 +282,10 @@ static OVER_TARGET: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_VRAM: AtomicU64 = AtomicU64::new(0);
 static STREAM_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// Dynamic mip dimension cap managed by [`DynamicGovernor`] (`0`, `2048`, `1024`, `512`).
+static AUTO_MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
+/// Active 4-stage governor level (`0..=4`).
+static DYNAMIC_STAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Adapter physical-memory threshold below which automatic low-VRAM texture
 /// detail scaling is active (10 GiB, matching `crate::pager::auto_stream_budget`).
@@ -350,6 +354,128 @@ const fn is_low_vram_for_auto_drop(physical: u64, card_budget: u64) -> bool {
     (physical > 0 && physical < LOW_VRAM_PHYSICAL)
         || (card_budget > 0 && card_budget < LOW_VRAM_BUDGET)
 }
+
+const MAX_DYNAMIC_STAGE: u32 = 4;
+const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
+const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
+const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
+const SOFT_OVER_TARGET_COOLDOWN: Duration = Duration::from_secs(6);
+const RECOVERY_HOLD: Duration = Duration::from_secs(15);
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
+const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
+const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
+
+/// The tex-dim cap for a governor `stage` (`0..=4`): `0` healthy, then
+/// `2048`, `1024`, `1024`, `512`. (Texture-drop levels stay with [`AutoDrop`];
+/// the governor owns only the dimension cap, so the two never fight.)
+const fn stage_max_tex_dim(stage: u32) -> u32 {
+    match stage {
+        0 => 0,
+        1 => 2048,
+        2 | 3 => 1024,
+        _ => 512,
+    }
+}
+
+/// 4-stage graduated hysteresis state machine driving [`AUTO_MAX_TEX_DIM`]
+/// from live DXGI VRAM pressure (adapted from MiniXS's dynamic governor;
+/// its texture-drop output is not ported, [`AutoDrop`] owns that here).
+#[derive(Debug, Clone, Copy)]
+struct DynamicGovernor {
+    stage: u32,
+    over_budget_since: Option<Instant>,
+    over_target_since: Option<Instant>,
+    under_recovery_since: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl DynamicGovernor {
+    const fn new() -> Self {
+        Self {
+            stage: 0,
+            over_budget_since: None,
+            over_target_since: None,
+            under_recovery_since: None,
+            last_change: None,
+        }
+    }
+
+    fn reset_sustained(&mut self) {
+        self.over_budget_since = None;
+        self.over_target_since = None;
+        self.under_recovery_since = None;
+    }
+
+    fn cooldown_elapsed(&self, now: Instant, cooldown: Duration) -> bool {
+        self.last_change
+            .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
+    }
+
+    fn step(&mut self, f: Figures, now: Instant) -> Option<(u32, u32, &'static str)> {
+        if f.budget == 0 {
+            self.reset_sustained();
+            return None;
+        }
+        let target = f.target();
+        if f.used > f.budget {
+            self.under_recovery_since = None;
+            self.over_target_since.get_or_insert(now);
+            let since = *self.over_budget_since.get_or_insert(now);
+            if self.stage < MAX_DYNAMIC_STAGE
+                && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
+                && self.cooldown_elapsed(now, HARD_OVER_BUDGET_COOLDOWN)
+            {
+                let old = self.stage;
+                self.stage += 1;
+                self.reset_sustained();
+                self.last_change = Some(now);
+                return Some((old, self.stage, "over DXGI budget"));
+            }
+            return None;
+        }
+        if f.used > target {
+            self.over_budget_since = None;
+            self.under_recovery_since = None;
+            let since = *self.over_target_since.get_or_insert(now);
+            if self.stage < MAX_DYNAMIC_STAGE
+                && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
+                && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
+            {
+                let old = self.stage;
+                self.stage += 1;
+                self.reset_sustained();
+                self.last_change = Some(now);
+                return Some((old, self.stage, "sustained over VRAM target"));
+            }
+            return None;
+        }
+        self.over_budget_since = None;
+        self.over_target_since = None;
+        let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
+        if f.used.saturating_add(recovery_margin) <= f.budget {
+            if self.stage > 0 {
+                let since = *self.under_recovery_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= RECOVERY_HOLD
+                    && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+                {
+                    let old = self.stage;
+                    self.stage -= 1;
+                    self.under_recovery_since = None;
+                    self.last_change = Some(now);
+                    return Some((old, self.stage, "VRAM headroom recovered"));
+                }
+            } else {
+                self.under_recovery_since = None;
+            }
+        } else {
+            // Neutral band (`<= target`, headroom < recovery_margin): hold steady.
+            self.under_recovery_since = None;
+        }
+        None
+    }
+}
+
+static GOVERNOR: Mutex<DynamicGovernor> = Mutex::new(DynamicGovernor::new());
 
 #[derive(Debug, Default)]
 struct AutoDrop {
@@ -542,6 +668,21 @@ fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
             level
         );
     }
+    let gov_changed = {
+        let mut g = GOVERNOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.step(f, now)
+    };
+    if let Some((old, new, reason)) = gov_changed {
+        let dim = stage_max_tex_dim(new);
+        AUTO_MAX_TEX_DIM.store(dim, Relaxed);
+        DYNAMIC_STAGE.store(new, Relaxed);
+        tracing::info!(
+            "card memory: dynamic VRAM stage {old} -> {new} (max_tex_dim={dim}; {reason}; \
+             LARP_AUTO_TEXTURE_DROP=0 to disable)"
+        );
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -578,6 +719,18 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The effective levels below the title's choice (the stricter of the player's
 /// setting and automatic low-VRAM scaling); read at every band the title
 /// chooses.
+/// Dynamic mip dimension cap (`0` when uncapped, else `2048`/`1024`/`512`)
+/// currently requested by the VRAM pressure governor.
+pub(crate) fn auto_max_tex_dim() -> u32 {
+    AUTO_MAX_TEX_DIM.load(Relaxed)
+}
+
+/// Active stage (`0..=4`) of the dynamic VRAM pressure governor.
+#[allow(dead_code)]
+pub(crate) fn dynamic_stage() -> u32 {
+    DYNAMIC_STAGE.load(Relaxed).min(MAX_DYNAMIC_STAGE)
+}
+
 pub fn texture_drop() -> u32 {
     (TEXTURE_DROP
         .load(Relaxed)
@@ -1048,5 +1201,93 @@ mod trim_tests {
         assert!(!parse_trim_cap(Some(" 0 ")));
         assert!(!parse_trim_cap(Some("off")));
         assert!(!parse_trim_cap(Some("false")));
+    }
+}
+
+#[cfg(test)]
+mod governor_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        DynamicGovernor, Figures, HARD_OVER_BUDGET_COOLDOWN, HARD_OVER_BUDGET_HOLD, RECOVERY_HOLD,
+        SOFT_OVER_TARGET_HOLD, stage_max_tex_dim,
+    };
+
+    fn figs(budget: u64, used: u64) -> Figures {
+        Figures {
+            budget,
+            system: budget,
+            used,
+        }
+    }
+
+    #[test]
+    fn stage_policy_maps_all_stages() {
+        assert_eq!(stage_max_tex_dim(0), 0);
+        assert_eq!(stage_max_tex_dim(1), 2048);
+        assert_eq!(stage_max_tex_dim(2), 1024);
+        assert_eq!(stage_max_tex_dim(3), 1024);
+        assert_eq!(stage_max_tex_dim(4), 512);
+        assert_eq!(stage_max_tex_dim(9), 512);
+    }
+
+    #[test]
+    fn governor_steps_up_over_budget_sustained_and_respects_cooldown() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        let over = figs(8 << 30, (8 << 30) + (1 << 20));
+        // First sighting starts the hold clock; nothing yet.
+        assert_eq!(gov.step(over, t0), None);
+        assert_eq!(gov.step(over, t0 + HARD_OVER_BUDGET_HOLD / 2), None);
+        // Hold elapsed: stage 1.
+        let t1 = t0 + HARD_OVER_BUDGET_HOLD;
+        assert_eq!(gov.step(over, t1), Some((0, 1, "over DXGI budget")));
+        // Again over budget right away: cooldown (and a fresh hold) block it.
+        assert_eq!(gov.step(over, t1), None);
+        let t2 = t1 + HARD_OVER_BUDGET_HOLD + HARD_OVER_BUDGET_COOLDOWN;
+        assert_eq!(gov.step(over, t2), Some((1, 2, "over DXGI budget")));
+    }
+
+    #[test]
+    fn governor_steps_up_on_sustained_soft_over_target() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        // used between target (budget - 1/16) and budget.
+        let soft = figs(8 << 30, (8 << 30) - (1 << 20));
+        assert!(soft.used > soft.target() && soft.used <= soft.budget);
+        assert_eq!(gov.step(soft, t0), None);
+        assert_eq!(
+            gov.step(soft, t0 + SOFT_OVER_TARGET_HOLD),
+            Some((0, 1, "sustained over VRAM target"))
+        );
+    }
+
+    #[test]
+    fn governor_recovers_after_sustained_headroom() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        let calm = figs(8 << 30, 1 << 30);
+        gov.stage = 2;
+        // Well under budget but hold not yet elapsed.
+        assert_eq!(gov.step(calm, t0), None);
+        assert_eq!(
+            gov.step(calm, t0 + RECOVERY_HOLD),
+            Some((2, 1, "VRAM headroom recovered"))
+        );
+        // Healthy figures at stage 0: nothing to recover, no step.
+        let mut gov = DynamicGovernor::new();
+        assert_eq!(gov.step(calm, t0 + RECOVERY_HOLD * 4), None);
+    }
+
+    #[test]
+    fn governor_caps_at_max_stage_and_ignores_zero_budget() {
+        let mut gov = DynamicGovernor::new();
+        gov.stage = 4;
+        let t0 = Instant::now();
+        let over = figs(8 << 30, (8 << 30) + (1 << 20));
+        assert_eq!(gov.step(over, t0), None);
+        assert_eq!(gov.step(over, t0 + HARD_OVER_BUDGET_HOLD * 4), None);
+        assert_eq!(gov.stage, 4);
+        assert_eq!(gov.step(figs(0, 0), t0), None);
     }
 }
