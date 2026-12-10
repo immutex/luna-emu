@@ -25,6 +25,12 @@ pub(super) struct Structure {
     pub(super) top: bool,
     /// Built with `ALLOW_UPDATE`.
     pub(super) updatable: bool,
+    /// Host build flags (without `PERFORM_UPDATE`) used when this structure was built,
+    /// checked before permitting an in-place `PERFORM_UPDATE`.
+    pub(super) build_flags: u32,
+    /// Stable signature of the geometry/instance layout used when this structure was built,
+    /// checked before permitting an in-place `PERFORM_UPDATE`.
+    pub(super) geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     pub(super) holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
