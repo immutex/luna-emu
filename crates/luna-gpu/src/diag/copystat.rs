@@ -1454,7 +1454,9 @@ pub(crate) fn log(frames: f64) {
     let seen = WHERE_SEEN.lock_or_poison().take().unwrap_or_default();
     for (rank, (what, (n, us, _))) in by.iter().take(WHERE_COUNT).enumerate() {
         if let Some((text, noted)) = seen.get(what) {
-            tracing::debug!(
+            // Diagnostic build for the level-change stall: at warn so the
+            // binding dumps land in profiling logs (revert to debug after).
+            tracing::warn!(
                 "  where the slowest programs' memory is (timing run) #{}: {what}: {:.2} ms a frame in {:.1} commands \
                  a frame ({noted} noted since the last report; the last one): {text}",
                 rank + 1,

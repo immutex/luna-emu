@@ -2034,7 +2034,7 @@ impl State {
                     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                     let full = seen.len() >= 512;
                     let fresh = match seen.iter_mut().find(|(n, _)| *n == name) {
-                        Some((_, last)) if frame.saturating_sub(*last) > 600 => {
+                        Some((_, last)) if frame.saturating_sub(*last) > 30 => {
                             *last = frame;
                             true
                         }
