@@ -35,3 +35,20 @@ pub(crate) struct Kept {
     /// Kept by address: the frame of its last use plus one.
     pub(super) used: AtomicU64,
 }
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = super::heap::heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::super::host::null_for_retired(
+                &self.view,
+                super::heap::cpu(heap, self.staged.slot),
+                resource,
+            );
+            super::super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
+}

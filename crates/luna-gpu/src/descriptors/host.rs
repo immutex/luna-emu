@@ -39,7 +39,7 @@ use nullview::{
     give_back, null_buffer_view, null_desc_of_sig, null_kind_of_sig, null_sig, null_uav_buffer_raw,
     null_uav_format, unordered_format, write_null,
 };
-pub(super) use nullview::{null_for, null_view};
+pub(super) use nullview::{null_for, null_for_retired, null_view};
 pub(crate) use shifts::Shifts;
 #[cfg(feature = "diagnostics")]
 pub(super) use shifts::shifts_line;

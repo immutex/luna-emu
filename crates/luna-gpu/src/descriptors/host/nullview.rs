@@ -148,9 +148,30 @@ pub(crate) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     write_null(null_desc(view), at);
 }
 
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the dimension.
+pub(crate) fn null_for_retired(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: &ID3D12Resource,
+) {
+    write_null(
+        null_desc_with(view, &|_| {
+            // SAFETY: the staging slot retains this host reference through the descriptor write.
+            unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+        }),
+        at,
+    );
+}
+
 /// [`null_for`]'s descriptor for `view`.
 pub(super) fn null_desc(view: &View) -> NullDesc {
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    null_desc_with(view, &|r: &usize| {
+        crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+    })
+}
+
+fn null_desc_with(view: &View, is_buffer: &dyn Fn(&usize) -> bool) -> NullDesc {
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
