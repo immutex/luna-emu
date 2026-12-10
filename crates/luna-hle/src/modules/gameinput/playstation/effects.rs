@@ -33,7 +33,9 @@ pub(super) fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Six hex digits and nothing else: so each pair below is cut between
+    // characters, and `from_str_radix` is given no sign to take.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -105,4 +107,28 @@ pub(super) fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect[3..7].copy_from_slice(&bits.to_le_bytes());
     effect[9] = frequency;
     effect
+}
+
+#[cfg(test)]
+mod lightbar_tests {
+    use super::parse_lightbar_color;
+
+    /// Six bytes that are not six hex digits are no colour: a character of
+    /// more than one byte is not cut in two, and no sign is read as a digit.
+    #[test]
+    fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
+        for other in [
+            "\u{20ac}\u{20ac}",
+            "#a\u{e9}bcd",
+            "\u{200b}fff",
+            "+1+2+3",
+            "#+f+f+f",
+            "12345",
+            "1234567",
+            "#",
+        ] {
+            assert_eq!(parse_lightbar_color(other), None, "{other:?}");
+        }
+    }
 }
