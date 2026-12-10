@@ -61,10 +61,10 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = crate::config::env_var("LOG")
-        .or_else(|| std::env::var("RUST_LOG").ok())
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let filter = filter(
+        crate::config::env_var("LOG"),
+        std::env::var("RUST_LOG").ok(),
+    );
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -74,4 +74,59 @@ pub fn init() {
                 .with_writer(std::io::stderr),
         )
         .try_init();
+}
+
+/// The filter `LUNA_LOG`/`LARP_LOG`'s value asks for, else `RUST_LOG`'s, else
+/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
+/// LUNA_LOG=info && ...` stores `"info "`, which the filter would read as a
+/// target named `info `), and an empty value is as unset (the filter reads
+/// it as no level at all, not even errors).
+fn filter(luna: Option<String>, rust: Option<String>) -> EnvFilter {
+    [luna, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT, filter};
+    use tracing_subscriber::filter::LevelFilter;
+
+    fn read(luna: Option<&str>, rust: Option<&str>) -> String {
+        filter(luna.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None), DEFAULT);
+        assert_eq!(read(Some("  "), None), DEFAULT);
+        assert_eq!(read(Some(""), Some("warn")), "warn");
+        let off = filter(Some(String::new()), None).max_level_hint();
+        assert_ne!(
+            off,
+            Some(LevelFilter::OFF),
+            "an empty LUNA_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None), "info");
+        assert_eq!(
+            read(Some("luna_loader=trace,info "), None),
+            "luna_loader=trace,info"
+        );
+        assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn luna_log_wins_over_rust_log() {
+        assert_eq!(read(Some("warn"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("trace")), "trace");
+        assert_eq!(read(None, None), DEFAULT);
+    }
 }

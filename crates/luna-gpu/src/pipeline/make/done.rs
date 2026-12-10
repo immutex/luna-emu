@@ -77,6 +77,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if super::budget::skips_new(p) {
+            // New to the cache: a worker makes it, asked ahead of the queue
+            // (`start` above). The driver's own cache makes most such in
+            // about a millisecond, so this draw waits a few for that; on a
+            // first compile it is skipped, not held for the compile.
+            super::budget::wait_skip_new(p, frame);
+            if p.made.get().is_none() {
+                super::budget::note_skipped(p);
+            }
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),

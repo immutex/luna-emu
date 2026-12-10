@@ -75,6 +75,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Whether its code can store anything ([`Shader::stores_anything`]).
+    stores_any: OnceLock<bool>,
     /// Translation lifecycle (`TRANSLATION_UNTRANSLATED` / `TRANSLATING` / `DONE`).
     translation_state: std::sync::atomic::AtomicU8,
     /// Whether this shader was already claimed for the CPU pre-translation pool.
@@ -132,6 +134,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                stores_any: OnceLock::new(),
                 translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
                 prequeued: std::sync::atomic::AtomicBool::new(false),
                 lists: OnceLock::new(),
@@ -161,6 +164,19 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Whether its code can store anything a later pass, a later frame or
+    /// the title's CPU may read: a store or atomic to a buffer, to title
+    /// memory by address, or to a texture through unordered access
+    /// ([`stores`], [`stores_by_address`], [`stores_images`]); true when its
+    /// code is not known. From the translation when that is made, else from
+    /// the console programs alone, so asking makes no translation.
+    pub(crate) fn stores_anything(&self) -> bool {
+        *self.stores_any.get_or_init(|| match self.translated.get() {
+            Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
+            _ => container_stores(&self.container),
+        })
+    }
+
     pub(crate) fn translation_state(&self) -> u8 {
         self.translation_state
             .load(std::sync::atomic::Ordering::Acquire)
@@ -493,6 +509,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        stores_any: OnceLock::new(),
         translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_DONE),
         prequeued: std::sync::atomic::AtomicBool::new(true),
         lists: OnceLock::new(),
@@ -538,6 +555,33 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// [`Shader::stores_anything`] of a container not translated: whether its
+/// console programs can store anything ([`programs_store`]); true when
+/// they cannot be read, as [`translate`] takes a container without them.
+fn container_stores(container: &[u8]) -> bool {
+    use luna_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return true;
+    };
+    let Ok(programs) = luna_shader::native_programs(part.data) else {
+        return true;
+    };
+    programs_store(&programs)
+}
+
+/// Whether any of `programs` can store anything ([`stores`],
+/// [`stores_by_address`], [`stores_images`]); true for none, as
+/// [`native_half`] counts it.
+fn programs_store(programs: &[luna_shader::NativeProgram]) -> bool {
+    programs.is_empty()
+        || programs
+            .iter()
+            .any(|p| stores(p) || stores_by_address(p) || stores_images(p))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.

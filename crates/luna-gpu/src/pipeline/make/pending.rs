@@ -36,6 +36,12 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     pub(super) dropped_once: AtomicBool,
+    /// When ([`crate::host::now_ms`]) a draw with it was first skipped
+    /// while a worker made it ([`super::budget::skips_new`]); `u64::MAX` before that.
+    pub(super) skipped_since: AtomicU64,
+    /// New to the cache, its draws were not skipped because a program of
+    /// it can store ([`super::budget::may_skip`]); said once ([`super::budget::note_kept_for_stores`]).
+    pub(super) kept_for_stores: AtomicBool,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
@@ -82,6 +88,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             done: AtomicBool::new(false),
             translation_defers: AtomicU8::new(0),
             base: None,
@@ -105,6 +113,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             done: AtomicBool::new(false),
             translation_defers: AtomicU8::new(0),
             base: Some(base.clone()),
@@ -269,6 +279,7 @@ impl Pending {
             drop(made);
         }
         notify_done();
+        super::budget::note_made_after_skips(self);
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock_or_poison().take() {
             tracing::debug!(

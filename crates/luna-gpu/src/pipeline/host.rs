@@ -2422,6 +2422,7 @@ mod direct_tests {
                 stage,
                 hash: stage.to_owned(),
                 full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
+                stores_any: OnceLock::new(),
                 container: Vec::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),

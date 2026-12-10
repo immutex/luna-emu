@@ -153,6 +153,21 @@ fn flush_limit_reads_a_padded_number() {
 }
 
 #[test]
+fn new_pipeline_skips_last_only_their_window() {
+    use super::budget::skip_window_open;
+    // No skip yet: open, whatever the time.
+    assert!(skip_window_open(u64::MAX, 0, 2000));
+    assert!(skip_window_open(u64::MAX, u64::MAX - 1, 2000));
+    // Within the window from the first skip, and not past it.
+    assert!(skip_window_open(10_000, 10_000, 2000));
+    assert!(skip_window_open(10_000, 11_999, 2000));
+    assert!(!skip_window_open(10_000, 12_000, 2000));
+    assert!(!skip_window_open(10_000, 50_000, 2000));
+    // A clock read before the first skip (another thread's) stays open.
+    assert!(skip_window_open(10_000, 9_000, 2000));
+}
+
+#[test]
 fn parse_wait_budget_handles_opt_in_values() {
     assert_eq!(parse_wait_budget(None), None);
     assert_eq!(parse_wait_budget(Some("")), None);
@@ -197,11 +212,81 @@ fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() 
     assert_eq!(default_workers_for(4, Some(127)), 3);
 }
 
+/// A mesh and pixel pipeline whose programs store (`true`) or not.
+fn graphics(stores: [bool; 2]) -> Pending {
+    let shaders = [("mesh", stores[0]), ("pixel", stores[1])].map(|(stage, stores)| {
+        Arc::new(Shader {
+            stage,
+            hash: stage.to_owned(),
+            full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            stores_any: OnceLock::from(stores),
+            translation_state: std::sync::atomic::AtomicU8::new(2),
+            prequeued: std::sync::atomic::AtomicBool::new(false),
+            lists: OnceLock::new(),
+        })
+    });
+    Pending::new(shaders.into(), None)
+}
+
+/// A pipeline of `(stage, hash, stores)` programs.
+fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
+    let shaders = programs.iter().map(|&(stage, hash, stores)| {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            full_hash: *blake3::hash(hash.as_bytes()).as_bytes(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            stores_any: OnceLock::from(stores),
+            translation_state: std::sync::atomic::AtomicU8::new(2),
+            prequeued: std::sync::atomic::AtomicBool::new(false),
+            lists: OnceLock::new(),
+        })
+    });
+    Pending::new(shaders.collect(), None)
+}
+
+#[test]
+fn only_new_draws_that_store_nothing_may_be_skipped() {
+    use super::budget::may_skip;
+    // New to the cache, and neither program stores: a skip loses pixels only.
+    assert!(may_skip(&graphics([false, false])));
+    // A program that can store (a UAV, title memory, an image) keeps the wait.
+    assert!(!may_skip(&graphics([false, true])));
+    assert!(!may_skip(&graphics([true, false])));
+    // Known to the cache: made from its blob, it waits as before.
+    let warmed = graphics([false, false]);
+    warmed.warmed.store(true, Ordering::Relaxed);
+    assert!(!may_skip(&warmed));
+    // A program whose code is unknown counts as storing (`stores_anything`).
+    assert!(!may_skip(&Pending::new(
+        vec![pending("pixel", "unknown").shaders[0].clone()],
+        None
+    )));
+    // Lasting (a dispatch, a bake's pixel program): never skipped, even
+    // when nothing it runs stores.
+    assert!(!may_skip(&with_stores(&[("compute", "c", false)])));
+    let bake = crate::draw::BAKE_PIXEL_SHADERS[0];
+    assert!(!may_skip(&with_stores(&[
+        ("vertex", "v", false),
+        ("pixel", bake, false)
+    ])));
+    assert!(may_skip(&with_stores(&[
+        ("vertex", "v", false),
+        ("pixel", "p", false)
+    ])));
+}
+
 fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pending> {
     let shader = Arc::new(Shader {
         stage,
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
+        stores_any: OnceLock::new(),
         container: vec![0xab; bytes],
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -246,6 +331,7 @@ fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         stage,
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
+        stores_any: OnceLock::new(),
         container: Default::default(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -1639,6 +1725,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
             stage: "compute",
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
+            stores_any: OnceLock::new(),
             container: vec![1u8; bytes],
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1680,6 +1767,7 @@ fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
         stage: "vertex",
         hash: "shared-vs".to_owned(),
         full_hash: *blake3::hash(b"shared-vs").as_bytes(),
+        stores_any: OnceLock::new(),
         container: vec![0xcd; 2048],
         translated: OnceLock::new(),
         quad: OnceLock::new(),
