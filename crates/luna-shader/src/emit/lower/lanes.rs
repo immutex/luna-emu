@@ -387,13 +387,14 @@ impl<'a> Lower<'a> {
             }
         };
         let at = constant(addr?)?;
+        let lds_dwords = super::super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
             if w != 1 {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= lds_dwords {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
