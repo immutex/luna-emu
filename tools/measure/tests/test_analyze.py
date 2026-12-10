@@ -78,7 +78,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(times), 11)
 
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
-        summary = support.make_summary()
+        summary = support.make_summary(measure_sec=2, seconds=2.2533)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -241,6 +241,14 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_unreadable", report["flags"])
 
+    def test_cut_off_csv_still_writes_a_report(self):
+        # PresentMon stopped inside a quoted field: the rest of the file is one field, past csv's limit.
+        text = support.make_csv([16.6] * 10) + '"' + "x" * 200_000 + "\n"
+        code, report, _, _ = self.run_case(csv_text=text)
+        self.assertEqual(code, 2)
+        self.assertIsNotNone(report)
+        self.assertIn("csv_malformed", report["flags"])
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -273,6 +281,35 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
                 self.assertEqual(report["capture"]["title_exit_code"], expected)
+
+    def test_shader_heap_advice_is_not_a_device_removal(self):
+        locales = Path(__file__).resolve().parents[3] / "locales"
+        for path in locales.glob("*.json"):
+            warning = json.loads(path.read_text(encoding="utf-8"))["messages"].get("advisor.nv_heap_warn")
+            if warning is None:  # Untranslated messages use the English catalog.
+                continue
+            for prefix in ("", "luna.exe : ", ".\\luna.exe : "):
+                with self.subTest(locale=path.stem, prefix=prefix):
+                    code, report, _, _ = self.run_case(log_text=prefix + warning + "\n" + support.GOOD_LOG)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("device_removed", report["flags"])
+
+    def test_real_removal_after_shader_heap_advice(self):
+        log = "luna.exe : [advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
+        code, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG + "ERROR Present failed: 0x887A0005\n")
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_powershell_wrapped_advice_with_repeated_hresult(self):
+        lines = [r".\luna.exe : [advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut",
+                 "(risque de plantage Device Lost 0x887A0005).", "At launch.ps1:3 char:1",
+                 r"+ .\luna.exe 2>&1 | Tee-Object", "+ ~~~~~~~~~",
+                 "    + CategoryInfo          : NotSpecified: ([advisor] Le ta...st 0x887A0005).:String) [], RemoteException",
+                 "    + FullyQualifiedErrorId : NativeCommandError", ""]
+        for sep in ("\n", "\r\n"):
+            log = sep.join(lines)
+            self.assertFalse(analyze.parse_log_text(log)["device_removed"])
+            self.assertTrue(analyze.parse_log_text(log + "Present failed: 0x887A0005")["device_removed"])
 
     def test_device_removal_in_luna_gpu_wording(self):
         for line in (
@@ -493,6 +530,22 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _, _ = self.run_case(summary=summary, args=["--measure-sec", "300"])
         self.assertEqual(code, 2)
         self.assertIn("incomplete_timing", report["flags"])
+
+    def test_short_csv_cannot_validate_full_length_summary(self):
+        for csv_text in (
+            support.make_csv([500.0] * 20),
+            support.make_csv([500.0] * 20, header=support.CSV_HEADER_NO_TIME, with_time=False),
+        ):
+            with self.subTest(header=csv_text.splitlines()[0]):
+                code, report, _, _ = self.run_case(summary=support.make_summary(seconds=300), csv_text=csv_text)
+                self.assertEqual(code, 2)
+                self.assertIn("incomplete_timing", report["flags"])
+                self.assertEqual(report["capture"]["seconds"], 10.0)
+
+    def test_csv_endpoint_within_timing_tolerance(self):
+        code, report, _, _ = self.run_case(csv_text=support.make_csv([500.0] * 596))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["capture"]["seconds"], 298.0)
 
     def test_missing_measure_sec_is_inconclusive(self):
         summary = support.make_summary()

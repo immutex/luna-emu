@@ -19,7 +19,8 @@ python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
 
 The CSV and log are inferred beside the summary (`--csv` / `--log` override). PresentMon v2 (`TimeInMs` /
 `CPUStartTimeInMs` / `CPUStartTime`), v1 (`TimeInSeconds`) and older CSVs are all read; without a usable time
-column the duration is the sum of the frame gaps. Exit code and `status`:
+column the duration is the sum of the frame gaps. When both the summary and the CSV give a duration,
+the report uses the shorter one to check how much of the requested window was captured. Exit code and `status`:
 
 - **pass (0)** — summary `valid`, usable PresentMon capture, recognized log, no crash or device removal,
   log not stale, full timing versus `--measure-sec`.
