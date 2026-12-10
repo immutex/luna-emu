@@ -1513,11 +1513,29 @@ Checked against fork markers, not ported yet:
   across devices/screens. Blocks #5331 and prompt-icon PRs (#5215/#5365/#5444).
 - **#5394 (PR-body malware scan workflows)**: fork CI is deliberately lean
   (single guard script); the workflow family does not map onto it.
-- **#5449 mesh-shader wave32 fold**: translator restructure (bitcode fold +
-  `v_mbcnt` identity + lane-independence proof). Shape tests port cleanly,
-  but mesh correctness needs a GPU run (upstream measured on RTX 4080);
-  defer until validation is possible.
+- **#5449 mesh-shader wave32 fold**: DONE (fold only; the `v_mbcnt` -1 fast
+  path deliberately not ported — general-path semantics retained, and the
+  fold rewrites tid-derived values either way). Validated by upstream's
+  interpreter tests, the emit-path DXIL-validator test, and full-corpus
+  translate parity (mesh 8765/8765).
 - **#5459 lane-pair webs + partial-wave f16 sum**: fixes four compute
   refusals on 64-lane (AMD/RADV) hosts; byte-identical DXIL on wave32 here,
   and the wave64 paths cannot be validated on this NVIDIA machine. Defer
   until an AMD validation run is possible.
+- **#5477 unified root signatures (non-AMD)**: 906-line pipeline restructure
+  (canonical sampler registers + 3 shared root signatures + mixed-length
+  constant diffing in `draw.rs`). Stage A (canonical `s<idx>` sampler regs in
+  DXIL + bespoke `ShaderRegister`) is self-consistent alone but has no
+  benefit without Stage B, and Stage B needs a fork-native map of upstream's
+  monolith `pipeline/host.rs` onto fork's split `pipeline/` modules plus
+  in-game validation (root-arg persistence bugs are silent corruption).
+  Revisit with a playtest slot.
+- **#5478 mesh lowering + t252 shift packing + IR passes**: 9,877 lines; the
+  t252 piece (pack raw-view shifts into `t252` bits 28..29, drop the
+  `SLOT_SHIFTS` load) is interleaved with the mesh-lowering rework and a new
+  `known_u32_max` bounds analysis, so it cannot be sliced cleanly. Needs a
+  dedicated multi-commit port with corpus DXIL A/B per stage.
+- **#5475 RT replacement shaders at -O3**: wholesale replacement-shader
+  rewrites (10k lines deleted) against runtime-coupled fork replacements
+  (heap-variant builds); upstream sources cannot be dropped in safely.
+  Revisit per-shader with in-game RT captures.
