@@ -149,14 +149,19 @@ pub(super) fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
     *left_y = on(0x10) - on(0x11);

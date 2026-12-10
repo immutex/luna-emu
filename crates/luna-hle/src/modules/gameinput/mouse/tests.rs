@@ -825,6 +825,65 @@ fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
 }
 
 #[test]
+fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+    let cfg = default_bindings();
+
+    // While driving with the radial wheel open, on-foot mouse triggers
+    // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
+    // and LMB must not fire RB.
+    let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+    apply_driving_overrides(
+        &cfg,
+        &[],
+        MB_RIGHT,
+        true,
+        false,
+        &mut buttons,
+        &mut lt,
+        &mut rt,
+        &mut ly,
+    );
+    assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+
+    let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+    apply_driving_overrides(
+        &cfg,
+        &[],
+        MB_LEFT,
+        true,
+        false,
+        &mut buttons,
+        &mut lt,
+        &mut rt,
+        &mut ly,
+    );
+    assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+    // Holding W / S while the radial wheel is open must not latch RT / LT
+    // (which would otherwise block fresh LMB / RMB clicks or cycle items).
+    let ws = [ks(b'W'), ks(b'S')];
+    for cinematic in [false, true] {
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &ws,
+            0,
+            true,
+            cinematic,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!(
+            (buttons, lt, rt),
+            (0, 0.0, 0.0),
+            "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
+        );
+    }
+}
+
+#[test]
 fn driving_preserves_gas_brake_and_motorcycle_lean() {
     let cfg = default_bindings();
     let keys = [ks(b'W'), ks(0xA0)];
