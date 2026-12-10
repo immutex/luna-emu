@@ -391,8 +391,24 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
+/// Whether `name` is a file this module writes in the blobs' folder: the
+/// manifest, or the temporary file of a write ([`tmp_name`]) that a killed
+/// run left. What `blobs` may delete with an older driver's blobs.
+pub(super) fn is_own_file(name: &str) -> bool {
+    name == FILE
+        || name
+            .strip_prefix("warm-manifest-v1.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The temporary file's name that process `pid` writes the manifest to.
+fn tmp_name(pid: u32) -> String {
+    format!("warm-manifest-v1.{pid}.tmp")
+}
+
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name(std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
