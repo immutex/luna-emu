@@ -21,7 +21,7 @@ WRAPPED_REPORT = [
     '(LARP_CARD_TIMES), per frame over 2 frames, from the first millisecond on (the 48th has all that came later): draws ',
     'and dispatches recorded: 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ',
     '3; ExecuteCommandLists begun: 0.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 ',
-    '0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.1',
+    '0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.1',
 ]
 DECORATED_FIRST = "python.exe : 2026-01-01T11:59:59  INFO luna: build dev, console series-x"
 ERROR_BLOCK = [
