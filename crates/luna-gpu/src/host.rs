@@ -55,6 +55,7 @@ pub(crate) use report::{
 };
 pub use report::{on_every_report, on_failure, on_frame_thread, on_report};
 mod buffers;
+mod caps;
 mod cardmapped;
 pub mod device;
 mod faults;

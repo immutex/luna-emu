@@ -778,6 +778,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        super::caps::report(&device, adapter.as_ref());
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`luna_shader::emit::USER_ZERO`), and opt-in NVIDIA float forms (`LARP_HOST_FLOAT`).
         let nvidia = adapter
