@@ -33,8 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Heap, ID3D12Resource,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_L0, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -56,6 +57,13 @@ struct Counts {
 }
 
 static COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+/// The shared (system RAM) pool's own counts, so its heaps' bytes never
+/// pollute the device-local pool's budget (and vice versa).
+static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
@@ -366,6 +374,7 @@ fn place_in<H: Clone + Send>(
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
 static MAPPED_SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
+static SHARED_SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&SHARED_COUNTS));
 
 /// A heap, offset in it, whether the range was reused and must be zeroed on
 /// the GPU before use, and its [`Placed`] guard; `None` for a copy to commit
@@ -385,6 +394,20 @@ pub(crate) fn place_gpu_upload(size: u64) -> Option<(ID3D12Heap, u64, bool, Plac
         size,
         true,
         make_gpu_upload,
+    )
+}
+
+/// A CPU-visible `WRITE_BACK` L0 heap and offset in it for a mirrored buffer
+/// of `size` bytes (`crate::shadow` `mirrored`): never-reused ranges only
+/// (a reused range's stale bytes would sit in a copy the CPU maps), so
+/// `needs_zero` is always false; `None` to commit on its own.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
+    place_in(
+        &SHARED_SLABS,
+        SinkRef::Static(&SHARED_SLABS),
+        size,
+        false,
+        make_shared,
     )
 }
 
@@ -520,27 +543,60 @@ pub(crate) fn take_zeros() -> Option<(&'static ID3D12Resource, Vec<(ID3D12Resour
 }
 
 fn make() -> Option<ID3D12Heap> {
+    static SAID: std::sync::Once = std::sync::Once::new();
     make_of(
-        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        crate::residency::Priority::Elevated,
+        &COUNTS,
+        &SAID,
         "host copies of memory the GPU owns",
     )
 }
 
 fn make_gpu_upload() -> Option<ID3D12Heap> {
+    static SAID: std::sync::Once = std::sync::Once::new();
     make_of(
-        D3D12_HEAP_TYPE_GPU_UPLOAD,
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        },
+        crate::residency::Priority::Elevated,
+        &COUNTS,
+        &SAID,
         "host copies of CPU-written GPU buffers (GPU_UPLOAD)",
     )
 }
 
-fn make_of(heap_type: D3D12_HEAP_TYPE, label: &'static str) -> Option<ID3D12Heap> {
+fn make_shared() -> Option<ID3D12Heap> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    make_of(
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        crate::residency::Priority::Low,
+        &SHARED_COUNTS,
+        &SAID,
+        "host copies of mirrored buffers (shared)",
+    )
+}
+
+fn make_of(
+    properties: D3D12_HEAP_PROPERTIES,
+    priority: crate::residency::Priority,
+    counts: &'static Counts,
+    said: &'static std::sync::Once,
+    label: &'static str,
+) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
-            Type: heap_type,
-            ..Default::default()
-        },
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -548,19 +604,17 @@ fn make_of(heap_type: D3D12_HEAP_TYPE, label: &'static str) -> Option<ID3D12Heap
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), ?heap_type, "host copies: no heap to place them in: each is made on its own (said once)")
+        said.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in ({label}): each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    crate::residency::set_heap(&host.device, &heap, priority);
     crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
-        ?heap_type,
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -569,6 +623,15 @@ fn make_of(heap_type: D3D12_HEAP_TYPE, label: &'static str) -> Option<ID3D12Heap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_pool_refuses_what_no_pool_places_without_a_device() {
+        // Size checks precede any heap creation, so these hold hostless:
+        // past the largest piece (and zero) a mirrored copy is committed.
+        assert!(place_shared(0).is_none());
+        assert!(place_shared(LARGEST + ALIGN).is_none());
+        assert!(place_shared(u64::MAX).is_none());
+    }
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())

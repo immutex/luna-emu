@@ -75,7 +75,23 @@ pub(super) fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Sh
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 pub(super) fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let host = host()?;
+    // Placed in a shared ownedslab heap up to 1 MiB, as an owned copy is; a
+    // placed creation is microseconds where a committed one is a kernel
+    // allocation (0.5 to 3 ms) on the binding thread.
+    let placed_buffer =
+        crate::ownedslab::place_shared(size).and_then(|(heap, offset, _needs_zero, placed)| {
+            let (buffer, data) = host
+                .shared_buffer_from(&heap, offset, size)
+                .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap))?;
+            crate::host::note_buffer("shared", &buffer, size);
+            crate::ownedslab::attach(&buffer, placed);
+            Some((buffer, data))
+        });
+    let (buffer, data) = match placed_buffer {
+        Some(made) => made,
+        None => host.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
