@@ -1477,3 +1477,33 @@ exact numbers in §§1–4; pass-2 re-verification ledger in §13.5.
 - sccache + cargo-nextest + GHA cache: standard 2026 Rust CI diet (§9).
 - `serde_json` as build-dependency for build scripts: unremarkable standard
   practice; the 279-line hand parser it replaces is the anomaly (§5).
+
+## Appendix D - deferred ports (2026-12-10 loop)
+
+Checked against fork markers, not ported yet:
+
+- **#5409 pieces `FreeRuns`** (size-class indexed free runs + reserve/install
+  split + `LIVE_OBJECTS` mirror in `upload/pieces.rs`): allocator-core
+  restructure (~460 lines upstream). Fork pre-image shapes match
+  (`new_buffer`/`room`/`take_units`), but the outside-lock creation split
+  touches the pieces lock discipline fork-side; needs a staged port with
+  the equivalence test, not a wholesale copy. The other three #5409 pieces
+  (poolheap packing, hudless caches, fillclose batching) landed.
+- **#5405 filled mip levels** (`LARP_FILLED_LEVELS`, keep-last-complete):
+  deep rework of change completion in mips/texevents plus a new
+  `gpu_readback` module; fork mips split (`textures/mips/*`) has diverged.
+  Visual-accuracy claim needs in-game A/B (flicker/unfilled-level captures)
+  before landing.
+- **#5238 texheap compaction + async PSO + best-fit**: includes `d3d12ma`
+  shim changes; needs review depth + hardware A/B. Fork texheap/ownedslab
+  already carries free-list reuse + zero queue, so the marginal gain over
+  fork is unproven.
+- **#5402 shared persistent table cache**: upstream builds on its
+  `State::stand` table lists; fork's draw state has no `stand` machinery
+  (own memo/stage structures), so this is a redesign against fork internals,
+  plus a new opt-in env flag. Revisit only with a fork-native design + A/B.
+- **#5408 list state mutexes**: DONE (access/detach/create/tables) after a
+  site audit confirmed every access is recording-thread or closed-list,
+  matching the invariant `earlier`/`gate` already relied on.
+- **Anti-Lag 2 (#5248)**: fork has no Anti-Lag; needs the user's AMD
+  decision. Skipped per standing instruction.
