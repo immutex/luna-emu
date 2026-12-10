@@ -1,4 +1,4 @@
-use super::RETAIL_BUILD;
+use super::uipool::RETAIL_BUILD;
 
 /// The two globals are where T0's sweep found every write and read of
 /// them: the scale the LOD start-up resets and the metres the apply

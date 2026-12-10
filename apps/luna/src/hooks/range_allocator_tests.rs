@@ -1,4 +1,4 @@
-use super::RETAIL_BUILD;
+use super::uipool::RETAIL_BUILD;
 
 fn range_allocator() -> luna_game::hooks::RangeAllocator {
     luna_game::hooks::hooks(RETAIL_BUILD)

@@ -1,4 +1,6 @@
-use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+use super::uipool::{
+    SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout,
+};
 
 #[test]
 fn settings_copy_reads_the_shared_hud_size() {

@@ -2,9 +2,10 @@ use std::sync::atomic::AtomicUsize;
 
 use luna_game::hooks::Function;
 
-use super::{
-    fence_reached, install_population_group, map_upscaler_mode, should_report_audio_change,
-};
+use super::audio::should_report_audio_change;
+use super::crowd::install_population_group;
+use super::fence::fence_reached;
+use super::upscaler::map_upscaler_mode;
 use std::sync::atomic::AtomicBool;
 
 #[test]
