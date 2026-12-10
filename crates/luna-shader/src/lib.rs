@@ -67,6 +67,7 @@ pub(crate) fn env_var(name: &str) -> Result<String, std::env::VarError> {
 /// The switches the translation of a shader reads (`LUNA_...` / `LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LUNA_F16_RTZ_NATIVE",
     "LUNA_HOST_FLOAT",
     "LUNA_LOOP_REPORT",
     "LUNA_MESH_EDGE_FLAGS",

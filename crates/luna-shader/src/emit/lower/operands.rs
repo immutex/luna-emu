@@ -382,6 +382,33 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// [`Self::f16_bits`] toward zero by the host's `legacyF32ToF16` ([`f16_rtz_native`]).
+    fn f16_bits_rtz_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let r = self
+            .s
+            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // The host's conversion makes every NaN one NaN; the bit path keeps the sign
+        // and the top of the payload, quieted (as RDNA2 converts).
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.m.select(c, is_nan, nan, r)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) on the bits, else to
     /// nearest even (native SM 6.2 `fptrunc` with NaN payload preservation when
     /// [`host_uses_native_f16`], else [`Self::f16_bits_nearest`]): the host's own
@@ -390,6 +417,9 @@ impl<'a> Lower<'a> {
     /// zero either way); an overflow is the largest half; a NaN keeps the top of its
     /// payload, quieted (as RDNA2 converts).
     pub(super) fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if rtz && f16_rtz_native() {
+            return self.f16_bits_rtz_native(f);
+        }
         let c = self.cur;
         // NVIDIA host float fast-path (`LARP_HOST_FLOAT=1`, bit 3):
         // - RTZ (`v_cvt_pkrtz_f16_f32`): hardware `dx.op.legacyF32ToF16` (1 op vs 30).

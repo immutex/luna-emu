@@ -81,6 +81,37 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`f16_rtz_native`] on or off, whatever the environment and host.
+    static TEST_F16_RTZ_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_f16_rtz_native(on: Option<bool>) -> Option<bool> {
+    TEST_F16_RTZ_NATIVE.replace(on)
+}
+
+/// Whether f32 -> f16 conversions rounded toward zero (`v_cvt_pkrtz_f16_f32`, and
+/// 16-bit results where MODE says toward zero) use the host's own
+/// `dx.op.legacyF32ToF16` instead of ~25 integer instructions on the bits
+/// (`LUNA_F16_RTZ_NATIVE=1` or `on`; off by default; NVIDIA only). D3D lets
+/// `f32tof16` round toward zero and NVIDIA's does; a NaN's payload is put back as the
+/// bit path keeps it. One of [`crate::SWITCHES`].
+pub fn f16_rtz_native() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F16_RTZ_NATIVE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        crate::env_var("F16_RTZ_NATIVE").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    }) && host_nvidia()
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.

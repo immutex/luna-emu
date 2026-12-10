@@ -60,6 +60,8 @@ pub(crate) use hostcfg::host_max_wave;
 #[cfg(test)]
 pub(crate) use hostcfg::resolve_host_float_bits;
 #[cfg(test)]
+pub(crate) use hostcfg::set_test_f16_rtz_native;
+#[cfg(test)]
 pub(crate) use hostcfg::set_test_host_float_bits;
 use hostcfg::{
     CONSOLE_BRANCHES, IDLE_LDS_READS, LANE_PAIRS, LISTS, LOCAL_ANY, LOCAL_WAVES, MADE, MEASURED,
@@ -68,8 +70,8 @@ use hostcfg::{
 #[cfg(test)]
 use hostcfg::{TEST_HOST_NATIVE_F16, TEST_HOST_NVIDIA, TEST_USER_ZERO, user_zero_for};
 pub use hostcfg::{
-    host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32, host_waves_of_64,
-    set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
+    f16_rtz_native, host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32,
+    host_waves_of_64, set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
 };
 pub(super) use hostcfg::{
     lane_reads, made_on, reads_mask_as_data, with_console_branches, with_idle_lds_reads,
