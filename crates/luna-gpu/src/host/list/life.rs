@@ -209,6 +209,20 @@ impl HostList {
         }
     }
 
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     pub(crate) fn clear(&self) {
@@ -243,6 +257,8 @@ impl HostList {
         if sparse & LIST_SPARSE_CARD_READS != 0 {
             self.card_reads.lock_or_poison().reuse();
         }
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         if sparse & LIST_SPARSE_CARD_FILLS != 0 {
             self.card_fills.lock_or_poison().reuse();
         }

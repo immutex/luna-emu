@@ -535,6 +535,7 @@ pub(super) fn record_jobs(
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {

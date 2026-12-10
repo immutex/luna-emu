@@ -45,6 +45,38 @@ mod lazy_touch_and_submit_tests {
         );
     }
 
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
+        let none = Touch::default();
+        let read = Touch {
+            rt_read: true,
+            ..Touch::default()
+        };
+        let write = Touch {
+            rt_write: true,
+            ..Touch::default()
+        };
+        let both = Touch {
+            rt_read: true,
+            rt_write: true,
+            ..Touch::default()
+        };
+
+        // RT write meets RT read or RT write in either direction.
+        assert!(meet(&write, &read).order);
+        assert!(meet(&read, &write).order);
+        assert!(meet(&write, &write).order);
+        assert!(meet(&both, &read).order);
+        assert!(meet(&read, &both).order);
+
+        // Concurrent RT reads and non-RT compute still overlap freely.
+        assert!(!meet(&read, &read).order);
+        assert!(!meet(&write, &none).order);
+        assert!(!meet(&none, &write).order);
+        assert!(!meet(&read, &none).order);
+        assert!(!meet(&none, &none).order);
+    }
+
     fn linear_push_declared(
         out: &mut Vec<(usize, Vec<(usize, usize)>)>,
         key: usize,
@@ -522,6 +554,8 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),

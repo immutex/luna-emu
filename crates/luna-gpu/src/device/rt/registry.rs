@@ -462,6 +462,7 @@ pub(crate) fn structure(
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read()

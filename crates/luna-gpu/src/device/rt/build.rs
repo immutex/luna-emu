@@ -378,6 +378,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        l.note_rt_write();
         l.noted_barrier();
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.

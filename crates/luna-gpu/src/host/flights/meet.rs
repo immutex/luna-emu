@@ -30,6 +30,9 @@ pub(crate) struct Shared {
 /// - a host copy one writes that the other's layer copies on the card,
 ///   compare in the card's memory or fills on the card read;
 /// - a fill of one over a copy the other's compare reads;
+/// - a ray-tracing structure/positions write on one queue against an RT
+///   read or write on the other (concurrent RT reads and non-RT compute
+///   still overlap freely);
 /// - two compares in the card's memory, whatever copies they read: the
 ///   fetch behind a compare takes its tickets on the card in the order the
 ///   lists run, and the landings count on that being the line's order
@@ -72,6 +75,11 @@ pub(crate) fn meet(a: &Touch, b: &Touch) -> Shared {
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
+        s.order = true;
+    }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));

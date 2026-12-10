@@ -69,6 +69,10 @@ pub(crate) struct Touch {
     pub(crate) card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     pub(crate) fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools.
+    pub(crate) rt_read: bool,
+    pub(crate) rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -103,6 +107,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock_or_poison().iter() {
                 t.textures
                     .entry(key)
