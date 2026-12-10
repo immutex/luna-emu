@@ -74,7 +74,8 @@ impl Host {
         let kept = {
             let mut pool = COPY_LISTS.lock_or_poison();
             // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
+            // (offloaded to the reaper outside COPY_LISTS so allocator.Reset()
+            // does not stall the submit thread).
             for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
@@ -84,12 +85,22 @@ impl Host {
                 .position(|(n, ..)| *n <= finished)
                 .map(|i| pool.swap_remove(i).2)
         };
-        drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
+        let Some(list) = (match kept {
+            Some(list) => Some(list),
+            None => self.closed_list(crate::allocators::COPY),
+        }) else {
+            if !dropped_leases.is_empty() {
+                crate::host::reap_now(0, dropped_leases);
+            }
+            return None;
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        let opened = crate::submitzones::host(|| {
+            crate::allocators::open_reusing(crate::allocators::COPY, &list, &mut dropped_leases)
+        });
+        if !dropped_leases.is_empty() {
+            crate::host::reap_now(0, dropped_leases);
+        }
+        match opened {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");

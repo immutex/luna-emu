@@ -285,22 +285,30 @@ impl Host {
     /// it is closed and sent.
     pub(crate) fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (kept, mut dropped_leases, dropped_held) = {
             let mut pool = SMALL_LISTS.lock_or_poison();
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            take_finished_small(&mut pool, finished)
+        };
+        if !dropped_held.is_empty() {
+            let held_bytes = held_shadow_bytes(&dropped_held, |s| s.span().1);
+            crate::host::reap_now(held_bytes, dropped_held);
+        }
+        let Some(list) = (match kept {
+            Some(list) => Some(list),
+            None => self.closed_list(crate::allocators::DIRECT),
+        }) else {
+            if !dropped_leases.is_empty() {
+                crate::host::reap_now(0, dropped_leases);
             }
-            pool.iter()
-                .position(|(n, ..)| *n <= finished)
-                .map(|i| pool.swap_remove(i).2)
+            return None;
         };
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
-        };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list))
-        {
+        let opened = crate::submitzones::host(|| {
+            crate::allocators::open_reusing(crate::allocators::DIRECT, &list, &mut dropped_leases)
+        });
+        if !dropped_leases.is_empty() {
+            crate::host::reap_now(0, dropped_leases);
+        }
+        match opened {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");

@@ -46,7 +46,7 @@ use clock::{
 pub(crate) use clock::{log_removal_context, now_us, submitting_now, thread_id, trail};
 use copies::{
     COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, COPY_LISTS, COPY_SIGNAL_COUNT,
-    COPY_WAITS, SMALL_LISTS, copy_runs, keep_copy,
+    COPY_WAITS, SMALL_LISTS, copy_runs, held_shadow_bytes, keep_copy, take_finished_small,
 };
 pub(crate) use copies::{CopyClass, CopyRef, CopyUp, copy_line, keep_small};
 use report::ON_EVERY_REPORT;

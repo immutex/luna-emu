@@ -699,3 +699,98 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[1]),
     );
 }
+
+/// Collects leases and held shadows from every finished entry in `pool`
+/// (`submission <= finished`) and removes at most one finished list for
+/// immediate reuse. Draining finished `held` vectors out of `pool` avoids
+/// pinning retired shadows until their list slot happens to be popped; the
+/// caller offloads what it does not reuse to the reaper, off the submit path.
+pub(super) fn take_finished_small<Le, Li, H>(
+    pool: &mut Vec<(u64, Option<Le>, Li, Vec<H>)>,
+    finished: u64,
+) -> (Option<Li>, Vec<Le>, Vec<H>) {
+    let mut dropped_leases = Vec::new();
+    let mut dropped_held = Vec::new();
+    let mut reusable_idx = None;
+    for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
+        if *n <= finished {
+            if let Some(l) = lease.take() {
+                dropped_leases.push(l);
+            }
+            if !held.is_empty() {
+                dropped_held.append(held);
+            }
+            if reusable_idx.is_none() {
+                reusable_idx = Some(i);
+            }
+        }
+    }
+    let kept = reusable_idx.map(|i| pool.swap_remove(i).2);
+    (kept, dropped_leases, dropped_held)
+}
+
+/// Sums the byte footprint of finished `held` shadows for the reaper's
+/// budget accounting (`REAPER_BYTE_BUDGET`). Saturates on overflow so an
+/// oversized batch always takes the over-budget inline drop path.
+pub(super) fn held_shadow_bytes<S>(held: &[S], len_of: impl Fn(&S) -> u64) -> usize {
+    held.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(usize::try_from(len_of(s)).unwrap_or(usize::MAX))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{held_shadow_bytes, take_finished_small};
+
+    #[test]
+    fn take_finished_small_drains_all_finished_leases_and_held_while_reusing_one_list() {
+        let mut pool = vec![
+            (
+                10u64,
+                Some("lease-10"),
+                "list-10",
+                vec!["shadow-10a", "shadow-10b"],
+            ),
+            (12u64, Some("lease-12"), "list-12", vec!["shadow-12"]),
+            (15u64, Some("lease-15"), "list-15", vec!["shadow-15"]),
+        ];
+
+        // When nothing has finished yet, pool is untouched.
+        let (kept0, leases0, held0) = take_finished_small(&mut pool, 9);
+        assert_eq!(kept0, None);
+        assert!(leases0.is_empty());
+        assert!(held0.is_empty());
+        assert_eq!(pool.len(), 3);
+
+        let (kept, leases, held) = take_finished_small(&mut pool, 12);
+        assert_eq!(kept, Some("list-10"));
+        assert_eq!(leases, vec!["lease-10", "lease-12"]);
+        assert_eq!(held, vec!["shadow-10a", "shadow-10b", "shadow-12"]);
+
+        // Entry 12 remains in pool for future list reuse, with lease and held already drained.
+        // In-flight entry 15 is untouched.
+        assert_eq!(pool.len(), 2);
+        let e12 = pool
+            .iter()
+            .find(|(n, ..)| *n == 12)
+            .expect("entry 12 kept for list reuse");
+        assert!(e12.1.is_none());
+        assert!(e12.3.is_empty());
+        let e15 = pool
+            .iter()
+            .find(|(n, ..)| *n == 15)
+            .expect("in-flight entry 15 untouched");
+        assert_eq!(e15.1, Some("lease-15"));
+        assert_eq!(e15.3, vec!["shadow-15"]);
+    }
+
+    #[test]
+    fn held_shadow_bytes_sums_and_saturates_for_reaper_budget() {
+        assert_eq!(held_shadow_bytes::<u64>(&[], |&b| b), 0);
+        assert_eq!(
+            held_shadow_bytes(&[4096u64, 16 << 20, 8 << 20], |&b| b),
+            4096 + (24 << 20)
+        );
+        assert_eq!(held_shadow_bytes(&[u64::MAX, 16u64], |&b| b), usize::MAX);
+    }
+}
