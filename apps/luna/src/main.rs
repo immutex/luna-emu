@@ -10,6 +10,8 @@ mod agility;
 #[path = "report/census.rs"]
 mod census;
 mod copyback;
+#[path = "report/header.rs"]
+mod header;
 #[path = "report/heap_events.rs"]
 mod heap_events;
 mod hooks;
@@ -238,6 +240,43 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// `luna run`'s own options in words, for the log header (`header::print`).
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
 fn main() -> Result<()> {
     agility::choose();
     luna_core::logging::init();
@@ -331,6 +370,15 @@ fn main() -> Result<()> {
                 advisor::check(heap);
                 mods::load_all(host);
             }
+            header::print(&run_options(
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                title_args.len(),
+            ));
             run::run(
                 &exe,
                 unimplemented,
@@ -361,6 +409,28 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::run_options;
+    use crate::{Console, Unimplemented};
+
+    #[test]
+    fn run_options_in_words() {
+        assert_eq!(
+            run_options(
+                Unimplemented::Trap,
+                false,
+                true,
+                Some(Console::SeriesS),
+                None,
+                Some(6144),
+                0
+            ),
+            "--console series-s --execute --card-budget 6144"
+        );
+        assert_eq!(
+            run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+            "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+        );
+    }
     use super::{Cli, describe_game_dir, parse_budget_mb};
     use clap::Parser;
 

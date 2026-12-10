@@ -161,7 +161,7 @@ fn count(message: &str, key: &str) -> Option<u64> {
 }
 
 const SYSTEM_FIELDS: [(&str, &str); 6] = [
-    ("larp           ", "Build"),
+    ("luna           ", "Build"),
     ("os             ", "Runtime"),
     ("console        ", "Profile"),
     ("cpu            ", "CPU"),
