@@ -271,6 +271,20 @@ impl Layouts {
         }
     }
 
+    /// The layouts as barrier ranges: the whole texture, or each
+    /// subresource by its index.
+    pub(crate) fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each
+                .iter()
+                .enumerate()
+                .map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout))
+                .collect()
+        }
+    }
+
     pub(crate) fn apply(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         let [mips, slices, planes] = shape;
         if sub[1] == 0 && sub[0] == u32::MAX {
@@ -278,25 +292,59 @@ impl Layouts {
             self.each.clear();
             return;
         }
-        if self.each.is_empty() {
-            if self.all == layout {
-                return;
-            }
-            let Some(total) = subresource_total(shape) else {
-                return;
-            };
-            self.each = vec![self.all; total as usize];
+        let Some(total) = subresource_total(shape).map(|t| t as usize) else {
+            return;
+        };
+        if total == 0 {
+            return;
         }
         if sub[1] == 0 {
-            if let Some(l) = self.each.get_mut(sub[0] as usize) {
+            let index = sub[0] as usize;
+            if index >= total {
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            if let Some(l) = self.each.get_mut(index) {
                 *l = layout;
             }
         } else {
-            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
-                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
-                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
-                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
-                        if let Some(l) = self.each.get_mut(idx) {
+            // Enhanced-barrier counts can be `u32::MAX` (all remaining), so clamp
+            // with saturating addition before comparing against shape bounds.
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+                return;
+            }
+            if sub[4] == 0
+                && p_end == planes
+                && sub[2] == 0
+                && s_end == slices
+                && sub[0] == 0
+                && m_end == mips
+            {
+                self.all = layout;
+                self.each.clear();
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            let mips_len = mips as usize;
+            let plane_stride = mips_len * slices as usize;
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    let row = slice as usize * mips_len + plane as usize * plane_stride;
+                    for mip in sub[0]..m_end {
+                        if let Some(l) = self.each.get_mut(row + mip as usize) {
                             *l = layout;
                         }
                     }
@@ -492,5 +540,78 @@ pub(super) fn evented_from_creation(this: This, kind: Creation) {
         if let Some(host) = host_copy_made(p) {
             crate::texevents::object_made(p, &host);
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+
+    #[test]
+    fn stated_saturates_overflowing_subresource_ranges() {
+        let shape = [4, 3, 2];
+        let mut layouts = Layouts::new(10);
+
+        // Non-zero first mip/slice/plane paired with u32::MAX count must saturate, not overflow/wrap.
+        layouts.apply(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges.len(), 24);
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[1].1, 20);
+        assert_eq!(ranges[2].1, 20);
+        assert_eq!(ranges[3].1, 20);
+        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
+
+        layouts.apply(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[4].1, 30);
+        assert_eq!(ranges[8].1, 30);
+        assert_eq!(ranges[12].1, 10);
+
+        layouts.apply(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[12].1, 40);
+        assert_eq!(ranges[16].1, 10);
+    }
+
+    #[test]
+    fn stated_collapses_full_ranges_and_whole_barrier() {
+        let shape = [3, 2, 2];
+        let mut layouts = Layouts::new(1);
+
+        layouts.apply(shape, [0, 3, 0, 2, 0, 2], 7);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
+
+        // Split one subresource, then collapse via saturating full-range and WHOLE.
+        layouts.apply(shape, [2, 0, 0, 0, 0, 0], 8);
+        assert_eq!(layouts.ranges().len(), 12);
+
+        layouts.apply(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
+
+        layouts.apply(shape, [1, 0, 0, 0, 0, 0], 6);
+        assert_eq!(layouts.ranges().len(), 12);
+        layouts.apply(shape, crate::barriers::WHOLE, 9);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
+    }
+
+    #[test]
+    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
+        let shape = [4, 2, 1];
+        let mut layouts = Layouts::new(1);
+
+        layouts.apply(shape, [99, 0, 0, 0, 0, 0], 2);
+        layouts.apply(shape, [4, 1, 0, 1, 0, 1], 2);
+        layouts.apply(shape, [0, 1, 2, 1, 0, 1], 2);
+        layouts.apply(shape, [0, 1, 0, 1, 1, 1], 2);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+
+        let mut degenerate = Layouts::new(3);
+        degenerate.apply([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+
+        degenerate.apply([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
     }
 }
