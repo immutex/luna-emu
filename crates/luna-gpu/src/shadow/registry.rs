@@ -267,6 +267,32 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 stale.extend(gone);
             }
         }
+        if take.is_none() && !uploaded {
+            // A registration over a taken buffer's range: the taken entry
+            // is stale. Live allocations do not overlap (the title's
+            // allocator and `regions::take` both refuse overlaps), so the
+            // taken buffer's release was never seen — a DLSS context
+            // destroy frees through the proxy, not the title API. Left
+            // standing, asks inside the overlap resolve to its copy
+            // (`holding_span` takes the nearest holder below the ask),
+            // whose bytes are never refreshed from title memory: views
+            // read recycled contents there (dispatch counts among them)
+            // indefinitely. Let it go and untake its range.
+            let over: Vec<(u64, usize)> = map
+                .range(..(end, 0))
+                .rev()
+                .take(256)
+                .filter(|(k, e)| e.end > start && e.taken && k.1 != resource)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in over {
+                if let Some(entry) = map.remove(&key) {
+                    crate::descriptor::stage::changed(key.0, entry.end);
+                    crate::regions::untake(key.0 as usize);
+                    stale.extend(entry.shadow);
+                }
+            }
+        }
         let (taken, upload, object) = match class {
             Registered::Mirrored => (false, false, None),
             Registered::Taken(data) => (true, data, None),

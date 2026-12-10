@@ -116,3 +116,27 @@ fn foreign_taken_parts_clips_and_skips_own() {
         vec![(0x1800, 0x1c00)]
     );
 }
+
+/// A mirrored registration over a taken buffer's range lets the taken
+/// entry go (its release was never seen): the overlap is no longer taken
+/// and asks there find the new buffer, not the stale taken copy.
+#[test]
+fn a_mirrored_registration_over_a_taken_buffer_lets_it_go() {
+    const BASE: u64 = 0x7e00_0300_0000;
+    let taken = BASE + 0x1000;
+    assert!(take(taken as usize, 0x2000));
+    super::registry::insert(
+        0xE001,
+        taken,
+        0x2000,
+        super::registry::Registered::Taken(true),
+    );
+    assert!(touches_taken(taken as usize, 0x2000));
+    super::registry::insert(
+        0xE002,
+        taken - 0x800,
+        0x3000,
+        super::registry::Registered::Mirrored,
+    );
+    assert!(!touches_taken(taken as usize, 0x2000));
+}
