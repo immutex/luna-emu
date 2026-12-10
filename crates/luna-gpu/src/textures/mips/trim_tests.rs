@@ -73,8 +73,8 @@ fn at(budget: u64, used: u64) -> (u64, u64) {
 
 #[test]
 fn the_floor_is_the_reserve_less_the_kept_limit() {
-    assert_eq!(at(8704, 8443), (544 * MB, 204 * MB));
-    assert_eq!(at(9216, 8668), (576 * MB, 216 * MB));
+    assert_eq!(at(8704, 8443), (544 * MB, 289 * MB));
+    assert_eq!(at(9216, 8668), (576 * MB, 320 * MB));
     // A kept limit past the reserve (LARP_KEPT_MIPS_MB): one heap.
     assert_eq!(trim_floor(544 * MB, 544 * MB, 1024 * MB), 64 * MB);
     // Under the target the ask is less than the reserve: the ask less
@@ -105,12 +105,12 @@ fn in_reach_v2_is_v1() {
 }
 
 /// Out of reach with less free space than the floor: v2 drops only up
-/// to the floor (150 + 27 * 2 = 204), and empties the store short of it
+/// to the floor (150 + 70 * 2 = 290 >= 289), and empties the store short of it
 /// where even that cannot be met.
 #[test]
 fn out_of_reach_v2_drops_to_the_floor() {
     let (asked, floor) = at(8704, 8443);
-    assert_eq!(trim(150 * MB, 100, asked, floor, true), (27, true, false));
+    assert_eq!(trim(150 * MB, 100, asked, floor, true), (70, true, false));
     assert_eq!(
         trim(150 * MB, 100, asked, floor, false),
         (100, false, false)

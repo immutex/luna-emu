@@ -3,7 +3,7 @@ use super::trim::{kept_limit, parse_kept_cap};
 #[test]
 fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
     assert_eq!(kept_limit(Some(0), None), 128 << 20);
-    assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
+    assert_eq!(kept_limit(Some(7680 << 20), None), 240 << 20);
     assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
     assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
     assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);

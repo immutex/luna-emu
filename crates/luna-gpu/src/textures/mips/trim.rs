@@ -33,7 +33,7 @@ pub(super) fn trim_goal(free: u64, kept: u64, asked: u64, floor: u64, v2: bool) 
 /// less) less the limit, so that the store never holds more of the room the
 /// reserve is for than it may hold at all; at least one heap ([`BLOCK`]:
 /// with a limit past the reserve, `LARP_KEPT_MIPS_MB`), at most the ask.
-/// `--card-budget 8704`: 544 - 340 = 204 MB; 9216: 576 - 360 = 216 MB.
+/// `--card-budget 8704`: 544 - 255 = 289 MB; 9216: 576 - 256 = 320 MB.
 ///
 /// [`BLOCK`]: crate::texheap::BLOCK
 pub(super) fn trim_floor(asked: u64, reserve: u64, limit: u64) -> u64 {
@@ -56,6 +56,9 @@ pub(crate) fn trim_floor_now(f: &crate::cardmem::Figures) -> u64 {
 pub(super) fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        // Small cards keep less: target/32 clamped to 128..256 MiB under
+        // 11 GiB (MiniXS), target/24 clamped to 128..512 MiB above it.
+        (None, Some(target)) if target < (11 << 30) => (target / 32).clamp(128 << 20, 256 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
