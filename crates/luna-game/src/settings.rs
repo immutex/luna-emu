@@ -1117,6 +1117,11 @@ pub const SETTINGS: &[Setting] = &[
         QUALITY,
         When::Now,
     ),
+    // Not When::Now: the title's set takes the field (it is not on the
+    // title's restart list, so no frame reset is asked for), but the
+    // picture keeps the old level until the renderer's resources are
+    // made again. Seen on an RTX 5080: ultra set in the menu left the
+    // shadows as they were, ultra from the start drew them blocky.
     untested(
         "rt_local_shadows",
         "Ray-traced local shadows",
@@ -1124,7 +1129,9 @@ pub const SETTINGS: &[Setting] = &[
         0x58c,
         Kind::I32,
         QUALITY,
-        When::Now,
+        When::Start(
+            "the title takes the value while it runs, but draws with it only once its renderer's resources are made again",
+        ),
     ),
     untested(
         "rt_lod_light_shadows",
@@ -1455,6 +1462,23 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
     ),
 ];
+
+#[cfg(test)]
+mod when_tests {
+    use super::{SETTINGS, When};
+
+    #[test]
+    fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {
+        // A change made in the menu did not reach the picture until a
+        // restart (or another row's frame reset), so the menu must not
+        // say "at once" for it.
+        let s = SETTINGS
+            .iter()
+            .find(|s| s.key == "rt_local_shadows")
+            .expect("the option is there");
+        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
+    }
+}
 
 #[cfg(test)]
 mod renamed_tests {
