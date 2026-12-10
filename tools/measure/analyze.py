@@ -51,6 +51,15 @@ CRASH_MARKERS = (
     # luna-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
     "title: aborts",
     "title: calls terminate",
+    "title: passed an invalid parameter",
+    # luna-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    "host abort (",
+    # luna ending the process itself, with no exit line: luna-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of luna-loader's trapped unimplemented import and luna-hle's
+    # hook_return_lost. Each writes this line to stderr.
+    "larp: host gpu failure:",
+    "larp: unimplemented import ",
+    "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
@@ -65,7 +74,20 @@ DEVICE_REMOVED_MARKERS = (
     "-2005270523",
     "-2005270522",
 )
-CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
+# NTSTATUS codes a process ends with when an exception kills it, as signed exit codes: the fatal exceptions
+# luna-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
+# 0xC000001D, privileged instruction 0xC0000096, integer divide by zero 0xC0000094, stack overflow 0xC00000FD,
+# breakpoint 0x80000003; and the fail-fast 0xC0000409 and heap corruption 0xC0000374.
+CRASH_EXIT_CODES = frozenset((
+    -1073741819,
+    -1073741795,
+    -1073741674,
+    -1073741676,
+    -1073741571,
+    -2147483645,
+    -1073740791,
+    -1073740940,
+))
 DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 

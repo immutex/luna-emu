@@ -319,12 +319,55 @@ class AnalyzeTests(unittest.TestCase):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR luna_hle::modules::kernel: title: aborts from=title+0x1234\n",
             "2026-12-06T12:00:30.000000Z ERROR luna_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+            (
+                "2026-12-06T12:00:30.000000Z ERROR luna_hle::modules::kernel: title: passed an invalid parameter "
+                "from=title+0x1234\n"
+            ),
+            # An abort inside a host DLL is logged only by the SIGABRT handler, as plain stderr text.
+            "host abort (the process exits with code 3) on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n",
+            (
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports the fault) "
+                "on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n"
+            ),
         ):
             with self.subTest(line=line):
                 log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
                 code, report, _, _ = self.run_case(log_text=log)
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
+
+    def test_luna_ending_the_process_itself_is_crash(self):
+        # The process ends with no title exit line: a host GPU failure's TerminateProcess, and the `abort` of a
+        # trapped unimplemented import or a lost hook return address. Their stderr lines are all the log keeps.
+        for line in (
+            "larp: host GPU failure: no thread to land submissions sent ahead: Access is denied. (os error 5)\n",
+            "larp: unimplemented import xapi.dll!XFoo called\n",
+            (
+                "larp: the map mouse hook returned on thread title-7 with no call of it pending "
+                "(its return address is lost); ending\n"
+            ),
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("title exited with 0\n", line)
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
+    def test_every_fatal_exception_exit_code_is_crash(self):
+        # The exceptions luna-loader's crash handler treats as fatal (crash.rs `FATAL`) end the process with
+        # their NTSTATUS. A stack overflow often leaves no "unhandled exception" line (the handler has no stack
+        # left to run on), so the exit code is the only sign of the crash.
+        for status in (0xC0000005, 0xC000001D, 0xC0000096, 0xC0000094, 0xC00000FD, 0x80000003):
+            signed = status - 2**32
+            with self.subTest(status=hex(status)):
+                code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=signed))
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                line = f"2026-12-06T12:00:30.000000Z  INFO luna_hle::modules::kernel: title: terminates the process code={status} from=title+0x1234\n"
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG.replace("title exited with 0\n", "") + line)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                self.assertEqual(report["capture"]["title_exit_code"], signed)
 
     def test_unhandled_exception_is_crash(self):
         log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
