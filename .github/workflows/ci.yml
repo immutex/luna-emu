@@ -20,7 +20,7 @@ jobs:
     name: Hygiene, LF Scripts & Binary Guard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -109,6 +109,9 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
+      - name: Test workflow action pins
+        run: python3 .github/tests/test_workflow_pins.py
+
       - name: Run Python tool tests
         run: |
           python3 -m unittest discover -s tools/measure/tests -v
@@ -123,7 +126,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -147,11 +150,13 @@ jobs:
 
       - name: Install stable Rust toolchain
         if: steps.filter.outputs.code_changed == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         if: steps.filter.outputs.code_changed == 'true'
@@ -183,7 +188,7 @@ jobs:
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: luna-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: target/release/luna.exe
