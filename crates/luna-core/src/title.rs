@@ -50,11 +50,16 @@ pub enum Kind {
 /// one of the layer's own runtime controls).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    Field { at: usize, kind: Kind },
+    Field {
+        at: usize,
+        kind: Kind,
+    },
     UpscalerScale,
     Reflex,
     Upscaler,
     Sharpening,
+    /// Whether the owned add-on durables' licences are valid (Ultimate).
+    UltimateUnlock,
     Exposure,
     HudPlacement,
     HudScale,
@@ -64,7 +69,10 @@ pub enum Target {
     NvapiCvv,
     FirstPerson,
     Language,
-    OutputSize { width_at: usize, height_at: usize },
+    OutputSize {
+        width_at: usize,
+        height_at: usize,
+    },
     DrawScale,
     CrowdDensity,
     TrafficDensity,
@@ -80,6 +88,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::UltimateUnlock => Some("on"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -103,6 +112,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::UltimateUnlock
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

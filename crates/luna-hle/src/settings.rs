@@ -341,6 +341,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // One of the option's own values, by its text.
+        Target::UltimateUnlock => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -429,6 +435,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => luna_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => luna_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => luna_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::UltimateUnlock => {
+            crate::modules::xstore::ask_unlock(!value.is_some_and(|v| v == 0.0))
+        }
         Target::Exposure => luna_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => luna_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => luna_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -489,6 +498,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => luna_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => luna_gpu::dlss::status(),
         Target::Sharpening => luna_gpu::sharpen::status(),
+        Target::UltimateUnlock => String::new(),
         Target::Exposure => luna_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => luna_gpu::dlssfg::status(),
@@ -1124,6 +1134,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::UltimateUnlock
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1176,6 +1187,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::UltimateUnlock
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

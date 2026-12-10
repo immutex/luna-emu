@@ -254,6 +254,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LUNA_SHARPENING"),
     },
     Setting {
+        key: "ultimate_unlock",
+        page: Page::Picture,
+        label: "Ultimate unlock",
+        about: "The owned add-ons' (Ultimate, Vice City) licences read valid. Takes effect at once.",
+        target: Target::UltimateUnlock,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LUNA_ULTIMATE_UNLOCK"),
+    },
+    Setting {
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
