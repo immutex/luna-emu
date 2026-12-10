@@ -125,7 +125,7 @@ pub(super) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: 
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
             };
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            let Some(through) = transient_copy_buffer(host, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
@@ -395,6 +395,29 @@ pub(super) extern "system" fn copy_texture_region(
 /// offset suits a placed footprint (512 bytes); else a buffer of the list's
 /// own the bytes are first copied into on the card. `None` (said once) if
 /// there is no host copy.
+/// Allocates a transient device-local buffer for `CopyBufferRegion` staging
+/// from `heaps` (recycled 64 MiB heaps) when it fits, falling back to a
+/// committed `uav_buffer` for oversized copies. The piece is returned only
+/// once the submissions recording it have finished (`crate::heaps`), so a
+/// recorded copy never reads a range another copy has taken.
+fn transient_copy_buffer(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+    };
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Bind,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_NONE,
+    )
+    .or_else(|| host.uav_buffer(crate::hostmem::Pool::Bind, size))
+}
+
 pub(super) fn owned_footprint_source(
     list: &crate::host::HostList,
     host: &crate::host::Host,
@@ -422,7 +445,7 @@ pub(super) fn owned_footprint_source(
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+    let Some(through) = transient_copy_buffer(host, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
