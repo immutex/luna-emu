@@ -131,6 +131,22 @@ pub(super) fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<
             Some(LegacyBarrierHost::Null)
         }
     };
+    if b.kind == 2
+        && !b.first.is_null()
+        && let Some(made) = crate::resource::host_side(b.first, true)
+        && let Some(twin) = &made.twin
+        && twin.enhanced
+    {
+        // Enhanced-barrier twin: emit scoped Enhanced Texture barriers
+        // rather than mixing legacy ResourceBarrier on it.
+        list.holds_twin(twin);
+        twin.note_uav();
+        crate::barriers::record_twin_uav(list, &twin.colour.texture);
+        if let Some(plane) = &twin.plane {
+            crate::barriers::record_twin_uav(list, &plane.texture);
+        }
+        return None;
+    }
     resolve_legacy_barrier(
         b,
         resolve,
