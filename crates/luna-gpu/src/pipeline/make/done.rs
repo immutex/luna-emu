@@ -77,6 +77,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if crate::cullfirst::on() && p.shaders.iter().any(|s| s.cull) {
+            // The culling chain waits for its pipelines however long they
+            // take: a draw without one reads another frame's counts.
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         if super::budget::skips_new(p) {
             // New to the cache: a worker makes it, asked ahead of the queue
             // (`start` above). The driver's own cache makes most such in

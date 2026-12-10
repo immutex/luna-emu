@@ -199,7 +199,10 @@ pub(super) fn skips_new(p: &Pending) -> bool {
 /// ([`Shader::stores_anything`]). A skipped draw then leaves nothing out
 /// but its pixels in its targets.
 pub(super) fn may_skip(p: &Pending) -> bool {
-    !p.lasting()
+    // The culling chain is never skipped (its draws would read another
+    // frame's counts): `crate::cullfirst`.
+    !(crate::cullfirst::on() && p.shaders.iter().any(|s| s.cull))
+        && !p.lasting()
         && !p.warmed.load(Ordering::Relaxed)
         && !p.shaders.iter().any(|s| s.stores_anything())
         && super::super::manifest::expected(&p.key).is_none()

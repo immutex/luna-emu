@@ -77,6 +77,9 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Whether its code can store anything ([`Shader::stores_anything`]).
     stores_any: OnceLock<bool>,
+    /// Part of the title's culling chain (`crate::cullfirst`): its pipelines
+    /// are never skipped and are waited for however long they take.
+    pub(crate) cull: bool,
     /// Translation lifecycle (`TRANSLATION_UNTRANSLATED` / `TRANSLATING` / `DONE`).
     translation_state: std::sync::atomic::AtomicU8,
     /// Whether this shader was already claimed for the CPU pre-translation pool.
@@ -129,6 +132,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                cull: crate::cullfirst::of_container(stage, bytes),
                 hash: full.to_hex()[..16].to_owned(),
                 full_hash: *full.as_bytes(),
                 container: bytes.to_vec(),
@@ -503,6 +507,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
+        cull: false,
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
@@ -828,6 +833,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
+        return None;
+    }
+    // The culling chain is never skipped: draws would read another frame's counts.
+    if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders
