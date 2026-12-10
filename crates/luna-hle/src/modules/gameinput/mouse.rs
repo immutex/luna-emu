@@ -59,7 +59,7 @@ pub use boundkeys::bound_keys;
 pub(super) use flight::mnk_pad;
 pub(crate) use import::{ControlsImport, import_controls};
 pub(crate) use ini::{decode_controls, parse_ini_text};
-pub use messages::handle_window_message;
+pub use messages::{handle_keyboard_message, handle_window_message};
 #[cfg(test)]
 pub(crate) use meta::ControlMeta;
 pub(crate) use meta::{CONTROLS, MAX_SENS, MIN_SENS};

@@ -371,6 +371,7 @@ extern "system" fn window_proc(
         detach_ime(hwnd);
     }
     if luna_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        super::gameinput::mouse::handle_keyboard_message(message, wparam, lparam);
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
