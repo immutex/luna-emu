@@ -96,7 +96,7 @@ mod tests {
         for exe in [r"D:\Games\Luna\bin\luna.exe", r"D:\Games\Luna\BIN\luna.exe"] {
             assert_eq!(
                 path(true, true, Path::new(exe)).as_deref(),
-                Some(Path::new(r"D:\Games\Larp\logs\play.log")),
+                Some(Path::new(r"D:\Games\Luna\logs\play.log")),
                 "{exe}"
             );
         }
