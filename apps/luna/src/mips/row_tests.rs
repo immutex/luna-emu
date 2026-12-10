@@ -1,3 +1,4 @@
+use super::ramp::{ROW_END, row_dimensions, rows_memory};
 use super::*;
 
 #[test]
