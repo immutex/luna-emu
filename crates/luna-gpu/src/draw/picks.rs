@@ -102,8 +102,11 @@ pub(super) struct Picks {
     pub(super) views: u32,
     /// Untouched pre-reset slots skipped because their watched range overlapped
     /// a GPU-owned (`taken`) buffer with no registered buffer covering it
-    /// (#3064). Stored outside `slots` so the skip persists across full
-    /// `all`-passes until the title actively writes the slot again.
+    /// (#3064). The mark is re-evaluated every pass (see
+    /// [`resolve_stale_taken_skip`]): it clears when the title writes the slot,
+    /// when the slot's host memory changed, or when the range is no longer
+    /// stale. A skipped slot keeps its previous pick, so memory changes keep
+    /// naming it; dropping the pick froze its descriptor on stale contents.
     pub(super) stale_taken_skipped: std::collections::HashSet<u32>,
 }
 
@@ -135,26 +138,28 @@ fn should_skip_stale_taken_slot(
     touches_taken() && !has_registered()
 }
 
-/// Evaluates and persists the stale-taken skip mark in `skipped` so an
-/// untouched pre-reset slot remains skipped across subsequent full `all`-passes
-/// (even after `picks.update(index, None)` drops it from `picks.slots`) until
-/// the title actively writes `index` again (`was_written == true`).
+/// Evaluates and persists the stale-taken skip mark in `skipped`. The mark is
+/// a cache of last pass's verdict, never a latch: it clears as soon as the
+/// title writes `index` (`was_written`), the slot was named by a change of
+/// its host memory this pass (`named_by_change` — contents move without the
+/// view being rewritten, e.g. streaming uploads), or the watched range is no
+/// longer stale (a registered buffer covers it now, or it no longer overlaps
+/// a taken buffer). Only a slot still stale this pass stays skipped.
 pub(super) fn resolve_stale_taken_skip(
     skipped: &mut std::collections::HashSet<u32>,
     index: u32,
     was_written: bool,
+    named_by_change: bool,
     prev_watch: Option<(u64, u64)>,
     touches_taken: impl FnOnce(u64, u64) -> bool,
     has_registered: impl FnOnce(u64, u64) -> bool,
 ) -> bool {
-    if was_written {
+    if was_written || named_by_change {
         skipped.remove(&index);
         return false;
     }
-    if skipped.contains(&index) {
-        return true;
-    }
     let Some(watch) = prev_watch else {
+        skipped.remove(&index);
         return false;
     };
     if should_skip_stale_taken_slot(
@@ -166,6 +171,7 @@ pub(super) fn resolve_stale_taken_skip(
         skipped.insert(index);
         true
     } else {
+        skipped.remove(&index);
         false
     }
 }
@@ -233,41 +239,94 @@ mod stale_taken_slot_tests {
     }
 
     #[test]
-    fn marks_only_once_and_the_mark_persists_until_written() {
+    fn the_mark_is_re_evaluated_every_pass_and_resurrects_on_change() {
         let mut skipped = HashSet::new();
         let slot = 7;
-        // Pass 1 (slot still in picks.slots with a prev_watch over taken):
-        // computed skip is true, and the mark is recorded.
+        let watch = (0x1000, 0x2000);
+        // Pass 1: stale (over taken, nothing registered): skipped, mark recorded.
         assert!(resolve_stale_taken_skip(
             &mut skipped,
             slot,
             false,
-            Some((0x1000, 0x2000)),
+            false,
+            Some(watch),
             |_, _| true,
             |_, _| false,
         ));
         assert!(skipped.contains(&slot));
-        // Pass 2 (full `all`-pass after `picks.update(slot, None)` dropped it from `picks.slots`, so `prev_watch == None`):
-        // must STAY skipped without re-running `host.mirror`.
+        // Pass 2: still stale, still skipped; the mark is not a latch but the
+        // verdict is recomputed, so the probes run again.
         assert!(resolve_stale_taken_skip(
             &mut skipped,
             slot,
+            false,
+            false,
+            Some(watch),
+            |_, _| true,
+            |_, _| false,
+        ));
+        // Pass 3: a registered buffer covers the range now: resurrects.
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            false,
+            Some(watch),
+            |_, _| true,
+            |_, _| true,
+        ));
+        assert!(!skipped.contains(&slot));
+        // Mark again, then resurrect by a change of the slot's host memory
+        // (contents moved without the view being rewritten).
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            false,
+            Some(watch),
+            |_, _| true,
+            |_, _| false,
+        ));
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            true,
+            Some(watch),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+        assert!(!skipped.contains(&slot));
+        // Mark again, then resurrect by the title writing the slot.
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            false,
+            Some(watch),
+            |_, _| true,
+            |_, _| false,
+        ));
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            true,
+            false,
+            Some(watch),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+        assert!(!skipped.contains(&slot));
+        // No previous watch: nothing to be stale over; never skipped.
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
             false,
             None,
             |_, _| unreachable!(),
             |_, _| unreachable!(),
         ));
-
-        // Pass 3 (title actively rewrites `slot`): mark clears and slot mirrors normally.
-        assert!(!resolve_stale_taken_skip(
-            &mut skipped,
-            slot,
-            true,
-            None,
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
-        ));
-        assert!(!skipped.contains(&slot));
     }
 }
 

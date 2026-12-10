@@ -83,6 +83,10 @@ impl State {
         let mut written_slots = slots.clone();
         written_slots.sort_unstable();
         written_slots.dedup();
+        // The slots a change of their host memory names this pass (below):
+        // they resurrect a stale-taken skip even when their view was not
+        // rewritten (streaming uploads move contents only).
+        let mut change_slots: Vec<u32> = Vec::new();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -98,7 +102,8 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    picks.slots_meeting(&changes, &mut slots);
+                    picks.slots_meeting(&changes, &mut change_slots);
+                    slots.extend(change_slots.iter().copied());
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -113,6 +118,8 @@ impl State {
         };
         slots.sort_unstable();
         slots.dedup();
+        change_slots.sort_unstable();
+        change_slots.dedup();
         if all {
             why[3] = slots.len() as u64;
         }
@@ -168,10 +175,12 @@ impl State {
             let handle = heap.handle(index);
             let was_written = written_slots.binary_search(&index).is_ok();
             let prev_watch = _before.as_ref().map(|p| p.watch);
+            let named_by_change = change_slots.binary_search(&index).is_ok();
             let skip_stale_taken = super::picks::resolve_stale_taken_skip(
                 &mut picks.stale_taken_skipped,
                 index,
                 was_written,
+                named_by_change,
                 prev_watch,
                 |from, to| {
                     crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize)
@@ -283,6 +292,12 @@ impl State {
             }
             if let Some(now) = now {
                 picks.put(index, now);
+            } else if skip_stale_taken && let Some(prev) = _before {
+                // Keep the previous pick: the slot stays in `picks.slots`, so
+                // memory changes keep naming it and a later pass can
+                // resurrect it. Dropping it froze the slot's descriptor on
+                // the stale buffer forever.
+                picks.put(index, prev);
             }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
