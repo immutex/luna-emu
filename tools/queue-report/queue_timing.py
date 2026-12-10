@@ -16,10 +16,31 @@ def log_encoding(path):
 
 def bins(text):
     # framewaits.rs omits trailing zero bins. The final bin includes all later work.
-    values = [float(x) for x in text.split()]
+    values = []
+    for token in text.split():
+        try:
+            values.append(float(token))
+        except ValueError:
+            break
     if len(values) > 48 or any(x < 0 for x in values):
         raise ValueError("Unexpected histogram layout")
     return sum(values), values[47] if len(values) == 48 else 0
+
+
+def unwrap(lines):
+    """Undo Tee-Object's line breaks: a line without a time continues a previous line of 79+ visible characters."""
+    text = previous = ""
+    for raw in lines:
+        line = re.sub(r"\x1b\[[0-9;]*m", "", raw.rstrip("\r\n"))
+        if re.match(r"\d{4}-\d\d-\d\dT", line) or len(previous) < 79:
+            if text:
+                yield text
+            text = line
+        else:
+            text += line
+        previous = line
+    if text:
+        yield text
 
 
 def utc_bound(text):
@@ -51,8 +72,7 @@ def summarize(lines, start, end):
     }
     sums = dict.fromkeys(labels, 0)
     covered = dict.fromkeys(labels, 0)
-    for raw in lines:
-        line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    for line in unwrap(lines):
         # Each bound against as much of the line as it writes, so a bound's fraction of a second counts.
         if not (start <= line[:len(start)] and line[:len(end)] < end) or "framewaits:" not in line:
             continue

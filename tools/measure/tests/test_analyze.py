@@ -249,6 +249,20 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_malformed", report["flags"])
 
+    def test_gpu_is_the_adapter_luna_ran_on(self):
+        line = ("2026-12-06T12:00:01.000000Z \x1b[32m INFO\x1b[0m \x1b[2mluna_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: "
+                "selected high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mAMD Radeon RX 7600 "
+                "\x1b[3mvendor\x1b[0m\x1b[2m=\x1b[0m0x1002 \x1b[3mvram_mb\x1b[0m\x1b[2m=\x1b[0m8176\n")
+        _, report, _, _ = self.run_case(log_text=line + support.GOOD_LOG)
+        # nvidia-smi's GPU (the fake host's) is not the one luna used, so its driver is not this GPU's either.
+        self.assertEqual(report["host"]["gpu"], "AMD Radeon RX 7600")
+        self.assertIsNone(report["host"]["driver"])
+        same = line.replace("AMD Radeon RX 7600", "Test GPU")
+        _, report, _, _ = self.run_case(log_text=same + support.GOOD_LOG)
+        self.assertEqual(report["host"]["driver"], support.FAKE_HOST["driver"])
+        _, report, _, _ = self.run_case()
+        self.assertEqual(report["host"]["gpu"], "Test GPU")
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):

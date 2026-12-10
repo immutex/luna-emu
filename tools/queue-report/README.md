@@ -4,6 +4,7 @@ Enable LARP_CARD_TIMES=1 and pass the log and a UTC interval to Python 3.9+.
 The start is inclusive and the end is exclusive. A bound with `Z` or an offset
 (`2026-01-01T09:00:00-03:00`), as frame-report takes, is moved to UTC. Output is
 JSON on stdout.
+Lines broken by Windows PowerShell's Tee-Object are rejoined before matching.
 
     python queue_timing.py run.log 2026-01-01T12:00:00 2026-01-01T12:02:00
     python -m unittest

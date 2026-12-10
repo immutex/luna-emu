@@ -14,6 +14,26 @@ def histogram(n, draws, submits):
             f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: {submits}")
 
 
+# A report as Windows PowerShell 5.1 wrote it through `2>&1 | Tee-Object`, ANSI codes included: a Python
+# stand-in for luna.exe printed it, the console was 120 columns wide, and the block's command line is replaced.
+WRAPPED_REPORT = [
+    "\x1b[2m2026-01-01T12:00:00\x1b[0m  INFO framewaits: the title's frame by the millisecond after its present ",
+    '(LARP_CARD_TIMES), per frame over 2 frames, from the first millisecond on (the 48th has all that came later): draws ',
+    'and dispatches recorded: 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ',
+    '3; ExecuteCommandLists begun: 0.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 ',
+    '0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.1',
+]
+DECORATED_FIRST = "python.exe : 2026-01-01T11:59:59  INFO luna: build dev, console series-x"
+ERROR_BLOCK = [
+    'At line:1 char:118',
+    "+ ... LARP_ROOT 'bin\\luna.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 ...",
+    '+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+    '    + CategoryInfo          : NotSpecified: (2026-01-01T11:5...onsole series-x:String) [], RemoteException',
+    '    + FullyQualifiedErrorId : NativeCommandError',
+    ' ',
+]
+
+
 class QueueTests(unittest.TestCase):
     def test_weighted_tail_and_truncated_bins(self):
         tail = "1 " + "0 " * 46 + "3"
@@ -70,6 +90,41 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result["records_per_frame"], 1)
         with self.assertRaises(ValueError):
             summarize(late[:1], "2026-01-02T09:00:00.0000000-03:00", "2026-01-02T09:00:01.0000000-03:00")
+
+    def test_wrapped_report_is_rejoined(self):
+        result = summarize(WRAPPED_REPORT, "2026-01-01T00:00:00", "2026-01-02T00:00:00")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["approx_pct_records_from_ms_47"], 75)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_cli_reads_a_wrapped_utf16_log(self):
+        text = "\r\n".join([DECORATED_FIRST] + ERROR_BLOCK + WRAPPED_REPORT) + "\r\n"
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, log, "2026-01-01T00:00:00", "2026-01-02T00:00:00"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary["histogram_frames"], 2)
+            self.assertEqual(summary["approx_pct_records_from_ms_47"], 75)
+            self.assertEqual(summary["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_short_line_is_not_joined(self):
+        lines = [
+            "2026-01-01T12:00:00  INFO luna: build",
+            "framewaits: per frame over 2 frames, draws and dispatches recorded: 1",
+        ]
+        self.assertEqual(list(queue_timing.unwrap(lines)), lines)
+
+    def test_complete_report_followed_by_a_backtrace_line(self):
+        tail = "1 " + "0 " * 46 + "3"
+        lines = [histogram(2, tail, tail), '  File "run.py", line 1, in <module>']
+        result = summarize(lines, "2026", "2027")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 75)
 
     def test_changed_layout(self):
         with self.assertRaises(ValueError):
