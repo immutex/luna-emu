@@ -1513,3 +1513,7 @@ Checked against fork markers, not ported yet:
   across devices/screens. Blocks #5331 and prompt-icon PRs (#5215/#5365/#5444).
 - **#5394 (PR-body malware scan workflows)**: fork CI is deliberately lean
   (single guard script); the workflow family does not map onto it.
+- **#5449 mesh-shader wave32 fold**: translator restructure (bitcode fold +
+  `v_mbcnt` identity + lane-independence proof). Shape tests port cleanly,
+  but mesh correctness needs a GPU run (upstream measured on RTX 4080);
+  defer until validation is possible.
