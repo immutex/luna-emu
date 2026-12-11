@@ -889,6 +889,13 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        // The holds `set_heaps` took (zeroed by `clear`, which already
+        // released them, when it ran).
+        for &h in &self.heaps {
+            if h != 0 {
+                crate::object::release(h as This);
+            }
+        }
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }

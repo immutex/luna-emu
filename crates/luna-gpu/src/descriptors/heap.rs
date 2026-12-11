@@ -48,7 +48,7 @@ pub(crate) use dropheap::increment_size;
 #[cfg(any(feature = "diagnostics", test))]
 use ended::{ENDED_LOG, ended_from, log_ended};
 pub(crate) use ended::{ended_count, ended_in, entry_at, forget, sweep_stale_kept};
-pub(crate) use heapimpl::{Heap, heap};
+pub(crate) use heapimpl::{Heap, heap, live_host_heap, live_kind};
 #[cfg(any(feature = "diagnostics", test))]
 use hostcell::{HostCell, make_or_retry};
 use named::view_at;

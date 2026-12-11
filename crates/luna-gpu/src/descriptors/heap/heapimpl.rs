@@ -94,3 +94,30 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
 }
+
+/// Whether `ptr` names a live registered heap, and whether it is a
+/// sampler heap: the registry read lock held over the cast, which
+/// `Heap::drop` waits out to unregister before its fields go.
+pub(crate) fn live_kind(ptr: usize) -> Option<bool> {
+    let heaps = SHADER_HEAPS.read_or_poison();
+    heaps
+        .iter()
+        .any(|&(_, _, h)| h == ptr)
+        // SAFETY: registered heaps are live (removed when dropped).
+        .then(|| unsafe { &*(ptr as *const Heap) }.samplers())
+}
+
+/// The host heap behind live registered title heap `ptr`, cloned under
+/// the registry read lock (safe to keep after it drops).
+pub(crate) fn live_host_heap(
+    ptr: usize,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap> {
+    let heaps = SHADER_HEAPS.read_or_poison();
+    if !heaps.iter().any(|&(_, _, h)| h == ptr) {
+        return None;
+    }
+    // SAFETY: registered, alive while the read lock is held.
+    unsafe { &*(ptr as *const Heap) }
+        .host()
+        .map(|h| h.heap.clone())
+}

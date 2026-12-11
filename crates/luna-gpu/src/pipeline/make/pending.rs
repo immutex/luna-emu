@@ -76,7 +76,8 @@ pub(super) static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
 
 /// The live-pipeline budget in bytes (`LARP_PIPELINE_HEAP_MB`, default
-/// 1024 MiB: the freed pipelines reload from their blobs on next ask).
+/// 896 MiB, below the 1024 MiB driver profile for headroom: freed
+/// pipelines reload from their blobs on next ask).
 pub(crate) fn heap_budget() -> u64 {
     static BUDGET: OnceLock<u64> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -84,7 +85,7 @@ pub(crate) fn heap_budget() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|mb| *mb > 0)
-            .unwrap_or(1024)
+            .unwrap_or(896)
             << 20
     })
 }
@@ -126,6 +127,19 @@ pub(crate) fn evict_idle_to(target: u64) -> u64 {
         );
     }
     freed
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Bytes still charged at drop (a `Pending` the shared registry
+        // evicted whole, never `evict_if_idle`d) go back to the account.
+        let bytes = self.resident.swap(0, Ordering::Relaxed);
+        if bytes > 0 {
+            let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                Some(live.saturating_sub(bytes))
+            });
+        }
+    }
 }
 
 impl Pending {
@@ -351,7 +365,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            self.store_made(made);
+            self.store_made(made, super::super::blobs::take_last_blob_size());
             self.done.store(true, Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -441,14 +455,30 @@ impl Pending {
     }
 
     /// Stores `made` as the retained host pipeline (or its refusal for
-    /// good), accounting its bytes live in the driver shader heap.
-    fn store_made(&self, made: Option<HostPipeline>) {
+    /// good), accounting its bytes live in the driver shader heap:
+    /// `blob_bytes` when the make loaded or saved a blob (its size is
+    /// the driver's own measure), else the shaders' containers.
+    fn store_made(&self, made: Option<HostPipeline>, blob_bytes: u64) {
         let (arc, bytes) = match made {
-            Some(made) => (Some(Arc::new(made)), self.resident_bytes()),
+            Some(made) => (
+                Some(Arc::new(made)),
+                if blob_bytes > 0 {
+                    blob_bytes
+                } else {
+                    self.resident_bytes()
+                },
+            ),
             None => (None, 0),
         };
         self.made_failed.store(arc.is_none(), Ordering::Relaxed);
-        self.resident.store(bytes, Ordering::Relaxed);
+        // Swap-swap accounting: any bytes a previous store charged are
+        // handed back first, so a re-store cannot leak into `LIVE_BYTES`.
+        let previous = self.resident.swap(bytes, Ordering::Relaxed);
+        if previous > 0 {
+            let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                Some(live.saturating_sub(previous))
+            });
+        }
         if bytes > 0 {
             LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
@@ -474,7 +504,7 @@ impl Pending {
     }
 
     pub(super) fn finish_with(&self, made: Option<HostPipeline>) {
-        self.store_made(made);
+        self.store_made(made, 0);
         self.done.store(true, Ordering::SeqCst);
         notify_done();
     }

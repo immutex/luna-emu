@@ -413,6 +413,17 @@ pub(super) fn plan_discard(
         return Vec::new();
     }
     if let Some(layout) = layouts.uniform_in(first, count) {
+        if is_writable_discard_layout(layout) && !has_rects {
+            // Discarded by barrier to the same layout (from UNDEFINED):
+            // ordered, and no legacy DiscardResource in an enhanced
+            // scope (the two do not mix on the host).
+            return vec![DiscardStep::Barriers(
+                discard_subresource_ranges(first, count, total)
+                    .into_iter()
+                    .map(|sub| (sub, layout))
+                    .collect(),
+            )];
+        }
         if is_writable_discard_layout(layout) {
             return vec![DiscardStep::Api {
                 first,
@@ -437,7 +448,7 @@ pub(super) fn plan_discard(
         let Some(layout) = layouts.layout_of(s) else {
             continue;
         };
-        if is_writable_discard_layout(layout) {
+        if is_writable_discard_layout(layout) && has_rects {
             run = match run {
                 Some((start, len)) => Some((start, len + 1)),
                 None => Some((s, 1)),
@@ -540,6 +551,16 @@ pub(super) extern "system" fn discard_resource(
                     list.list
                         .DiscardResource(&copy.texture, sub_region.as_ref().map(std::ptr::from_ref))
                 };
+                // The legacy discard is invisible to the enhanced-barrier
+                // tracking and acts as a discard in the submission scope:
+                // split after this list, and record the discarded
+                // subresources UNDEFINED so no later barrier derives its
+                // LayoutBefore from the stale writable layout against the
+                // driver's post-discard state (a silent device removal).
+                list.mark_discarded();
+                for sub in discard_subresource_ranges(first, count, total) {
+                    list.stated(&copy, sub, crate::barriers::LAYOUT_UNDEFINED, false);
+                }
             }
             DiscardStep::Barriers(subs) => {
                 crate::barriers::discard_textures_with_layouts(list, &copy.texture, &subs);

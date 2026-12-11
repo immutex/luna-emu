@@ -5,6 +5,13 @@ use super::*;
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
+        static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                heap = format_args!("{at:#x}"),
+                "descriptor heap dropped (title heap released)"
+            );
+        }
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         // Notify registered per-heap cache owners (e.g. `draw::HEAP_PICKS`,
         // `memory::MEMORY`) via the decoupled heap-drop hook before this heap's

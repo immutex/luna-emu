@@ -426,7 +426,7 @@ pub(crate) fn bracket(
 /// to `fallback_layout` when an unsubmitted concurrent list transitioned it.
 pub(crate) fn bracket_in_list(
     list: &HostList,
-    texture: &crate::resource::HostTexture,
+    texture: &std::sync::Arc<crate::resource::HostTexture>,
     fallback_layout: u32,
     access: u32,
 ) -> (Vec<Texture>, Vec<Texture>) {
@@ -440,13 +440,15 @@ pub(crate) fn bracket_in_list(
             continue;
         }
         let [to, from] = around(&texture.texture, sub, layout, access);
+        // Track the layout the back barrier actually leaves the texture in
+        // (COMMON where the texture was in none, per `around`): without it
+        // the submitted tracking stays UNDEFINED against a COMMON driver
+        // state, and a second bracket in this list re-derives from the
+        // stale picture. `stated` also splits the submission scope should
+        // the back layout ever be UNDEFINED again.
+        list.stated(texture, sub, from.layout[1], false);
         there.push(to);
         back.push(from);
-    }
-    // Bracketing back to UNDEFINED ends this list's scope for the texture
-    // (`SyncAfter = NONE`): the submission splits after this list.
-    if back.iter().any(|b| b.layout[1] == LAYOUT_UNDEFINED) {
-        list.mark_discarded();
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);

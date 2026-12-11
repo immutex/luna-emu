@@ -110,10 +110,20 @@ fn discard_multi_plane_depth_stencil_accounts_for_planes_and_clamping() {
     assert_eq!(clamped_tail.FirstSubresource, 9);
     assert_eq!(clamped_tail.NumSubresources, 3);
 
-    // Full-resource discard & mixed plane layouts.
+    // Full-resource discard & mixed plane layouts. Without rects a
+    // writable-layout resource is discarded by barrier (from UNDEFINED,
+    // back to the same layout): no legacy DiscardResource in an
+    // enhanced-barrier scope. With rects the Api step still discards.
     let mut layouts = crate::resource::Layouts::new(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE);
     assert_eq!(
         plan_discard(&layouts, 0, total, total, true, false),
+        vec![DiscardStep::Barriers(vec![(
+            [u32::MAX, 0, 0, 0, 0, 0],
+            crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE
+        )])]
+    );
+    assert_eq!(
+        plan_discard(&layouts, 0, total, total, true, true),
         vec![DiscardStep::Api {
             first: 0,
             count: 12,
@@ -133,18 +143,20 @@ fn discard_multi_plane_depth_stencil_accounts_for_planes_and_clamping() {
     );
     assert_eq!(
         plan_discard(&layouts, 0, total, total, true, false),
-        vec![
-            DiscardStep::Api {
-                first: 0,
-                count: 6,
-                whole: false
-            },
-            DiscardStep::Barriers(
-                (6..12)
-                    .map(|s| ([s, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON))
-                    .collect()
-            ),
-        ]
+        vec![DiscardStep::Barriers(
+            (0..12)
+                .map(|s| {
+                    (
+                        [s, 0, 0, 0, 0, 0],
+                        if s < 6 {
+                            crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE
+                        } else {
+                            crate::barriers::LAYOUT_COMMON
+                        },
+                    )
+                })
+                .collect()
+        )]
     );
 }
 

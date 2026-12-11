@@ -121,6 +121,12 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        // The holds `set_heaps` took on the title heaps go with them.
+        for &h in heaps.iter() {
+            if h != 0 {
+                crate::object::release(h as This);
+            }
+        }
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
@@ -406,12 +412,28 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
+        let previous = std::mem::take(&mut self.heaps);
         self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                // Only a live registered heap is stored, and held: the
+                // title may release a heap it bound, and an unheld stale
+                // pointer would be cast at sync time. A heap not live
+                // never enters the state (the draw drops instead).
+                let Some(samplers) = crate::descriptor::heap::live_kind(h as usize) else {
+                    continue;
+                };
+                let slot = usize::from(samplers);
+                if self.heaps[slot] == h as usize {
+                    continue;
+                }
+                crate::object::add_ref(h);
+                self.heaps[slot] = h as usize;
+            }
+        }
+        for old in previous {
+            if old != 0 && !self.heaps.contains(&old) {
+                crate::object::release(old as This);
             }
         }
     }
@@ -429,12 +451,19 @@ impl State {
         let mut whole = true;
         for &h in &self.heaps {
             if h != 0 {
-                match crate::descriptor::heap(h as This).host() {
+                // Resolved and cloned under the registry read lock: a
+                // heap the title released since `set_heaps` reads as
+                // missing here, never as a dangling cast.
+                match crate::descriptor::heap::live_host_heap(h) {
                     Some(host_heap) => {
-                        list.keep(&host_heap.heap);
-                        if n < heaps.len() {
-                            bound[n] = host_heap.heap.as_raw() as usize;
-                            heaps[n] = Some(host_heap.heap.clone());
+                        list.keep(&host_heap);
+                        if n < heaps.len()
+                            && !heaps[..n].iter().any(|o| {
+                                o.as_ref().is_some_and(|o| o.as_raw() == host_heap.as_raw())
+                            })
+                        {
+                            bound[n] = host_heap.as_raw() as usize;
+                            heaps[n] = Some(host_heap);
                             n += 1;
                         }
                     }
@@ -442,10 +471,16 @@ impl State {
                 }
             }
         }
-        // SAFETY: an open list and shader-visible heaps.
-        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
-        self.bound_heaps = bound;
+        // Discriminator poll: removal flipping across the resolution loop
+        // above (the lazy host-heap make) names it, vs `SetDescriptorHeaps`.
+        if self.removed_at("heaps-make", list) {
+            return false;
+        }
         if whole {
+            // SAFETY: an open list and shader-visible heaps, each live
+            // and held by the list.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            self.bound_heaps = bound;
             self.host_heaps = self.heaps;
         }
         self.host_roots = [0; 2];
@@ -667,6 +702,11 @@ impl State {
         let mut bound_real = [false; 8];
         let mut bound_formats = [0u32; 8];
         for record in &self.target_views {
+            // `OMSetRenderTargets` takes at most 8: never hand it more,
+            // whatever the records hold.
+            if rtvs.len() >= 8 {
+                break;
+            }
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move

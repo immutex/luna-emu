@@ -949,6 +949,10 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The blob size of the pipeline [`pipeline`] last loaded or saved on
+    /// this thread ([`take_last_blob_size`]): its live share of the
+    /// driver shader heap, for the retention budget (`super::make`).
+    static LAST_BLOB_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -956,6 +960,13 @@ thread_local! {
 /// for another): what `super::manifest` keeps against a title pipeline's key.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The blob size of the pipeline [`pipeline`] last loaded or saved on
+/// this thread, taken (0 until one is): what the made pipeline holds in
+/// the driver shader heap (`super::make`'s retention budget).
+pub(crate) fn take_last_blob_size() -> u64 {
+    LAST_BLOB_SIZE.with(|size| size.take())
 }
 
 /// The folder this run's blobs are kept in: `None` with the blobs off
@@ -1204,6 +1215,7 @@ fn pipeline_in<T>(
         other => other,
     };
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    LAST_BLOB_SIZE.with(|size| size.set(0));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(
@@ -1228,6 +1240,7 @@ fn pipeline_in<T>(
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    LAST_BLOB_SIZE.with(|size| size.set(blob.len() as u64));
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -1289,7 +1302,10 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            LAST_BLOB_SIZE.with(|size| size.set(blob.len() as u64));
+            keep(store, name, blob, replace)
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }

@@ -65,6 +65,7 @@ impl State {
             self.bound_rtvs = 0;
             self.bound_real = [false; 8];
             self.bound_formats = [0; 8];
+            self.bound_heaps = [0; 2];
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -478,12 +479,19 @@ impl State {
     /// Whether the device is already gone, said once at `stage` with the
     /// trail and the debug queue drained: the poll that localises a
     /// removal discovered at bind time to the stage recording then.
-    fn removed_at(&self, stage: &'static str, list: &HostList) -> bool {
+    pub(super) fn removed_at(&self, stage: &'static str, list: &HostList) -> bool {
         let Some(why) = crate::descriptor::host::device_removed() else {
             return false;
         };
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+        // Latched per stage (by hash): one stage's first victim must not
+        // silence the culprit stage's own poll on another thread.
+        static SAID: [std::sync::atomic::AtomicBool; 16] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 16];
+        let slot = stage
+            .bytes()
+            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize))
+            % 16;
+        if !SAID[slot].swap(true, Ordering::Relaxed) {
             tracing::error!(
                 why,
                 stage,
@@ -511,6 +519,11 @@ impl State {
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
+        // Discriminator poll at entry: removal already visible here names
+        // the previous draw/dispatch (or another thread), not this bind.
+        if self.removed_at("bind-entry", list) {
+            return false;
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {

@@ -54,6 +54,20 @@ fn at_ends<'a>(
     groups
 }
 
+/// The run each timed window belongs to, for the diagnostics timing path:
+/// `starts` are the windows' first list indices and `firsts` each run's
+/// first list index (rising). A window starting at a run start maps to
+/// that run; one starting at an interior group boundary (a discard or
+/// copyback-behind split inside a run) maps to none: its commands are
+/// already the containing run's, timed when that run's own window runs.
+#[cfg(any(feature = "diagnostics", test))]
+fn window_runs(starts: &[usize], firsts: &[usize]) -> Vec<Option<usize>> {
+    starts
+        .iter()
+        .map(|&start| firsts.binary_search(&start).ok())
+        .collect()
+}
+
 impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
@@ -1460,22 +1474,30 @@ impl Host {
         // split further at the group boundaries.
         let (ends, _groups_of) = group_ends(&run_ends, false, behind_at, lists.len());
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
-            let mut bounds: Vec<usize> = firsts.clone();
-            bounds.extend(&ends);
-            bounds.push(lists.len());
-            bounds.sort_unstable();
-            bounds.dedup();
-            bounds
-                .windows(2)
-                .map(|w| &lists[w[0]..w[1]])
-                .filter(|g| !g.is_empty())
-                .collect()
-        } else if ends.is_empty() {
-            vec![&lists[..]]
-        } else {
-            at_ends(&lists, &ends)
-        };
+        let (groups, group_runs): (Vec<&[Option<ID3D12CommandList>]>, Vec<Option<usize>>) =
+            if timing_on() {
+                let mut bounds: Vec<usize> = firsts.clone();
+                bounds.extend(&ends);
+                bounds.push(lists.len());
+                bounds.sort_unstable();
+                bounds.dedup();
+                let starts: Vec<usize> = bounds
+                    .windows(2)
+                    .filter(|w| w[0] < w[1])
+                    .map(|w| w[0])
+                    .collect();
+                let group_runs = window_runs(&starts, &firsts);
+                let groups = bounds
+                    .windows(2)
+                    .map(|w| &lists[w[0]..w[1]])
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                (groups, group_runs)
+            } else if ends.is_empty() {
+                (vec![&lists[..]], Vec::new())
+            } else {
+                (at_ends(&lists, &ends), Vec::new())
+            };
         #[cfg(not(feature = "diagnostics"))]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if ends.is_empty() {
             vec![&lists[..]]
@@ -1513,7 +1535,14 @@ impl Host {
                         if WaitForSingleObject(self.event, 5000)
                             == windows::Win32::Foundation::WAIT_TIMEOUT
                         {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                            let held = if timing_on() {
+                                match group_runs.get(i).copied().flatten() {
+                                    Some(run) => &runs[run..=run],
+                                    None => &runs[..],
+                                }
+                            } else {
+                                &runs[..]
+                            };
                             tracing::warn!(
                                 lists = held.len(),
                                 submission = this_submission,
@@ -1559,17 +1588,21 @@ impl Host {
                     )),
                 }
             }
-            // With timing on each group is one of `runs` (and the compare
-            // of copies in the card's memory, with the last): every
-            // command's time on the card goes to the sums by pipeline.
+            // With timing on, a group that starts a run is timed against
+            // that run (groups split further at the group boundaries;
+            // interior windows time nothing of their own, their commands
+            // being the containing run's): every command's time on the
+            // card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing_on() {
+            if timing_on()
+                && let Some(run) = group_runs.get(i).copied().flatten()
+            {
                 // SAFETY: a plain query.
                 let frequency =
                     unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }
                         .unwrap_or(1);
                 let mut timed = 0.0;
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+                for (ms, op) in runs[run].slowest(frequency, usize::MAX) {
                     timed += ms;
                     crate::copystat::command_took(&op, ms);
                 }
@@ -1585,7 +1618,7 @@ impl Host {
                     },
                     (outside * 1e3) as u64,
                 );
-                let notes = runs[i].notes.lock_or_poison().len();
+                let notes = runs[run].notes.lock_or_poison().len();
                 crate::copystat::add(
                     C::UntimedCommands,
                     notes.saturating_sub(STAMPS as usize - 1) as u64,
@@ -1595,18 +1628,21 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing_on() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if timing_on()
+                && let Some(run) = group_runs.get(i).copied().flatten()
+                && started.elapsed() > std::time::Duration::from_millis(50)
+            {
                 // SAFETY: a plain query.
                 let frequency =
                     unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }
                         .unwrap_or(1);
-                let commands = runs[i].notes.lock_or_poison().len();
+                let commands = runs[run].notes.lock_or_poison().len();
                 tracing::debug!(
                     ms = started.elapsed().as_millis(),
                     commands,
                     "host lists: a slow one (timing run)"
                 );
-                for (ms, op) in runs[i].slowest(frequency, 6) {
+                for (ms, op) in runs[run].slowest(frequency, 6) {
                     tracing::debug!("  slow list command, {ms:.1} ms: {op}");
                 }
             }
@@ -2074,7 +2110,7 @@ mod graphics_queue_lock_tests {
 
 #[cfg(test)]
 mod group_ends_tests {
-    use super::group_ends;
+    use super::{group_ends, window_runs};
 
     #[test]
     fn discarded_middle_run_ends_its_scope() {
@@ -2136,5 +2172,18 @@ mod group_ends_tests {
         assert_eq!(groups_of, [0, 0]);
         // No behind list: no boundary.
         assert_eq!(group_ends(&after, false, None, 3).0, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn timed_windows_map_to_the_runs_they_start() {
+        // Runs start at lists 0, 3, 7; window starts include an interior
+        // boundary (5, splitting run 1) and a past-the-end start (9):
+        // only run starts map, the rest to none (never out of bounds).
+        assert_eq!(
+            window_runs(&[0, 3, 5, 7, 9], &[0, 3, 7]),
+            [Some(0), Some(1), None, Some(2), None]
+        );
+        assert_eq!(window_runs(&[], &[0]), [] as [Option<usize>; 0]);
+        assert_eq!(window_runs(&[2], &[]), [None]);
     }
 }
