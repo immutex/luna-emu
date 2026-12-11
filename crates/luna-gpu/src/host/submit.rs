@@ -181,7 +181,15 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        self.signal(submitted, queue)
+        let value = self.signal(submitted, queue)?;
+        crate::host::trail(|| {
+            format!(
+                "submission sent queue={} lists={} fence={value}",
+                crate::queues::name(queue),
+                lists.len()
+            )
+        });
+        Ok(value)
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -207,7 +215,14 @@ impl Host {
             self.with_queue(queue, |q| unsafe {
                 q.ExecuteCommandLists(&lists[start..end])
             });
-            marks.push(self.signal(submitted, queue)?);
+            let mark = self.signal(submitted, queue)?;
+            marks.push(mark);
+            crate::host::trail(|| {
+                format!(
+                    "submission group sent queue={} lists={start}..{end} fence={mark}",
+                    crate::queues::name(queue)
+                )
+            });
             crate::queues::marked(queue);
             start = end;
         }

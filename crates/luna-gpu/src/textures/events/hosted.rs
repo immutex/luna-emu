@@ -261,6 +261,18 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                crate::host::trail(|| {
+                    format!(
+                        "texture made {}x{}x{} dim={} mips={} fmt={} bytes={bytes} by={}",
+                        made.Width,
+                        made.Height,
+                        made.DepthOrArraySize,
+                        made.Dimension.0,
+                        made.MipLevels,
+                        made.Format.0,
+                        by as usize
+                    )
+                });
                 Some((texture, bytes))
             })
             .as_ref()

@@ -22,6 +22,7 @@ pub(super) fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
+    crate::host::trail(|| format!("rt record_jobs jobs={} rehydrate={rehydrate}", jobs.len()));
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs

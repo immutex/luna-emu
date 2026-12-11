@@ -487,6 +487,13 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
         crate::mips::sent(*handle);
     }
     keep_small(number, (lease, list), Vec::new());
+    crate::host::trail(|| {
+        format!(
+            "mips_send recorded submission={number} ops={} shows={}",
+            ops.len(),
+            shows.len()
+        )
+    });
     // Until this submission has finished (it is counted started).
     crate::texevents::sent_uploads(number, &arenas);
     retire_unique_upload_buffers(buffers);

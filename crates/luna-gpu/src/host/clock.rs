@@ -1,17 +1,19 @@
 use super::*;
 
-/// What the layer did to the host's objects lately, newest last (sweeps
-/// that let host copies go, pipeline creations and trims): said
-/// once when the host device is removed ([`log_removal_context`]), with
-/// what the submitting thread and the pipeline workers were doing at that
-/// moment. A device the driver removes "internally" names no command, and
-/// the pass that happens to notice first names only the view it was at:
-/// the three such losses, in three runs, each came within 5 ms of a
-/// pipeline creation that no line of the log tied to them.
+/// What the layer did to the host's objects lately, newest last
+/// (submissions sent, the mip handles' copy batches, ray-tracing builds,
+/// textures made, sweeps that let host copies go, pipeline creations and
+/// trims): said once when the host device is removed
+/// ([`log_removal_context`]), with what the submitting thread and the
+/// pipeline workers were doing at that moment. A device the driver
+/// removes "internally" names no command, and the pass that happens to
+/// notice first names only the view it was at: the three such losses, in
+/// three runs, each came within 5 ms of a pipeline creation that no line
+/// of the log tied to them.
 pub(super) static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> =
     Mutex::new(std::collections::VecDeque::new());
 /// The entries kept.
-pub(super) const TRAIL_MOST: usize = 96;
+pub(super) const TRAIL_MOST: usize = 512;
 
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
@@ -124,6 +126,22 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    // The reason and the driver's own account, whoever noticed first: a
+    // copy or upload thread can find the removal before any submission
+    // path collects them (`report::fail` collects its own copy for its
+    // text; said twice on that path, once here with the trail).
+    if let Some(host) = host() {
+        // SAFETY: a plain query.
+        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            tracing::error!("device removal: reason: {e}");
+        }
+        if dred_on() {
+            tracing::error!("device removal data: {}", host.removal_data(&[]));
+        }
+        if let Some(first) = host.log_messages() {
+            tracing::error!("device removal: debug layer first error: {first}");
+        }
+    }
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

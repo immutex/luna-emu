@@ -720,6 +720,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
                     );
                 }
             }
+        } else {
+            tracing::info!("D3D12 debug layer: off (LARP_D3D12_DEBUG unset)");
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
@@ -738,6 +740,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
                     "device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it"
                 );
             }
+        } else {
+            tracing::info!("device-removed data: off (LARP_D3D12_DRED unset)");
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
