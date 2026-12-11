@@ -1,5 +1,15 @@
 use super::*;
 
+/// Whether a pipeline declaring `rts` (count and formats, 0 unknown) may
+/// not draw against `bound` bound slots of which slot 0 is real only as
+/// `slot0_real`: a declared slot beyond the bound ones, or a typed null
+/// view in slot 0, removes the device at the draw on D3D12 (the console
+/// discards such writes).
+pub(super) fn rt_unbound(rts: (u32, [u32; 8]), bound: u32, slot0_real: bool) -> bool {
+    let (num, declared) = rts;
+    (0..num.min(8)).any(|i| declared[i as usize] != 0 && (i >= bound || (i == 0 && !slot0_real)))
+}
+
 impl State {
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
@@ -249,6 +259,21 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
+            return false;
+        }
+        if rt_unbound(p.rts, self.bound_rtvs, self.slot0_real) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    pipeline = %p.name,
+                    targets_set = self.targets_set,
+                    target_views = self.target_views.len(),
+                    bound = self.bound_rtvs,
+                    slot0_real = self.slot0_real,
+                    depth = self.depth != 0,
+                    "draw: dropped, its pipeline declares a render target that is not bound"
+                )
+            });
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {

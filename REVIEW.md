@@ -1671,6 +1671,38 @@ CardTimes run on a verified build. Presented rate with DLSS-G 2× is roughly
 double the base-rendered rate; the 40→50→60 targets should be judged on
 base-rendered average from the card-times log.
 
+## 19. Loading crash (2026-12-11, diagnosed with DRED + debug layer; fix deployed, hardware confirmation owed)
+
+Symptom: menu fine (60 fps), crash ~3 s into loading on both the §18
+build and a repeat run. First of the run: `0x887A0005` allocations from
+18:15:48.164Z (first run) / 18:25:17.906Z (diag run), ~10–20 ms after
+the loading recording threads start; removal reason `0x887A0001`.
+Diag run (`Profile-RTX5060-CrashDiag.bat`: `LUNA_D3D12_DEBUG=1`,
+`LUNA_D3D12_DRED=1`, `LUNA_NAME_OBJECTS=1`) named it: debug error 613 ×5,
+`ID3D12CommandList::DrawInstanced: The render target format in slot 0
+does not match that specified by the current pipeline state... RTV =
+nullptr` (PSO expects `R8G8B8A8_UNORM`), then `RemoveDevice` with
+`DXGI_ERROR_INVALID_CALL`; breadcrumbs empty, no page fault — the
+device was removed outside command lists, at recording time. Draws at
+loading were recorded with slot 0 not really bound (none set on the
+fresh/recycled list state, or a typed null view for a target with no
+host copy yet) against pipelines declaring that target: the console
+discards such writes, D3D12 removes the device for the draw.
+
+Fix (keeps every optimization): `HostPipeline` now retains its declared
+render-target formats (`rts`); `State` tracks slots actually bound
+(`bound_rtvs`, `slot0_real`) at `targets_viewed`; `prepare_for` drops a
+draw whose declared slot is unbound or a typed null in slot 0 (counted
+with the other dropped draws, warned once with targets_set/views/bound/
+depth context), covering draw/draw_indexed/mesh dispatches. Regression
+test `declared_rt_without_real_slot_is_unbound`. Instrumentation from
+the diagnosis stays: flight-recorder trail (submissions, mip batches,
+RT builds, textures made; 512 entries) and reason+DRED+debug-first-error
+in the clock's removal report. Hardware confirmation owed: re-run the
+loading transition (CardTimes or CrashDiag bat) and check the warn
+line's `targets_set`/`target_views` fields if it fires — that says
+whether loading draws lacked targets entirely or only host copies.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh

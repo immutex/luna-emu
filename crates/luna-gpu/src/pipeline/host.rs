@@ -645,6 +645,11 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// Render target formats the pipeline declares: their count and
+    /// formats (`DXGI_FORMAT` values, 0 unknown; `(0, [0; 8])` for
+    /// compute), for dropping draws whose declared target is not bound
+    /// (`State::prepare_for`).
+    pub(crate) rts: (u32, [u32; 8]),
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -942,6 +947,7 @@ impl HostPipeline {
                 inputs: Vec::new().into(),
                 input_ranges: [(0, 0); 32],
                 rects: false,
+                rts: (0, [0; 8]),
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1014,6 +1020,10 @@ impl HostPipeline {
                 inputs: Vec::new().into(),
                 input_ranges: [(0, 0); 32],
                 rects: false,
+                rts: (
+                    g.targets.NumRenderTargets,
+                    std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
+                ),
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -1182,6 +1192,10 @@ impl HostPipeline {
             inputs,
             input_ranges,
             rects: rect_gs.is_some(),
+            rts: (
+                g.targets.NumRenderTargets,
+                std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
+            ),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),

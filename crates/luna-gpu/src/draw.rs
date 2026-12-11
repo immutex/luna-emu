@@ -418,6 +418,12 @@ pub(crate) struct State {
     /// ([`State::set_again`]), whatever the title wrote into the
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
+    /// Slots actually bound by the last [`State::targets_viewed`] (typed
+    /// null views included), and whether slot 0 is a real texture: a draw
+    /// whose pipeline declares a target beyond these may not run
+    /// (`prepare_for` drops it; D3D12 removes the device for it).
+    bound_rtvs: u32,
+    slot0_real: bool,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,

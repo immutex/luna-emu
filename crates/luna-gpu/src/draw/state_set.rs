@@ -101,6 +101,8 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            bound_rtvs,
+            slot0_real,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -123,6 +125,8 @@ impl State {
         *depth_handle = 0;
         *targets_set = false;
         target_views.reuse();
+        *bound_rtvs = 0;
+        *slot0_real = false;
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -616,6 +620,7 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let mut pushed_real: Option<bool> = None;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -629,6 +634,9 @@ impl State {
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                    if pushed_real.is_none() {
+                        pushed_real = Some(false);
+                    }
                 }
                 continue;
             };
@@ -636,6 +644,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            if pushed_real.is_none() {
+                pushed_real = Some(true);
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -653,6 +664,8 @@ impl State {
             .fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64)
             << 2
             | 2;
+        self.bound_rtvs = rtvs.len() as u32;
+        self.slot0_real = pushed_real.unwrap_or(false);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(

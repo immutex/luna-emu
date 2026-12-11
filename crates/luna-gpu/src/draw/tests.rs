@@ -272,3 +272,23 @@ mod table_word_tests {
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
 }
+
+/// A draw whose declared target is unbound (or a typed null in slot 0)
+/// would remove the device; `prepare_for` drops it instead. Depth-only
+/// pipelines (no declared targets) always run.
+#[test]
+fn declared_rt_without_real_slot_is_unbound() {
+    use super::state_bind::rt_unbound;
+    let one = (1, [28, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(rt_unbound(one, 0, false));
+    assert!(rt_unbound(one, 1, false), "typed null in slot 0");
+    assert!(!rt_unbound(one, 1, true));
+    assert!(!rt_unbound((0, [0; 8]), 0, false), "depth-only pipeline");
+    let two = (2, [28, 28, 0, 0, 0, 0, 0, 0]);
+    assert!(rt_unbound(two, 1, true), "second declared target unbound");
+    assert!(!rt_unbound(two, 2, true));
+    assert!(
+        !rt_unbound((2, [28, 0, 0, 0, 0, 0, 0, 0]), 1, true),
+        "unknown second target"
+    );
+}
