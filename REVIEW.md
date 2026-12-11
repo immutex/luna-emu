@@ -1798,6 +1798,46 @@ discard scope was re-audited closed (no residual 1417 path through
 owed on the deployed build (CardTimes bat; CrashDiag only if it
 recurs — the new polls then name the exact call).
 
+Fourth update (swarm round 3: texture-creation/mip-worker audit +
+twin-plane/post-draw audit, answering "not 100% — focus the lowest
+confidence parts"): the texture-made flood funnel and the mip workers
+are refuted as synchronous-removal callers (workers create + CPU-detile
+only; the flood's last make is ≥70 ms before removal; zero creation
+failures before the first `887A`). The title/pool creation funnel
+(`CreateCommittedResource3`/`CreatePlacedResource2`/`CreateReservedResource2`,
+the one that changed most — pool tiles) had no flight trail at all: it
+is trailed now (kind, dims, layout, casts, result). The post-draw audit
+confirmed the removal window `(previous tables poll, next heaps poll]`
+and named the strongest remaining candidate: `Host::dsv` called
+`CreateDepthStencilView` with no guard (no permission, family, or
+slice checks — the class `descriptors/host/stores` documents as
+device-removing on NVIDIA), first exercised on new depth textures at
+loading, reachable via `targets_viewed` from `set_again` (twin pass) or
+between draws. Fixes: `dsv` now guards (depth flag, depth family,
+format family, mip/slice bounds) and returns `(handle, real, format)`,
+nulling instead of calling the driver raw; a depth analogue of the
+render-target guard (`dsv_unbound` + pure test) drops draws whose
+pipeline declares a depth format (`HostPipeline.dsv_format`, new)
+without a real matching view bound (`bound_dsv_real/format` tracked,
+zeroed in `clear`/`set_again`); `rtv` gained the missing
+`ALLOW_RENDER_TARGET` flag guard. Also: the stage-latch hash collided
+(`bind-entry` ≡ `pipeline`) — stages are match-indexed now; polls
+after every draw/dispatch recording funnel plus after `OMSet` in
+`targets_viewed`, a first-N `twin_out` log and a plane-pass removal
+poll; `reset()`'s recycled-clean skip now clears in full in release
+builds too when stale bind/depth/dynamic state is present (was a
+`debug_assert` canary; regression test); index formats validated to
+R16/R32_UINT before `IASetIndexBuffer`; `discard_resource` and
+`set_heaps` rejects logged (first-N) so the next run proves whether
+those paths fire at all; `heap_buffers` removal latch is per-pass;
+reserved-buffer residency-priority wart removed. Known-unfixed, not
+this signature: `heap_buffers` first-pass sibling gating (execution
+hazard class `0x887A0005`, excluded here by the idle submitter).
+`tools/verify.ps1 -Full` VERIFY OK. Hardware confirmation owed; a
+recurrence now names the exact call among draw/dispatch recording,
+plane pass, view creation, heap set/resolve, or title-texture creation
+in one run (a `LARP_D3D12_GBV=1` run is the next rung if it persists).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
