@@ -60,8 +60,6 @@ pub(super) use flight::mnk_pad;
 pub(crate) use import::{ControlsImport, import_controls};
 pub(crate) use ini::{decode_controls, parse_ini_text};
 pub use messages::{handle_keyboard_message, handle_window_message};
-#[cfg(test)]
-pub(crate) use meta::ControlMeta;
 pub(crate) use meta::{CONTROLS, MAX_SENS, MIN_SENS};
 pub use mode::{ControlsMode, controls_mode, mnk_enabled};
 pub(crate) use profile::{Profile, profile, set_profile};
@@ -76,8 +74,6 @@ pub use sens::{
     look_sensitivity, mouse_captured, vehicle_auto_center, vehicle_auto_center_mode,
     weapon_read_wanted,
 };
-#[cfg(test)]
-pub(crate) use setters::adjust_sensitivity;
 pub(crate) use setters::{
     controls_path, live_enabled, set_capturing_rebind, set_invert_y, set_keyboard_driving,
     set_live_enabled, set_sensitivity, set_vehicle_auto_center_mode, set_wheel_invert,

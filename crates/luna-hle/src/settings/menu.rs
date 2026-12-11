@@ -1536,7 +1536,7 @@ mod swallow_tests {
         assert!(sw.is_none());
         // Subsequent polls with no swallow stay unblocked.
         assert_eq!(
-            post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)),
+            post_close_step(&mut sw, 0, 0, b"W", t0 + Duration::from_millis(100)),
             (false, false)
         );
 
@@ -1561,7 +1561,7 @@ mod swallow_tests {
         // Once closing inputs are released, unrelated movement keys, other
         // buttons, or analog stick drift (which does not set pad_buttons)
         // must not keep input blocked (#1254).
-        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0, b"W", t1));
         assert!(!sw.active(0, 0x4, &[], t1));
         assert!(!sw.active(0, 0, &[], t1));
     }

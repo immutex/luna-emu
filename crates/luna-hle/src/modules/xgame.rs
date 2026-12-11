@@ -169,49 +169,6 @@ fn split_windows_args(raw: &str) -> Vec<String> {
     args
 }
 
-#[cfg(test)]
-mod tests {
-    use super::relaunch_args;
-    use std::ffi::{OsStr, OsString};
-
-    #[test]
-    fn relaunch_preserves_quoted_and_empty_title_arguments() {
-        let ours = [
-            "run",
-            r"C:\Games\old.exe",
-            "--execute",
-            "--",
-            "old title argument",
-        ]
-        .map(OsString::from)
-        .into();
-        let relaunched = relaunch_args(
-            ours,
-            OsStr::new(r"C:\Games\old.exe"),
-            r"C:\Games\new.exe",
-            r#"--world "saved games" --note "say \"hi\"" """#,
-        );
-        let actual: Vec<_> = relaunched
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            actual,
-            [
-                "run",
-                r"C:\Games\new.exe",
-                "--execute",
-                "--",
-                "--world",
-                "saved games",
-                "--note",
-                "say \"hi\"",
-                "",
-            ]
-        );
-    }
-}
-
 /// Runtime areas by number, in the public feature list's order, that we
 /// serve: accessibility (0), app capture (1), async calls and providers
 /// (2, 3), display (4), game (5), invites (6), game saves (7), game UI (8),
@@ -288,3 +245,46 @@ static EVENTS_VTABLE: Methods<4> = Methods([
     add_ref as *const (),
     write_event as *const (), // 0x18
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::relaunch_args;
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn relaunch_preserves_quoted_and_empty_title_arguments() {
+        let ours = [
+            "run",
+            r"C:\Games\old.exe",
+            "--execute",
+            "--",
+            "old title argument",
+        ]
+        .map(OsString::from)
+        .into();
+        let relaunched = relaunch_args(
+            ours,
+            OsStr::new(r"C:\Games\old.exe"),
+            r"C:\Games\new.exe",
+            r#"--world "saved games" --note "say \"hi\"" """#,
+        );
+        let actual: Vec<_> = relaunched
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "run",
+                r"C:\Games\new.exe",
+                "--execute",
+                "--",
+                "--world",
+                "saved games",
+                "--note",
+                "say \"hi\"",
+                "",
+            ]
+        );
+    }
+}

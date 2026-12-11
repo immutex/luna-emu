@@ -157,17 +157,6 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::disk_free_result;
-
-    #[test]
-    fn failed_disk_space_query_is_not_reported_as_unlimited() {
-        assert_eq!(disk_free_result(0, u64::MAX), None);
-        assert_eq!(disk_free_result(1, 4096), Some(4096));
-    }
-}
-
 static VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -178,3 +167,14 @@ static VTABLE: Methods<8> = Methods([
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::disk_free_result;
+
+    #[test]
+    fn failed_disk_space_query_is_not_reported_as_unlimited() {
+        assert_eq!(disk_free_result(0, u64::MAX), None);
+        assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+}

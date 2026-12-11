@@ -1,17 +1,5 @@
-use super::boolmeet::*;
-use super::boolnew::*;
-use super::boolops::*;
-use super::boolrestrict::*;
 use super::bools::*;
-use super::checkred::*;
 use super::hash::*;
-use super::laneinit::*;
-use super::lanejoin::*;
-use super::laneops::*;
-use super::lanestep::*;
-use super::reordered::*;
-use super::structfn::*;
-use super::structured::*;
 use super::*;
 
 /// A small xorshift generator: the same operations on every run.

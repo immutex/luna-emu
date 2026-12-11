@@ -221,7 +221,7 @@ mod tests {
         let count = patch(&mut code, at, thunks).unwrap();
         assert_eq!(count, 1);
         assert_eq!(code[0], 0xE8);
-        let rel = (thunks + 0 * THUNK_SIZE) as i64 - (at + 5) as i64;
+        let rel = thunks as i64 - (at + 5) as i64;
         assert_eq!(code[1..5], i32::try_from(rel).unwrap().to_le_bytes());
         assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
     }

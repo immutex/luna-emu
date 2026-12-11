@@ -36,14 +36,12 @@ pub(super) mod title_presets;
 mod triggerset;
 mod trigstate;
 
-#[cfg(any(feature = "diagnostics", test))]
-pub(super) use effects::configured_lightbar;
 pub(super) use effects::{effect_off, encode_multi_position};
 pub(super) use hook::install_hook;
 #[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
 pub(super) use lightbar::{lightbar, set_live_lightbar};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(super) use mode::in_path;
 #[cfg(test)]
 pub(super) use mode::slots;
@@ -60,10 +58,8 @@ pub(super) use sony::{Sony, Trigger, Triggers};
 use state::{CONNECTED_NOW, RELEASING, clear_effects, sync_active_hooks};
 pub(super) use state::{enabled, hooks_enabled};
 pub(super) use triggerset::env_flag;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(super) use triggerset::parse_flag;
-#[cfg(any(feature = "diagnostics", test))]
-pub(super) use trigstate::trigger_intensity;
 pub(super) use trigstate::{
     resolve_trigger_transition, set_levels, set_live_trigger_intensity, triggers,
 };

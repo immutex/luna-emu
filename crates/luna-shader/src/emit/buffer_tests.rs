@@ -157,7 +157,7 @@ fn model_f16_bits_scaled(x: u32) -> u32 {
     let e = (a >> 23).max(113);
     let scale = f32::from_bits((264 - e) << 23);
     let units = (f32::from_bits(a) * scale).round_ties_even() as u32;
-    sign | ((e - 113) << 10) + units
+    sign | (((e - 113) << 10) + units)
 }
 
 /// `f16_bits`'s nearest-even bits, on the bits as before and by `round_ne` as
@@ -196,7 +196,7 @@ fn f16_bits_to_nearest_even_are_ieee_754s() {
     );
     assert_eq!(
         ieee_f16(0xFFC0_1234),
-        0xFE00 | 0x1234 >> 13,
+        0xFE00,
         "a NaN keeps its sign and payload's top"
     );
 }
@@ -1873,7 +1873,7 @@ mod gpu {
                 1.0f32.to_bits(),
                 (-1.0f32).to_bits(),
                 0.5f32.to_bits(),
-                3.1415927f32.to_bits(),
+                std::f32::consts::PI.to_bits(),
                 65504.0f32.to_bits(),
                 65520.0f32.to_bits(),
                 100000.0f32.to_bits(),
@@ -2323,9 +2323,7 @@ mod gpu {
         body.push(vop1(0x001, 0, sgpr(16)));
         let sh = build_cs_with(&body, false, [1, 1, 1], false, true);
         assert!(
-            sh.root_srvs
-                .iter()
-                .any(|slot| *slot == super::super::shader::SLOT_VIEW_ADDR),
+            sh.root_srvs.contains(&super::super::shader::SLOT_VIEW_ADDR),
             "no SLOT_VIEW_ADDR root SRV: {:?}",
             sh.root_srvs
         );

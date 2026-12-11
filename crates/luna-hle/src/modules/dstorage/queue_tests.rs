@@ -1,11 +1,8 @@
 use super::command::*;
-use super::execute::*;
 use super::factory::*;
 use super::file::*;
-use super::lanes::*;
 use super::queue::*;
 use super::request::*;
-use super::sched::*;
 use super::scratch::*;
 use super::status::*;
 use super::unpack::*;

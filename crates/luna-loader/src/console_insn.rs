@@ -1690,7 +1690,7 @@ mod resident_tests {
         let mut v = vec![1u8; 8 * PAGE as usize];
         let at = v.as_mut_ptr() as u64;
         let end = resident_writable_end(at).expect("touched heap memory is resident and writable");
-        assert!(end > at && (end - (at & !(PAGE - 1))) % PAGE == 0);
+        assert!(end > at && (end - (at & !(PAGE - 1))).is_multiple_of(PAGE));
         assert!(resident_writable_end(0x10).is_none(), "the null page");
         let code = resident_writable_end as *const () as usize as u64;
         assert!(
@@ -1725,7 +1725,7 @@ mod resident_tests {
         RUN.with(|r| r.set((start, end, 0)));
         let fresh = writable_end(at).expect("touched heap memory is writable");
         assert!(
-            fresh > at && (fresh - (at & !(PAGE - 1))) % PAGE == 0,
+            fresh > at && (fresh - (at & !(PAGE - 1))).is_multiple_of(PAGE),
             "fresh run end {fresh:#x}"
         );
         assert_eq!(RUN.with(|r| r.get().2), REGION_USES, "a fresh answer");

@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use std::collections::HashMap;
 
@@ -971,8 +972,10 @@ mod tests {
 
     #[test]
     fn write_half_preserve_chains_and_legacy_f32_to_f16_masks_collapse() {
-        let mut m = Module::default();
-        m.native_low_precision = true;
+        let mut m = Module {
+            native_low_precision: true,
+            ..Default::default()
+        };
         let i8t = m.int(8);
         let i16t = m.int(16);
         let i32t = m.int(32);
@@ -6437,7 +6440,7 @@ mod fold_tests {
             "simplify() must allocate zero instructions"
         );
 
-        fn op_of<'a>(m: &'a Module, v: V) -> &'a Op {
+        fn op_of(m: &Module, v: V) -> &Op {
             let V::Inst(id) = v else {
                 panic!("expected inst")
             };

@@ -278,7 +278,7 @@ fn digest_injective_over_tables() {
         let mut f = Feed(blake3::Hasher::new());
         super::super::sites::feed(h, &mut f).then(|| *f.0.finalize().as_bytes())
     };
-    let mut rows: Vec<(u64, [u8; 32])> = all_hashes
+    let rows: Vec<(u64, [u8; 32])> = all_hashes
         .into_iter()
         .map(|h| (h, rules_digest(h, None, Rules::default(), false, None)))
         .collect();

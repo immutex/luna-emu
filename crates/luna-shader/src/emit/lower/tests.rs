@@ -1818,15 +1818,14 @@ mod walked_tests {
         use crate::{io, resource, structure};
 
         // SOPC: s_cmp_eq_u32 s0, 0  (op=0, ssrc0=0, ssrc1=128)
-        let s_cmp_eq_u32 = |a: u32, b: u32| (0b1011_1111_0u32 << 23) | (0 << 16) | (b << 8) | a;
+        let s_cmp_eq_u32 = |a: u32, b: u32| (0b1_0111_1110_u32 << 23) | (b << 8) | a;
         // SOPP: op in bits 22..16, simm16 in bits 15..0
         let sopp =
-            |op: u32, simm: i16| (0b1011_1111_1u32 << 23) | (op << 16) | (simm as u16 as u32);
+            |op: u32, simm: i16| (0b1_0111_1111_u32 << 23) | (op << 16) | (simm as u16 as u32);
         // SOP1: s_mov_b32 sd, ssrc0 (op=3)
-        let s_mov_b32 = |sd: u32, src: u32| (0b1011_1110_1u32 << 23) | (sd << 16) | (3 << 8) | src;
+        let s_mov_b32 = |sd: u32, src: u32| (0b1_0111_1101_u32 << 23) | (sd << 16) | (3 << 8) | src;
         // SOP2: s_add_u32 sd, ssrc0, ssrc1 (op=0)
-        let s_add_u32 =
-            |sd: u32, a: u32, b: u32| (0b10u32 << 30) | (0 << 23) | (sd << 16) | (b << 8) | a;
+        let s_add_u32 = |sd: u32, a: u32, b: u32| (0b10u32 << 30) | (sd << 16) | (b << 8) | a;
         // SOP1: s_mov_b32 s4, scc (253) — joins an SCC bit with an SGPR integer so fill_round
         // triggers Stop::Retry on all three independent phis (s4, s5, s6).
         let words: Vec<u32> = vec![

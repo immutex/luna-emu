@@ -1,10 +1,7 @@
 use super::bits::*;
 use super::consts::*;
 use super::cursor::*;
-use super::deccoeff::*;
-use super::decframe::*;
 use super::decnew::*;
-use super::decsub::*;
 use super::imdct::*;
 use super::quant::*;
 use super::windowfn::*;
