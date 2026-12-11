@@ -127,18 +127,18 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use lower::{
     host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32, host_waves_of_64,
     ps_keep_waterfall_enabled, set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
-    set_ps_keep_waterfall_default,
+    set_pack_table_shifts, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MAX_DIRECT_SLOTS, MEMORY_FAULTS,
     MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
-    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
-    is_direct_constant_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
-    view_title_limit,
+    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_VIEW_ADDR,
+    SLOT_VIEW_ADDR_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    heap_view_slot, is_direct_constant_slot, set_view_heap_limit, set_view_title_limit,
+    view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 

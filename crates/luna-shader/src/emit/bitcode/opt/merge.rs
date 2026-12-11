@@ -782,6 +782,149 @@ impl Module {
                 &mut any_changed,
             );
 
+            // 4. Thread single-predecessor empty trampolines `p -> e -> t` into
+            //    PHI-bearing target blocks `t` when all five safety preconditions hold:
+            //    (1) `e` is a live, empty, phi-free `Br(t)` (`e != 0`, `t != 0`, `t != e`,
+            //        `!t.phis.is_empty()`) with unique live predecessor `p != e` ending in `CondBr`.
+            //    (2) `p` is not already a predecessor of `t` (other arm != `t` and no PHI in `t`
+            //        already references `p`).
+            //    (3) `t` does not dominate `p` (prevents back-edge / shared-latch creation).
+            //    (4) `p -> e -> t` does not exit any natural loop `h` that does not dominate `t`
+            //        (preserves dedicated loop exits into multi-predecessor blocks).
+            //    (5) Rewrite `p`'s terminator, update `(v, e) -> (v, p)` in `t`'s PHIs, and reap `e`.
+            let phi_trampolines: Vec<(usize, usize)> = (1..n)
+                .filter_map(|e| {
+                    if reached[e]
+                        && pred_count[e] == 1
+                        && self.blocks[e].phis.is_empty()
+                        && self.blocks[e].body.is_empty()
+                        && let Some(Term::Br(t)) = self.blocks[e].term
+                        && t != 0
+                        && t != e
+                        && reached[t]
+                        && !self.blocks[t].phis.is_empty()
+                    {
+                        Some((e, t))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if !phi_trampolines.is_empty() {
+                let (rpo, preds, idom) = self.analyze();
+                let dominates = |a: usize, mut b: usize| loop {
+                    if a == b {
+                        return true;
+                    }
+                    if b == 0 || idom[b] == usize::MAX {
+                        return false;
+                    }
+                    b = idom[b];
+                };
+                let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
+                for &h in &rpo {
+                    for &u in &preds[h] {
+                        if dominates(h, u) {
+                            latches[h].push(u);
+                        }
+                    }
+                }
+                let mut vis_mark = vec![0u32; n];
+                let mut vis_gen = 0u32;
+                let mut stk: Vec<usize> = Vec::new();
+                let mut exits_loop = |p: usize, t: usize| -> bool {
+                    let mut h = p;
+                    loop {
+                        if dominates(h, t) {
+                            return false;
+                        }
+                        if !latches[h].is_empty() {
+                            if p == h {
+                                return true;
+                            }
+                            vis_gen += 1;
+                            vis_mark[h] = vis_gen;
+                            stk.clear();
+                            for &u in &latches[h] {
+                                if u == p {
+                                    return true;
+                                }
+                                if vis_mark[u] != vis_gen {
+                                    vis_mark[u] = vis_gen;
+                                    stk.push(u);
+                                }
+                            }
+                            while let Some(cur) = stk.pop() {
+                                for &pr in &preds[cur] {
+                                    if pr == p {
+                                        return true;
+                                    }
+                                    if vis_mark[pr] != vis_gen {
+                                        vis_mark[pr] = vis_gen;
+                                        stk.push(pr);
+                                    }
+                                }
+                            }
+                        }
+                        if h == 0 || idom[h] == usize::MAX || idom[h] == h {
+                            return false;
+                        }
+                        h = idom[h];
+                    }
+                };
+
+                for (e, t) in phi_trampolines {
+                    if !reached[e] || !reached[t] || preds[e].len() != 1 {
+                        continue;
+                    }
+                    let p = preds[e][0];
+                    if p == e || !reached[p] {
+                        continue;
+                    }
+                    let Some(Term::CondBr(c, a, b)) = self.blocks[p].term else {
+                        continue;
+                    };
+                    let (new_term, other) = if a == e && b != e {
+                        (Term::CondBr(c, t, b), b)
+                    } else if b == e && a != e {
+                        (Term::CondBr(c, a, t), a)
+                    } else {
+                        continue;
+                    };
+                    if other == t {
+                        continue;
+                    }
+                    let already_in_phi = self.blocks[t].phis.iter().any(|&phi| {
+                        matches!(
+                            &self.insts[phi as usize].op,
+                            Op::Phi(inc) if inc.iter().any(|&(_, from)| from == p)
+                        )
+                    });
+                    if already_in_phi {
+                        continue;
+                    }
+                    if dominates(t, p) || exits_loop(p, t) {
+                        continue;
+                    }
+                    self.blocks[p].term = Some(new_term);
+                    for &phi in &self.blocks[t].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == e {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                    reached[e] = false;
+                    self.blocks[e].term = None;
+                    pred_count[e] = 0;
+                    round = true;
+                    any_changed = true;
+                }
+            }
+
             if !round {
                 break;
             }

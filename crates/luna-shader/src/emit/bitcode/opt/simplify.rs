@@ -179,6 +179,139 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
+                if self.int_bits(ty) == Some(1) && !self.is_undef(c) {
+                    // Under `c == true`: `and(c, x) == x` and `or(!c, x) == x`.
+                    for _ in 0..8 {
+                        let V::Inst(x) = t else { break };
+                        let next = match self.insts[x as usize].op {
+                            Op::Select(c2, t2, _) if c2 == c => Some(t2),
+                            Op::Bin(Bin::And, a, b) if a == c && !self.is_undef(b) => Some(b),
+                            Op::Bin(Bin::And, a, b) if b == c && !self.is_undef(a) => Some(a),
+                            Op::Bin(Bin::Or, a, b)
+                                if self.is_i1_not(a) == Some(c) && !self.is_undef(b) =>
+                            {
+                                Some(b)
+                            }
+                            Op::Bin(Bin::Or, a, b)
+                                if self.is_i1_not(b) == Some(c) && !self.is_undef(a) =>
+                            {
+                                Some(a)
+                            }
+                            _ => None,
+                        };
+                        match next {
+                            Some(n) if n != t => {
+                                t = n;
+                                inner = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    // Under `c == false`: `or(c, x) == x` and `and(!c, x) == x`.
+                    for _ in 0..8 {
+                        let V::Inst(x) = f else { break };
+                        let next = match self.insts[x as usize].op {
+                            Op::Select(c2, _, f2) if c2 == c => Some(f2),
+                            Op::Bin(Bin::Or, a, b) if a == c && !self.is_undef(b) => Some(b),
+                            Op::Bin(Bin::Or, a, b) if b == c && !self.is_undef(a) => Some(a),
+                            Op::Bin(Bin::And, a, b)
+                                if self.is_i1_not(a) == Some(c) && !self.is_undef(b) =>
+                            {
+                                Some(b)
+                            }
+                            Op::Bin(Bin::And, a, b)
+                                if self.is_i1_not(b) == Some(c) && !self.is_undef(a) =>
+                            {
+                                Some(a)
+                            }
+                            _ => None,
+                        };
+                        match next {
+                            Some(n) if n != f => {
+                                f = n;
+                                inner = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    // Under `c == true`: `c` and `or(c, x)` evaluate to `true`.
+                    let t_implied_true = t == c
+                        || matches!(
+                            t,
+                            V::Inst(x) if matches!(
+                                self.insts[x as usize].op,
+                                Op::Bin(Bin::Or, a, b)
+                                    if (a == c && !self.is_undef(b))
+                                        || (b == c && !self.is_undef(a))
+                            )
+                        );
+                    if t_implied_true {
+                        t = self.bool(true);
+                        inner = true;
+                    }
+                    // Under `c == false`: `c` and `and(c, x)` evaluate to `false`.
+                    let f_implied_false = f == c
+                        || matches!(
+                            f,
+                            V::Inst(x) if matches!(
+                                self.insts[x as usize].op,
+                                Op::Bin(Bin::And, a, b)
+                                    if (a == c && !self.is_undef(b))
+                                        || (b == c && !self.is_undef(a))
+                            )
+                        );
+                    if f_implied_false {
+                        f = self.bool(false);
+                        inner = true;
+                    }
+                    if t == f {
+                        return Some(t);
+                    }
+                    // `select(c, !c, f)` / `select(c, and(!c, x), f)` -> `and(!c, f)`
+                    // (zero-alloc: `!c` already exists).
+                    let t_not_c = if self.is_i1_not(t) == Some(c) {
+                        Some(t)
+                    } else if let V::Inst(x) = t
+                        && let Op::Bin(Bin::And, a, b) = self.insts[x as usize].op
+                    {
+                        if self.is_i1_not(a) == Some(c) && !self.is_undef(b) {
+                            Some(a)
+                        } else if self.is_i1_not(b) == Some(c) && !self.is_undef(a) {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(not_c) = t_not_c
+                        && !self.is_undef(f)
+                    {
+                        return self.rewrite(i, Op::Bin(Bin::And, not_c, f), changed);
+                    }
+                    // `select(c, t, !c)` / `select(c, t, or(!c, x))` -> `or(t, !c)`
+                    // (zero-alloc: `!c` already exists).
+                    let f_not_c = if self.is_i1_not(f) == Some(c) {
+                        Some(f)
+                    } else if let V::Inst(x) = f
+                        && let Op::Bin(Bin::Or, a, b) = self.insts[x as usize].op
+                    {
+                        if self.is_i1_not(a) == Some(c) && !self.is_undef(b) {
+                            Some(a)
+                        } else if self.is_i1_not(b) == Some(c) && !self.is_undef(a) {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(not_c) = f_not_c
+                        && !self.is_undef(t)
+                    {
+                        return self.rewrite(i, Op::Bin(Bin::Or, t, not_c), changed);
+                    }
+                }
                 // A bit chosen by a bit: the condition, its opposite, or
                 // an `or` or `and` with it (when the other operand cannot be
                 // LLVM poison, since `select(false, poison, false)` is `false`
@@ -197,6 +330,75 @@ impl Module {
                     };
                     if let Some(op) = op {
                         return self.rewrite(i, op, changed);
+                    }
+                }
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
+                    && let V::Inst(m_id) = f
+                    && self.insts[m_id as usize].ty == ty
+                    && let Op::Bin(Bin::Mul, ma, mb) = self.insts[m_id as usize].op
+                {
+                    let eq_zero_operand = |m: &Self, v: V| -> Option<V> {
+                        let V::Inst(ci) = v else { return None };
+                        let Op::Cmp(pred::OEQ, x, y) = m.insts[ci as usize].op else {
+                            return None;
+                        };
+                        if m.float_k(y).is_some_and(|k| k == 0.0) {
+                            Some(x)
+                        } else if m.float_k(x).is_some_and(|k| k == 0.0) {
+                            Some(y)
+                        } else {
+                            None
+                        }
+                    };
+                    // Each rule below gives the select's own value, the sign of a zero
+                    // product included: a finite or nonzero factor alone does not, as
+                    // `-3 * 0` is -0 where the select gives +0. (Upstream 236f4d10.)
+                    if let Some(z_arg) = eq_zero_operand(self, c)
+                        && (z_arg == ma || z_arg == mb)
+                    {
+                        // Half-finite legacy_mul: `select(fcmp oeq z_arg, 0.0, 0.0, fmul(ma, mb))`.
+                        if self.is_provably_nonzero_finite_f32(z_arg) {
+                            return Some(f);
+                        }
+                        let fin_a = self.is_provably_finite_f32(ma, 6);
+                        let fin_b = self.is_provably_finite_f32(mb, 6);
+                        if fin_a
+                            && fin_b
+                            && self.is_provably_nonneg_f32(ma, 6)
+                            && self.is_provably_nonneg_f32(mb, 6)
+                        {
+                            return Some(f);
+                        }
+                    } else if let V::Inst(oi) = c
+                        && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
+                        && let (Some(z1), Some(z2)) =
+                            (eq_zero_operand(self, c1), eq_zero_operand(self, c2))
+                        && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
+                    {
+                        // Full legacy_mul: `select(or(fcmp oeq a, 0.0, fcmp oeq b, 0.0), 0.0, fmul(a, b))`.
+                        let nz_a = self.is_provably_nonzero_finite_f32(ma);
+                        let nz_b = self.is_provably_nonzero_finite_f32(mb);
+                        if nz_a && nz_b {
+                            return Some(f);
+                        }
+                        let fin_a = self.is_provably_finite_f32(ma, 6);
+                        let fin_b = self.is_provably_finite_f32(mb, 6);
+                        if fin_a
+                            && fin_b
+                            && self.is_provably_nonneg_f32(ma, 6)
+                            && self.is_provably_nonneg_f32(mb, 6)
+                        {
+                            return Some(f);
+                        }
+                        let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
+                        if nz_a {
+                            c = c_mb;
+                            inner = true;
+                        } else if nz_b {
+                            c = c_ma;
+                            inner = true;
+                        }
                     }
                 }
                 if matches!(self.types[ty.0 as usize], TypeDef::Float)
@@ -332,6 +534,71 @@ impl Module {
                 let Op::Call(f, ref args) = self.insts[i as usize].op else {
                     return None;
                 };
+                if let Some((a, b)) = self.umin_args(f, args) {
+                    if self.int_bits(ty) != Some(32) {
+                        return None;
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let ka = self.int_k(a).map(|k| k.1 as u32);
+                    let kb = self.int_k(b).map(|k| k.1 as u32);
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        return Some(self.k(ty, 32, u64::from(x.min(y))));
+                    }
+                    if kb == Some(0) {
+                        return Some(b);
+                    }
+                    if ka == Some(0) {
+                        return Some(a);
+                    }
+                    if let Some(k) = kb
+                        && self.known_u32_max(a, 12) <= k
+                    {
+                        return Some(a);
+                    }
+                    if let Some(k) = ka
+                        && self.known_u32_max(b, 12) <= k
+                    {
+                        return Some(b);
+                    }
+                    // UMin(UMin(x, const_a), const_b) -> UMin(x, min(const_a, const_b)).
+                    let inner_const = |m: &Self, v: V| -> Option<(V, u32)> {
+                        let V::Inst(j) = v else { return None };
+                        let Op::Call(jf, jargs) = &m.insts[j as usize].op else {
+                            return None;
+                        };
+                        let (x, y) = m.umin_args(*jf, jargs)?;
+                        if let Some((_, c)) = m.int_k(y) {
+                            Some((x, c as u32))
+                        } else if let Some((_, c)) = m.int_k(x) {
+                            Some((y, c as u32))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(k) = kb
+                        && let Some((x, kc)) = inner_const(self, a)
+                        && k < kc
+                    {
+                        if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                            args[1] = x;
+                        }
+                        *changed = true;
+                        return None;
+                    }
+                    if let Some(k) = ka
+                        && let Some((x, kc)) = inner_const(self, b)
+                        && k < kc
+                    {
+                        if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                            args[2] = x;
+                        }
+                        *changed = true;
+                        return None;
+                    }
+                    return None;
+                }
                 if args.len() != 3 || self.funcs[f as usize].name != "dx.op.binary.i32" {
                     return None;
                 }

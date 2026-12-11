@@ -96,6 +96,25 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// The root SRV `t<SLOT_VIEW_ADDR>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads the title address of a buffer view out of a descriptor it picks
+/// from a table at an index it computes (`lower::descriptor_data`): a raw
+/// buffer of [`SLOT_VIEW_ADDR_COUNT`] dwords the host keeps, dwords
+/// `2 * i` and `2 * i + 1` the low dword and the bits from 32 up of the
+/// title address of the buffer view at host view heap slot `i` (0: none or
+/// not a buffer). A fixed table dword's address travels as a user-data
+/// word instead ([`USER_VIEW_ADDRESS`]); only an index the program
+/// computes needs the table. GPU contract (not yet filled by `luna-gpu`):
+/// bind this slot to the buffer where a shader lists it in `root_srvs`, and
+/// write both dwords whenever a buffer view is made in a heap slot, as
+/// [`SLOT_SHIFTS`] is written (`descriptors/host/shifts.rs`); until then
+/// the dwords read 0. (Slot 247: clear of the structure views at
+/// `t248..251` (`sites::SLOT_RTAS`) and of every other root SRV above.)
+pub const SLOT_VIEW_ADDR: u8 = 247;
+/// Dwords of the [`SLOT_VIEW_ADDR`] buffer: two per heap slot of
+/// [`SLOT_STRIDES_COUNT`] slots.
+pub const SLOT_VIEW_ADDR_COUNT: u32 = 2 * SLOT_STRIDES_COUNT;
+
 /// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
 /// binds at the constants of a table's constant view the shader reads only
 /// at offsets fixed in its code ([`super::DirectConstant`]), in place of

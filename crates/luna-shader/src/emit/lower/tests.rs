@@ -148,6 +148,10 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with(&[], load, body)
+    }
+
+    fn lower_image_cs_with(prelude: &[u32], load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -157,6 +161,7 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
+        words.extend_from_slice(prelude);
         words.extend_from_slice(&load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
@@ -295,6 +300,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -450,6 +456,48 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
+    /// spatial coordinate (the move toward the texel after an edge) only in a program
+    /// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+    /// so on any host, without a GPU. (Upstream #4426.)
+    #[test]
+    fn only_rounding_point_samplers_move_both_coordinates() {
+        use crate::emit::by_hash::{Lowering, enter_lowering};
+
+        let divisions = |listed: bool, word0, word2| {
+            let lowering = Lowering {
+                rounded_points: listed,
+                ..Lowering::default()
+            };
+            let _lowering = enter_lowering(lowering);
+            let mut prelude = Vec::new();
+            for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+                prelude.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
+            let sample = [
+                0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3,
+                6 << 21 | 4 << 16 | 5 << 8 | 1,
+            ];
+            let lowered = lower_image_cs_with(&prelude, sample, &[vop1(0x001, 0, 256 + 5)]);
+            let mut count = 0;
+            dxil_records(&lowered.dxil, |block, code, operands| {
+                // LLVM function block, BINOP record, fdiv of a spatial coordinate.
+                if block == Some(12) && code == 2 && operands.get(2) == Some(&4) {
+                    count += 1;
+                }
+            });
+            count
+        };
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert_eq!(divisions(true, clamp, 0), 2);
+        assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
+        assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
+        assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
+        assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
+        assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
     }
 
     /// Calls `record` with the enclosing block's id, the code and the operands of
@@ -640,6 +688,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1251,6 +1300,7 @@ mod int_image_load_tests {
                 // PERSP_CENTER_ENA: i and j in v0 and v1.
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2089,5 +2139,93 @@ mod uav_fence_tests {
         c5.push(0xBF82_0000 | ((-6i16 as u16) as u32));
         let (fences5, _) = make_cs(&c5);
         assert_eq!(fences5.len(), 1, "loop backedge barrier must fence UAV");
+    }
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask,
+            patches: vec![],
+        };
+        // Put a non-color element first so an element ID cannot be mistaken for a row.
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(output(17, None))
+            .chain(rows.iter().map(|&row| output(16, Some(row))))
+            .collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export {
+                site: (0, 0),
+                target,
+                values: [None; 4],
+                compressed: false,
+                done: false,
+            })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            // Deliberately reverse the signature and instruction order. Only the
+            // hardware slot number and the logical target's row determine routing.
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(
+                    direct_routes[row as usize],
+                    Some(count - n),
+                    "direct {mask:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(
+                map,
+                [Some(1), None, Some(2), None, Some(3), None, None, None]
+            );
+        }
+        // A dual-source PS exposes two output semantics for one blended attachment.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
     }
 }

@@ -109,13 +109,7 @@ impl Module {
                 Const::Int(x) => Some(x as u64 & 0xffff_ffff),
                 _ => None,
             };
-            let tables = [
-                SLOT_TABLES,
-                SLOT_SHIFTS,
-                crate::emit::SLOT_MEMORY,
-                SLOT_STRIDES,
-            ]
-            .map(u64::from);
+            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_MEMORY, SLOT_STRIDES].map(u64::from);
             Some(
                 tables.contains(&field(0)?)
                     && field(2)? == u64::from(ROOT_CBV_SPACE)

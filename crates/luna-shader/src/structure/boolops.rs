@@ -25,7 +25,17 @@ impl super::Bools {
         }
     }
 
-    pub(super) fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+    pub(super) fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    pub(super) fn ite_bounded(
+        &mut self,
+        mut f: Bool,
+        mut g: Bool,
+        mut h: Bool,
+        limit: usize,
+    ) -> Option<Bool> {
         if f == g {
             g = Bool::TRUE;
         }
@@ -33,13 +43,13 @@ impl super::Bools {
             h = Bool::FALSE;
         }
         if f == Bool::TRUE || g == h {
-            return g;
+            return Some(g);
         }
         if f == Bool::FALSE {
-            return h;
+            return Some(h);
         }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+            return Some(f);
         }
         if h == Bool::FALSE && g.0 < f.0 {
             std::mem::swap(&mut f, &mut g);
@@ -49,16 +59,16 @@ impl super::Bools {
         let slot = memo_slot(f, g, h, self.memo.len());
         let e = self.memo[slot];
         if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
-            return Bool(e[3]);
+            return Some(Bool(e[3]));
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
+        let lo = self.ite_bounded(f0, g0, h0, limit)?;
+        let hi = self.ite_bounded(f1, g1, h1, limit)?;
+        let r = self.mk_bounded(v, lo, hi, limit)?;
         self.memo_put(f, g, h, r);
-        r
+        Some(r)
     }
 
     pub(crate) fn and(&mut self, mut a: Bool, mut b: Bool) -> Bool {

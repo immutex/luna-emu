@@ -135,6 +135,7 @@ fn lower_program(stage: HwStage, body: &[u32]) -> Vec<(String, Vec<CallArg>)> {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             _ => StageIo::Cs(ComputeIo {

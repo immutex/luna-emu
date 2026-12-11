@@ -97,6 +97,45 @@ pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host packs each raw view's shift into bits `28..29` of its
+/// non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word (`lower::listed_shift` then
+/// decodes it there instead of loading `t253`/`SLOT_SHIFTS` per raw access).
+/// Off by default until `luna-gpu` writes those bits (`pack_table_word` in its
+/// `draw.rs` list building, `HostHeap::shift_of` in `descriptors/host.rs`): a
+/// translation made with it on reads shift 0 from an unpacked word. The host
+/// must call [`set_pack_table_shifts`] once at device startup, before any
+/// translation, and keep it set for the process; the shader cache otherwise
+/// cannot tell the two forms apart.
+pub(super) static PACK_TABLE_SHIFTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`pack_table_shifts_on`], whatever the setter said.
+    pub(super) static TEST_PACK_TABLE_SHIFTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator the host packs raw-view shifts into `t252` words
+/// ([`PACK_TABLE_SHIFTS`]); see there for when to call it.
+pub fn set_pack_table_shifts(on: bool) {
+    PACK_TABLE_SHIFTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_pack_table_shifts`] is in effect (in a test, what it set for
+/// its thread alone in [`TEST_PACK_TABLE_SHIFTS`]).
+pub(super) fn pack_table_shifts_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACK_TABLE_SHIFTS.get() {
+        return on;
+    }
+    PACK_TABLE_SHIFTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_pack_table_shifts(on: Option<bool>) -> Option<bool> {
+    TEST_PACK_TABLE_SHIFTS.replace(on)
+}
+
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
@@ -327,11 +366,14 @@ thread_local! {
     pub(super) static MEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with eight-dword descriptor loads no instruction uses taken for 2D images
-/// whose size the program reads (Trexies/VIwork c62ce6f6, 5b18c7ed: the title's
-/// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is
-/// harmless where nothing needs its dwords, and those programs must keep translating as
-/// they did.
+/// Runs `f` with descriptor loads no instruction uses taken for what the program reads
+/// them as: eight-dword loads as 2D images whose size it reads (Trexies/VIwork
+/// c62ce6f6, 5b18c7ed: the title's PS_PuddleDetect programs), four-dword loads as
+/// buffers whose record count or title address it reads (the title's
+/// CS_TraceShadowRays programs, which take a buffer descriptor's address at a computed
+/// table index and read through it). Only for programs refused otherwise: a refused
+/// load is harmless where nothing needs its dwords, and those programs must keep
+/// translating as they did.
 pub(crate) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
     crate::ir::with_flag(&MEASURED, true, f)
 }

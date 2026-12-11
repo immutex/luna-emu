@@ -705,20 +705,31 @@ mod gpu {
     }
 
     /// What the view heap holds besides the raw view of the buffer at slot
-    /// 0: at `slot`, a typed view of `format` of `elements` elements, and
-    /// the host's table of strides by slot ([`super::super::SLOT_STRIDES`])
-    /// its `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first dwords are those (the rest
-    /// zero); of `R32_TYPELESS`, a raw view.
+    /// 0: at `slot`, a view of `format` (`view` says which), and the host's
+    /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
+    /// `stride` there.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         elements: u32,
         stride: u32,
-        read: Option<[u32; 4]>,
+        view: TestView,
+    }
+
+    /// The view at [`Typed::slot`].
+    #[derive(Clone, Copy)]
+    enum TestView {
+        /// An unordered view of the buffer from byte 64 (for stores; the
+        /// translation reads a view the program picks from the heap and does
+        /// not write as a shader resource).
+        Store,
+        /// A shader resource view of other memory whose first dwords are these.
+        Read([u32; 4]),
+        /// A shader resource view of a one-row texture `width` wide at level
+        /// 0, with `levels` levels, whose texel x holds x at every level (so a
+        /// sample tells which texel it read).
+        Texture { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -810,14 +821,96 @@ mod gpu {
                 .Map(0, None, Some(&mut p))
                 .map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + t.slot as usize * step,
                 };
-                match t.read {
-                    None => {
+                match t.view {
+                    TestView::Texture { width, levels } => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(
+                                &props,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                None,
+                                &mut tex,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        for mip in 0..levels {
+                            let width = (width >> mip).max(1);
+                            let pitch = (4 * width).next_multiple_of(256);
+                            let up = buffer(
+                                device,
+                                u64::from(pitch),
+                                D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                            );
+                            let mut q = std::ptr::null_mut();
+                            up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                            for x in 0..width {
+                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            }
+                            up.Unmap(0, None);
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: width,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: borrowed pointers the copy never releases.
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                    PlacedFootprint: footprint,
+                                },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: as above.
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                    SubresourceIndex: mip.into(),
+                                },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                            _source.push(up);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
+                    }
+                    TestView::Store => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -831,7 +924,7 @@ mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    Some(words) => {
+                    TestView::Read(words) => {
                         let b = buffer(
                             device,
                             256,
@@ -861,7 +954,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -1150,16 +1243,22 @@ mod gpu {
         let mut wrong = Vec::new();
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some([data[0], data[1], 0, 0])),
+                for (what, slot, access, out, view) in [
+                    ("stored", 1u32, store, stores[k], TestView::Store),
+                    (
+                        "loaded",
+                        2,
+                        load,
+                        loads[k],
+                        TestView::Read([data[0], data[1], 0, 0]),
+                    ),
                 ] {
                     let typed = Typed {
                         slot,
                         format,
                         elements: 4,
                         stride,
-                        read,
+                        view,
                     };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(
@@ -1177,6 +1276,98 @@ mod gpu {
                     );
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
+    /// an override), a point sample through an immediate sampler whose truncation bit is clear
+    /// reads the texel a 1/256 grid of a texel rounds to (ties to even, then truncated): at
+    /// u = n * (1 / w), the corners the title's shadow min/max mips read (the host read n - 1
+    /// there for most n on NVIDIA), and below each edge by 1/1024 and 1/560 of a texel (texel
+    /// n) and by 1/480 and 1/256 (texel n - 1). Any truncating host, WARP too, reads n - 1 at
+    /// the first two without the move, and a step outside 1/560 to 1/480 misses one pair. Each
+    /// at the level the host reads: named (`image_sample_l`) or 0 (`image_sample_lz`), with the
+    /// sampler's bias, within the sampler's levels, and within a view of fewer levels.
+    /// (Upstream #4426.)
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let listed = Lowering {
+            rounded_points: true,
+            ..Lowering::default()
+        };
+        let _restore = Restore(set_test_lowering(Some(listed)));
+        // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            elements: 4,
+            stride: 0,
+            view: TestView::Texture {
+                width: 80,
+                levels: 3,
+            },
+        };
+        let mut wrong = Vec::new();
+        // (`_lz`, named LOD, bias in 1/256 units, minimum mip, maximum mip, expected mip).
+        for (lz, lod, bias, min_mip, max_mip, mip) in [
+            (false, 0.0f32, 0, 0, 2, 0),
+            (false, 2.0, 0, 0, 2, 2),
+            (false, 0.5, 0, 0, 2, 1),
+            (false, 0.0, 512, 0, 2, 2),
+            (false, 0.0, 0, 2, 2, 2),
+            (false, 2.0, 0, 0, 1, 1),
+            (false, 8.0, 0, 0, 12, 2),
+            (true, 0.0, 0, 0, 2, 0),
+            (true, 0.0, 512, 0, 2, 2),
+            (true, 0.0, 0, 2, 2, 2),
+        ] {
+            // Load the image from the heap, then sample at (v1, v2), level v3 unless `_lz`,
+            // through an immediate clamp sampler with point filters.
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [
+                (20, 0x92),
+                (21, min_mip << 8 | max_mip << 20),
+                (22, 1 << 26 | bias),
+            ];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            body.push(s_mov_b32(23, 0x80));
+            let op: u32 = if lz { 0x27 } else { 0x24 };
+            body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+
+            let width = (80 >> mip) as u32;
+            let w = width as f32;
+            let case = |u: f32| [u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32];
+            let below = [1024.0, 560.0, 480.0, 256.0];
+            let cases: Vec<_> = (0..width)
+                .map(|n| case(n as f32 * (1.0 / w)))
+                .chain((1..width).flat_map(|n| below.map(|d| case((n as f32 - 1.0 / d) / w))))
+                .collect();
+            let name = if lz { "_lz" } else { "_l" };
+            run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+                let u = f32::from_bits(u);
+                let scaled = f64::from(u) * f64::from(width);
+                let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
+                if got != texel.to_bits() {
+                    let got = f32::from_bits(got);
+                    wrong.push(format!(
+                        "{backend}: image_sample{name} lod={lod} bias={bias}/256 \
+                         range={min_mip}..{max_mip} mip={mip} u={u}: read {got}, expected {texel}"
+                    ));
+                }
+            });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
@@ -1226,7 +1417,7 @@ mod gpu {
                 format: DXGI_FORMAT_R32_TYPELESS,
                 elements,
                 stride: 4,
-                read: Some(data),
+                view: TestView::Read(data),
             };
             let case = [[0, 0, 0, 64]];
             let mut each = Vec::new();
@@ -2113,6 +2304,33 @@ mod gpu {
         assert!(!mesh_export_folds(32, false, true), "one host wave");
     }
 
+    /// A buffer descriptor a program picks from its table at an index it computes
+    /// (`s_load_dwordx4 s[16:19], s[4:5], s0`) and reads only as data -- here its first
+    /// dword, computed with (`s_and_b32`) and stored: the title's CS_TraceShadowRays
+    /// programs take such a descriptor's address that way and read through it. Refused
+    /// ("a descriptor read only as data") before, the measured retry now takes the load
+    /// as a buffer: the address dwords come from the host's table by heap slot
+    /// (`SLOT_VIEW_ADDR` listed among the root SRVs).
+    #[test]
+    fn a_buffer_descriptor_read_only_as_data_at_a_computed_index_translates() {
+        // SOP2 `s_and_b32 s16, s16, s16`; `s20 = s0 & s0` first, so the load's offset
+        // is a computed index, not a root parameter itself.
+        let s_and = |dst: u32, a: u32, b: u32| 0x2u32 << 30 | 0x10 << 23 | dst << 16 | b << 8 | a;
+        let s_and_self = s_and(16, 16, 16);
+        let mut body = vec![s_and(20, 0, 0)];
+        body.extend_from_slice(&s_load_dwordx4_at(16, 4, 20));
+        body.push(s_and_self);
+        body.push(vop1(0x001, 0, sgpr(16)));
+        let sh = build_cs_with(&body, false, [1, 1, 1], false, true);
+        assert!(
+            sh.root_srvs
+                .iter()
+                .any(|slot| *slot == super::super::shader::SLOT_VIEW_ADDR),
+            "no SLOT_VIEW_ADDR root SRV: {:?}",
+            sh.root_srvs
+        );
+    }
+
     /// [`per_lane_skip`]: the descriptor phi joins the skip's edge and the region's. On the
     /// console the region's scalar load runs once for the wave; the lowering asks for the skip
     /// to be the wave's, the retry takes that one branch wave-wide, and the joined descriptor
@@ -2424,6 +2642,49 @@ mod gpu {
         let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
         assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
         assert_eq!(handles, 2);
+    }
+
+    /// With packed table shifts on (`lower::set_pack_table_shifts`), a raw buffer read
+    /// through a table's list decodes its shift from bits `28..29` of the `t252` word
+    /// and never loads `t253` (`SLOT_SHIFTS` is not among the root SRVs); off (the
+    /// default, until `luna-gpu` packs), the `t253` load stands.
+    #[test]
+    fn packed_table_shift_eliminates_the_t253_load() {
+        // Entry 1 (dword 8) an SRV; s[12:15] its descriptor, s[16:19] its first
+        // 16 bytes, v0 = s17 (the harness's store writes v0 to the entry-0 UAV).
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 0, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let build = || {
+            build_cs_full(
+                &body,
+                false,
+                [1, 1, 1],
+                false,
+                true,
+                Some((8, ResourceType::Srv)),
+                |_| {},
+            )
+        };
+        let was = lower::set_test_pack_table_shifts(Some(false));
+        let unpacked = build();
+        assert!(
+            unpacked.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "unpacked keeps the t253 load: {:?}",
+            unpacked.root_srvs
+        );
+        lower::set_test_pack_table_shifts(Some(true));
+        let packed = build();
+        lower::set_test_pack_table_shifts(was);
+        assert!(
+            !packed.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "packed must not load t253: {:?}",
+            packed.root_srvs
+        );
+        assert_ne!(
+            packed.dxil, unpacked.dxil,
+            "packing changes the emitted code"
+        );
     }
 
     /// A constant view read at an offset the code computes, read as a buffer too, or in a
@@ -3576,5 +3837,677 @@ mod gpu {
                 );
             });
         }
+    }
+    #[test]
+    fn m1_dynamic_deferred_mesh_alloc_and_fallback() {
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let lower_mesh = |verts_sgpr: u8, prims_sgpr: u8| -> (lower::Lowered, Vec<String>) {
+            let words: &[u32] = &[
+                // BB0 (idom, uniform across all 128 threads):
+                // s_lshr_b32 s10, s3 (MergedWaveInfo), 24
+                sop2(0x20, 10, 3, 128 + 24),
+                // s_cmp_eq_u32 s10, 0
+                sopc(0x06, 10, 128),
+                // s_cbranch_scc0 +4 (waves 1..3 skip BB_alloc's 4 dwords)
+                0xBF84_0004,
+                // BB1 (BB_alloc, wave 0 only):
+                // s_lshl_b32 s11, s<prims>, 12
+                sop2(0x1E, 11, prims_sgpr, 128 + 12),
+                // s_or_b32 s11, s11, s<verts>
+                sop2(0x10, 11, 11, verts_sgpr),
+                // s_mov_b32 m0 (124), s11
+                s_mov_b32(124, 11),
+                // s_sendmsg sendmsg(GS_ALLOC_REQ = 9)
+                0xBF90_0009,
+                // BB2 (exports):
+                // v_mov_b32 v0, 0 (prim indices = 0,0,0)
+                vop1(0x001, 0, 128),
+                // v_mov_b32 v1, 1.0 (inline 242)
+                vop1(0x001, 1, 242),
+                // exp prim v0, off, off, off (target 20, en=1)
+                0xF800_0141,
+                0x0000_0000,
+                // exp pos0 v1, v1, v1, v1 done (target 12, done=1, en=0xF)
+                0xF800_08CF,
+                0x0101_0101,
+                S_ENDPGM,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: Vec::new(),
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 128,
+                    max_vertices: 128,
+                    max_primitives: 128,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let pos = super::super::container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            super::super::shader::recording(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![pos],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower mesh")
+            })
+        };
+
+        // 1. Uniform user-data counts (s8, s9): M1 activates -> deferred dynamic SetMeshOutputCounts!
+        let (dyn_mesh, dyn_ops) = lower_mesh(8, 9);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = dyn_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("M1 dynamic deferred mesh shader must pass DXIL validator");
+        }
+        let cbuf_pos = dyn_ops
+            .iter()
+            .position(|o| o == "cbufferLoadLegacy.i32")
+            .expect("user-data cbuffer load");
+        let counts_pos = dyn_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("setMeshOutputCounts");
+        let emit_pos = dyn_ops
+            .iter()
+            .position(|o| o == "emitIndices")
+            .expect("emitIndices");
+        assert!(
+            counts_pos > cbuf_pos,
+            "M1 must defer setMeshOutputCounts until after user-data counts are loaded: {dyn_ops:?}"
+        );
+        assert!(
+            emit_pos > counts_pos,
+            "emitIndices must follow dynamic setMeshOutputCounts: {dyn_ops:?}"
+        );
+        // Dynamic counts emit two UMin clamps (`binary.i32`) before `setMeshOutputCounts`.
+        let umins_before = dyn_ops[..counts_pos]
+            .iter()
+            .filter(|o| *o == "binary.i32")
+            .count();
+        assert_eq!(
+            umins_before, 2,
+            "M1 must clamp dynamic out_v and out_p against declared maxima before setMeshOutputCounts: {dyn_ops:?}"
+        );
+
+        // 2. Non-uniform count (`s3` MergedWaveInfo): M1 MUST reject and fall back to static prologue!
+        let (fb_mesh, fb_ops) = lower_mesh(3, 9);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = fb_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("M1 fallback mesh shader must pass DXIL validator");
+        }
+        let fb_counts = fb_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("fallback setMeshOutputCounts");
+        let fb_umins_before = fb_ops[..fb_counts]
+            .iter()
+            .filter(|o| *o == "binary.i32")
+            .count();
+        assert_eq!(
+            fb_umins_before, 0,
+            "non-uniform MergedWaveInfo count must fall back to static mesh_prologue: {fb_ops:?}"
+        );
+    }
+
+    #[test]
+    fn m1_gta6_mesh_alloc_oob_phase_b_and_lds_broadcast() {
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopk = |op: u32, sdst: u8, imm: u16| -> u32 {
+            (0xBu32 << 28) | (op << 23) | (u32::from(sdst) << 16) | u32::from(imm)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let sopp = |op: u32, imm: u16| -> u32 { 0xBF80_0000 | (op << 16) | u32::from(imm) };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, src0: u16, src1: u16, src2: u16| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | u32::from(vdst),
+                (u32::from(src2) << 18) | (u32::from(src1) << 9) | u32::from(src0),
+            ]
+        };
+
+        let lower_gta6_mesh = |non_uniform_counts: bool| -> (lower::Lowered, Vec<String>) {
+            let mut w: Vec<u32> = Vec::new();
+            // Compute flat thread ID in v0 (exact GTA 6 wave64 pattern):
+            //   s_bfe_u32 s10, s3 (MergedWaveInfo), (4 << 16) | 24
+            //   v_mbcnt_lo_u32_b32 v0, -1, 0
+            //   v_mbcnt_hi_u32_b32 v0, -1, v0
+            //   v_lshl_add_u32 v0, s10, 6, v0
+            w.push(sop2(0x27, 10, 3, 0xFF));
+            w.push((4u32 << 16) | 24);
+            w.extend(vop3(0x365, 0, 193, 128, 0));
+            w.extend(vop3(0x366, 0, 193, 256, 0));
+            w.extend(vop3(0x346, 0, 10, 128 + 6, 256));
+            // v1 = 1.0 (vertex pos), v3 = 0 (prim indices)
+            w.push(vop1(0x001, 1, 242));
+            w.push(vop1(0x001, 3, 128));
+            // Read MeshGroup (v5) via v_readfirstlane_b32 s12, v5 (exact GTA 6 pattern).
+            w.push(vop1(0x002, 12, 256 + 5));
+            if non_uniform_counts {
+                // Multi-instance style: count cone touches v0 (flat) via v_readfirstlane_b32.
+                w.extend(vop3(0x125, 2, 256, 8, 0)); // v_add_nc_u32 v2, v0, s8
+                w.push(vop1(0x002, 22, 256 + 2)); // v_readfirstlane_b32 s22, v2
+                w.push(s_mov_b32(28, 9));
+            } else {
+                // Standard GTA 6: counts derived from MeshGroup (v5) + user data (s8, s9).
+                w.push(sop2(0x10, 22, 8, 12)); // s_or_b32 s22, s8, s12
+                w.push(s_mov_b32(28, 9));
+            }
+            // Exact GTA 6 BB_idom `oob` check + (1, 1) workaround + `tid == 0` guard:
+            //   s_cmp_eq_u32 s22, 0; s_movk_i32 s14, 128; s_cselect_b64 s[0:1], EXEC, 0
+            //   s_cmp_eq_u32 s28, 0; s_cselect_b64 s[2:3], EXEC, 0
+            //   s_cmp_lt_u32 s14, s22; s_cselect_b64 s[4:5], EXEC, 0
+            //   s_cmp_lt_u32 s14, s28; s_cselect_b64 s[6:7], EXEC, 0
+            w.push(sopc(0x06, 22, 128));
+            w.push(sopk(0x00, 14, 128));
+            w.push(sop2(0x0B, 0, 126, 128));
+            w.push(sopc(0x06, 28, 128));
+            w.push(sop2(0x0B, 2, 126, 128));
+            w.push(sopc(0x0A, 14, 22));
+            w.push(sop2(0x0B, 4, 126, 128));
+            w.push(sopc(0x0A, 14, 28));
+            w.push(sop2(0x0B, 6, 126, 128));
+            // Combine masks -> v_cndmask_b32 -> v_readfirstlane_b32 -> s[2:3] = oob ? EXEC : 0
+            w.push(sop2(0x11, 0, 0, 2)); // s_or_b64 s[0:1], s[0:1], s[2:3]
+            w.push(sop2(0x11, 2, 4, 6)); // s_or_b64 s[2:3], s[4:5], s[6:7]
+            w.push(sop2(0x11, 0, 2, 0)); // s_or_b64 s[0:1], s[2:3], s[0:1]
+            w.extend(vop3(0x101, 6, 128, 129, 0)); // v_cndmask_b32 v6, 0, 1, s[0:1]
+            w.push(vop1(0x002, 0, 256 + 6)); // v_readfirstlane_b32 s0, v6
+            w.push(sop2(0x0E, 0, 129, 0)); // s_and_b32 s0, 1, s0
+            w.push(sopc(0x06, 0, 129)); // s_cmp_eq_u32 s0, 1
+            w.push(sop1(0x04, 0, 126)); // s_mov_b64 s[0:1], EXEC
+            w.push(sop2(0x0B, 2, 126, 128)); // s_cselect_b64 s[2:3], EXEC, 0
+            w.extend(vop3(0x101, 6, 22, 129, 2)); // v_cndmask_b32 v6, s22, 1, s[2:3]
+            w.extend(vop3(0x101, 7, 28, 129, 2)); // v_cndmask_b32 v7, s28, 1, s[2:3]
+            w.push(sop2(0x13, 4, 2, 193)); // s_xor_b64 s[4:5], s[2:3], -1
+            w.push(vop1(0x002, 6, 256 + 6)); // v_readfirstlane_b32 s6, v6
+            w.push(vop1(0x002, 7, 256 + 7)); // v_readfirstlane_b32 s7, v7
+            w.push(vopc(0xD2, 0, 128)); // v_cmpx_eq_u32 0, v0
+            let br_skip_alloc = w.len();
+            w.push(sopp(0x08, 0)); // s_cbranch_execz BB_join (patched below)
+
+            // Exact GTA 6 BB_alloc 6-inst template:
+            w.push(sop2(0x1E, 7, 7, 128 + 12)); // s_lshl_b32 s7, s7, 12
+            w.push(sop2(0x15, 106, 126, 2)); // s_andn2_b64 vcc, EXEC, s[2:3]
+            w.push(sop2(0x10, 6, 7, 6)); // s_or_b32 s6, s7, s6
+            w.push(s_mov_b32(124, 6)); // s_mov_b32 m0, s6
+            w.push(sopp(0x10, 9)); // s_sendmsg GS_ALLOC_REQ (9)
+            let br_skip_oob = w.len();
+            w.push(sopp(0x07, 0)); // s_cbranch_vccnz BB_join (patched below)
+
+            // Exact GTA 6 BB_oob (tid == 0 && oob):
+            w.push(sopp(0x0A, 0)); // s_barrier
+            w.push(vop1(0x038, 6, 129)); // v_bfrev_b32 v6, 1 -> 0x80000000
+            w.extend([0xF800_08C0, 0x0000_0000]); // exp pos0 off, done
+            w.extend([0xF800_0941, 0x0000_0006]); // exp prim v6, done
+
+            // Exact GTA 6 BB_join (BB_real prim guard):
+            let bb_join = w.len();
+            w.push(sop1(0x04, 126, 0)); // s_mov_b64 EXEC, s[0:1]
+            w.push(sopp(0x0A, 0)); // s_barrier
+            w.push(vopc(0xC4, 0, 28)); // v_cmp_gt_u32 vcc, s28, v0
+            w.push(sop2(0x0F, 0, 106, 4)); // s_and_b64 s[0:1], vcc, s[4:5]
+            w.push(sop1(0x24, 6, 0)); // s_and_saveexec_b64 s[6:7], s[0:1]
+            let br_skip_prim = w.len();
+            w.push(sopp(0x08, 0)); // s_cbranch_execz BB_vert_chk (patched below)
+
+            // BB_real prim export:
+            w.extend([0xF800_0941, 0x0000_0003]); // exp prim v3, done
+
+            // BB_vert_chk (BB_real vert guard):
+            let bb_vert_chk = w.len();
+            w.push(sop1(0x04, 126, 6)); // s_mov_b64 EXEC, s[6:7]
+            w.push(vopc(0xC4, 0, 22)); // v_cmp_gt_u32 vcc, s22, v0
+            w.push(sop2(0x0F, 0, 106, 4)); // s_and_b64 s[0:1], vcc, s[4:5]
+            w.push(sop1(0x24, 0, 0)); // s_and_saveexec_b64 s[0:1], s[0:1]
+            let br_skip_vert = w.len();
+            w.push(sopp(0x08, 0)); // s_cbranch_execz BB_end (patched below)
+
+            // BB_real vert export:
+            w.extend([0xF800_08CF, 0x0101_0101]); // exp pos0 v1, v1, v1, v1, done
+
+            // BB_end:
+            let bb_end = w.len();
+            w.push(S_ENDPGM);
+
+            // Patch relative dword branch targets.
+            let patch = |words: &mut [u32], at: usize, target: usize| {
+                let rel = (target as isize - (at as isize + 1)) as i16 as u16;
+                words[at] = (words[at] & 0xFFFF_0000) | u32::from(rel);
+            };
+            patch(&mut w, br_skip_alloc, bb_join);
+            patch(&mut w, br_skip_oob, bb_join);
+            patch(&mut w, br_skip_prim, bb_vert_chk);
+            patch(&mut w, br_skip_vert, bb_end);
+
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: true,
+                vgprs: 8,
+                layout: vec![RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: Vec::new(),
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 128,
+                    max_vertices: 128,
+                    max_primitives: 128,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let pos = super::super::container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            super::super::shader::recording(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![pos],
+                    prims: Vec::new(),
+                    mesh_stride: 128,
+                })
+                .expect("lower GTA 6 mesh")
+            })
+        };
+
+        // 1. Standard GTA 6 mesh shader: pure group-uniform counts via MeshGroup (v5) +
+        //    user data + v_cndmask_b32/v_readfirstlane_b32 `oob` (1,1)->(0,0) + Phase B!
+        let (std_mesh, std_ops) = lower_gta6_mesh(false);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = std_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("GTA 6 M1 standard mesh shader must pass DXIL validator");
+        }
+        let std_cbuf = std_ops
+            .iter()
+            .position(|o| o == "cbufferLoadLegacy.i32")
+            .expect("user-data cbuffer load");
+        let std_counts = std_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("setMeshOutputCounts");
+        assert!(
+            std_counts > std_cbuf,
+            "GTA 6 M1 must defer setMeshOutputCounts after user-data & compute: {std_ops:?}"
+        );
+        let std_umins_before = std_ops[..std_counts]
+            .iter()
+            .filter(|o| *o == "binary.i32")
+            .count();
+        assert!(
+            std_umins_before >= 2,
+            "GTA 6 M1 must clamp dynamic out_v/out_p before setMeshOutputCounts: {std_ops:?}"
+        );
+        assert!(
+            !std_ops.iter().any(|o| o == "barrier"),
+            "Pure uniform GTA 6 M1 must not emit an LDS broadcast barrier: {std_ops:?}"
+        );
+        let std_emits = std_ops.iter().filter(|o| *o == "emitIndices").count();
+        assert_eq!(
+            std_emits, 2,
+            "Phase B must omit Phase-A pre-init emitIndices (leaving only BB_oob + BB_real): {std_ops:?}"
+        );
+
+        // 2. Multi-instance GTA 6 mesh shader: non-uniform `flat`-derived count cone
+        //    with `tid == 0` guard -> M1 activates via Thread-0 LDS Broadcast + Phase A!
+        let (inst_mesh, inst_ops) = lower_gta6_mesh(true);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = inst_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("GTA 6 M1 LDS-broadcast mesh shader must pass DXIL validator");
+        }
+        let inst_barrier = inst_ops
+            .iter()
+            .position(|o| o == "barrier")
+            .expect("LDS broadcast barrier before setMeshOutputCounts");
+        let inst_counts = inst_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("setMeshOutputCounts");
+        assert!(
+            inst_barrier < inst_counts,
+            "Thread-0 LDS broadcast barrier must precede setMeshOutputCounts: {inst_ops:?}"
+        );
+        let inst_emits = inst_ops.iter().filter(|o| *o == "emitIndices").count();
+        assert_eq!(
+            inst_emits, 3,
+            "LDS-broadcast M1 must keep Phase-A emitIndices pre-init (Phase A + BB_oob + BB_real): {inst_ops:?}"
+        );
+    }
+
+    #[test]
+    fn p4_1_hoisted_mesh_alloc_pure_cone_and_empty_early_return() {
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+
+        let lower_hoisted_mesh = |with_global_store: bool| -> (lower::Lowered, Vec<String>) {
+            let mut words: Vec<u32> = vec![
+                // Early compute BEFORE late-scheduled `prims = s9 + 1` and `GS_ALLOC_REQ`:
+                vop1(0x001, 1, 242),     // v_mov_b32 v1, 1.0
+                vop1(0x036, 1, vgpr(1)), // v_cos_f32 v1, v1 (`unary.f32`)
+                vop1(0x001, 0, 128),     // v_mov_b32 v0, 0
+            ];
+            if with_global_store {
+                // `Fields::Buffer` `buffer_store_dword` via Table UAV at s10 (external side effect!)
+                words.push(s_mov_b32(11, 0x80));
+                words.extend_from_slice(&s_load_dwordx4(16, 10));
+                words.extend_from_slice(&buffer_store_dword(1, 16, 0));
+            }
+            // Late-scheduled `prims = prims_minus_1 + 1` (`s_add_u32 s12, s9, 1`)
+            // right before the wave-0 `GS_ALLOC_REQ` branch:
+            words.extend_from_slice(&[
+                sop2(0x00, 12, 9, 129),      // s_add_u32 s12, s9, 1
+                sop2(0x20, 10, 3, 128 + 24), // s_lshr_b32 s10, s3 (MergedWaveInfo), 24
+                sopc(0x06, 10, 128),         // s_cmp_eq_u32 s10, 0
+                0xBF84_0004,                 // s_cbranch_scc0 +4
+                // BB_alloc (wave 0 only):
+                sop2(0x1E, 11, 12, 128 + 12), // s_lshl_b32 s11, s12, 12
+                sop2(0x10, 11, 11, 8),        // s_or_b32 s11, s11, s8
+                s_mov_b32(124, 11),           // s_mov_b32 m0, s11
+                0xBF90_0009,                  // s_sendmsg GS_ALLOC_REQ (9)
+                // BB_export:
+                0xF800_0141,
+                0x0000_0000, // exp prim v0
+                0xF800_08CF,
+                0x0101_0101, // exp pos0 v1, v1, v1, v1, done
+                S_ENDPGM,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                }],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 128,
+                    max_vertices: 128,
+                    max_primitives: 128,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let pos = super::super::container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            super::super::shader::recording(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![pos],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower P4-1 mesh")
+            })
+        };
+
+        // 1. Pure mesh shader: `add(prims_minus_1, 1)` hoists ABOVE `v_cos_f32` (`unary.f32`)
+        //    AND emits `if (out_v == 0) ret void` early return (`dxil_ret_count >= 2`).
+        let (pure_mesh, pure_ops) = lower_hoisted_mesh(false);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = pure_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("P4-1 hoisted pure mesh shader must pass DXIL validator");
+        }
+        let counts_pos = pure_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("setMeshOutputCounts");
+        let cos_pos = pure_ops
+            .iter()
+            .position(|o| o == "unary.f32")
+            .expect("v_cos_f32 unary.f32");
+        assert!(
+            counts_pos < cos_pos,
+            "P4-1 pure-cone hoist must emit setMeshOutputCounts before vertex compute (counts={counts_pos}, cos={cos_pos}): {pure_ops:?}"
+        );
+        let pure_rets = lower::dxil_ret_count(&pure_mesh.dxil);
+        assert!(
+            pure_rets >= 2,
+            "P4-1 pure mesh shader must emit early-return `ret void` for empty meshlets (rets={pure_rets})"
+        );
+
+        // 2. Mesh shader with `Fields::Flat` `global_store_dword`:
+        //    still hoists `setMeshOutputCounts`, but MUST disable early return (`rets == 1`)!
+        let (store_mesh, store_ops) = lower_hoisted_mesh(true);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = store_mesh.dxil.clone();
+            v.validate(&mut copy)
+                .expect("P4-1 global_store mesh shader must pass DXIL validator");
+        }
+        let store_counts = store_ops
+            .iter()
+            .position(|o| o == "setMeshOutputCounts")
+            .expect("setMeshOutputCounts");
+        let store_cos = store_ops
+            .iter()
+            .position(|o| o == "unary.f32")
+            .expect("v_cos_f32 unary.f32");
+        assert!(
+            store_counts < store_cos,
+            "P4-1 global_store mesh shader should still hoist setMeshOutputCounts before compute: {store_ops:?}"
+        );
+        let store_rets = lower::dxil_ret_count(&store_mesh.dxil);
+        assert_eq!(
+            store_rets, 1,
+            "P4-1 mesh shader with Fields::Flat global_store MUST disable early return (rets={store_rets})"
+        );
+    }
+
+    #[test]
+    fn p4_3_bdd_picker_avoids_reordered_blowup() {
+        use crate::ir::Value;
+        use crate::structure::{Atom, Bools, Reordered};
+
+        let mut b = Bools::test_new();
+        // Selectors born FIRST (0..4), 16 data inputs born AFTER (4..20).
+        // Forward order: 16-way MUX has 31 nodes. Reversed order: ~65,535 nodes!
+        let sels: Vec<_> = (0..4u32)
+            .map(|k| b.test_atom(Atom::Lane(Value(k)), k as usize))
+            .collect();
+        let data: Vec<_> = (0..16u32)
+            .map(|k| b.test_atom(Atom::Lane(Value(100 + k)), (4 + k) as usize))
+            .collect();
+
+        // Build 4-way MUX (`s0, s1` over `d0..d3`): 7 forward nodes, > 7 reversed nodes.
+        let m4_lo = b.test_ite(sels[1], data[1], data[0]);
+        let m4_hi = b.test_ite(sels[1], data[3], data[2]);
+        let mux4 = b.test_ite(sels[0], m4_hi, m4_lo);
+
+        // Build 16-way MUX (`s0..s3` over `d0..d15`): 31 forward nodes, ~65,535 reversed nodes.
+        let mut level = data.clone();
+        for &sel in sels.iter().rev() {
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for pair in level.chunks_exact(2) {
+                next.push(b.test_ite(sel, pair[1], pair[0]));
+            }
+            level = next;
+        }
+        let mux16 = level[0];
+        let orig16 = b.uncached_ops(mux16, 512, |_| false);
+        assert_eq!(orig16, 31, "16-way MUX in forward order must have 31 nodes");
+
+        let small = b.and(sels[0], sels[1]);
+
+        let mut reordered = Reordered::new(&b);
+        // 1. Exponential blowup on `mux16` MUST abort via per-call budget -> `None`.
+        assert_eq!(
+            reordered.import(&b, mux16),
+            None,
+            "Reordered::import must abort exponential MUX blowup within per-call budget"
+        );
+        // 2. Repeated import of the same blown-up node also returns `None` immediately.
+        assert_eq!(reordered.import(&b, mux16), None);
+        // 3. Budget abort MUST NOT poison `reordered`: importing `small` afterwards succeeds!
+        let r_small = reordered
+            .import(&b, small)
+            .expect("per-call budget abort must NOT poison Reordered for subsequent small nodes");
+        assert_eq!(reordered.uncached_ops(r_small, 64, |_| false), 2);
+
+        // 4. For `mux4` (fits in budget 64), `reordered` has strictly MORE uncached ops than
+        //    `st.bools`, so `lower.rs::boolean`'s `reordered_ops <= orig_ops` picker chooses `st.bools`.
+        let orig4 = b.uncached_ops(mux4, 64, |_| false);
+        assert_eq!(orig4, 7);
+        let r_mux4 = reordered
+            .import(&b, mux4)
+            .expect("small 4-way MUX fits in per-call budget");
+        let reord4 = reordered.uncached_ops(r_mux4, orig4 + 1, |_| false);
+        assert!(
+            reord4 > orig4,
+            "reversed 4-way MUX should have more ops than original ({reord4} vs {orig4})"
+        );
     }
 }

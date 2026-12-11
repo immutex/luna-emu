@@ -145,6 +145,58 @@ impl Module {
                 };
                 self.learn(repl, x, holds != (k != 0), facts, depth - 1);
             }
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let (c, t, f) = (resolve(repl, c), resolve(repl, t), resolve(repl, f));
+                // If exactly one arm is a constant equal to `!holds`, the select
+                // can evaluate to `holds` only by taking the other arm.
+                let is_bool_k =
+                    |val: V, expected: bool| self.int_k(val) == Some((1, u64::from(expected)));
+                match (is_bool_k(t, !holds), is_bool_k(f, !holds)) {
+                    (true, false) => {
+                        self.learn(repl, c, false, facts, depth - 1);
+                        self.learn(repl, f, holds, facts, depth - 1);
+                    }
+                    (false, true) => {
+                        self.learn(repl, c, true, facts, depth - 1);
+                        self.learn(repl, t, holds, facts, depth - 1);
+                    }
+                    (false, false) => {
+                        if t == f {
+                            self.learn(repl, t, holds, facts, depth - 1);
+                        } else if !holds && t == c {
+                            self.learn(repl, c, false, facts, depth - 1);
+                            self.learn(repl, f, false, facts, depth - 1);
+                        } else if holds && f == c {
+                            self.learn(repl, c, true, facts, depth - 1);
+                            self.learn(repl, t, true, facts, depth - 1);
+                        } else {
+                            // Common-conjunct (`holds == true`, `Bin::And`) or
+                            // common-disjunct (`holds == false`, `Bin::Or`) learning:
+                            // any value implied by BOTH arms must equal `holds`
+                            // regardless of `c`.
+                            let want_op = if holds { Bin::And } else { Bin::Or };
+                            let implied = |v: V| -> [Option<V>; 3] {
+                                if let V::Inst(j) = v
+                                    && let Op::Bin(op, x, y) = self.insts[j as usize].op
+                                    && op == want_op
+                                {
+                                    [Some(v), Some(x), Some(y)]
+                                } else {
+                                    [Some(v), None, None]
+                                }
+                            };
+                            let ts = implied(t);
+                            let fs = implied(f);
+                            for tv in ts.into_iter().flatten() {
+                                if fs.contains(&Some(tv)) {
+                                    self.learn(repl, tv, holds, facts, depth - 1);
+                                }
+                            }
+                        }
+                    }
+                    (true, true) => {}
+                }
+            }
             // The comparison itself and its opposite, both canonicalised so
             // flipped operands (`b > a` vs `a < b`) hit the same entry.
             Op::Cmp(p, a, b) => {

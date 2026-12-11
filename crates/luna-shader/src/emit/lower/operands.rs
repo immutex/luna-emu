@@ -945,14 +945,31 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`, made from its form in
-    /// [`Reordered`] (where a nested guard is its parent's and one atom more), or as
-    /// the structurisation has it once that table is full.
+    /// The code of lane boolean `b` in DXIL block `at`: compares the exact number of
+    /// uncached BDD nodes in `st.bools` vs [`Reordered`] for block `at`, choosing the
+    /// smaller DAG (preferring [`Reordered`] on ties) so exponential reversal blowups
+    /// never bloat emitted DXIL. `self.bools` stays strictly per-block `(at, reordered, b)`.
     pub(super) fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
-        let st = self.x.st;
-        match self.reordered.import(&st.bools, b) {
-            Some(r) => self.lowered(r, true, at),
-            None => self.lowered(b, false, at),
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return Ok(self.s.m.bool(b == Bool::TRUE));
         }
+        let st = self.x.st;
+        let orig_ops = st
+            .bools
+            .uncached_ops(b, usize::MAX, |n| self.bools.contains_key(&(at, false, n)));
+        if orig_ops == 0 {
+            return self.lowered(b, false, at);
+        }
+        if let Some(r) = self.reordered.import(&st.bools, b) {
+            let reordered_ops = self
+                .reordered
+                .uncached_ops(r, orig_ops.saturating_add(1), |n| {
+                    self.bools.contains_key(&(at, true, n))
+                });
+            if reordered_ops <= orig_ops {
+                return self.lowered(r, true, at);
+            }
+        }
+        self.lowered(b, false, at)
     }
 }

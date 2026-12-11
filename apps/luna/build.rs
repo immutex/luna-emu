@@ -140,6 +140,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    rt_counts: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -151,6 +152,7 @@ fn compile(
         "main",
         "-HV",
         "2021",
+        "-enable-16bit-types",
         opt_flag,
         "-Qstrip_reflect",
         "-Qstrip_debug",
@@ -159,6 +161,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if rt_counts {
+        command.arg("-DLARP_RT_COUNTS=1");
     }
     let run = command
         .arg(from)
@@ -213,8 +218,29 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    // The build script is an input like an include: an output older than it
+    // is rebuilt, so a compile-flag update does not keep stale DXIL.
+    include = include.max(modified(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"),
+    ));
+    // Release builds compile out the diagnostic RT position counters;
+    // `--features diagnostics` enables `-DLARP_RT_COUNTS=1`. Keep the stamp
+    // outside `target/shader-replace` so `shader_replace::read` never sees
+    // it as a shader file.
+    let rt_counts_enabled = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let rt_counts_stamp = repo.join("target").join(".shader-replace-rt-counts");
+    let rt_counts_tag = if rt_counts_enabled { "1" } else { "0" };
+    let rt_counts_changed =
+        std::fs::read_to_string(&rt_counts_stamp).ok().as_deref() != Some(rt_counts_tag);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(
+        &Path,
+        PathBuf,
+        &'static str,
+        Option<u32>,
+        &'static str,
+        bool,
+    )> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -247,6 +273,7 @@ fn replacements() {
         let uses_layout = source
             .lines()
             .any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_rt_counts = source.contains("LARP_RT_COUNTS");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> =
             [(out.clone(), uses_layout.then_some(1_000_000), "-O3")]
@@ -270,10 +297,19 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !(uses_rt_counts && rt_counts_changed)
+                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((
+                path.as_path(),
+                to,
+                profile,
+                heap_size,
+                opt_flag,
+                uses_rt_counts && rt_counts_enabled,
+            ));
         }
     }
     if !jobs.is_empty() {
@@ -300,11 +336,14 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index)
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) =
+                            jobs.get(index)
                         else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) =
+                            compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts)
+                        {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -320,4 +359,7 @@ fn replacements() {
         "replacement shaders:\n{}",
         failed.join("\n")
     );
+    if rt_counts_changed {
+        let _ = std::fs::write(&rt_counts_stamp, rt_counts_tag);
+    }
 }

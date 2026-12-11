@@ -64,20 +64,83 @@ impl super::Bools {
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
     pub(super) fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        self.import_bounded(other, x, memo, MAX_NODES)
+            .unwrap_or(Bool::FALSE)
+    }
+
+    /// Bounded [`Self::import`]: aborts and returns `None` if building `x` would grow
+    /// `self.nodes` past `limit`, without poisoning `self.overflow` (unless `MAX_NODES`
+    /// itself is reached) or inserting partial results into `memo`.
+    pub(super) fn import_bounded(
+        &mut self,
+        other: &Bools,
+        x: Bool,
+        memo: &mut Map<Bool, Bool>,
+        limit: usize,
+    ) -> Option<Bool> {
         if x == Bool::TRUE || x == Bool::FALSE {
-            return x;
+            return Some(x);
         }
         if let Some(&r) = memo.get(&x) {
-            return r;
+            return Some(r);
         }
         let (v, lo, hi) = other.nodes[x.0 as usize];
-        let lo = self.import(other, lo, memo);
-        let hi = self.import(other, hi, memo);
+        let lo = self.import_bounded(other, lo, memo, limit)?;
+        let hi = self.import_bounded(other, hi, memo, limit)?;
         let var = self.ids[&other.atoms[v as usize]];
-        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
-        let r = self.ite(var, hi, lo);
+        let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
+        let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
-        r
+        Some(r)
+    }
+
+    /// Number of non-constant BDD nodes reachable from `b` (stopping at nodes
+    /// where `is_cached(n)` holds), capped at `cap`.
+    pub(crate) fn uncached_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        mut is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        if cap == 0 || b == Bool::FALSE || b == Bool::TRUE || is_cached(b) {
+            return 0;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        let mut count = 0usize;
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || is_cached(cur) || !seen.insert(cur) {
+                continue;
+            }
+            count += 1;
+            if count >= cap {
+                return cap;
+            }
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v != TERMINAL {
+                stack.push(lo);
+                stack.push(hi);
+            }
+        }
+        count
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_new() -> Self {
+        Bools::new()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_atom(&mut self, atom: Atom, born: usize) -> Bool {
+        self.atom(atom, born)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite(f, g, h)
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -121,8 +184,12 @@ impl super::Bools {
     }
 
     pub(super) fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        self.mk_bounded(v, lo, hi, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    pub(super) fn mk_bounded(&mut self, v: u32, lo: Bool, hi: Bool, limit: usize) -> Option<Bool> {
         if lo == hi {
-            return lo;
+            return Some(lo);
         }
         let h = unique_hash(v, lo, hi);
         let tag = unique_slot(h, Bool::FALSE);
@@ -135,14 +202,18 @@ impl super::Bools {
             }
             let b = Bool(slot & ((1 << NODE_BITS) - 1));
             if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
-                return b;
+                return Some(b);
             }
             at = (at + 1) & mask;
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
-            return Bool::FALSE;
+            return None;
+        }
+        if self.nodes.len() >= limit {
+            // Per-call budget exhausted: abort without poisoning `self.overflow`.
+            return None;
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
@@ -151,6 +222,6 @@ impl super::Bools {
         } else {
             self.unique[at] = unique_slot(h, b);
         }
-        b
+        Some(b)
     }
 }

@@ -30,14 +30,50 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether `rel` (slash-separated, relative to `src/`) is a module its parent
+/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
+/// Such a file is never compiled into the translator, so editing it must not
+/// change every kept translation's key (upstream #3099). Nothing else is
+/// exempt: a file the translator compiles, `#[cfg(test)]` blocks inside it
+/// included, stays hashed. Mirrored by `tests/sources.rs`.
+fn test_only(src_dir: &Path, rel: &str) -> bool {
+    let path = Path::new(rel);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let dir = path.parent().unwrap_or(Path::new(""));
+    // The parent module: `dir/mod.rs`, or `dir.rs` beside the folder, or
+    // `lib.rs` for a file at the top.
+    let parents = if dir.as_os_str().is_empty() {
+        vec![src_dir.join("lib.rs")]
+    } else {
+        vec![
+            src_dir.join(dir).join("mod.rs"),
+            src_dir.join(dir.with_extension("rs")),
+        ]
+    };
+    let decl = format!("#[cfg(test)]\nmod {stem};");
+    parents
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .any(|t| {
+            t.replace("\r\n", "\n")
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .contains(&decl)
+        })
+}
+
 /// Whether `rel` (slash-separated, relative to `src/`) is hashed into the
 /// translator digest. Mirrored by `tests/sources.rs`.
-fn included(rel: &str) -> bool {
+fn included(src_dir: &Path, rel: &str) -> bool {
     if rel.starts_with("emit/by_hash/") || rel == "emit/sites/table.rs" {
         return false;
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    !name.contains("test")
+    !name.contains("test") && !test_only(src_dir, rel)
 }
 
 fn main() {
@@ -54,7 +90,7 @@ fn main() {
             .expect("under src/")
             .to_string_lossy()
             .replace('\\', "/");
-        if included(&rel) {
+        if included(&src_dir, &rel) {
             rel_paths.push((rel, path));
         }
     }

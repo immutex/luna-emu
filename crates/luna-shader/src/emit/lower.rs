@@ -38,6 +38,8 @@ mod inst;
 pub(super) mod intersect;
 mod lanes;
 mod loads;
+mod meshcone;
+use meshcone::{MeshAllocPlan, MeshBoolNode, MeshCone, MeshExprNode};
 mod operands;
 mod packed;
 mod setup;
@@ -70,16 +72,19 @@ pub(crate) use hostcfg::resolve_host_float_bits;
 pub(crate) use hostcfg::set_test_f16_rtz_native;
 #[cfg(test)]
 pub(crate) use hostcfg::set_test_host_float_bits;
+#[cfg(test)]
+pub(crate) use hostcfg::set_test_pack_table_shifts;
 use hostcfg::{
     CONSOLE_BRANCHES, IDLE_LDS_READS, LANE_PAIRS, LISTS, LOCAL_ANY, LOCAL_WAVES, MADE, MEASURED,
-    QUAD_MASK, implicit_derivatives, quad_swizzle, user_zero_wanted,
+    QUAD_MASK, implicit_derivatives, pack_table_shifts_on, quad_swizzle, user_zero_wanted,
 };
 #[cfg(test)]
 use hostcfg::{TEST_HOST_NATIVE_F16, TEST_HOST_NVIDIA, TEST_USER_ZERO, user_zero_for};
 pub use hostcfg::{
     f16_rtz_native, host_float_bits, host_nvidia, host_uses_native_f16, host_uses_wave32,
     host_waves_of_64, lds_meet_all_enabled, ps_keep_waterfall_enabled, set_host_max_wave,
-    set_host_nvidia, set_host_uses_native_f16, set_ps_keep_waterfall_default,
+    set_host_nvidia, set_host_uses_native_f16, set_pack_table_shifts,
+    set_ps_keep_waterfall_default,
 };
 pub(super) use hostcfg::{
     lane_reads, made_on, reads_mask_as_data, with_console_branches, with_idle_lds_reads,
@@ -886,6 +891,7 @@ struct Fixed<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     def_block: FxHashMap<Value, usize>,
     round16: Vec<Option<u8>>,
@@ -896,6 +902,54 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     barrier_uav_fence: HashSet<Site>,
+}
+
+/// DXIL signature element for each hardware color export. The full-width
+/// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
+/// Decide for the whole program: a compact slot can itself be a valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows (e.g. the mask enables rows 0 and 2 but only
+/// `mrt0` is written) deliberately keeps the direct mapping: such slots fit
+/// either numbering, and the direct one is what every program used before,
+/// so an ambiguous program translates as it always did.
+fn color_outputs(
+    stage: &StageIo,
+    outputs: &[SigElement],
+    exports: &[Export],
+) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 {
+        compact
+    } else {
+        direct
+    }
 }
 
 impl<'a> Fixed<'a> {
@@ -924,6 +978,7 @@ impl<'a> Fixed<'a> {
             descriptors,
             scalar,
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -1126,6 +1181,7 @@ struct Lower<'a> {
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
     exports: &'a HashMap<Site, &'a Export>,
+    color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -1154,6 +1210,10 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: verified deferred `SetMeshOutputCounts` plan (None: static entry prologue).
+    mesh_alloc: Option<meshcone::MeshAllocPlan>,
+    /// Mesh: dynamic `(out_v, out_p)` passed to `setMeshOutputCounts`, dominating all exports.
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -1419,3 +1479,91 @@ struct Span {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
+    let mut n = 0;
+    dxil_records_for_test(dxil, |blk, code, _| {
+        n += usize::from(blk == Some(12) && code == 10)
+    });
+    n
+}
+
+#[cfg(test)]
+/// Calls `record` with the enclosing block's id, the code and the operands of
+/// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+/// (unabbreviated LLVM 3.7 records).
+fn dxil_records_for_test(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
+    let start = dxil
+        .windows(4)
+        .position(|w| w == b"BC\xc0\xde")
+        .expect("BC magic in DXIL");
+    let bc = &dxil[start + 4..];
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> u64 {
+            let mut v = 0u64;
+            for i in 0..n {
+                let byte = self.data[self.pos / 8];
+                let bit = (byte >> (self.pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            v
+        }
+        fn vbr(&mut self, width: usize) -> u64 {
+            let mask = (1u64 << (width - 1)) - 1;
+            let mut v = 0u64;
+            let mut shift = 0;
+            loop {
+                let chunk = self.read(width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.pos % 32;
+            if rem != 0 {
+                self.pos += 32 - rem;
+            }
+        }
+    }
+    let mut b = Bits { data: bc, pos: 0 };
+    let mut stack: Vec<(u64, usize)> = Vec::new();
+    while b.pos + 2 <= bc.len() * 8 {
+        let width = stack.last().map_or(2, |s| s.1);
+        let abbrev = b.read(width);
+        match abbrev {
+            0 => {
+                b.align32();
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            1 => {
+                let id = b.vbr(8);
+                let new_width = b.vbr(4) as usize;
+                b.align32();
+                let _len_words = b.read(32);
+                stack.push((id, new_width));
+            }
+            3 => {
+                let code = b.vbr(6);
+                let n = b.vbr(6) as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(b.vbr(6));
+                }
+                record(stack.last().map(|s| s.0), code, &ops);
+            }
+            _ => break,
+        }
+    }
+}

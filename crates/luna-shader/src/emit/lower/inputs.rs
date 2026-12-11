@@ -49,6 +49,32 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if let Some((b, Some(mut idx))) = self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
+            // Never let a whole-wave section skip silently disable M1: advance `idx`
+            // past any skipped section `(start, sec.end)` containing `idx`.
+            if let Some(secs) = self.sections.get(&b) {
+                while let Some(end) = secs
+                    .iter()
+                    .find_map(|(&start, sec)| (idx > start && idx < sec.end).then_some(sec.end))
+                {
+                    idx = end;
+                }
+            }
+            let crossed_exp = p.blocks[b]
+                .insts
+                .iter()
+                .enumerate()
+                .any(|(ei, inst)| ei < idx && matches!(inst.fields, Fields::Exp { .. }));
+            if crossed_exp {
+                self.mesh_alloc = None;
+            } else if let Some(plan) = &mut self.mesh_alloc {
+                plan.alloc_at = if idx < p.blocks[b].insts.len() {
+                    (b, Some(idx))
+                } else {
+                    (b, None)
+                };
+            }
+        }
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self
@@ -62,8 +88,13 @@ impl<'a> Lower<'a> {
             self.s.kill_by_quad_mask(entry, position, mask);
         }
         if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
-            self.block[order[0]] = Some(self.cur);
+            let mesh = self
+                .mesh_validate_and_clamp(mesh)
+                .map_err(|w| unsupported(0, w))?;
+            if self.mesh_alloc.is_none() {
+                self.mesh_prologue(mesh);
+                self.block[order[0]] = Some(self.cur);
+            }
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
@@ -119,6 +150,17 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                if self
+                    .mesh_alloc
+                    .as_ref()
+                    .is_some_and(|plan| plan.alloc_at == (b, Some(i)))
+                {
+                    self.close_span();
+                    let plan = self.mesh_alloc.clone().expect("checked");
+                    let offset = p.blocks[b].insts[i].machine.offset;
+                    self.emit_mesh_alloc(&plan)
+                        .map_err(|w| unsupported(offset, w))?;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -133,6 +175,19 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self
+                .mesh_alloc
+                .as_ref()
+                .is_some_and(|plan| plan.alloc_at == (b, None))
+            {
+                let plan = self.mesh_alloc.clone().expect("checked");
+                let offset = p.blocks[b]
+                    .insts
+                    .last()
+                    .map_or(p.blocks[b].offset, |inst| inst.machine.offset);
+                self.emit_mesh_alloc(&plan)
+                    .map_err(|w| unsupported(offset, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left =
@@ -145,6 +200,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        debug_assert!(self.mesh_alloc.is_none() || self.mesh_counts.is_some());
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
         }
@@ -722,6 +778,43 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    /// The title address (low dword, bits from 32 up) of the buffer view whose descriptor
+    /// the scalar load at `site` reads at an index the program computes: dwords `2 * i`,
+    /// `2 * i + 1` of the host's table at heap slot `i` ([`super::super::shader::SLOT_VIEW_ADDR`]),
+    /// in the current block. [`Self::view_address`] for a fixed place.
+    pub(super) fn dynamic_view_address(&mut self, site: Site) -> Option<(V, V)> {
+        use super::super::shader::{SLOT_STRIDES_COUNT, SLOT_VIEW_ADDR};
+        let a = self.scalar.get(&site).copied()?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if !matches!(rp.root, RootType::Table | RootType::ResourceHeap) || a.dynamic.is_none() {
+            return None;
+        }
+        let index = self.heap_index(site, 0, false).ok()?;
+        let c = self.cur;
+        // Inside the table whatever the index (as `shift_at`).
+        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let eight = self.s.m.i32(8);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, eight);
+        let h = self.s.root_srv_handle(SLOT_VIEW_ADDR);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(3);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        Some((self.as_int(lo), self.as_int(hi)))
     }
 
     /// For a program of `by_hash::COUNTED_VIEWS`: the used-resource entry of the buffer view

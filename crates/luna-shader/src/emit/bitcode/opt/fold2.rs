@@ -49,6 +49,137 @@ impl Module {
                 let (x, m_v) = if kb.is_some() { (a, b) } else { (b, a) };
                 self.fold_and_mask(i, x, m_v, m as u32, changed)
             }
+            // `x ^ k ^ k2` reassociates to `x ^ (k ^ k2)` (or `x`).
+            (Bin::Xor, _, _) => {
+                let all = mask(bits);
+                let (other, k_outer) = match (ka, kb) {
+                    (None, Some(k)) => (a, k),
+                    (Some(k), None) => (b, k),
+                    _ => return None,
+                };
+                if let V::Inst(j) = other
+                    && let Op::Bin(Bin::Xor, x, y) = self.insts[j as usize].op
+                {
+                    let inner = match (self.int_k(x), self.int_k(y)) {
+                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                        _ => None,
+                    };
+                    if let Some((base, k_inner)) = inner {
+                        let combined = (k_outer ^ k_inner) & all;
+                        if combined == 0 {
+                            return Some(base);
+                        }
+                        let kc = self.k(ty, bits, combined);
+                        return self.rewrite(i, Op::Bin(Bin::Xor, base, kc), changed);
+                    }
+                }
+                None
+            }
+            // Absorption: `a & (a & b) == a & b`, `a & (a | b) == a`, `a & !a == 0`.
+            (Bin::And, _, _) => {
+                let all = mask(bits);
+                let is_and_with = |m: &Self, inner: V, needle: V| -> bool {
+                    matches!(
+                        inner,
+                        V::Inst(j) if matches!(
+                            m.insts[j as usize].op,
+                            Op::Bin(Bin::And, x, y) if x == needle || y == needle
+                        )
+                    )
+                };
+                if is_and_with(self, b, a) {
+                    return Some(b);
+                }
+                if is_and_with(self, a, b) {
+                    return Some(a);
+                }
+                let is_or_with = |m: &Self, inner: V, needle: V| -> bool {
+                    !m.is_undef(needle)
+                        && matches!(
+                            inner,
+                            V::Inst(j) if matches!(
+                                m.insts[j as usize].op,
+                                Op::Bin(Bin::Or, x, y)
+                                    if (x == needle && !m.is_undef(y))
+                                        || (y == needle && !m.is_undef(x))
+                            )
+                        )
+                };
+                if is_or_with(self, b, a) {
+                    return Some(a);
+                }
+                if is_or_with(self, a, b) {
+                    return Some(b);
+                }
+                let is_not_of = |m: &Self, v: V, target: V| -> bool {
+                    if m.is_undef(target) {
+                        return false;
+                    }
+                    let V::Inst(j) = v else { return false };
+                    let Op::Bin(Bin::Xor, x, y) = m.insts[j as usize].op else {
+                        return false;
+                    };
+                    (x == target && m.int_k(y).is_some_and(|(_, k)| k == all))
+                        || (y == target && m.int_k(x).is_some_and(|(_, k)| k == all))
+                };
+                if is_not_of(self, b, a) || is_not_of(self, a, b) {
+                    return Some(self.k(ty, bits, 0));
+                }
+                None
+            }
+            // Absorption: `a | (a | b) == a | b`, `a | (a & b) == a`, `a | !a == all`.
+            (Bin::Or, _, _) => {
+                let all = mask(bits);
+                let is_or_with = |m: &Self, inner: V, needle: V| -> bool {
+                    matches!(
+                        inner,
+                        V::Inst(j) if matches!(
+                            m.insts[j as usize].op,
+                            Op::Bin(Bin::Or, x, y) if x == needle || y == needle
+                        )
+                    )
+                };
+                if is_or_with(self, b, a) {
+                    return Some(b);
+                }
+                if is_or_with(self, a, b) {
+                    return Some(a);
+                }
+                let is_and_with = |m: &Self, inner: V, needle: V| -> bool {
+                    !m.is_undef(needle)
+                        && matches!(
+                            inner,
+                            V::Inst(j) if matches!(
+                                m.insts[j as usize].op,
+                                Op::Bin(Bin::And, x, y)
+                                    if (x == needle && !m.is_undef(y))
+                                        || (y == needle && !m.is_undef(x))
+                            )
+                        )
+                };
+                if is_and_with(self, b, a) {
+                    return Some(a);
+                }
+                if is_and_with(self, a, b) {
+                    return Some(b);
+                }
+                let is_not_of = |m: &Self, v: V, target: V| -> bool {
+                    if m.is_undef(target) {
+                        return false;
+                    }
+                    let V::Inst(j) = v else { return false };
+                    let Op::Bin(Bin::Xor, x, y) = m.insts[j as usize].op else {
+                        return false;
+                    };
+                    (x == target && m.int_k(y).is_some_and(|(_, k)| k == all))
+                        || (y == target && m.int_k(x).is_some_and(|(_, k)| k == all))
+                };
+                if is_not_of(self, b, a) || is_not_of(self, a, b) {
+                    return Some(self.k(ty, bits, all));
+                }
+                None
+            }
             // A shift right over a packed pair drops the low-only half, and a shift
             // back that drops no bit the shift there kept cancels cleanly.
             (Bin::LShr, _, Some(s)) if bits == 32 && s > 0 && s < 32 => {

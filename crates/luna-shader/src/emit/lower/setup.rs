@@ -239,6 +239,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_alloc = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -281,6 +282,26 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+            }
+            mesh_alloc = super::meshcone::find_mesh_alloc(
+                p,
+                x.st,
+                x.io,
+                x.res,
+                bad,
+                fixed,
+                &order,
+                &index,
+                &idom,
+                x.native.wave64,
+                ms.threads,
+                ms.max_primitives,
+                s.lds_dwords,
+            );
+            if let Some(plan) = &mesh_alloc
+                && let Some(slot) = plan.lds_slot
+            {
+                s.lds_dwords = slot + 2;
             }
         }
         let own_bits: super::super::own_bits::OwnBits = match &exchange {
@@ -335,6 +356,7 @@ impl<'a> Lower<'a> {
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
+            color_outputs: &fixed.color_outputs,
             interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
@@ -375,6 +397,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_alloc,
+            mesh_counts: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {

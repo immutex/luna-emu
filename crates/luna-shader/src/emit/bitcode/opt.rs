@@ -74,7 +74,7 @@ use super::{
 };
 use crate::emit::lower::host_max_wave;
 use crate::emit::shader::{
-    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
 };
 
 /// Dead-code elimination.

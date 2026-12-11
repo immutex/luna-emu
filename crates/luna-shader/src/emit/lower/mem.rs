@@ -361,19 +361,33 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            // An image the program only measures (it reads the size bits of a descriptor
-            // nothing samples): eight dwords are an image descriptor, taken here as 2D. Only
-            // for programs refused otherwise ([`with_measured_descriptors`]).
-            // shortcut: a 3D or array image would report depth or layers 1.
+            // A descriptor the program only measures or takes the address of (it reads
+            // the size bits, a buffer's record count, or the address dwords of a
+            // descriptor nothing uses as one): eight dwords are an image descriptor,
+            // taken here as 2D, four a buffer's. Only for programs refused otherwise
+            // ([`with_measured_descriptors`]).
+            // shortcut: a 3D or array image would report depth or layers 1; a buffer
+            // picked at a computed index reports its byte count as its record count
+            // where the used entry names no stride (its dwords 0 and 1 are still the
+            // view's title address, [`dynamic_view_address`]).
             let src = Source::Loaded {
                 load: site,
                 first: 0,
             };
             let used = self.used_kind(&src);
-            if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv) {
+            let dynamic = self.scalar.get(&site).is_some_and(|a| a.dynamic.is_some());
+            if !MEASURED.get() {
                 return Err(ONLY_DATA);
             }
-            (0, src, (2, 0x409), Some(2), false, used)
+            match count {
+                8 if used.is_none_or(|u| u.kind == ResourceType::Srv) => {
+                    (0, src, (2, 0x409), Some(2), false, used)
+                }
+                4 if dynamic || used.is_none_or(|u| u.kind == ResourceType::Srv) => {
+                    (0, src, (11, 0), None, false, used)
+                }
+                _ => return Err(ONLY_DATA),
+            }
         };
         // Every descriptor load comes through here, and most only hand the
         // descriptor to the instructions that read through it. Nothing is
@@ -468,11 +482,14 @@ impl<'a> Lower<'a> {
                     inst.write(Reg::S(code + first + k))
                         .is_some_and(|v| self.computed_with(v, 6))
                 });
-                if first == 0
-                    && computed
-                    && let Some((lo, hi)) = self.view_address(site)
-                {
-                    words.extend([(0, lo), (1, hi)]);
+                if first == 0 && computed {
+                    let address = match self.view_address(site) {
+                        Some(at) => Some(at),
+                        None => self.dynamic_view_address(site),
+                    };
+                    if let Some((lo, hi)) = address {
+                        words.extend([(0, lo), (1, hi)]);
+                    }
                 }
                 words
             }
@@ -1089,6 +1106,12 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            // With packed shifts, clear bits 28..29 (bit 31 stays) so the word
+            // is the slot the host's handle clamp expects.
+            if pack_table_shifts_on() && self.through_tables(src, false) {
+                let mask = self.s.m.i32(0xcfff_ffff);
+                return self.s.m.bin(self.cur, Bin::And, index, mask);
+            }
             return index;
         }
         if self.through_tables(src, false) {
@@ -1178,6 +1201,13 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(crate::emit::shader::heap_view_slot());
+        // With packed shifts the word's bits 28..29 are the shift, not slot bits.
+        let entry = if pack_table_shifts_on() {
+            let mask = self.s.m.i32(0x0fff_ffff);
+            self.s.m.bin(c, Bin::And, entry, mask)
+        } else {
+            entry
+        };
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
@@ -1613,7 +1643,24 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        if pack_table_shifts_on() && self.through_tables(src, true) {
+            // The word itself carries the shift (`(entry >> 26) & 12`); no `t253` load.
+            let c = self.cur;
+            let (k26, k12) = (self.s.m.i32(26), self.s.m.i32(12));
+            let shifted = self.s.m.bin(c, Bin::LShr, index, k26);
+            let packed = self.s.m.bin(c, Bin::And, shifted, k12);
+            let v = self.s.m.select(c, in_heap, offset, packed);
+            self.s.shifts.insert(v);
+            return v;
+        }
+        let shift = if pack_table_shifts_on() {
+            // Mixed leaves: the packed bits are not slot bits for the `t253` load.
+            let mask = self.s.m.i32(0xcfff_ffff);
+            let clean = self.s.m.bin(self.cur, Bin::And, index, mask);
+            self.shift_at(clean)
+        } else {
+            self.shift_at(index)
+        };
         let v = self.s.m.select(self.cur, in_heap, offset, shift);
         // (An offset in the heap view lies below `CONSTANTS_REACH`: the host
         // names only bytes within that view, `HostHeap::heap_view`.)
