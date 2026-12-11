@@ -17,7 +17,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
-            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            counter_sub(&PHYSICAL_BYTES, PAGE);
         }
     }
     1

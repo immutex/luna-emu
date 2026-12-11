@@ -119,11 +119,16 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         }
 
         let next_poll = now + WAIT_POLL_INTERVAL;
-        while {
+        // Spin in batches between clock reads: a timer read per spin
+        // iteration (a syscall) made the "spin" mostly clock reads.
+        loop {
+            for _ in 0..64 {
+                spin_loop();
+            }
             let now = Instant::now();
-            now < next_poll && now < deadline
-        } {
-            spin_loop();
+            if now >= next_poll || now >= deadline {
+                break;
+            }
         }
     }
 

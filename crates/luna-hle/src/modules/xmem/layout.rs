@@ -98,7 +98,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    counter_add(&HEAP_BYTES, layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     let user = unsafe {
@@ -143,9 +143,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             );
             return;
         };
-        let _ = HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            Some(n.saturating_sub(layout.size()))
-        });
+        counter_sub(&HEAP_BYTES, layout.size());
         dealloc(user.sub(layout.align()), layout);
     }
 }

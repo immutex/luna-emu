@@ -40,6 +40,8 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::io::Write;
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -80,20 +82,38 @@ pub fn init() {
 /// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
 /// LUNA_LOG=info && ...` stores `"info "`, which the filter would read as a
 /// target named `info `), and an empty value is as unset (the filter reads
-/// it as no level at all, not even errors).
+/// it as no level at all, not even errors). A value that is set but does not
+/// parse is reported on stderr (tracing is not installed yet) before
+/// [`DEFAULT`] is used.
 fn filter(luna: Option<String>, rust: Option<String>) -> EnvFilter {
-    [luna, rust]
+    filter_to(luna, rust, &mut std::io::stderr())
+}
+
+/// [`filter`], with the warning for an unparseable value going to `warn`.
+/// Write errors are ignored so a closed or detached stderr (a GUI launch
+/// without a console) never turns a bad env value into a panic.
+fn filter_to(luna: Option<String>, rust: Option<String>, warn: &mut impl Write) -> EnvFilter {
+    let Some(v) = [luna, rust]
         .into_iter()
         .flatten()
         .map(|v| v.trim().to_owned())
         .find(|v| !v.is_empty())
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+    else {
+        return EnvFilter::new(DEFAULT);
+    };
+    EnvFilter::try_new(&v).unwrap_or_else(|_| {
+        let _ = writeln!(
+            warn,
+            "luna: LUNA_LOG/RUST_LOG value {v:?} could not be parsed; using the default filter"
+        );
+        EnvFilter::new(DEFAULT)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, filter};
+    use super::{DEFAULT, filter, filter_to};
+    use std::io::Write;
     use tracing_subscriber::filter::LevelFilter;
 
     fn read(luna: Option<&str>, rust: Option<&str>) -> String {
@@ -128,5 +148,63 @@ mod tests {
         assert_eq!(read(Some("warn"), Some("trace")), "warn");
         assert_eq!(read(None, Some("trace")), "trace");
         assert_eq!(read(None, None), DEFAULT);
+    }
+
+    fn read_warning(luna: Option<&str>, rust: Option<&str>) -> (String, String) {
+        let mut buf = Vec::new();
+        let f = filter_to(luna.map(str::to_owned), rust.map(str::to_owned), &mut buf);
+        (
+            f.to_string(),
+            String::from_utf8(buf).expect("UTF-8 warning"),
+        )
+    }
+
+    #[test]
+    fn an_unparseable_value_warns_and_falls_back_to_default() {
+        let (filter, warning) = read_warning(Some("luna_gpu=trac"), None);
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("\"luna_gpu=trac\""));
+        assert!(warning.contains("default filter"));
+    }
+
+    #[test]
+    fn the_selected_value_is_the_one_reported() {
+        // LUNA_LOG wins, so a good RUST_LOG does not rescue a bad LUNA_LOG.
+        let (filter, warning) = read_warning(Some("luna_gpu=trac"), Some("warn"));
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("luna_gpu=trac"));
+        // A bad RUST_LOG behind an unset LUNA_LOG is reported too.
+        let (_, warning) = read_warning(Some(" "), Some("luna_gpu=trac"));
+        assert!(warning.contains("luna_gpu=trac"));
+    }
+
+    #[test]
+    fn unset_empty_and_valid_values_do_not_warn() {
+        for (luna, rust) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), Some("")),
+            (Some("info "), None),
+            (None, Some("warn")),
+        ] {
+            let (_, warning) = read_warning(luna, rust);
+            assert!(warning.is_empty(), "{luna:?}/{rust:?} warned: {warning}");
+        }
+    }
+
+    #[test]
+    fn the_warning_survives_a_broken_stderr() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Must not panic when stderr is closed.
+        let f = filter_to(Some("luna_gpu=trac".into()), None, &mut Broken);
+        assert_eq!(f.to_string(), DEFAULT);
     }
 }

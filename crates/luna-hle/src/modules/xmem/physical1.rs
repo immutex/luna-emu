@@ -393,7 +393,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
         .collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
-    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    counter_add(&PHYSICAL_BYTES, size);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;

@@ -52,7 +52,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let own = title.then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()

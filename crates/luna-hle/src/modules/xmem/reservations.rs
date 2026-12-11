@@ -65,6 +65,50 @@ pub(super) fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
 /// Bytes of physical pages allocated and not freed yet.
 pub(super) static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// `current + by`, stopping at `usize::MAX`. Byte counters below are told
+/// to the title and budget its streaming: wrapping would read as a huge
+/// use (and panic on the plain `+` in debug), so a corrupt balance, from
+/// a double free or a bad header, clamps instead.
+pub(super) fn saturating_add_bytes(current: usize, by: usize) -> usize {
+    current.saturating_add(by)
+}
+
+/// `current - by`, stopping at 0.
+pub(super) fn saturating_sub_bytes(current: usize, by: usize) -> usize {
+    current.saturating_sub(by)
+}
+
+/// Adds to a byte counter without wrapping.
+pub(super) fn counter_add(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_add_bytes(v, by))
+        })
+        .ok();
+}
+
+/// Subtracts from a byte counter without wrapping.
+pub(super) fn counter_sub(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_sub_bytes(v, by))
+        })
+        .ok();
+}
+
+/// The title's own memory: committed private bytes, heap blocks and
+/// physical pages, summed without wrapping.
+pub(super) fn title_used_total(private: usize, heap: usize, physical: usize) -> usize {
+    saturating_add_bytes(saturating_add_bytes(private, heap), physical)
+}
+
+/// The title's limit: its memory budgets minus what it transferred to
+/// the system, without the sum wrapping or the subtraction underflowing
+/// (the transferred figure can outlive a smaller `standard`).
+pub(super) fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) -> usize {
+    saturating_sub_bytes(saturating_add_bytes(gpu_optimal, standard), transferred)
+}
+
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
 ///
@@ -117,11 +161,11 @@ pub(super) fn committed_private_with(
                 .saturating_add(info.RegionSize)
                 .min(end);
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
-                committed += next - at;
+                committed = saturating_add_bytes(committed, next.saturating_sub(at));
             }
             at = next;
         }
-        total += committed;
+        total = saturating_add_bytes(total, committed);
         true
     });
     complete.then_some(total)
@@ -217,8 +261,11 @@ pub(super) fn title_used() -> Option<usize> {
     // `PHYSICAL_BYTES` counts every physical page the title holds, those of
     // its alias pool too, which commit no memory of the process: so this
     // can exceed the process' own committed figure.
-    let used =
-        private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    let used = title_used_total(
+        private,
+        HEAP_BYTES.load(Ordering::Relaxed),
+        PHYSICAL_BYTES.load(Ordering::Relaxed),
+    );
     *last = Some((Instant::now(), used));
     Some(used)
 }
