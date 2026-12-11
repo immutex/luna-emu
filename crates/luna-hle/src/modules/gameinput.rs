@@ -260,6 +260,65 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+/// Notes `input` as the device used last (the recording sites are the pad
+/// packet read, the keyboard poll, the PlayStation cache read and the
+/// mouse window messages in `mouse::handle_window_message`).
+pub(crate) fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [
+        LastInput::Pad,
+        LastInput::KeyboardMouse,
+        LastInput::PlayStationPad,
+    ] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -381,6 +440,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(LastInput::Pad);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -1154,6 +1216,9 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1235,16 +1300,44 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts, else from XInput and,
+/// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
+/// way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            let hid = playstation::mode() != playstation::Mode::Off;
+            tracing::warn!("{}", no_sdl_note(hid, &why));
             Box::new(host::Host::default())
         }
     }
+}
+
+/// The log line when SDL does not start, saying which pads this backend
+/// reads: XInput's, and DualShock 4 / DualSense over HID when `hid`.
+fn no_sdl_note(hid: bool, why: &str) -> String {
+    if hid {
+        format!("host pads: from XInput, and DualShock 4 / DualSense over HID: {why}")
+    } else {
+        format!(
+            "host pads: from XInput only (LARP_DUALSENSE=0 turns off DualShock 4 / DualSense over HID): {why}"
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
+    let on = no_sdl_note(true, "SDL3.dll not loaded from X");
+    assert_eq!(
+        on,
+        "host pads: from XInput, and DualShock 4 / DualSense over HID: SDL3.dll not loaded from X"
+    );
+    let off = no_sdl_note(false, "SDL3.dll not loaded from X");
+    assert!(off.starts_with("host pads: from XInput only"));
+    assert!(off.contains("LARP_DUALSENSE=0"));
+    assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
@@ -1986,6 +2079,9 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

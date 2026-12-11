@@ -13,7 +13,7 @@
 pub const BLOCK_SIZE: usize = 0x6F8;
 
 pub use luna_core::title::{
-    Choice, Kind, Page, Setting, SettingsCatalog, Target, When, size, size_of,
+    Choice, FovView, Kind, Page, Setting, SettingsCatalog, Target, When, size, size_of,
 };
 
 /// Static [`SettingsCatalog`] descriptor injected into `luna-hle::settings`
@@ -70,6 +70,38 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+
+/// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
+/// narrowest.
+const FOV: &[Choice] = &[
+    c("80", 80.0),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
+    c("110", 110.0),
+    c("115", 115.0),
+    c("120", 120.0),
+];
+
+const fn fov(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    view: FovView,
+) -> Setting {
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Fov(view),
+        choices: FOV,
+        when: When::Now,
+        env: None,
+    }
+}
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -317,6 +349,56 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LUNA_EXPOSURE"),
     },
     Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10 output",
+        about: "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.",
+        target: Target::HdrOutput,
+        choices: SWITCH,
+        when: When::Start(
+            "the display is told to the title, and the swap chain's colour space chosen, once at start",
+        ),
+        env: Some("LUNA_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LUNA_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("the display is told to the title once, at start"),
+        env: Some("LUNA_HDR_MAX_NITS"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -391,6 +473,70 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LUNA_FIRST_PERSON"),
+    },
+    fov(
+        "fov_third_on_foot",
+        "FOV: third person, on foot",
+        "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
+        FovView::ThirdOnFoot,
+    ),
+    fov(
+        "fov_third_vehicle",
+        "FOV: third person, vehicle",
+        "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
+        FovView::ThirdVehicle,
+    ),
+    fov(
+        "fov_first_on_foot",
+        "FOV: first person, on foot",
+        "Width of the first-person view on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
+        FovView::FirstOnFoot,
+    ),
+    fov(
+        "fov_first_vehicle",
+        "FOV: first person, vehicle",
+        "Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
+        FovView::FirstVehicle,
+    ),
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only. Opt-in: promote to default once it has had a release without reports, or remove it then.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LUNA_WEATHER_FIX"),
     },
     Setting {
         key: "draw_scale",
@@ -1475,6 +1621,125 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
     ),
 ];
+
+#[cfg(test)]
+mod picture_effect_tests {
+    use super::{Kind, SETTINGS, Setting, Target, When};
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
+        for (key, target) in [
+            ("vignette", Target::Vignette),
+            ("film_grain", Target::FilmGrain),
+            ("lens_flares", Target::LensFlares),
+        ] {
+            let s = option(key);
+            assert_eq!(s.target, target);
+            // F10 and settings.ini only: no variable for a look of the title's.
+            assert_eq!(s.env, None);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(
+                s.choices
+                    .iter()
+                    .map(|c| (c.text, c.value))
+                    .collect::<Vec<_>>(),
+                [("off", 0.0), ("on", 1.0)]
+            );
+            // Left at default, the effect is as the title draws it.
+            assert_eq!(target.layer_default(), Some("on"));
+            assert!(!target.in_block());
+        }
+    }
+
+    #[test]
+    fn motion_blur_is_the_titles_own_field_and_has_no_variable() {
+        let s = option("motion_blur");
+        assert_eq!(
+            s.target,
+            Target::Field {
+                at: 0x56C,
+                kind: Kind::Bool
+            }
+        );
+        assert_eq!(s.env, None);
+        // A field's default is the title's value.
+        assert_eq!(s.target.layer_default(), None);
+    }
+
+    #[test]
+    fn the_hdr_rows_are_the_variables_and_their_ranges() {
+        let hdr = option("hdr");
+        assert_eq!((hdr.target, hdr.env), (Target::HdrOutput, Some("LUNA_HDR")));
+        assert!(matches!(hdr.when, When::Start(_)));
+        assert_eq!(hdr.target.layer_default(), Some("off"));
+        let white = option("hdr_paper_white");
+        assert_eq!(
+            (white.target, white.env, white.when),
+            (
+                Target::HdrPaperWhite,
+                Some("LUNA_HDR_PAPER_WHITE"),
+                When::Now
+            )
+        );
+        assert!(
+            white
+                .choices
+                .iter()
+                .all(|c| (80.0..=500.0).contains(&c.value))
+        );
+        assert!(white.choices.iter().any(|c| c.value == 150.0));
+        let peak = option("hdr_peak_nits");
+        assert_eq!(
+            (peak.target, peak.env),
+            (Target::HdrPeakNits, Some("LUNA_HDR_MAX_NITS"))
+        );
+        assert!(matches!(peak.when, When::Start(_)));
+        assert!(
+            peak.choices
+                .iter()
+                .all(|c| (200.0..=10_000.0).contains(&c.value))
+        );
+        for s in [hdr, white, peak] {
+            assert!(!s.target.in_block());
+        }
+    }
+}
+
+#[cfg(test)]
+mod weather_fix_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+        let s = SETTINGS
+            .iter()
+            .find(|s| s.key == "weather_fix")
+            .expect("weather_fix is no option");
+        assert_eq!(
+            (s.target, s.env),
+            (Target::WeatherFix, Some("LUNA_WEATHER_FIX"))
+        );
+        assert_eq!(
+            s.choices
+                .iter()
+                .map(|c| (c.text, c.value))
+                .collect::<Vec<_>>(),
+            [("off", 0.0), ("on", 1.0)]
+        );
+        // The hook is placed before the title runs, or not at all.
+        assert!(matches!(s.when, When::Start(_)));
+        // The layer's own: nothing of it goes into the title's settings block.
+        assert!(!s.target.in_block());
+        assert!(s.target.layer_default().is_some());
+    }
+}
 
 #[cfg(test)]
 mod when_tests {

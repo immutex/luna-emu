@@ -178,6 +178,9 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    // As the layer does at device startup: raw-view shifts ride in `t252`
+    // words, so corpus DXIL matches what the runtime binds.
+    luna_shader::emit::set_pack_table_shifts(true);
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = host_max_wave_from_env(

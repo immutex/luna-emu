@@ -149,6 +149,27 @@ pub(super) fn keyboard_right_stick(
     )
 }
 
+/// Maps accumulated mouse-wheel notches to pad buttons: D-pad Left/Right by
+/// default, or LB/RB (`LEFT_SHOULDER`/`RIGHT_SHOULDER`) while the radial wheel
+/// is open when `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS` is enabled (#5304).
+pub(super) fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u32 {
+    if wheel > 0 {
+        if wheel_open && radial_panels {
+            LEFT_SHOULDER
+        } else {
+            LEFT
+        }
+    } else if wheel < 0 {
+        if wheel_open && radial_panels {
+            RIGHT_SHOULDER
+        } else {
+            RIGHT
+        }
+    } else {
+        0
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -213,11 +234,11 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
+    buttons |= wheel_scroll_buttons(
+        wheel,
+        wheel_open,
+        WHEEL_RADIAL_PANELS.load(Ordering::Relaxed),
+    );
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger

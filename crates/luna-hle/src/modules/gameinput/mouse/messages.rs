@@ -8,6 +8,17 @@ use super::setters::*;
 use super::state::*;
 use super::*;
 
+/// The fewest counts one raw mouse packet moves for the mouse to count as
+/// used (`super::super::last_input`): a nudged desk does not switch the prompts.
+#[cfg(any(windows, test))]
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
+#[cfg(any(windows, test))]
+pub(super) fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
 /// What the open world map does with a window message: whether the mouse is
 /// let go for it (and taken back once the map closes), and whether the
 /// message goes to the map (`crate::mapmouse`) instead of the play handling.
@@ -144,6 +155,19 @@ pub fn handle_window_message(
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    }
+
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::super::note_input(super::super::LastInput::KeyboardMouse);
     }
 
     match message {
@@ -370,6 +394,9 @@ pub fn handle_window_message(
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
+                }
+                if deliberate_motion(dx, dy) {
+                    super::super::note_input(super::super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {

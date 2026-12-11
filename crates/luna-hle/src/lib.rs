@@ -32,6 +32,7 @@ pub mod benchroute;
 pub mod cpureport;
 #[path = "input/firstperson.rs"]
 pub mod firstperson;
+pub mod fov;
 mod host;
 #[path = "input/inputnames.rs"]
 pub mod inputnames;
@@ -44,9 +45,11 @@ pub mod population;
 pub mod rainrange;
 mod registry;
 pub mod runtime;
+pub mod screenfx;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod weather;
 
 pub use host::HostPolicy;
 pub use luna_gpu::bvh;

@@ -35,6 +35,18 @@ pub(super) fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     }
 }
 
+/// Shift / Ctrl (either side): the lean keys at the wheel.
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+}
+
 pub(super) fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -44,18 +56,25 @@ pub(super) fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
+    // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
+    // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
+    // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // In Cinematic Camera and the title's other non-gameplay vehicle cameras
+    // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
+    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    let lean_key = is_lean_key;
+    let lean_active = driving && !cinematic;
+    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -164,5 +183,9 @@ pub(super) fn apply_driving_overrides(
             }
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // Lean only with the gameplay camera; in a non-gameplay one the move keys
+    // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
+    if !cinematic {
+        *left_y = on(0x10) - on(0x11);
+    }
 }

@@ -226,7 +226,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "radio_wheel",
         aliases: &[],
         label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle, except while the weapon wheel key is held (Tab + Q switches its panel). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {

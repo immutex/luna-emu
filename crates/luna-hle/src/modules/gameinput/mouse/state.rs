@@ -28,6 +28,10 @@ pub(super) static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 pub(super) static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 pub(super) static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS`: when enabled, scrolling
+/// the mouse wheel while the radial wheel is open steps panels (LB / RB)
+/// instead of sending D-pad Left / Right (#5304).
+pub(super) static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
 pub(super) const DEFAULT_WALK_SCALE: f32 = 0.4;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

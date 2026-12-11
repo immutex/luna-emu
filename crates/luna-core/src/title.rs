@@ -61,6 +61,14 @@ pub enum Target {
     /// Whether the owned add-on durables' licences are valid (Ultimate).
     UltimateUnlock,
     Exposure,
+    /// HDR10 output (`luna_gpu::hdr`): 0 off, 1 on.
+    HdrOutput,
+    /// The SDR picture's white on an HDR10 output, in nits
+    /// (`luna_gpu::hdr`): 80 to 500.
+    HdrPaperWhite,
+    /// The peak luminance the title is told the display has, in nits
+    /// (`luna_gpu::hdr`): 200 to 10000.
+    HdrPeakNits,
     HudPlacement,
     HudScale,
     FrameGeneration,
@@ -68,6 +76,21 @@ pub enum Target {
     TextureDetail,
     NvapiCvv,
     FirstPerson,
+    /// The title's vignette (`luna_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    Vignette,
+    /// The title's film grain (`luna_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    FilmGrain,
+    /// The title's lens flares (`luna_hle::screenfx`): 0 left out, 1 as
+    /// the title draws them.
+    LensFlares,
+    /// The gameplay camera's horizontal field of view at 16:9 in one view,
+    /// degrees (`luna_hle::fov`).
+    Fov(FovView),
+    /// The title's stuck weather put right (`luna_hle::weather`): 0 off,
+    /// 1 on.
+    WeatherFix,
     Language,
     OutputSize {
         width_at: usize,
@@ -90,6 +113,9 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::UltimateUnlock => Some("on"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrOutput => Some("off"),
+            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -99,6 +125,9 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Fov(_) => Some("the title's own"),
+            Target::WeatherFix => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
@@ -116,16 +145,33 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::Fov(_)
+            | Target::WeatherFix
             | Target::Language
             | Target::CrowdDensity
             | Target::TrafficDensity => false,
         }
     }
+}
+
+/// The gameplay views that each have a field of view of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FovView {
+    ThirdOnFoot,
+    ThirdVehicle,
+    FirstOnFoot,
+    FirstVehicle,
 }
 
 /// A size packed as one number (`width * 65536 + height`) for [`Target::OutputSize`].

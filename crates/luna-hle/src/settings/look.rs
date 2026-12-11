@@ -90,7 +90,25 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.image", &["gamma", "exposure"]),
+            (
+                "look.section.hdr",
+                &["hdr", "hdr_paper_white", "hdr_peak_nits"],
+            ),
+            (
+                "look.section.effects",
+                &["vignette", "film_grain", "lens_flares"],
+            ),
+            (
+                "look.section.fov",
+                &[
+                    "fov_third_on_foot",
+                    "fov_third_vehicle",
+                    "fov_first_on_foot",
+                    "fov_first_vehicle",
+                ],
+            ),
             ("look.section.language", &["language"]),
+            ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
             (
                 "look.section.menu",
@@ -2042,7 +2060,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             (x0 - s, ty0, x1 + s, ty1),
             WHITE,
             if active { 1.0 } else { 0.16 },
-            !active,
+            true,
             |px, py| {
                 let off = s * ((py - ty0) / hh - 0.5);
                 (x0 - off - px)
@@ -2366,6 +2384,89 @@ mod tests {
     }
 
     #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.display")
+            .expect("display tab");
+        let section = |title: &str| {
+            display
+                .1
+                .iter()
+                .find(|(t, _)| *t == title)
+                .map(|(_, keys)| *keys)
+        };
+        assert_eq!(
+            section("look.section.hdr"),
+            Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..])
+        );
+        assert_eq!(
+            section("look.section.effects"),
+            Some(&["vignette", "film_grain", "lens_flares"][..])
+        );
+        assert_eq!(
+            section("look.section.fov"),
+            Some(
+                &[
+                    "fov_third_on_foot",
+                    "fov_third_vehicle",
+                    "fov_first_on_foot",
+                    "fov_first_vehicle"
+                ][..]
+            )
+        );
+        for key in [
+            "hdr",
+            "hdr_paper_white",
+            "hdr_peak_nits",
+            "vignette",
+            "film_grain",
+            "lens_flares",
+            "motion_blur",
+        ] {
+            assert!(
+                luna_game::settings::SETTINGS.iter().any(|s| s.key == key),
+                "{key} is no option"
+            );
+            assert!(
+                LAYOUT
+                    .iter()
+                    .flat_map(|(_, sections)| sections.iter())
+                    .any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
+    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let display = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.display")
+            .expect("display tab");
+        let section = display
+            .1
+            .iter()
+            .find(|(title, _)| *title == "look.section.weather")
+            .map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["weather_fix"][..]));
+        assert!(
+            luna_game::settings::SETTINGS
+                .iter()
+                .any(|s| s.key == "weather_fix"),
+            "weather_fix is no option"
+        );
+        // Its strings are in the catalog (every locale has every English key: `luna_core::i18n`).
+        for key in [
+            "look.section.weather",
+            "setting.weather_fix.label",
+            "setting.weather_fix.about",
+        ] {
+            assert_ne!(luna_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -2580,6 +2681,15 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn the_tab_shown_is_solid_on_a_see_through_background() {
+        let mut v = sample(false);
+        (v.tab, v.see) = (0, 80);
+        let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
+        // Inside the first tab, left of its name.
+        assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

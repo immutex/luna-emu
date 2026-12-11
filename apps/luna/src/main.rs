@@ -10,6 +10,8 @@ mod agility;
 #[path = "report/census.rs"]
 mod census;
 mod copyback;
+#[path = "run/fgtools.rs"]
+mod fgtools;
 #[path = "report/header.rs"]
 mod header;
 #[path = "report/heap_events.rs"]
@@ -61,10 +63,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// guarantee. Freed pages are scheduled for decommit once the purge delay
+/// has passed (`MIMALLOC_PURGE_DELAY`; tuned to 200 ms in `main` when the
+/// environment does not say otherwise), and that expiry is checked while
+/// the allocator runs or collects, so idle time alone does not promise
+/// the memory back.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -278,7 +281,35 @@ fn run_options(
     options.join(" ")
 }
 
+// ABI-verified mimalloc v3 `mi_option_e` IDs (counted in
+// `libmimalloc-sys 0.1.49`'s `c_src/mimalloc/v3/include/mimalloc.h`, the
+// sys crate `mimalloc 0.1.52` depends on): 15 = `mi_option_purge_delay`,
+// 40 = `mi_option_page_commit_on_demand`. No named setter exists in the
+// `mimalloc` crate without its `extended` feature, hence the raw FFI.
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
 fn main() -> Result<()> {
+    // Upstream MiniXS Moonshot v3 tuning: freed pages decommit sooner
+    // (purge after 200 ms, not mimalloc's 1000 ms) and page memory commits
+    // on demand, together worth ~0.6–0.9 GB of private commit on an 8 GB
+    // card there. `mi_option_set_default` leaves any option an explicit
+    // `MIMALLOC_*` environment variable already set untouched.
+    #[cfg(windows)]
+    // SAFETY: updates mimalloc's default option table before worker
+    // threads allocate; the IDs above are verified against the bundled
+    // mimalloc v3 header (see their comment).
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
     agility::choose();
     luna_core::logging::init();
     luna_tracy::thread_name("larp-main");
