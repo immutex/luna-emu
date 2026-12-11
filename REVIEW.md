@@ -1755,6 +1755,49 @@ debug layer even on WARP — documented spike). Hardware confirmation
 owed on the deployed build; if it recurs, the bind/stand polls and
 DLSS entry logs name the exact stage/call in one run.
 
+Third update (the `e0da2663` build crashed again at the same window;
+four-auditor swarm round 2 on the 172420/172519 logs): the new polls
+fired first at `stage="heaps"` in both runs and DLSS never reached
+dispatch, narrowing the window to the first binds. Findings and fixes:
+(1) Shader-heap theory falsified as the cause: exact blob-store sums put
+the retained menu set at ~726 MiB (< the 1024 MiB profile; the same set
+survived 28 min of gameplay at a 512 MiB heap on Dec-10), and eviction
+as landed could never fire — accounting charged title-container lengths
+(~90 MiB total, an ~8× underestimate, and the all-93,906 ceiling sits
+under the old budget). Accounting now charges real blob sizes
+(`take_last_blob_size` at the load/save funnels), default budget 896 MiB,
+plus two leak plugs (swap-subtract in `store_made`, `Drop for Pending`);
+eviction stays as loading-phase insurance, and the reactive OOM path is
+known-dead (the driver removes the device instead of returning
+`E_OUTOFMEMORY`: 0 occurrences in 48 logs). Falsification A/Bs if ever
+needed: `LARP_KEEP_DRAWN_PIPELINES=0`, `LARP_PIPELINE_HEAP_MB=256`.
+(2) `sync_heaps` cast raw title-heap pointers a recording thread could
+have released after `set_heaps` stored them unheld (state held no
+references, drops never swept states): freed/reused memory could reach
+`SetDescriptorHeaps`. Now `set_heaps` stores only live registry heaps
+and AddRefs them (released in `clear`/`Drop for State`), resolution is
+cloned under the registry read lock (`live_host_heap`), and a partial
+resolution binds nothing; heap drops log (first 16). (3) `rects`
+`DiscardResource` (legacy API) neither marked the list discarded nor
+updated tracked layouts — later barriers derived `LayoutBefore` from a
+stale writable layout against the post-discard driver state. The planner
+now barrier-discards writable layouts when no rects are involved
+(updated `plan_discard` tests pin both branches), and the remaining
+rects `Api` step marks the list discarded and records the subresources
+`UNDEFINED`. (4) `bracket_in_list` now tracks the back layout actually
+left (`COMMON` from `UNDEFINED`) via `stated`, ending the tracked/driver
+divergence within title lists. (5) Timing-mode (`LARP_GPU_TIMING`) sync
+path indexed `runs[i]` over windows split at interior boundaries —
+out-of-bounds panic; windows now map to runs by start index
+(`window_runs`, pure test). (6) Discriminator polls: bind-entry and
+inside `sync_heaps` after resolution (`heaps-make`), removal latch
+per-stage instead of one global (a victim's poll no longer silences the
+culprit stage), `targets_viewed` capped at 8 render targets. Cross-list
+discard scope was re-audited closed (no residual 1417 path through
+`submit`). `tools/verify.ps1 -Full` VERIFY OK. Hardware confirmation
+owed on the deployed build (CardTimes bat; CrashDiag only if it
+recurs — the new polls then name the exact call).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
