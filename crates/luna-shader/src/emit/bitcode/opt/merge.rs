@@ -1,6 +1,26 @@
 use super::*;
 
 impl Module {
+    /// Extracts `((func_id, handle, index, elem_off), mask)` from a
+    /// `dx.op.rawBufferLoad.*` (opcode 139) call with a valid constant mask `1..=15`.
+    fn raw_buf_load_info(&self, i: u32, raw_buf_load_fn: &[bool]) -> Option<((u32, V, V, V), u8)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !raw_buf_load_fn[*f as usize] || args.len() != 6 {
+            return None;
+        }
+        if self.int_k(args[0]) != Some((32, 139)) {
+            return None;
+        }
+        let (_, m) = self.int_k(args[4])?;
+        let m = m as u8;
+        if m == 0 || m > 15 {
+            return None;
+        }
+        Some(((*f, args[1], args[2], args[3]), m))
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree (`tree`, made here when the caller has none). Returns whether anything
     /// changed.
@@ -15,6 +35,45 @@ impl Module {
         }
         let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let raw_buf_load_fn: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let short = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                short.starts_with("rawBufferLoad.")
+            })
+            .collect();
+        let has_raw_load = raw_buf_load_fn.iter().any(|&x| x);
+        // A narrower `rawBufferLoad` may reuse an earlier wider-mask load only
+        // when it has no `extractvalue(..., 4)` (residency/OOB status) or
+        // non-extract use, because OOB status can differ across widths.
+        let raw_load_unsafe_narrow: Vec<bool> = if has_raw_load {
+            let mut flags = vec![false; self.insts.len()];
+            for blk in &self.blocks {
+                for &u in blk.phis.iter().chain(&blk.body) {
+                    match &self.insts[u as usize].op {
+                        Op::Extract(V::Inst(src), lane) => {
+                            if *lane >= 4 {
+                                flags[*src as usize] = true;
+                            }
+                        }
+                        op => {
+                            for_each_operand(op, |v| {
+                                if let V::Inst(src) = v {
+                                    flags[src as usize] = true;
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                    flags[src as usize] = true;
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        };
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -57,8 +116,11 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
+        let mut known_raw_undo: Vec<((u32, V, V, V), Option<(u8, u32)>)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        let mut read_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         // (the keys of `joins` taken back for the next block's: it is only looked up in)
@@ -67,15 +129,25 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for (key, prev) in known_raw_undo.drain(raw_mark..).rev() {
+                        match prev {
+                            Some(val) => {
+                                known_raw.insert(key, val);
+                            }
+                            None => {
+                                known_raw.remove(&key);
+                            }
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -87,6 +159,7 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
+            let raw_mark = known_raw_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             // Reached from one block alone, by one side of its branch: the
@@ -96,7 +169,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(&repl, c, b == t, &mut facts, 8);
+                self.learn(&repl, c, b == t, &mut facts, 32);
             }
             let has_bits = !facts.bits_undo.is_empty();
             let known_bit = |facts_bits: &[u8], v: V| match v {
@@ -108,6 +181,7 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            read_raw.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 spare_keys.extend(joins.drain().map(|(k, _)| k));
@@ -174,7 +248,21 @@ impl Module {
                         .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
                     _ => false,
                 };
+                let raw_info = if has_raw_load && class == Effect::Reads {
+                    self.raw_buf_load_info(i, &raw_buf_load_fn)
+                } else {
+                    None
+                };
                 if unchanging {
+                    if let Some((rkey, cur_mask)) = raw_info
+                        && let Some(&(prev_mask, prev_id)) = known_raw.get(&rkey)
+                        && (prev_mask & cur_mask) == cur_mask
+                        && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
+                    {
+                        repl[i as usize] = Some(V::Inst(prev_id));
+                        changed = true;
+                        continue;
+                    }
                     match known.get_or_insert(&self.insts, &self.types, i) {
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
@@ -184,33 +272,68 @@ impl Module {
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
-                }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
-                {
-                    repl[i as usize] = Some(first);
-                    changed = true;
-                    continue;
+                    if let Some((rkey, cur_mask)) = raw_info {
+                        let prev = known_raw.get(&rkey).copied();
+                        if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
+                            known_raw.insert(rkey, (cur_mask, i));
+                            known_raw_undo.push((rkey, prev));
+                        }
+                    }
+                } else if passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes) {
+                    // Reads of memory, and wave operations (the same lanes run
+                    // the whole block): the block's own earlier one.
+                    if let Some((rkey, cur_mask)) = raw_info
+                        && let Some(&(prev_mask, prev_id)) = read_raw.get(&rkey)
+                        && (prev_mask & cur_mask) == cur_mask
+                        && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
+                    {
+                        repl[i as usize] = Some(V::Inst(prev_id));
+                        changed = true;
+                        continue;
+                    }
+                    if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    if let Some((rkey, cur_mask)) = raw_info {
+                        let prev = read_raw.get(&rkey).copied();
+                        if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
+                            read_raw.insert(rkey, (cur_mask, i));
+                        }
+                    }
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    read_raw.clear();
                 }
                 kept.push(i);
             }
             self.blocks[b].body = kept;
-            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = resolve(&repl, c);
-                let c = if has_bits {
-                    known_bit(&facts.bits, c)
-                } else {
-                    c
-                };
+            if let Some(Term::CondBr(c, mut t, mut f)) = self.blocks[b].term {
+                let mut c = resolve(&repl, c);
+                if has_bits {
+                    c = known_bit(&facts.bits, c);
+                }
+                if passes & FOLD != 0 {
+                    while let Some(inner_c) = self.is_i1_not(c) {
+                        let next_c = resolve(&repl, inner_c);
+                        let next_c = if has_bits {
+                            known_bit(&facts.bits, next_c)
+                        } else {
+                            next_c
+                        };
+                        if next_c == c {
+                            break;
+                        }
+                        c = next_c;
+                        std::mem::swap(&mut t, &mut f);
+                        changed = true;
+                    }
+                }
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

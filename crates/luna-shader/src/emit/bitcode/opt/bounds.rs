@@ -19,6 +19,25 @@ impl Module {
         matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
     }
 
+    /// If `v` is an `i1` boolean NOT (`xor x, true`), returns `Some(x)`.
+    pub(super) fn is_i1_not(&self, v: V) -> Option<V> {
+        let V::Inst(j) = v else { return None };
+        let inst = &self.insts[j as usize];
+        if self.int_bits(inst.ty) != Some(1) {
+            return None;
+        }
+        let Op::Bin(Bin::Xor, a, b) = inst.op else {
+            return None;
+        };
+        if self.int_k(b) == Some((1, 1)) {
+            Some(a)
+        } else if self.int_k(a) == Some((1, 1)) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     /// If `v` is a dword read from one of the host's own root SRV tables
     /// (`SLOT_TABLES` or `SLOT_SHIFTS` in `ROOT_CBV_SPACE`, SRV class 0),
     /// returns that table's register slot.
