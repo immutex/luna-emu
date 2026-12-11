@@ -534,9 +534,9 @@ impl Host {
             None => {
                 crate::submitzones::host(|| {
                     // SAFETY: `closed` is a closed direct command list.
-                    unsafe {
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(closed)])
-                    };
+                    self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                        q.ExecuteCommandLists(&[Some(closed)])
+                    });
                 });
                 self.card_sent(crate::queues::GRAPHICS);
             }
@@ -553,7 +553,9 @@ impl Host {
         }
         crate::submitzones::host(|| {
             // SAFETY: every element is a closed direct command list on GRAPHICS.
-            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(prefix) };
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                q.ExecuteCommandLists(prefix)
+            });
         });
         self.card_sent(crate::queues::GRAPHICS);
         prefix.clear();

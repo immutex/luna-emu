@@ -49,7 +49,10 @@ impl super::State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes
+            && Own::of(old) == Own::None
+            && crate::descriptor::stage::of_ended_set(super::super::table_word_slot(word))
+        {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -299,7 +302,7 @@ impl super::State {
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
                 return Some(Entry {
-                    word: q.index,
+                    word: pack_table_word(q.index, host),
                     owed: ready.is_none(),
                     lasts,
                     own: Own::None,
@@ -381,7 +384,7 @@ impl super::State {
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
                     return Some(Entry {
-                        word: index,
+                        word: pack_table_word(index, host),
                         owed: ready.is_none(),
                         lasts,
                         own: Own::None,
@@ -402,7 +405,7 @@ impl super::State {
                     count(single_kind);
                     as_constants();
                     return Some(Entry {
-                        word: index,
+                        word: pack_table_word(index, host),
                         owed: steady.is_none(),
                         lasts: lasts_of(steady),
                         own: Own::Refused,
@@ -511,7 +514,7 @@ impl super::State {
                 count(single_kind);
                 as_constants();
                 Some(Entry {
-                    word: index,
+                    word: pack_table_word(index, host),
                     owed: steady.is_none(),
                     lasts: lasts_of(steady),
                     own: Own::View,

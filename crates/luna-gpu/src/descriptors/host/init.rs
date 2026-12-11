@@ -129,10 +129,9 @@ impl super::HostHeap {
             u64::from(step),
             sampler,
         ));
-        let table = |what: &'static str| {
+        let table = |what: &'static str, bytes: u64| {
             (!sampler)
                 .then(|| {
-                    let bytes = u64::from(luna_shader::emit::SLOT_STRIDES_COUNT) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
                     let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
@@ -150,11 +149,28 @@ impl super::HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
+        let strides = table(
+            "element strides by view heap slot",
+            u64::from(luna_shader::emit::SLOT_STRIDES_COUNT) * 4,
+        );
+        let shifts = table(
+            "raw view shifts by view heap slot",
+            u64::from(luna_shader::emit::SLOT_STRIDES_COUNT) * 4,
+        )
+        .map(|(buffer, gpu, data)| {
             (
                 gpu,
                 std::sync::Arc::new(Shifts::new(buffer, data as *mut u32)),
+            )
+        });
+        let view_addrs = table(
+            "view title addresses by view heap slot",
+            u64::from(luna_shader::emit::SLOT_VIEW_ADDR_COUNT) * 4,
+        )
+        .map(|(buffer, gpu, data)| {
+            (
+                gpu,
+                std::sync::Arc::new(ViewAddrs::new(buffer, data as *mut u32)),
             )
         });
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -217,7 +233,13 @@ impl super::HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new((0, {
+                let mut words = vec![0u64; super::freerun::words_for(dynamic as usize)];
+                for at in 0..fixed.min(dynamic) {
+                    words[(at / 64) as usize] |= 1u64 << (at % 64);
+                }
+                words
+            })),
             dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -231,6 +253,7 @@ impl super::HostHeap {
             },
             strides,
             shifts,
+            view_addrs,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -257,6 +280,7 @@ impl super::HostHeap {
         if !sampler {
             VIEW_HEAP_USAGE.record_heap(requested_count, h.count, h.dynamic);
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
+            let view_addrs = h.view_addrs.as_ref().map(|s| s.1.clone());
             super::super::stage::use_region(
                 &h.heap,
                 h.cpu,
@@ -264,6 +288,7 @@ impl super::HostHeap {
                 dynamic_base + SINGLES,
                 STAGED,
                 shifts,
+                view_addrs,
             );
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(

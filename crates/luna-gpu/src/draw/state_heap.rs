@@ -3,6 +3,12 @@ use super::*;
 /// Publish the stamp after recording all descriptor updates and refresh requests.
 /// A saturating stamp: `saturating_add(1)` gives both `u64::MAX - 1` and
 /// `u64::MAX` the stamp `u64::MAX`, which is admitted once.
+///
+/// The winner claims its frame atomically before `WHOLE_PASS` (upstream
+/// #5664): same-frame siblings return at once instead of stalling on the
+/// lock while the pass runs. `WHOLE_PASS` still serializes passes of
+/// different frames, and `completed` lets a delayed earlier frame skip if
+/// a newer one finished while it waited.
 struct HeapPass<'a> {
     completed: &'a AtomicU64,
     stamp: u64,
@@ -10,13 +16,21 @@ struct HeapPass<'a> {
 }
 
 impl<'a> HeapPass<'a> {
-    fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+    fn begin(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        lock: &'a std::sync::Mutex<()>,
+        frame: u64,
+    ) -> Option<Self> {
         let stamp = frame.saturating_add(1);
-        if completed.load(Ordering::Acquire) >= stamp {
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
             return None;
         }
         let guard = lock.lock_or_poison();
-        // A recorder for this frame or a newer one may have finished while we waited.
+        // A strictly newer frame may have claimed and finished while we waited.
         (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
             completed,
             stamp,
@@ -25,8 +39,23 @@ impl<'a> HeapPass<'a> {
     }
 
     fn finish(self) {
-        self.completed.store(self.stamp, Ordering::Release);
+        self.completed.fetch_max(self.stamp, Ordering::Release);
     }
+}
+
+/// Scratch the heap pass reuses across passes (one thread at a time runs
+/// the pass, `WHOLE_PASS`; siblings return at the claim or the fast path).
+#[derive(Default)]
+struct HeapScratch {
+    slots: Vec<u32>,
+    merged: Vec<u32>,
+    flags: Vec<(bool, bool)>,
+    change: Vec<u32>,
+}
+
+thread_local! {
+    static HEAP_SCRATCH: std::cell::RefCell<HeapScratch> =
+        const { std::cell::RefCell::new(HeapScratch { slots: Vec::new(), merged: Vec::new(), flags: Vec::new(), change: Vec::new() }) };
 }
 
 impl State {
@@ -78,15 +107,16 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if CLAIMED.load(Ordering::Acquire) >= frame.saturating_add(1) {
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies; the stamp publishes only after.
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -102,10 +132,27 @@ impl State {
         // their logs keep, it looks at all of them.
         static HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
         HOOK_REGISTERED.call_once(|| crate::descriptors::register_heap_drop_hook(forget_heap_at));
+        // Scratch out, lock in: the slot lists are computed and the picks
+        // taken under `HEAP_PICKS`, then the lock is let go for the whole
+        // resolution (driver calls included) and taken again to put the
+        // answers back — all under `WHOLE_PASS`, so no other pass touches
+        // this heap's picks meanwhile, and a heap forgotten meanwhile
+        // finds no entry to put into (its answers drop with the pass).
+        let HeapScratch {
+            mut slots,
+            mut merged,
+            mut flags,
+            change: mut change_slots,
+        } = HEAP_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        slots.clear();
+        merged.clear();
+        flags.clear();
+        change_slots.clear();
+        let host_ptr = std::ptr::from_ref(host) as usize;
         let mut kept = HEAP_PICKS.lock_or_poison();
         let picks = kept
             .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
+            .entry(host_ptr)
             .or_default();
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
@@ -114,14 +161,14 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
-        let mut written_slots = slots.clone();
-        written_slots.sort_unstable();
-        written_slots.dedup();
+        slots.extend(host.buffer_changes());
+        // The written slots, sorted in place as the merge's first list: no
+        // second copy of them is kept.
+        slots.sort_unstable();
+        let written_len = slots.len();
         // The slots a change of their host memory names this pass (below):
         // they resurrect a stale-taken skip even when their view was not
         // rewritten (streaming uploads move contents only).
-        let mut change_slots: Vec<u32> = Vec::new();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -151,10 +198,34 @@ impl State {
                 true
             }
         };
-        slots.sort_unstable();
-        slots.dedup();
+        slots[written_len..].sort_unstable();
+        // Dedup the sorted tail in place (a slice has no `dedup`).
+        let tail_len = {
+            let tail = &mut slots[written_len..];
+            let mut write = 0usize;
+            for read in 0..tail.len() {
+                let v = tail[read];
+                if write == 0 || tail[write - 1] != v {
+                    tail[write] = v;
+                    write += 1;
+                }
+            }
+            write
+        };
+        slots.truncate(written_len + tail_len);
         change_slots.sort_unstable();
         change_slots.dedup();
+        // One merge of the written prefix and the sorted tail, flagging
+        // each slot as the walk passes it (no per-slot binary searches).
+        super::picks::merge_walk(
+            &slots[..written_len],
+            &slots[written_len..],
+            &change_slots,
+            &mut merged,
+            &mut flags,
+        );
+        std::mem::swap(&mut slots, &mut merged);
+        merged.clear();
         if all {
             why[3] = slots.len() as u64;
         }
@@ -189,13 +260,21 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        // Take every slot's previous pick and the stale-taken marks out
+        // under the lock; the resolution below needs neither the lock nor
+        // the map, and the answers go back in one lock at its end.
+        let mut stale_taken_skipped = std::mem::take(&mut picks.stale_taken_skipped);
+        let befores: Vec<Option<Picked>> = slots.iter().map(|&index| picks.take(index)).collect();
+        drop(kept);
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive =
             !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+        // (slot, its new pick, its previous pick to keep when skipped).
+        let mut results: Vec<(u32, Option<Picked>, Option<Picked>)> =
+            Vec::with_capacity(slots.len());
+        for (n, (&index, _before)) in slots.iter().zip(befores).enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -208,11 +287,12 @@ impl State {
                 )
             });
             let handle = heap.handle(index);
-            let was_written = written_slots.binary_search(&index).is_ok();
+            // The merge's flags; a sweep slot past the named ones is in
+            // neither list (both name only named slots), as a search found.
+            let (was_written, named_by_change) = flags.get(n).copied().unwrap_or((false, false));
             let prev_watch = _before.as_ref().map(|p| p.watch);
-            let named_by_change = change_slots.binary_search(&index).is_ok();
             let skip_stale_taken = super::picks::resolve_stale_taken_skip(
-                &mut picks.stale_taken_skipped,
+                &mut stale_taken_skipped,
                 index,
                 was_written,
                 named_by_change,
@@ -325,29 +405,43 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            } else if skip_stale_taken && let Some(prev) = _before {
-                // Keep the previous pick: the slot stays in `picks.slots`, so
-                // memory changes keep naming it and a later pass can
-                // resurrect it. Dropping it froze the slot's descriptor on
-                // the stale buffer forever.
-                picks.put(index, prev);
-            }
+            // Keep the previous pick when skipped: the slot stays in
+            // `picks.slots`, so memory changes keep naming it and a later
+            // pass can resurrect it. Dropping it froze the slot's
+            // descriptor on the stale buffer forever. Put back below,
+            // under the lock, with the new picks.
+            let restore = skip_stale_taken.then_some(_before).flatten();
+            results.push((index, now, restore));
         }
-        // Per host copy, the span its picked views cover ([`Picks`]' own).
-        let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| {
-                Some((
-                    span.shadow.clone(),
-                    *span.from.keys().next()?,
-                    *span.to.keys().next_back()?,
-                ))
-            })
-            .collect();
+        // Put the answers back under the lock. A heap forgotten while the
+        // pass resolved them has no entry here: its answers drop, as the
+        // removal after the pass dropped the picks it had just put.
+        let mut kept = HEAP_PICKS.lock_or_poison();
+        let mut views = 0;
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
+        if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr)) {
+            picks.stale_taken_skipped = stale_taken_skipped;
+            for (index, now, restore) in results {
+                if let Some(now) = now {
+                    picks.put(index, now);
+                } else if let Some(prev) = restore {
+                    picks.put(index, prev);
+                }
+            }
+            // Per host copy, the span its picked views cover ([`Picks`]' own).
+            views = picks.views;
+            spans = picks
+                .spans
+                .values()
+                .filter_map(|span| {
+                    Some((
+                        span.shadow.clone(),
+                        *span.from.keys().next()?,
+                        *span.to.keys().next_back()?,
+                    ))
+                })
+                .collect();
+        }
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -400,6 +494,18 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
+        slots.clear();
+        merged.clear();
+        flags.clear();
+        change_slots.clear();
+        HEAP_SCRATCH.with(|s| {
+            *s.borrow_mut() = HeapScratch {
+                slots,
+                merged,
+                flags,
+                change: change_slots,
+            }
+        });
         Some(gpu)
     }
 
@@ -834,8 +940,13 @@ mod heap_pass_tests {
 
     use super::HeapPass;
 
-    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
-        let Some(pass) = HeapPass::begin(gate, lock, frame) else {
+    fn run_heap_pass(
+        claimed: &AtomicU64,
+        completed: &AtomicU64,
+        lock: &Mutex<()>,
+        frame: u64,
+    ) -> bool {
+        let Some(pass) = HeapPass::begin(claimed, completed, lock, frame) else {
             return false;
         };
         pass.finish();
@@ -844,52 +955,153 @@ mod heap_pass_tests {
 
     #[test]
     fn heap_pass_publishes_only_after_refresh() {
+        let claimed = AtomicU64::new(0);
         let completed = AtomicU64::new(0);
         let lock = Mutex::new(());
-        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
-        // Another recorder can read this stamp while the first is still refreshing.
+        let pass = HeapPass::begin(&claimed, &completed, &lock, 0).unwrap();
+        // Another recorder can read the claim while the first is still
+        // refreshing, but `completed` publishes only after.
+        assert_eq!(claimed.load(Ordering::Acquire), 1);
         assert_eq!(completed.load(Ordering::Acquire), 0);
         pass.finish();
         assert_eq!(completed.load(Ordering::Acquire), 1);
-        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 0).is_none());
+    }
+
+    #[test]
+    fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let (claimed, completed, lock, start, winners, skipped) = (
+                Arc::clone(&claimed),
+                Arc::clone(&completed),
+                Arc::clone(&lock),
+                Arc::clone(&start),
+                Arc::clone(&winners),
+                Arc::clone(&skipped),
+            );
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                if let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    // Hold `WHOLE_PASS` until every sibling has returned
+                    // `None`; a sibling blocked on the lock would hang here.
+                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(claimed.load(Ordering::Acquire), 43);
+                    assert_eq!(completed.load(Ordering::Acquire), 0);
+                    pass.finish();
+                } else {
+                    skipped.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+        assert_eq!(completed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn heap_pass_serializes_overlapping_different_frames_and_skips_stale() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let pass10 = HeapPass::begin(&claimed, &completed, &lock, 10).unwrap();
+        assert_eq!(claimed.load(Ordering::Acquire), 11);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        let t2_entered = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let (claimed, completed, lock, t2_entered) = (
+                Arc::clone(&claimed),
+                Arc::clone(&completed),
+                Arc::clone(&lock),
+                Arc::clone(&t2_entered),
+            );
+            std::thread::spawn(move || {
+                let pass11 = HeapPass::begin(&claimed, &completed, &lock, 11).unwrap();
+                assert_eq!(completed.load(Ordering::Acquire), 11);
+                t2_entered.store(true, Ordering::Release);
+                pass11.finish();
+            })
+        };
+        while claimed.load(Ordering::Acquire) < 12 {
+            std::thread::yield_now();
+        }
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 11).is_none());
+        assert!(!t2_entered.load(Ordering::Acquire));
+        pass10.finish();
+        t2.join().unwrap();
+        assert!(t2_entered.load(Ordering::Acquire));
+        assert_eq!(completed.load(Ordering::Acquire), 12);
+        // A delayed earlier frame reaching the lock after a newer frame
+        // completed is skipped without regressing `completed`.
+        let stale_claimed = AtomicU64::new(10);
+        let stale_completed = AtomicU64::new(12);
+        let stale_lock = Mutex::new(());
+        assert!(HeapPass::begin(&stale_claimed, &stale_completed, &stale_lock, 10).is_none());
+        assert_eq!(stale_completed.load(Ordering::Acquire), 12);
     }
 
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
         let lock = Mutex::new(());
         let frames = [0u64, 0, 11, 10, 11, 12];
         let admitted: Vec<bool> = frames
             .iter()
-            .map(|&f| run_heap_pass(&gate, &lock, f))
+            .map(|&f| run_heap_pass(&claimed, &completed, &lock, f))
             .collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        assert_eq!(claimed.load(Ordering::Relaxed), 13);
+        assert_eq!(completed.load(Ordering::Relaxed), 13);
 
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, 0));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX - 1);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, 0));
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
         let lock = Mutex::new(());
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        let fast_path = |frame: u64| claimed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
         assert!(!fast_path(u64::MAX - 2));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
         assert!(fast_path(u64::MAX - 2));
 
         // Both recorders miss the fast path. By the time the earlier frame
-        // acquires the mutex, the later frame has already finished.
+        // tries to claim, the later frame has already claimed and finished.
         assert!(!fast_path(u64::MAX - 1));
         assert!(!fast_path(u64::MAX));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX - 1));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
 
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));

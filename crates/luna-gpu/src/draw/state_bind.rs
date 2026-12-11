@@ -11,6 +11,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -684,6 +685,27 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == luna_shader::emit::SLOT_VIEW_ADDR {
+                        // Ours, not the title's: the title address each
+                        // buffer view of the bound view heap names, which
+                        // a shader reads as descriptor dwords it rebuilds
+                        // an address from (`SLOT_VIEW_ADDR`).
+                        match self.view_addrs(list) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe {
+                                self.sent.set(list, compute, param, Arg::Srv, gpu)
+                            },
+                            None => {
+                                once!(
+                                    "view heap: a shader reads view addresses through one that is not set"
+                                );
+                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                    return false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == luna_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
@@ -1136,6 +1158,29 @@ impl State {
         self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
+            && list.first_use(buffer.as_raw() as usize)
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// For a shader that reads buffer descriptors' address dwords
+    /// (`luna_shader::emit::SLOT_VIEW_ADDR`): the GPU address of the
+    /// bound view heap's table of view title addresses by host slot,
+    /// held by `list`. Resolved per bind (such shaders are rare);
+    /// [`Self::view_shifts`] caches its answer for the common case.
+    pub(super) fn view_addrs(&mut self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.view_addrs_gpu()?;
+        // The list may outlive the title's heap object, which owns the table.
+        if let Some(buffer) = host.view_addrs_buffer()
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);

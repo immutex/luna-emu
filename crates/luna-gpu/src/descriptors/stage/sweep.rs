@@ -141,7 +141,13 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock_or_poison().clone();
+    // Dead threads (their `Mine` dropped with them, slots returned in
+    // `Mine::drop`) leave no entry behind.
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut all = MINES.lock_or_poison();
+        all.retain(|m| m.strong_count() > 0);
+        all.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else {
             continue;

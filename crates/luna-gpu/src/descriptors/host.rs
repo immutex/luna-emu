@@ -43,7 +43,7 @@ pub(super) use nullview::{null_for, null_for_retired, null_view};
 pub(crate) use shifts::Shifts;
 #[cfg(feature = "diagnostics")]
 pub(super) use shifts::shifts_line;
-pub(super) use shifts::write_shift;
+pub(super) use shifts::{ViewAddrs, write_shift, write_view_addr};
 use stripes::Stripes;
 #[cfg(test)]
 use validate::LEGACY_SRV_END;
@@ -120,7 +120,9 @@ pub(crate) use placed::placed_uav_desc;
 pub(crate) use placed::{placed_texture, placed_uav_desc_words};
 pub(crate) use stores::{in_texture, view_words};
 pub(crate) use texuse::{TextureSide, TextureUse, texture_use};
-pub(crate) use views::{buffer_copy, buffer_copy_by, buffer_copy_watched, buffer_range};
+pub(crate) use views::{
+    buffer_copy, buffer_copy_by, buffer_copy_watched, buffer_range, view_title_address,
+};
 pub(crate) use views::{srv_desc, uav_desc};
 #[cfg(test)]
 #[path = "host/free_run_tests.rs"]
@@ -212,16 +214,17 @@ pub(crate) struct HostHeap {
     /// Set if any dynamic slot (`>= dynamic_base`) has ever stored a resource in `kept`.
     dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), as a bitset: bit `i` of the words is
+    /// slot `i` ([`freerun`]).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
-    /// The shortest run that found no free slots since slots were last
-    /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
-    /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs ([`free_run`]).
+    /// The shortest run that found no free slots (changed under `next`'s
+    /// lock; `u32::MAX`: none). Until a run of that length is free again
+    /// a taker of that length or longer is refused without the search;
+    /// a give-back resets it only where its freed run reaches it
+    /// ([`HostHeap::release`]).
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -238,6 +241,11 @@ pub(crate) struct HostHeap {
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
+    /// View heaps: the title address each host slot's view names, two
+    /// dwords a slot (`luna_shader::emit::SLOT_VIEW_ADDR`), written with
+    /// the slot's descriptor ([`HostHeap::set_view_address`]): as the
+    /// shift table, its GPU address and its mapping ([`ViewAddrs`]).
+    view_addrs: Option<(u64, std::sync::Arc<ViewAddrs>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick

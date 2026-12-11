@@ -472,3 +472,49 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
     }
     PLANNED.with(|p| *p.borrow_mut() = plan);
 }
+
+#[cfg(test)]
+mod planned_tests {
+    use super::*;
+
+    fn sample_steps() -> Vec<Step> {
+        vec![
+            Step::Copy(0x8000, 0x1000, 0x100, crate::host::StepFrom::CopyRegion),
+            Step::Fill(0, 0x1000, 0x100, crate::host::StepFrom::FillTable),
+            Step::HostRead(0x1000, 0x100, Box::new(|| {})),
+            Step::Host(Box::new(|| {})),
+        ]
+    }
+
+    #[test]
+    fn planned_only_where_the_plan_says_so() {
+        let steps = sample_steps();
+        // Empty plan: nothing is planned, whatever the step kind.
+        PLANNED.with(|p| p.borrow_mut().clear());
+        for step in &steps {
+            assert!(!planned(step));
+        }
+        // Plan the copy and the fill only (by their addresses, as
+        // `plan_card_order` keys them): the others stay unplanned, and a
+        // step at a different address is not planned by their entries.
+        let (copy_at, fill_at) = (
+            &steps[0] as *const Step as usize,
+            &steps[1] as *const Step as usize,
+        );
+        PLANNED.with(|p| {
+            let mut p = p.borrow_mut();
+            p.insert(copy_at, Planned::Wait(0, 0x1000, 0x1100));
+            p.insert(fill_at, Planned::Wait(1, 0x1000, 0x1100));
+        });
+        assert!(planned(&steps[0]));
+        assert!(planned(&steps[1]));
+        assert!(!planned(&steps[2]));
+        assert!(!planned(&steps[3]));
+        // The same kind at another address (another list's step) is not
+        // planned by these entries.
+        let other = sample_steps();
+        assert!(!planned(&other[0]));
+        PLANNED.with(|p| p.borrow_mut().clear());
+        assert!(!planned(&steps[0]));
+    }
+}

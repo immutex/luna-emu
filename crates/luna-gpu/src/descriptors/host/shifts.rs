@@ -39,6 +39,73 @@ impl<B> Shifts<B> {
             .collect();
         Self { buffer, card, held }
     }
+
+    /// The shift in bytes recorded for host slot `index` (0 for slots
+    /// past the table), for packing into table words (`t252`).
+    pub(crate) fn held_shift(&self, index: u32) -> u32 {
+        self.held.get(index as usize).map_or(0, |h| {
+            u32::from(h.load(std::sync::atomic::Ordering::Acquire))
+        })
+    }
+}
+
+/// A view heap's table of view title addresses ([`HostHeap::set_view_address`]):
+/// two dwords per slot (lo, hi of the title address of the buffer a view
+/// names), for shaders that pick a buffer descriptor from a table at a
+/// computed index and read its address dwords as numbers
+/// (`luna_shader::emit::SLOT_VIEW_ADDR`). Its bytes are in the mapped
+/// buffer, like [`Shifts`]' — a dword is stored only when its slot's
+/// address changes, and the table is never read back.
+pub(crate) struct ViewAddrs<B = ID3D12Resource> {
+    pub(super) buffer: B,
+    card: *mut u32,
+    /// The address each slot's pair holds (0: none written).
+    held: Box<[std::sync::atomic::AtomicU64]>,
+}
+// SAFETY: as for `Shifts`.
+unsafe impl Send for ViewAddrs<ID3D12Resource> {}
+// SAFETY: as for `Shifts`.
+unsafe impl Sync for ViewAddrs<ID3D12Resource> {}
+
+impl<B> ViewAddrs<B> {
+    /// Over the table mapped at `card`, kept alive by `buffer`:
+    /// `SLOT_VIEW_ADDR_COUNT` dwords of zero.
+    pub(super) fn new(buffer: B, card: *mut u32) -> Self {
+        let held = (0..luna_shader::emit::SLOT_STRIDES_COUNT)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Self { buffer, card, held }
+    }
+}
+
+/// Host slot `index` of the heap whose table is `addrs` (none: no
+/// table) holds a view of the title buffer at `addr` (0: no view, or
+/// none whose address a shader may read). By the slot's one maker at a
+/// time, as [`write_shift`].
+pub(crate) fn write_view_addr<B>(addrs: Option<&ViewAddrs<B>>, index: u32, addr: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(addrs) = addrs else {
+        return;
+    };
+    let Some(held) = addrs.held.get(index as usize) else {
+        return;
+    };
+    if held.load(Relaxed) == addr {
+        return;
+    }
+    held.store(addr, Relaxed);
+    // SAFETY: inside the mapping (two dwords a slot); shaders read it
+    // while we write (written with the slot's descriptor, likewise).
+    unsafe {
+        addrs
+            .card
+            .add(2 * index as usize)
+            .write_volatile(addr as u32);
+        addrs
+            .card
+            .add(2 * index as usize + 1)
+            .write_volatile((addr >> 32) as u32);
+    }
 }
 
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
@@ -46,7 +113,7 @@ impl<B> Shifts<B> {
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
 pub(crate) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
@@ -57,7 +124,7 @@ pub(crate) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    held.store(u8::try_from(shift).unwrap_or(u8::MAX), Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -134,5 +201,26 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn view_addrs_write_lo_hi_and_skip_unchanged() {
+        use super::super::write_view_addr;
+        use super::ViewAddrs;
+        let mut mem = vec![0u32; luna_shader::emit::SLOT_VIEW_ADDR_COUNT as usize];
+        let ptr = mem.as_mut_ptr();
+        let addrs = ViewAddrs::new((), ptr);
+        write_view_addr(Some(&addrs), 3, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(unsafe { ptr.add(6).read_volatile() }, 0x9ABC_DEF0);
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 0x1234_5678);
+        // Unchanged address: the write is skipped (sentinel survives).
+        unsafe { ptr.add(6).write_volatile(0xDEAD_BEEF) };
+        write_view_addr(Some(&addrs), 3, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(unsafe { ptr.add(6).read_volatile() }, 0xDEAD_BEEF);
+        // Out-of-bounds index is a no-op; None table is a no-op.
+        write_view_addr(Some(&addrs), luna_shader::emit::SLOT_STRIDES_COUNT, 1);
+        write_view_addr(None::<&ViewAddrs>, 0, 1);
+        drop(addrs);
+        drop(mem);
     }
 }

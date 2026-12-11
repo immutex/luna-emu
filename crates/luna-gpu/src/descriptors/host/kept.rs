@@ -30,6 +30,7 @@ impl super::HostHeap {
             let sig = self.view_null_sig[index as usize].load(std::sync::atomic::Ordering::Relaxed);
             write_null(null_desc_of_sig(sig), self.cpu(index));
             self.set_shift(index, 0);
+            self.set_view_address(index, 0);
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, 0);
             self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);

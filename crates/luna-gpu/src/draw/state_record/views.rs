@@ -25,7 +25,7 @@ impl super::State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -48,7 +48,7 @@ impl super::State {
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of

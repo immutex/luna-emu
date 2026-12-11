@@ -51,7 +51,8 @@ use copies::{
 pub(crate) use copies::{CopyClass, CopyRef, CopyUp, copy_line, keep_small};
 use report::ON_EVERY_REPORT;
 pub(crate) use report::{
-    ALIVE, LISTS, MADE, PREPARING, fail, frame_thread, private_bytes, private_resident,
+    ALIVE, LISTS, MADE, PREPARING, commit_fields, fail, frame_thread, private_bytes,
+    private_resident, system_commit,
 };
 pub use report::{on_every_report, on_failure, on_frame_thread, on_report};
 mod buffers;
@@ -129,6 +130,12 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     pub(crate) queues: [ID3D12CommandQueue; 2],
+    /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
+    /// `UpdateTileMappings`, and swap-chain `Present` calls on
+    /// `queues[GRAPHICS]` across the title submission thread and the
+    /// frame-generation pacer thread (`dlssfg::Presenting::show`). Never
+    /// held across CPU preparation.
+    graphics_queue_lock: Mutex<()>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the

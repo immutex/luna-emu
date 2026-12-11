@@ -1,4 +1,5 @@
 use super::backtrans::*;
+use super::borderless::WM_APP_REFRESH_BORDERLESS;
 use super::sizes::*;
 use super::swapcfg::*;
 use super::winstate::*;
@@ -130,6 +131,18 @@ impl super::super::Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
+                    // The resize may have changed whether a borderless
+                    // window stays a pixel short: refresh it on the window
+                    // thread, never under the presenter's lock here.
+                    // SAFETY: a plain post to the swap chain's window.
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(p.hwnd),
+                            WM_APP_REFRESH_BORDERLESS,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -362,7 +375,7 @@ impl super::super::Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
                     crate::slfg::after_present();
                 }

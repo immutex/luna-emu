@@ -49,6 +49,7 @@ impl Drop for Kept {
                 resource,
             );
             super::super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+            super::super::host::write_view_addr(heap.view_addrs.as_deref(), self.staged.index, 0);
         }
     }
 }

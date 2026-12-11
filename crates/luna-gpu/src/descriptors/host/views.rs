@@ -94,6 +94,17 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// The title address a view's descriptor names, for [`HostHeap::set_view_address`]:
+/// the address a buffer view reads from ([`buffer_range`]), or the title
+/// address of the ray-tracing structure a view names
+/// ([`crate::bvh::structure_view`]); 0 for any other view.
+pub(crate) fn view_title_address(view: &View) -> u64 {
+    buffer_range(view)
+        .map(|(at, _)| at)
+        .or_else(|| crate::bvh::structure_view(view))
+        .unwrap_or(0)
+}
+
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
 ///

@@ -460,7 +460,7 @@ pub(super) fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 pub(super) fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<(u32, Vec<u64>)>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -471,20 +471,26 @@ pub(super) fn give_back<T>(
     let mut old = Vec::new();
     let mut guard = next.lock_or_poison();
     let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
-                continue;
+    let at = at as usize;
+    if at < end && at / 64 < guard.1.len() {
+        let mut count = 0u32;
+        for wi in at / 64..=(end - 1) / 64 {
+            let base_word = wi * 64;
+            let (lo, hi) = (base_word.max(at), (base_word + 64).min(end));
+            let mask = super::freerun::range_mask(lo, hi, base_word);
+            let mut taken = guard.1[wi] & mask;
+            while taken != 0 {
+                let idx = base_word + taken.trailing_zeros() as usize;
+                count += 1;
+                let index = (base as usize).saturating_add(idx);
+                if let Some(slot) = kept.get(index)
+                    && let Some(resource) = slot.lock_or_poison().take()
+                {
+                    old.push(resource);
+                }
+                taken &= taken - 1;
             }
-            count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock_or_poison().take()
-            {
-                old.push(resource);
-            }
-            *taken = false;
+            guard.1[wi] &= !mask;
         }
         given(count);
     }

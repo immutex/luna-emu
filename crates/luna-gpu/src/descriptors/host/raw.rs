@@ -40,6 +40,7 @@ impl super::HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_view_address(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -48,6 +49,7 @@ impl super::HostHeap {
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
+        self.set_view_address(index, 0);
         self.keep(index, None);
     }
 
@@ -95,6 +97,7 @@ impl super::HostHeap {
             )
         };
         self.set_shift(index, 0);
+        self.set_view_address(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -103,6 +106,7 @@ impl super::HostHeap {
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);
+        self.set_view_address(index, 0);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,

@@ -156,3 +156,119 @@ fn forgetting_a_heap_drops_only_that_heaps_picks() {
     drop(guard);
     forget_heap_at(kept);
 }
+
+#[test]
+fn recycled_clean_skips_redundant_clear_only_when_untouched() {
+    let mut state = Box::<State>::default();
+    state.set_pipeline(0x1234 as crate::object::This);
+    state.upload_block(0x1000, 64);
+    state.clear_for_recycle();
+    assert!(state.recycled_clean);
+    assert!(state.upload_blocks.is_empty());
+
+    // Inject a probe without calling `mark_used` to prove an untouched
+    // `reset()` genuinely skips the duplicate `clear()`.
+    state.upload_block(0x2000, 128);
+    state.reset(0x5678 as crate::object::This);
+    assert!(!state.recycled_clean);
+    assert_eq!(state.pipeline, 0x5678);
+    assert_eq!(state.upload_blocks.len(), 1);
+
+    // `mark_used()` must force a full `clear()` on the following `reset()`.
+    state.clear_for_recycle();
+    state.upload_block(0x3000, 64);
+    state.mark_used();
+    assert!(!state.recycled_clean);
+    state.reset(std::ptr::null());
+    assert!(!state.recycled_clean);
+    assert!(state.upload_blocks.is_empty());
+
+    // `tables_done()` must also clear `recycled_clean` so `tables_gone` is reset.
+    state.clear_for_recycle();
+    state.tables_done();
+    assert!(!state.recycled_clean);
+    assert!(state.tables_gone);
+    state.reset(std::ptr::null());
+    assert!(!state.tables_gone);
+}
+
+#[cfg(test)]
+mod table_word_tests {
+    use super::{
+        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word,
+        strip_table_word_shift, strip_table_words_shifts, table_word_slot,
+    };
+
+    #[test]
+    fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
+        let slot = 0x000A_BCDE;
+
+        // Raw buffer view shifts {0, 4, 8, 12} pack into bits 28..29.
+        assert_eq!(pack_shift_into_word(slot, 0), slot);
+        assert_eq!(pack_shift_into_word(slot, 4), slot | (1 << 28));
+        assert_eq!(pack_shift_into_word(slot, 8), slot | (2 << 28));
+        assert_eq!(pack_shift_into_word(slot, 12), slot | (3 << 28));
+
+        for shift in [0u32, 4, 8, 12] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed & luna_shader::emit::BYTES_IN_HEAP, 0);
+            assert_eq!(packed & (1 << 30), 0);
+            assert_eq!(table_word_slot(packed), slot);
+            assert_eq!(((packed & PACKED_SHIFT_MASK) >> 28) << 2, shift);
+            // Idempotent when re-packed with the same shift.
+            assert_eq!(pack_shift_into_word(packed, shift), packed);
+        }
+
+        // Never pack RTAS SHIFT_STRUCTURE (0x80), shifts > 12, or unaligned shifts.
+        for shift in [
+            1u32,
+            2,
+            3,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            16,
+            20,
+            luna_shader::emit::SHIFT_STRUCTURE,
+            255,
+            260,
+        ] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(
+                packed, slot,
+                "unexpected shift bits packed for shift {shift}"
+            );
+            assert_eq!(packed & PACKED_SHIFT_MASK, 0);
+            assert_eq!(table_word_slot(packed), slot);
+        }
+
+        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words must NEVER be altered, even when bits 28..29 are set in units.
+        let heap_word = luna_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        assert_eq!(pack_shift_into_word(heap_word, 0), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 4), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 8), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 12), heap_word);
+        assert_eq!(strip_table_word_shift(heap_word), heap_word);
+
+        // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
+        let mut table = vec![
+            pack_shift_into_word(123, 0),
+            pack_shift_into_word(456, 4),
+            pack_shift_into_word(789, 8),
+            pack_shift_into_word(999_999, 12),
+            heap_word,
+        ];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert!(!has_packed_shift(&table));
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
+
+        // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
+        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+}

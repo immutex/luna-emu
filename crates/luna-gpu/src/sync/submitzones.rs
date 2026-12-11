@@ -124,6 +124,34 @@ const NAMES: [&str; PLACES] = [
 static STAGE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static STAGE_CALLS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
+/// Our swap chain Present calls with frame generation since the last line,
+/// and of them those under [`CLOSE_PRESENT`] after the one before (#5697's
+/// measure for the pacer's even spacing).
+static PRESENT_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Two Presents closer than this share one refresh of a 60 Hz display, so
+/// one of the two pictures is not shown for a refresh of its own.
+const CLOSE_PRESENT: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Whether a Present at `at` came close after the one at `last`.
+fn close_present(last: Instant, at: Instant) -> bool {
+    at.saturating_duration_since(last) < CLOSE_PRESENT
+}
+
+/// With `LARP_CARD_TIMES`: frame generation called its swap chain's Present
+/// at `at` (on the title's thread or the pacer's).
+pub(crate) fn present_called(at: Instant) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(at);
+    PRESENT_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    if last.is_some_and(|last| close_present(last, at)) {
+        PRESENT_CALLS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -164,7 +192,17 @@ pub(crate) fn report(frames: f64) {
             rows.push((ms, calls as f64 / frames, NAMES[i]));
         }
     }
+    let [fg_calls, fg_close] = PRESENT_CALLS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64);
     if rows.is_empty() {
+        if fg_calls > 0.0 {
+            tracing::info!(
+                "frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before (LARP_CARD_TIMES)",
+                fg_calls / frames,
+                100.0 * fg_close / fg_calls
+            );
+        }
         return;
     }
     rows.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -173,8 +211,17 @@ pub(crate) fn report(frames: f64) {
         .map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})"))
         .collect();
     tracing::info!(
-        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}",
-        parts.join("; ")
+        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}{}",
+        parts.join("; "),
+        if fg_calls > 0.0 {
+            format!(
+                "; frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before",
+                fg_calls / frames,
+                100.0 * fg_close / fg_calls
+            )
+        } else {
+            String::new()
+        }
     );
 }
 
@@ -357,5 +404,19 @@ mod tests {
             before + 1,
             "inner stage started inside enter() must be closed on drop"
         );
+    }
+
+    #[test]
+    fn presents_under_4_ms_apart_are_close() {
+        let t = Instant::now();
+        assert!(close_present(t, t));
+        assert!(close_present(
+            t,
+            t + std::time::Duration::from_micros(3_999)
+        ));
+        assert!(!close_present(t, t + std::time::Duration::from_millis(4)));
+        assert!(!close_present(t, t + std::time::Duration::from_millis(17)));
+        // Out of order (two threads): not counted as apart.
+        assert!(close_present(t + std::time::Duration::from_millis(5), t));
     }
 }

@@ -384,6 +384,7 @@ impl super::HostHeap {
                 }
             }
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            self.set_view_address(index, view_title_address(&view));
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.

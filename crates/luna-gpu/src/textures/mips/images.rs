@@ -1,5 +1,6 @@
 use super::counts::*;
 use super::detile::*;
+use super::loaded::Land;
 use super::notes::*;
 use super::ops::*;
 use super::plan::*;
@@ -21,73 +22,96 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
     }
-    let got = with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
-                return None;
-            }
-        };
-        let texinfo = r.range.texinfo;
-        let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || {
-                format!("level_image({handle:#x}, {level}) of a mip handle")
-            });
-            return None;
-        };
-        if l.objects > 0 {
-            premise(READ_OBJECT, || {
-                format!(
-                    "level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object"
-                )
-            });
-            return None;
-        }
-        let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || {
-                format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")
-            });
-            return None;
-        };
-        let Some(plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || {
-                format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")
-            });
-            return None;
-        };
-        match &l.unsent {
-            Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!(
-                                "level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled"
-                            )
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+    let got = loop {
+        let looked = with_mips(|m| -> Result<Option<Got>, Arc<Land>> {
+            let r = match record(m, handle) {
+                Ok(r) => r,
+                Err(kind) => {
+                    premise(kind, || format!("level_image({handle:#x}, {level})"));
+                    return Ok(None);
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
-            }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || {
+            };
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                premise(OTHER_KIND, || {
+                    format!("level_image({handle:#x}, {level}) of a mip handle")
+                });
+                return Ok(None);
+            };
+            if l.objects > 0 {
+                premise(READ_OBJECT, || {
                     format!(
-                        "level {level} of loaded handle {handle:#x} asked for: it had no upload memory"
+                        "level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object"
                     )
                 });
-                None
+                return Ok(None);
+            }
+            let Some((_, shape, hosted)) = r.shown.clone() else {
+                premise(NOT_READ, || {
+                    format!(
+                        "level {level} of loaded handle {handle:#x} asked for: it has no texture"
+                    )
+                });
+                return Ok(None);
+            };
+            let Some(plan) = plan(&shape, &hosted, level) else {
+                premise(NOT_READ, || {
+                    format!(
+                        "level {level} of loaded handle {handle:#x} asked for: it does not hold it"
+                    )
+                });
+                return Ok(None);
+            };
+            // A deferred detile (`hand_out_loaded`) may still be running:
+            // take its landing out and wait for it outside the handles'
+            // lock, then look again.
+            if let Some(land) = l.landing.clone() {
+                return Err(land);
+            }
+            match &l.unsent {
+                Some(u) => {
+                    // Each piece where the detiling put it.
+                    let mut at = Vec::with_capacity(plan.parts.len());
+                    for &(sub, _) in &plan.parts {
+                        let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                            premise(NOT_READ, || {
+                                format!(
+                                    "level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled"
+                                )
+                            });
+                            return Ok(None);
+                        };
+                        at.push((sub, f));
+                    }
+                    // SAFETY: the upload memory's mapping holds each footprint
+                    // (the buffer is kept under the lock held here).
+                    let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
+                    add(IMAGES_UPLOAD, 1);
+                    Ok(Some(Got::Image(plan.image(bytes))))
+                }
+                None if l.sent => Ok(Some(Got::Card(hosted, plan))),
+                None => {
+                    premise(NOT_READ, || {
+                        format!(
+                            "level {level} of loaded handle {handle:#x} asked for: it had no upload memory"
+                        )
+                    });
+                    Ok(None)
+                }
+            }
+        });
+        match looked {
+            Ok(got) => break got,
+            Err(land) => {
+                // The wait is unbounded on purpose: a job always lands (its
+                // thread tells every end of every job — landed, skipped, or
+                // lost to a panic), and a timeout here would hand `None` to
+                // front-end readers that take a live shown handle's `None`
+                // as unreachable.
+                land.wait();
             }
         }
-    })?;
+    }?;
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
         Got::Card(hosted, plan) => (hosted, plan),

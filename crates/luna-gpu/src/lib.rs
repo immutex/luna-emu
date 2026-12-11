@@ -175,6 +175,7 @@ mod rt;
 mod safecopy;
 #[path = "device/sampler.rs"]
 mod sampler;
+mod sessionwatch;
 #[path = "shader/shader_cache.rs"]
 pub mod shader_cache;
 #[path = "shader/shader_replace.rs"]

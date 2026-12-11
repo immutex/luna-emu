@@ -27,6 +27,10 @@ pub fn on_alt_enter(switched: fn(bool)) {
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 pub(crate) const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 
+/// Refresh the composed-flip workaround after a successful buffer resize
+/// (posted from the resize path; handled on the window thread).
+pub(crate) const WM_APP_REFRESH_BORDERLESS: u32 = 0x8000 + 0x4E;
+
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
 /// no window is shown yet.
@@ -53,6 +57,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_REFRESH_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        refresh_borderless(HWND(hwnd));
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock_or_poison().is_none() {
             switch_borderless(HWND(hwnd));
@@ -227,21 +235,7 @@ pub(crate) fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            luna_core::config::env_var(name).is_some_and(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-            })
-        };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("NO_TEARING")
-            || env_on("BORDERLESS_COMPOSED");
-        let short = Borderless {
-            exact: env_on("BORDERLESS_EXACT"),
-            composed,
-            wine: on_wine(),
-        }
-        .stays_short();
+        let short = borderless_short(hwnd);
         let borderless_h = if short {
             (m.bottom - m.top).saturating_sub(1)
         } else {
@@ -274,5 +268,98 @@ pub(crate) fn switch_borderless(hwnd: HWND) {
             height = m.bottom - m.top,
             "Alt+Enter: the window covers its monitor, without a frame"
         );
+    }
+}
+
+/// Whether a borderless `hwnd` stays a pixel short of its monitor now:
+/// the swap chain exceeding its monitor (derived afresh from the
+/// published size, [`swap_chain_exceeds_monitor`]), or the env opt-ins,
+/// unless exact cover is asked or Wine runs ([`Borderless::stays_short`]).
+fn borderless_short(hwnd: HWND) -> bool {
+    let env_on = |name: &str| {
+        luna_core::config::env_var(name).is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    };
+    let composed =
+        swap_chain_exceeds_monitor(hwnd) || env_on("NO_TEARING") || env_on("BORDERLESS_COMPOSED");
+    Borderless {
+        exact: env_on("BORDERLESS_EXACT"),
+        composed,
+        wine: on_wine(),
+    }
+    .stays_short()
+}
+
+/// Update an already-borderless window if a resize changed whether it
+/// stays a pixel short. Preserves its stored placement and takes no
+/// presenter lock. On the window's thread ([`WM_APP_REFRESH_BORDERLESS`]).
+fn refresh_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let previous = WINDOWED
+        .lock_or_poison()
+        .as_ref()
+        .filter(|w| w.hwnd == hwnd.0 as usize)
+        .map(|w| w.topmost);
+    let Some(previous) = previous else {
+        return;
+    };
+    let short = borderless_short(hwnd);
+    if previous == short {
+        return;
+    }
+    // SAFETY: the window's own message thread. No window-state lock is held
+    // across Win32 calls, which may dispatch messages to this window.
+    unsafe {
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
+        {
+            return;
+        }
+        let m = monitor.rcMonitor;
+        let height = if short {
+            (m.bottom - m.top).saturating_sub(1)
+        } else {
+            m.bottom - m.top
+        };
+        let after = if short && GetForegroundWindow() == hwnd {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        if SetWindowPos(
+            hwnd,
+            Some(after),
+            m.left,
+            m.top,
+            m.right - m.left,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        )
+        .is_ok()
+            && let Some(w) = WINDOWED
+                .lock_or_poison()
+                .as_mut()
+                .filter(|w| w.hwnd == hwnd.0 as usize)
+        {
+            w.topmost = short;
+            tracing::info!(
+                width = m.right - m.left,
+                height,
+                short,
+                "borderless: updated after swap chain resize"
+            );
+        }
     }
 }

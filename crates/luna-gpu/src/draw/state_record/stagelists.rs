@@ -245,7 +245,8 @@ impl super::State {
                     }
                 }
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed {
                     slot,
                     source: Source::Table(at),
@@ -302,6 +303,9 @@ impl super::State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if t.replaced {
+                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed {
                     slot,
@@ -408,7 +412,7 @@ impl super::State {
                 };
                 crate::shows::listed(
                     list_words,
-                    |slot| host.cpu(slot).ptr,
+                    |word| host.cpu(table_word_slot(word)).ptr,
                     || program_of(self.pipeline, t),
                 );
             }

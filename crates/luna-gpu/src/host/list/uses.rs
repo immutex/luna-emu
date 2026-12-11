@@ -28,7 +28,24 @@ impl HostList {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
-        if crate::copyback::writes(legal) {
+        // A draw into the phone-camera photo target writes it even where
+        // the texture's bind flags do not name render-target use: its shape
+        // identifies it, as on the console (`crate::copyback`).
+        const RENDER_TARGET: u32 = 0x4;
+        let target = wanted & RENDER_TARGET != 0;
+        let written = crate::copyback::writes(legal);
+        let photo = (target || written) && crate::copyback::render_target_wanted(resource);
+        let phone_photo = target && photo;
+        if phone_photo {
+            crate::copyback::buffers::note_phone_photo(resource, copy);
+        }
+        if written || phone_photo {
+            // A write of the photo target is said by its address while the
+            // resource is live: the submission that carries it is found by
+            // that address later (`crate::copyback::photo_written`).
+            if photo {
+                crate::copyback::buffers::note_photo_write(resource as usize);
+            }
             self.deferred()
                 .wrote
                 .entry(resource as usize)

@@ -86,9 +86,11 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(
+/// is a host GPU, marking the draw state dirty unless `mark_used` is
+/// false (a reset that may skip a redundant clear on a recycled spare).
+fn with_state_raw(
     this: This,
+    mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     if this.is_null() {
@@ -104,9 +106,21 @@ pub(crate) fn with_state(
     let started = std::time::Instant::now();
     // SAFETY: disjoint from `host`; single-threaded per list while recording.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    if mark_used {
+        state.mark_used();
+    }
     f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -196,5 +210,6 @@ pub(crate) fn with_recording<R>(
     let host = unsafe { (*ptr).host.as_ref() }?;
     // SAFETY: disjoint field from `host`.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    state.mark_used();
     Some(f(host, state))
 }

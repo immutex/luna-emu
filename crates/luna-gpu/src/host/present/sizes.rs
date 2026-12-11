@@ -8,8 +8,50 @@ use super::*;
 /// window as on the whole screen. Set where the swap chain is made.
 pub(crate) static TEARING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-pub(crate) static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a swap chain of `size` exceeds a monitor of `monitor` in either
+/// axis (pure; [`swap_chain_exceeds_monitor`] derives both afresh).
+pub(crate) fn exceeds_monitor(size: (u32, u32), monitor: (u32, u32)) -> bool {
+    size.0 > monitor.0 || size.1 > monitor.1
+}
+
+/// Whether the swap chain (its published size, [`OUTPUT_SIZE`]) exceeds the
+/// monitor `hwnd` is on, in that monitor's own pixels: derived afresh at
+/// every call, so a monitor or size change since the swap chain was made
+/// is seen. False where the monitor cannot be read.
+pub(crate) fn swap_chain_exceeds_monitor(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    let (width, height) = ((size >> 32) as u32, size as u32);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; the previous thread DPI context is restored.
+    let known = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known =
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known
+    };
+    if !known {
+        return false;
+    }
+    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+    exceeds_monitor((width, height), (mw, mh))
+}
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
 pub(crate) static PRESENT_WINDOW: std::sync::atomic::AtomicIsize =
@@ -131,5 +173,26 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)
+    }
+}
+
+#[cfg(test)]
+mod exceeds_monitor_tests {
+    use super::exceeds_monitor;
+
+    #[test]
+    fn a_chain_exceeds_its_monitor_in_either_axis_only() {
+        assert!(!exceeds_monitor((2560, 1440), (2560, 1440)));
+        assert!(!exceeds_monitor((1920, 1080), (2560, 1440)));
+        assert!(
+            exceeds_monitor((3840, 2160), (2560, 1440)),
+            "both axes over"
+        );
+        assert!(exceeds_monitor((3440, 1440), (2560, 1440)), "width only");
+        assert!(exceeds_monitor((2560, 2160), (2560, 1440)), "height only");
+        assert!(
+            !exceeds_monitor((0, 0), (2560, 1440)),
+            "no chain published yet"
+        );
     }
 }

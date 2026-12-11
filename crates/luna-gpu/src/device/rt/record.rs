@@ -524,8 +524,13 @@ pub(super) fn record_jobs(
         .map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // have been read by a dispatch before it. The global flush only where
+    // that can be so (`pre_build_needs_global_uav`); the post-build
+    // buffer's transition always, when there is one.
+    let mut before = Vec::new();
+    if pre_build_needs_global_uav(passes, !writes.is_empty(), post.is_some()) {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(
             &p.resource,
@@ -533,8 +538,10 @@ pub(super) fn record_jobs(
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         ));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -576,7 +583,34 @@ pub(super) fn record_jobs(
             );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        if let Some(post) = &post {
+        // Targeted trailing barriers on the builds' destination buffers
+        // where they are known (`trailing_targeted_barriers_suffice`):
+        // the global flush only when none could be collected.
+        let dest_resources: Vec<ID3D12Resource> = {
+            let mut found: Vec<ID3D12Resource> = Vec::new();
+            if let Some(m) = map_read().as_ref() {
+                for (_, k, _) in &descs {
+                    if let Some(s) = m.get(&jobs[*k].dest) {
+                        push_unique_resource(&mut found, s.resource.clone(), |a, b| {
+                            a.as_raw() == b.as_raw()
+                        });
+                    }
+                }
+            }
+            found
+        };
+        if trailing_targeted_barriers_suffice(dest_resources.len()) {
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                dest_resources.iter().map(uav_barrier_for).collect();
+            if let Some(post) = &post {
+                barriers.push(transition(
+                    &post.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+            }
+            l4.ResourceBarrier(&barriers);
+        } else if let Some(post) = &post {
             l4.ResourceBarrier(&[
                 uav_barrier(),
                 transition(
@@ -585,9 +619,11 @@ pub(super) fn record_jobs(
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 ),
             ]);
-            l.keep(&post.resource);
         } else {
             l4.ResourceBarrier(&[uav_barrier()]);
+        }
+        if let Some(post) = &post {
+            l.keep(&post.resource);
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
@@ -599,6 +635,27 @@ pub(super) fn record_jobs(
     }
     drop(jobs);
     passes
+}
+
+/// Whether the global UAV barrier ahead of the builds and the position
+/// copies is needed (#5476 remainder): only what this recording wrote
+/// through UAVs (the decode/instance passes), what the copies read that
+/// shaders may have written (`writes`), or the post-build buffer's
+/// transition needs ordering a bare global flush would give; with none of
+/// them the builds read host copies brought up to date by copy operations
+/// (ordered by the queue, and by the title's barriers recorded ahead of
+/// this call), and the flush only stalls the queue.
+pub(super) fn pre_build_needs_global_uav(passes: bool, writes: bool, post: bool) -> bool {
+    passes || writes || post
+}
+
+/// Whether the targeted per-resource trailing barriers suffice in place of
+/// the global UAV flush after the builds (#5476 remainder): with at least
+/// one destination resource known, barriers on exactly those buffers (and
+/// the post-build transition, when there is one) order the builds' writes;
+/// with none known the global flush stays.
+pub(super) fn trailing_targeted_barriers_suffice(dest_resources: usize) -> bool {
+    dest_resources > 0
 }
 
 /// D3D12's (and the title's build descriptions') AS build flags.
@@ -720,11 +777,10 @@ pub(super) fn give_sizes(
                 .host_shape()
                 .1
                 .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                && !copied_uav
-                    .iter()
-                    .any(|r| r.as_raw() == copy.buffer.as_raw())
             {
-                copied_uav.push(copy.buffer.clone());
+                push_unique_resource(&mut copied_uav, copy.buffer.clone(), |a, b| {
+                    a.as_raw() == b.as_raw()
+                });
             }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
@@ -1065,6 +1121,27 @@ pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 
 #[cfg(test)]
 mod record_tests {
+    #[test]
+    fn pre_build_global_uav_only_where_uav_writes_precede_the_builds() {
+        use super::pre_build_needs_global_uav;
+        // Nothing of ours wrote through UAVs, no position copies, no post
+        // buffer: the builds read copy-uploaded host copies only.
+        assert!(!pre_build_needs_global_uav(false, false, false));
+        // Any one of the three keeps the flush.
+        assert!(pre_build_needs_global_uav(true, false, false));
+        assert!(pre_build_needs_global_uav(false, true, false));
+        assert!(pre_build_needs_global_uav(false, false, true));
+        assert!(pre_build_needs_global_uav(true, true, true));
+    }
+
+    #[test]
+    fn trailing_targeted_barriers_suffice_only_with_a_known_destination() {
+        use super::trailing_targeted_barriers_suffice;
+        assert!(!trailing_targeted_barriers_suffice(0));
+        assert!(trailing_targeted_barriers_suffice(1));
+        assert!(trailing_targeted_barriers_suffice(17));
+    }
+
     #[test]
     fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
         use super::batch_needs_barrier;

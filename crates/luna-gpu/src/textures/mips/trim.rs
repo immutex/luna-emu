@@ -33,7 +33,7 @@ pub(super) fn trim_goal(free: u64, kept: u64, asked: u64, floor: u64, v2: bool) 
 /// less) less the limit, so that the store never holds more of the room the
 /// reserve is for than it may hold at all; at least one heap ([`BLOCK`]:
 /// with a limit past the reserve, `LARP_KEPT_MIPS_MB`), at most the ask.
-/// `--card-budget 8704`: 544 - 255 = 289 MB; 9216: 576 - 256 = 320 MB.
+/// `--card-budget 8704`: 544 - 256 = 288 MB; 9216: 576 - 256 = 320 MB.
 ///
 /// [`BLOCK`]: crate::texheap::BLOCK
 pub(super) fn trim_floor(asked: u64, reserve: u64, limit: u64) -> u64 {

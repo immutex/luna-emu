@@ -36,6 +36,43 @@ pub(super) struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     pub(super) unsent: Option<Unsent>,
     pub(super) sent: bool,
+    /// Its detile is on the detile thread (`super::detile::send_detile`)
+    /// and has not landed: [`level_image`] waits for that landing (outside
+    /// the handles' lock) before it reads. None when the detile ran on the
+    /// placing thread, or once it has landed.
+    pub(super) landing: Option<Arc<Land>>,
+}
+
+/// A deferred detile's landing: its thread sets the flag once its job is
+/// over — landed, skipped, or lost to a panic — and every waiter is woken.
+/// A waiter takes its own `Arc` of this out of the record and waits
+/// without the handles' lock (`level_image`), so the record can go before
+/// the job does without a lost wake.
+pub(super) struct Land(std::sync::Mutex<bool>, std::sync::Condvar);
+
+impl Land {
+    pub(super) fn fresh() -> Self {
+        Land(std::sync::Mutex::new(false), std::sync::Condvar::new())
+    }
+
+    /// Tells the landing. Idempotent: the job's thread and its loop may
+    /// both tell it.
+    pub(super) fn land(&self) {
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.1.notify_all();
+    }
+
+    /// Waits for the landing. Unbounded on purpose: a detile always lands
+    /// (the thread signals every end of every job), and a timeout here
+    /// would hand `None` to front-end readers that take a live shown
+    /// handle's `None` as unreachable.
+    pub(super) fn wait(&self) {
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.

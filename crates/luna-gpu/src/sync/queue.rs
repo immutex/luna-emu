@@ -328,7 +328,18 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    // A submission that wrote the phone camera's photo is run and waited
+    // for, not sent ahead: the title's CPU reads the photo from title
+    // memory as soon as its submission returns (`crate::copyback`).
+    let photo = first > 0
+        && crate::copyback::photo_pending()
+        && crate::copyback::photo_written(
+            &lists[..first]
+                .iter()
+                .flat_map(|&l| crate::list::host_lists_of(l))
+                .collect::<Vec<_>>(),
+        );
+    if first > 0 && crate::host::late() && !photo {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
@@ -470,6 +481,7 @@ fn drain_held_with_value(
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    memory = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }
@@ -507,7 +519,14 @@ fn drain_held_with_value(
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
+                        // As at `submit_cut`: a held part that wrote the
+                        // phone camera's photo runs and is waited for.
+                        let photo = crate::copyback::photo_pending()
+                            && crate::copyback::photo_written(
+                                &order.iter().map(|&i| lists[i].host()).collect::<Vec<_>>(),
+                            );
                         if crate::host::late()
+                            && !photo
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
@@ -2149,6 +2168,17 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn now_reports_the_current_value() {
+        // Upstream #3575: the unmet-at-present warn names the memory value
+        // now there, beside what was waited for.
+        static WORD: AtomicU64 = AtomicU64::new(0x0000_0002_ABCD_0001);
+        let wait = crate::list::ValueWait::for_test(WORD.as_ptr() as u64, 7, 0, None);
+        assert_eq!(wait.now(), Some(0x0000_0002_ABCD_0001));
+        WORD.store(0x0000_0002_ABCD_0002, Ordering::Relaxed);
+        assert_eq!(wait.now(), Some(0x0000_0002_ABCD_0002));
     }
 
     #[test]

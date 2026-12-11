@@ -538,6 +538,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
+    /// on an untouched spare state can skip a redundant [`State::clear`].
+    recycled_clean: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -893,6 +896,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.stage_list_memo
             .iter_mut()
@@ -1233,6 +1237,67 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+}
+
+/// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
+/// `28..29` of a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word. Bit 31
+/// (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is unchanged; bit 30 is always 0.
+/// Translated shaders decode the shift from there (no `t253` load);
+/// replacement shaders get stripped words and keep reading `t253`.
+pub(super) const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
+/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` word (bits `0..27`).
+pub(super) const PACKED_SLOT_MASK: u32 = 0x0FFF_FFFF;
+
+#[inline]
+pub(super) fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
+    if word & luna_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    if shift != 0 && shift <= 12 && (shift & 3) == 0 {
+        slot | ((shift >> 2) << 28)
+    } else {
+        slot
+    }
+}
+
+#[inline]
+pub(super) fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+    if word & luna_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    pack_shift_into_word(slot, host.shift_of(slot))
+}
+
+/// The staged slot a table word names (its slot bits, packed shift off).
+#[inline]
+pub(super) fn table_word_slot(word: u32) -> u32 {
+    debug_assert_eq!(word & luna_shader::emit::BYTES_IN_HEAP, 0);
+    word & PACKED_SLOT_MASK
+}
+
+#[inline]
+pub(super) fn has_packed_shift(words: &[u32]) -> bool {
+    words
+        .iter()
+        .any(|&w| (w & luna_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
+}
+
+#[inline]
+pub(super) fn strip_table_word_shift(word: u32) -> u32 {
+    if word & luna_shader::emit::BYTES_IN_HEAP == 0 {
+        word & PACKED_SLOT_MASK
+    } else {
+        word
+    }
+}
+
+#[inline]
+pub(super) fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = strip_table_word_shift(*w);
+    }
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -1991,71 +2056,71 @@ impl State {
         // Diagnostic (sampled): an indirect record asking for an absurd
         // amount of work, the title's bytes and its host copy's side by
         // side — the level-change stall's dispatch counts. Said once per
-        // pipeline.
+        // pipeline, and one indirect in sixteen is examined: unexamined,
+        // this read the title and peeked at the copy on every indirect
+        // draw and re-warned every 30 frames per pipeline (8,066
+        // warnings in one logged run, the copy's words being a fed
+        // heap's GPU-written bytes the peek cannot judge).
         {
-            let mut words = [0u8; 16];
-            if crate::host::read_title(arguments as *const u8, &mut words) {
-                let w: [u32; 4] = std::array::from_fn(|i| {
-                    u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
-                });
-                let asked_of = |w: &[u32; 4]| -> u64 {
-                    match kind {
-                        DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
-                        DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
-                        _ => 0,
-                    }
-                };
-                let asked = asked_of(&w);
-                let mut copy_words = [0u8; 16];
-                let copy = crate::shadow::find(arguments, 16).map(|s| {
-                    let ok = s.peek(arguments, &mut copy_words);
-                    (
-                        ok,
-                        s.window(),
-                        s.owned(),
-                        s.fed(),
-                        s.uploaded(),
-                        s.taken(),
-                        s.span(),
-                    )
-                });
-                let cw: [u32; 4] = std::array::from_fn(|i| {
-                    u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
-                });
-                if asked > 1_000_000 || asked_of(&cw) > 1_000_000 {
-                    static SEEN: std::sync::Mutex<Vec<(String, u64)>> =
-                        std::sync::Mutex::new(Vec::new());
-                    let name = p
-                        .stages
-                        .first()
-                        .map(|s| s.shader.hash.clone())
-                        .unwrap_or_default();
-                    let frame = crate::frame::current();
-                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                    let full = seen.len() >= 512;
-                    let fresh = match seen.iter_mut().find(|(n, _)| *n == name) {
-                        Some((_, last)) if frame.saturating_sub(*last) > 30 => {
-                            *last = frame;
-                            true
+            static EXAMINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if EXAMINED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .is_multiple_of(16)
+            {
+                let mut words = [0u8; 16];
+                if crate::host::read_title(arguments as *const u8, &mut words) {
+                    let w: [u32; 4] = std::array::from_fn(|i| {
+                        u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
+                    });
+                    let asked_of = |w: &[u32; 4]| -> u64 {
+                        match kind {
+                            DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
+                            DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
+                            _ => 0,
                         }
-                        Some(_) => false,
-                        None if !full => {
-                            seen.push((name.clone(), frame));
-                            true
-                        }
-                        None => false,
                     };
-                    if fresh {
-                        drop(seen);
-                        tracing::warn!(
-                            kind,
-                            arguments = format_args!("{arguments:#x}"),
-                            title = ?w,
-                            copy = ?cw,
-                            copy_class = ?copy,
-                            pipeline = %name,
-                            "indirect: huge work asked"
-                        );
+                    let asked = asked_of(&w);
+                    let mut copy_words = [0u8; 16];
+                    let copy = crate::shadow::find(arguments, 16).map(|s| {
+                        let ok = s.peek(arguments, &mut copy_words);
+                        (
+                            ok,
+                            s.window(),
+                            s.owned(),
+                            s.fed(),
+                            s.uploaded(),
+                            s.taken(),
+                            s.span(),
+                        )
+                    });
+                    let cw: [u32; 4] = std::array::from_fn(|i| {
+                        u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
+                    });
+                    if asked > 1_000_000 || asked_of(&cw) > 1_000_000 {
+                        static SEEN: std::sync::Mutex<Vec<String>> =
+                            std::sync::Mutex::new(Vec::new());
+                        let name = p
+                            .stages
+                            .first()
+                            .map(|s| s.shader.hash.clone())
+                            .unwrap_or_default();
+                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        let fresh = seen.len() < 512 && !seen.contains(&name);
+                        if fresh {
+                            seen.push(name.clone());
+                        }
+                        if fresh {
+                            drop(seen);
+                            tracing::warn!(
+                                kind,
+                                arguments = format_args!("{arguments:#x}"),
+                                title = ?w,
+                                copy = ?cw,
+                                copy_class = ?copy,
+                                pipeline = %name,
+                                "indirect: huge work asked"
+                            );
+                        }
                     }
                 }
             }

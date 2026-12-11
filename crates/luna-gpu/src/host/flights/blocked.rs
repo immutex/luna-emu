@@ -226,3 +226,141 @@ pub(crate) fn stale_under_flights(runs: &[&HostList]) -> bool {
         .iter()
         .any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
 }
+
+#[cfg(test)]
+mod blocked_tests {
+    use super::*;
+
+    fn copy(dst: usize, src: usize, len: usize) -> Step {
+        Step::Copy(dst, src, len, crate::host::StepFrom::CopyRegion)
+    }
+
+    fn fill(src: usize, len: usize) -> Step {
+        Step::Fill(0, src, len, crate::host::StepFrom::FillTable)
+    }
+
+    /// `written`: one flight-written range [0x1000, 0x2000).
+    const W: &[(usize, usize)] = &[(0x1000, 0x2000)];
+
+    #[test]
+    fn nothing_written_blocks_nothing_even_a_run() {
+        let steps = vec![copy(0x1000, 0x1000, 0x100)];
+        assert_eq!(blocked_by_steps(&[], &[], &steps), None);
+        let steps = vec![Step::Run(Box::new(|| {}))];
+        assert_eq!(blocked_by_steps(&[], &[], &steps), None);
+        assert_eq!(touches(W, 0x2000, 0x1000), false); // empty range
+        assert_eq!(touches(W, 0x2000, 0x3000), false); // just past
+        assert_eq!(touches(W, 0x0000, 0x1000), false); // just before
+        assert_eq!(touches(W, 0x1FFF, 0x2000), true);
+    }
+
+    #[test]
+    fn a_copy_meeting_written_source_or_destination_is_a_read_block() {
+        // Source meets the flight's writes.
+        let steps = vec![copy(0x8000, 0x1800, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(15))));
+        // Destination meets them (the copy would land title bytes the
+        // flight overwrites, read off title memory).
+        let steps = vec![copy(0x1800, 0x8000, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(15))));
+        // Neither side meets them: no block.
+        let steps = vec![copy(0x8000, 0x9000, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), None);
+        // Zero-length copy at the boundary meets nothing.
+        let steps = vec![copy(0x1000, 0x1000, 0)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), None);
+    }
+
+    #[test]
+    fn fill_and_host_read_meeting_written_bytes_are_read_blocks() {
+        let steps = vec![fill(0x1800, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(16))));
+        let steps = vec![Step::HostRead(0x1800, 0x100, Box::new(|| {}))];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(16))));
+        let steps = vec![fill(0x8000, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), None);
+    }
+
+    #[test]
+    fn the_first_reading_step_names_the_reason() {
+        // Fill (16) ahead of copy (15): the fill's reason stands.
+        let steps = vec![fill(0x1800, 0x100), copy(0x1800, 0x8000, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(16))));
+        // Copy (15) ahead of fill (16): the copy's reason stands.
+        let steps = vec![copy(0x1800, 0x8000, 0x100), fill(0x1800, 0x100)];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(15))));
+    }
+
+    #[test]
+    fn a_run_step_outranks_an_earlier_read_block() {
+        // The precedence the settle elision depends on: a `Run` may write
+        // title memory anywhere, so WHY_RUN wins whatever came before it.
+        let steps = vec![copy(0x1800, 0x8000, 0x100), Step::Run(Box::new(|| {}))];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_RUN, None)));
+        let steps = vec![Step::Run(Box::new(|| {}))];
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_RUN, None)));
+        // Non-reading host work alone does not block.
+        let steps = vec![Step::Host(Box::new(|| {}))];
+        assert_eq!(blocked_by_steps(W, &[], &steps), None);
+    }
+
+    #[test]
+    fn touches_other_needs_another_owners_overlap_under_written() {
+        let by_copy = [
+            (7usize, 0x1000, 0x2000),
+            (9, 0x4000, 0x5000),
+            (0, 0x8000, 0x9000),
+        ];
+        // Own writes only: a refresh of copy 7 over them is not blocked.
+        assert!(!touches_other(W, &by_copy, 7, 0x1000, 0x2000));
+        // Another copy's writes under the refresh's range (the union in
+        // `written` covers it, said by copy 9's own range here).
+        let written = [(0x1000, 0x2000), (0x4000, 0x5000)];
+        assert!(touches_other(&written, &by_copy, 7, 0x4500, 0x4600));
+        // A read-back's writes (owner 0) block every copy.
+        let written = [(0x8000, 0x9000)];
+        assert!(touches_other(&written, &by_copy, 7, 0x8100, 0x8200));
+        assert!(!touches_other(&written, &by_copy, 0, 0x8100, 0x8200));
+        // by_copy overlap alone, nothing in `written` there: not blocked.
+        assert!(!touches_other(W, &by_copy, 7, 0x8300, 0x8400));
+        // Written overlap alone, no by_copy entry there: not blocked.
+        assert!(!touches_other(W, &[], 7, 0x1800, 0x1900));
+    }
+
+    #[test]
+    fn a_planned_copy_is_not_a_read_block() {
+        // Insert this step into the thread's plan (as `plan_card_order`
+        // would for a card copy): its overlap no longer blocks.
+        let steps = vec![copy(0x8000, 0x1800, 0x100)];
+        let at = &steps[0] as *const Step as usize;
+        PLANNED.with(|p| {
+            p.borrow_mut().insert(at, Planned::Wait(0, 0x1800, 0x1900));
+        });
+        let verdict = blocked_by_steps(W, &[], &steps);
+        PLANNED.with(|p| p.borrow_mut().clear());
+        assert_eq!(verdict, None);
+        // Without the plan entry the same step blocks (control).
+        assert_eq!(blocked_by_steps(W, &[], &steps), Some((WHY_READ, Some(15))));
+    }
+
+    #[test]
+    fn joins_merge_overlapping_and_touching_ranges_only() {
+        let mut ranges: Vec<(usize, usize)> = vec![(0x3000, 0x4000)];
+        join_ranges(
+            &mut ranges,
+            [(0x1000, 0x2000), (0x2000, 0x2800), (0x9000, 0x9000)],
+        );
+        assert_eq!(ranges, vec![(0x1000, 0x2800), (0x3000, 0x4000)]);
+
+        let mut by_copy: Vec<(usize, usize, usize)> = vec![(7, 0x1000, 0x2000)];
+        join_copy_ranges(
+            &mut by_copy,
+            [
+                (7, 0x2000, 0x2400),
+                (9, 0x1800, 0x2800),
+                (7, 0x9000, 0x9000),
+            ],
+        );
+        assert_eq!(by_copy, vec![(7, 0x1000, 0x2400), (9, 0x1800, 0x2800)]);
+    }
+}

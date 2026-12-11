@@ -46,7 +46,7 @@ pub(crate) use ahead::slow_asks;
 pub(crate) use ahead::{ask_ahead, ask_ahead_done, ask_once, ask_once_end};
 #[cfg(test)]
 pub(crate) use ask::asked;
-pub(crate) use ask::{asked_any, writes, writes_into, wrote};
+pub(crate) use ask::{asked_any, writes_into, wrote};
 pub(crate) use guardops::{read_only_why, views_mapped};
 pub(crate) use guards::locks_state;
 #[cfg(any(feature = "diagnostics", test))]

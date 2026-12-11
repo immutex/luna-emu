@@ -1174,7 +1174,7 @@ fn placed_3d_uav_infers_remaining_wsize_and_rejects_out_of_range_slices() {
 fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
     use std::sync::{Arc, Barrier};
     const ROUNDS: usize = 20_000;
-    let next = Arc::new(Mutex::new((0u32, vec![true])));
+    let next = Arc::new(Mutex::new((0u32, vec![1u64])));
     let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
     let barrier = Arc::new(Barrier::new(2));
     let releaser = {
@@ -1184,7 +1184,7 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
             for round in 0..ROUNDS {
                 // The slot is taken and keeps this round's old resource.
                 *kept[0].lock().unwrap() = Some(2 * round);
-                next.lock().unwrap().1[0] = true;
+                next.lock().unwrap().1[0] |= 1;
                 barrier.wait();
                 let mut count = 0;
                 retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
@@ -1202,8 +1202,8 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         // Take the slot as soon as it reads free, and keep a new resource.
         loop {
             let mut guard = next.lock().unwrap();
-            if !guard.1[0] {
-                guard.1[0] = true;
+            if guard.1[0] & 1 == 0 {
+                guard.1[0] |= 1;
                 break;
             }
             drop(guard);
@@ -1232,7 +1232,7 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
 /// the dynamic slots or one that overflows is cut where they end.
 #[test]
 fn give_back_counts_and_empties_only_taken_slots() {
-    let next = Mutex::new((0u32, vec![true, false, true, true]));
+    let next = Mutex::new((0u32, vec![0b1101u64]));
     let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
     let mut count = 0;
     let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
@@ -1242,7 +1242,7 @@ fn give_back_counts_and_empties_only_taken_slots() {
         Some(3),
         "a free slot keeps what it had"
     );
-    assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+    assert_eq!(next.lock().unwrap().1, [0b1000u64]);
     let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
     assert_eq!((count, old), (1, vec![5]));
     let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));

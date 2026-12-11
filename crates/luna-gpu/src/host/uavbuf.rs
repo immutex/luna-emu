@@ -134,6 +134,41 @@ impl super::Host {
         }
     }
 
+    /// A reserved (tiled) GPU-owned title buffer of `size` bytes
+    /// (`crate::poolheap::Where::Tiled`): its 64 KiB tiles are mapped to
+    /// the pool heap's tiles by the caller (`crate::poolheap::map`)
+    /// before any list that uses it runs.
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = crate::poolheap::reserved_desc(&crate::poolheap::buffer_desc(size.max(1)));
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a reserved buffer in 64 KiB tiles, mapped before use.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::residency::set_resource(
+                    &self.device,
+                    b,
+                    crate::residency::Priority::Elevated,
+                );
+                note_buffer("unordered access", b, size);
+            }),
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
     /// own in the card's memory, `lead + size` bytes, running to its end,

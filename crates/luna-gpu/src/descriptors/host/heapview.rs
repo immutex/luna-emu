@@ -110,6 +110,34 @@ impl super::HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    /// The shift in bytes currently recorded for host slot `slot` in this
+    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
+    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
+    /// `SHIFT_STRUCTURE` for acceleration-structure views).
+    #[inline]
+    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
+        self.shifts.as_ref().map_or(0, |s| s.1.held_shift(slot))
+    }
+
+    /// The GPU address of the table of view title addresses by host slot
+    /// (view heaps; see the field).
+    pub(crate) fn view_addrs_gpu(&self) -> Option<u64> {
+        self.view_addrs.as_ref().map(|s| s.0)
+    }
+
+    /// The table of view title addresses by host slot (see the field).
+    pub(crate) fn view_addrs_buffer(&self) -> Option<&ID3D12Resource> {
+        self.view_addrs.as_ref().map(|s| &s.1.buffer)
+    }
+
+    /// Host slot `index` now holds a view of the title buffer at `addr`
+    /// (0: no view, or none whose address a shader may read given the
+    /// view it was made from). Written with the slot's descriptor,
+    /// before any list that reads it is submitted.
+    pub(crate) fn set_view_address(&self, index: u32, addr: u64) {
+        write_view_addr(self.view_addrs.as_ref().map(|s| &*s.1), index, addr);
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)

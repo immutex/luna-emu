@@ -39,6 +39,19 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     pub(super) fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// [`View::of`], from what it reads of the dispatch: its two planes, its
+    /// field of view in radians and whether its depth is inverted
+    /// (upstream #4420's split, so tests and Streamline can ask without an
+    /// `Inputs`).
+    pub(super) fn of_dispatch(
+        camera: &Camera,
+        planes: [f32; 2],
+        dispatch_fov: f32,
+        depth_inverted: bool,
+    ) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -78,11 +91,11 @@ impl View {
         }
         // The dispatch's planes and field of view come from this record.
         let (least, most) = (
-            f64::from(inputs.planes[0].min(inputs.planes[1])),
-            f64::from(inputs.planes[0].max(inputs.planes[1])),
+            f64::from(planes[0].min(planes[1])),
+            f64::from(planes[0].max(planes[1])),
         );
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -101,7 +114,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))

@@ -142,18 +142,19 @@ impl ReadSettle {
 pub(crate) const SWEEP_SETTLE_MS: u64 = 5000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
-/// `by_copy`) as they were last changed, written under the line's lock
-/// ([`in_air_changed`]): the recording threads ask at every constant view,
-/// and do not wait for the line or for each other.
+/// `by_copy`) as they were last changed, published as one immutable
+/// snapshot ([`in_air_changed`], under the line's lock): the recording
+/// threads ask at every constant view, clone the `Arc` under a brief
+/// read, and scan it unlocked, instead of holding the lock per check.
 #[allow(clippy::type_complexity)]
-pub(crate) static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
+pub(crate) static IN_AIR: std::sync::LazyLock<
+    std::sync::RwLock<std::sync::Arc<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(std::sync::Arc::new((Vec::new(), Vec::new())))
+});
 
 /// The line's `written` and `by_copy` are these now.
 pub(crate) fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    let mut now = IN_AIR.write_or_poison();
-    now.0.clear();
-    now.0.extend_from_slice(written);
-    now.1.clear();
-    now.1.extend_from_slice(by_copy);
+    let snap = std::sync::Arc::new((written.to_vec(), by_copy.to_vec()));
+    *IN_AIR.write_or_poison() = snap;
 }

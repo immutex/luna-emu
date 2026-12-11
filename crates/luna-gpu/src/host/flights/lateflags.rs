@@ -3,10 +3,27 @@ use super::readsettle::*;
 use super::relaymark::*;
 use super::*;
 
+/// The flights-in-the-air snapshot now ([`IN_AIR`]): cloned under a brief
+/// read, scanned unlocked by the caller.
+#[allow(clippy::type_complexity)]
+fn air_snapshot() -> std::sync::Arc<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> {
+    IN_AIR.read_or_poison().clone()
+}
+
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
-    touches(&IN_AIR.read_or_poison().0, from, to)
+    let snap = air_snapshot();
+    touches(&snap.0, from, to)
+}
+
+/// Whether every entry of `by_copy` overlapping `[from, to)` belongs to
+/// `owner` (pure form of [`flights_write_only`]).
+fn write_only_by(by_copy: &[(usize, usize, usize)], owner: usize, from: usize, to: usize) -> bool {
+    by_copy
+        .iter()
+        .filter(|&&(_, a, b)| a < to && from < b)
+        .all(|&(o, _, _)| o == owner)
 }
 
 /// Whether what flights in the air may write of title memory `[from, to)`
@@ -15,11 +32,33 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
-    let now = IN_AIR.read_or_poison();
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    let snap = air_snapshot();
+    write_only_by(&snap.1, owner, from, to)
+}
+
+#[cfg(test)]
+mod air_snapshot_tests {
+    use super::write_only_by;
+
+    #[test]
+    fn only_the_owners_writes_may_overlap() {
+        let by_copy = [
+            (7usize, 0x1000, 0x2000),
+            (7, 0x3000, 0x4000),
+            (9, 0x1800, 0x2800),
+        ];
+        // No overlap: vacuously only this copy's.
+        assert!(write_only_by(&by_copy, 7, 0x5000, 0x6000));
+        assert!(write_only_by(&[], 7, 0x1000, 0x2000));
+        // Overlapping only its own ranges.
+        assert!(write_only_by(&by_copy, 7, 0x3000, 0x4000));
+        assert!(write_only_by(&by_copy, 7, 0x2800, 0x3000)); // touches at edges only
+        // Another copy's range overlaps.
+        assert!(!write_only_by(&by_copy, 7, 0x1800, 0x1900));
+        assert!(!write_only_by(&by_copy, 9, 0x1000, 0x2000));
+        // A read-back (owner 0) is another's write.
+        assert!(!write_only_by(&[(0usize, 0, 0x100)], 7, 0, 0x100));
+    }
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root

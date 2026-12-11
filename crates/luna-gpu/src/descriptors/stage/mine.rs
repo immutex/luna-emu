@@ -28,7 +28,10 @@ pub(super) struct Mine {
     pub(super) heap_told: u64,
 }
 
-pub(super) static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+/// Every thread's own, weakly: a dead thread's `Mine` drops with its
+/// thread-local (returning its unused staging slots, [`Mine::drop`]), and
+/// [`sweep`] prunes its entry here instead of keeping it for the run.
+pub(super) static MINES: Mutex<Vec<std::sync::Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -41,7 +44,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock_or_poison().push(mine.clone());
+        MINES.lock_or_poison().push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -109,6 +112,11 @@ impl Mine {
             return Err(Got::Refused(view));
         };
         super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        super::super::host::write_view_addr(
+            heap.view_addrs.as_deref(),
+            heap.base + slot,
+            super::super::host::view_title_address(&view),
+        );
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -176,6 +184,28 @@ impl Mine {
             self.slots.extend(first..first + BLOCK);
         }
         self.slots.pop()
+    }
+}
+
+impl Drop for Mine {
+    /// The thread is gone (its thread-local was the last strong reference;
+    /// [`MINES`] holds only a weak one): its unused staging slots go back
+    /// to the heap's free list (up to a block per dead thread, leaked for
+    /// the run before). They hold no view any record names — a slot is
+    /// popped only to make one, and a refused making pushes it back for
+    /// reuse as-is — so no live list can read them; the field drop after
+    /// this body ends the thread's set through [`retire`] as before.
+    fn drop(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        if slots.is_empty() {
+            return;
+        }
+        let Some(heap) = heap() else { return };
+        for &slot in &slots {
+            super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::super::host::write_view_addr(heap.view_addrs.as_deref(), heap.base + slot, 0);
+        }
+        heap.free.lock_or_poison().extend(slots);
     }
 }
 

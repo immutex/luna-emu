@@ -98,11 +98,10 @@ pub(super) fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// Like [`asked`], but scans the covered journal range in place with zero heap
-/// allocation and short-circuits on the first matching page.
+/// Whether any page written in `[start, end)` matches `pred`, from the
+/// journal alone, if the submission's ahead asking covers the range
+/// ([`ask_ahead`], [`ask_once`]): zero allocation, short-circuiting on the
+/// first matching page. `None` if the kernel would have to be asked.
 pub(crate) fn asked_any(
     start: usize,
     end: usize,
@@ -129,17 +128,6 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
                 .collect(),
         )
     })
-}
-
-/// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    let mut out = Vec::new();
-    let now = writes_into(start, end, &mut out)?;
-    Some((now, out))
 }
 
 /// Like [`writes`], reusing `out` to avoid per-refresh heap allocations across

@@ -587,10 +587,100 @@ pub(super) fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// Merges the sorted slot lists `written` and `rest` into `out_slots`
+/// (sorted, deduplicated), with `out_flags[i]` holding whether that slot
+/// was written / named by a memory change: the three-pointer walk that
+/// replaces per-slot binary searches over both lists in the heap pass.
+/// Lists must be sorted; repeats within one list are skipped.
+pub(super) fn merge_walk(
+    written: &[u32],
+    rest: &[u32],
+    changed: &[u32],
+    out_slots: &mut Vec<u32>,
+    out_flags: &mut Vec<(bool, bool)>,
+) {
+    out_slots.clear();
+    out_flags.clear();
+    let distinct = |list: &[u32], at: &mut usize| -> Option<u32> {
+        let v = *list.get(*at)?;
+        while list.get(*at) == Some(&v) {
+            *at += 1;
+        }
+        Some(v)
+    };
+    let (mut wi, mut ri, mut ci) = (0, 0, 0);
+    let (mut w, mut r) = (distinct(written, &mut wi), distinct(rest, &mut ri));
+    let mut c = distinct(changed, &mut ci);
+    while w.is_some() || r.is_some() {
+        let slot = match (w, r) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => unreachable!(),
+        };
+        let was_written = w == Some(slot);
+        if was_written {
+            w = distinct(written, &mut wi);
+        }
+        if r == Some(slot) {
+            r = distinct(rest, &mut ri);
+        }
+        while c.is_some_and(|x| x < slot) {
+            c = distinct(changed, &mut ci);
+        }
+        let named_by_change = c == Some(slot);
+        if named_by_change {
+            c = distinct(changed, &mut ci);
+        }
+        out_slots.push(slot);
+        out_flags.push((was_written, named_by_change));
+    }
+}
+
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
 pub(super) fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // The first that ends past `start`: they are apart, so in order by
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
+}
+
+#[cfg(test)]
+mod merge_walk_tests {
+    use super::merge_walk;
+
+    #[test]
+    fn merge_walk_matches_sort_dedup_and_binary_search_flags() {
+        // Deterministic pseudo-random sorted lists, with repeats.
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % 300
+        };
+        for _ in 0..200 {
+            let mut written: Vec<u32> = (0..next() % 60).map(|_| next()).collect();
+            let mut rest: Vec<u32> = (0..next() % 60).map(|_| next()).collect();
+            let mut changed: Vec<u32> = (0..next() % 40).map(|_| next()).collect();
+            written.sort_unstable();
+            rest.sort_unstable();
+            changed.sort_unstable();
+            let (mut slots, mut flags) = (vec![9u32; 3], vec![(true, true)]);
+            merge_walk(&written, &rest, &changed, &mut slots, &mut flags);
+            let mut expected = written.clone();
+            expected.extend(rest.iter().copied());
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(slots, expected);
+            assert_eq!(flags.len(), expected.len());
+            for (slot, &(was, named)) in expected.iter().zip(&flags) {
+                assert_eq!(was, written.binary_search(slot).is_ok(), "slot {slot}");
+                assert_eq!(named, changed.binary_search(slot).is_ok(), "slot {slot}");
+            }
+        }
+        let (mut slots, mut flags) = (Vec::new(), Vec::new());
+        merge_walk(&[], &[], &[], &mut slots, &mut flags);
+        assert!(slots.is_empty() && flags.is_empty());
+    }
 }

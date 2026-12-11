@@ -425,8 +425,9 @@ pub(crate) fn released(at: usize, len: usize) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// what it holds until `list` is reset. `None` before [`Ready`] is made, and for a top level
+/// in the title's structure memory whose first build has not been recorded yet: the dispatch
+/// is dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -488,9 +489,56 @@ pub(crate) fn structure(
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory whose first build has not
+    // been recorded yet: the dispatch is dropped until it has been, not
+    // bound to the empty one. With a warm driver cache the title's first
+    // builds are recorded before the first dispatches that trace them, and
+    // no such view is bound to the empty one. With a cold cache (the driver
+    // making pipelines as they are first used) the builds are recorded
+    // seconds later, and a program that traces the empty top level there
+    // never ends: 3592426e3e9142d8 (Primary_GatherVBuffer_WithFar), the first
+    // world frames after a driver cache rebuild, device removed
+    // 0x887A0006. One frame's dispatches are dropped. A view of an address
+    // outside that memory still gets the empty one.
+    if let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t)) {
+        count(hash, P_DROPPED);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                hash,
+                title = format_args!("{t:#x}"),
+                "host ray tracing: a program traces a top level the title has not built yet: its dispatches are \
+                 dropped until the first build is recorded (not given the empty one)"
+            );
+        });
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`],
+/// named by its card address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&gpu, block)| at < gpu + block.width)
+}
+
+#[cfg(test)]
+mod structure_memory_tests {
+    use super::in_structure_memory;
+
+    #[test]
+    fn empty_structure_memory_contains_no_address() {
+        // No blocks are made in a test process that never built RT structures:
+        // every address is outside the title's structure memory.
+        assert!(!in_structure_memory(0));
+        assert!(!in_structure_memory(0x0000_0001_0000_0000));
+    }
 }
 
 // ---- the prebuilt structures' buffers ----

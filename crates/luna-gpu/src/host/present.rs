@@ -42,8 +42,8 @@ pub(crate) use sizes::frames_generated;
 pub(crate) use sizes::present_flags;
 #[cfg(any(feature = "diagnostics", test))]
 pub(super) use sizes::{
-    OUTPUT_SIZE, OVERSIZED_SWAPCHAIN, PRESENT_WINDOW, TEARING, client_size, downscaled,
-    oversized_generation_warning, swap_chain_flags,
+    OUTPUT_SIZE, PRESENT_WINDOW, TEARING, client_size, downscaled, exceeds_monitor,
+    oversized_generation_warning, swap_chain_exceeds_monitor, swap_chain_flags,
 };
 pub(crate) use swapcfg::swap_format;
 #[cfg(any(feature = "diagnostics", test))]

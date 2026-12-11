@@ -281,7 +281,7 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
             fail(format_args!(
                 "a host queue could not be told to wait for the copy queue ({e})"
             ));
@@ -302,7 +302,9 @@ impl Host {
         let mut state = clock.state.lock_or_poison();
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
+        let _ = self.with_queue(queue, |q| unsafe {
+            q.Signal(&clock.fences[queue], state.sent[queue])
+        });
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -720,8 +722,10 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS]
-                            .ExecuteCommandLists(&[Some(list.cast()?)]);
+                        let cmd: ID3D12CommandList = list.cast()?;
+                        self.with_queue(crate::queues::GRAPHICS, |q| {
+                            q.ExecuteCommandLists(&[Some(cmd)])
+                        });
                         Ok(())
                     })?;
                     Ok(())
@@ -763,8 +767,10 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS]
-                            .ExecuteCommandLists(&[Some(list.cast()?)]);
+                        let cmd: ID3D12CommandList = list.cast()?;
+                        self.with_queue(crate::queues::GRAPHICS, |q| {
+                            q.ExecuteCommandLists(&[Some(cmd)])
+                        });
                         Ok(())
                     })?;
                     Ok(())
@@ -1075,9 +1081,13 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
-                let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                self.with_queue(
+                    crate::queues::GRAPHICS,
+                    |graphics| -> windows::core::Result<()> {
+                        graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                        graphics.Signal(fence, sent)
+                    },
+                )?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = luna_tracy::zone!("wait: the card (a level read back)");
@@ -1243,14 +1253,18 @@ impl Host {
                 // go behind it ([`Host::behind_fetch`]), so it never reads
                 // a piece a later flight is writing.
                 let order = QUEUE_ORDER.lock_or_poison();
-                let graphics = &self.queues[crate::queues::GRAPHICS];
                 self.order(
                     crate::queues::GRAPHICS,
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
-                graphics.Signal(&fence, sent)?;
+                self.with_queue(
+                    crate::queues::GRAPHICS,
+                    |graphics| -> windows::core::Result<()> {
+                        graphics.ExecuteCommandLists(&lists);
+                        graphics.Signal(&fence, sent)
+                    },
+                )?;
                 {
                     let mut mark = RELAY_FETCH.lock_or_poison();
                     let told = mark.as_ref().map_or(0, |m| m.told);
@@ -1728,7 +1742,10 @@ impl Host {
                         );
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let cmd: ID3D12CommandList = list.cast()?;
+                    self.with_queue(crate::queues::GRAPHICS, |q| {
+                        q.ExecuteCommandLists(&[Some(cmd)])
+                    });
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;

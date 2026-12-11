@@ -48,7 +48,12 @@ pub(super) const NOT_INDEXED: usize = 40;
 pub(super) const CHECK_COMPARED: usize = 41;
 pub(super) const CHECK_DIFFERENT: usize = 42;
 pub(super) const CHECK_UNCOMPARED: usize = 43;
-pub(super) const COUNTS: usize = 44;
+/// Loaded detiles handed to the detile thread (`super::detile::send_detile`).
+pub(super) const DETILE_DEFERRED: usize = 44;
+/// Loaded detiles that stayed on the placing thread (over budget, no
+/// thread, or a failed hand-off).
+pub(super) const DETILE_FALLBACK: usize = 45;
+pub(super) const COUNTS: usize = 46;
 
 pub(super) static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 

@@ -295,18 +295,20 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(from);
+            self.present(host, from);
         }
     }
 
-    pub(super) fn present(&self, from: ShowFrom) {
+    pub(super) fn present(&self, host: &Host, from: ShowFrom) {
         let _zone = luna_tracy::zone!("frame generation: swap chain Present");
-        let flags = crate::host::present_flags();
+        crate::submitzones::present_called(Instant::now());
         let result = {
             let _timed = matches!(from, ShowFrom::Pacer)
                 .then(|| framewaits::present_part(PresentPart::PacerPresent));
-            // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-            unsafe { self.swap_chain.Present(0, flags) }
+            // Serialize Present against concurrent GRAPHICS queue submissions
+            // (`Host::graphics_queue_lock`) to avoid driver-internal queue
+            // races (`nvwgf2umx.dll` crash #4785 / #2568).
+            host.present_swap_chain(&self.swap_chain)
         };
         if crate::host::presented(result) {
             PRESENTED.fetch_add(1, Relaxed);

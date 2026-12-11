@@ -1,8 +1,10 @@
 use super::consts::*;
 use super::generator::*;
+use super::giveup::*;
 use super::inputs::*;
 use super::lists::*;
 use super::running::*;
+use super::versions::*;
 use super::view::*;
 use super::*;
 
@@ -138,12 +140,33 @@ pub(super) fn make_ngx(
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature {
         handle: handle as usize,
         params: params as usize,
     })
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run (#4418), where other
+/// refusals are kept for the pictures they were for, as other ones may be made.
+pub(super) fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -303,6 +326,25 @@ pub(super) fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: 
 /// `result`.
 pub(super) fn evaluation_failure(result: u32) -> String {
     format!("an evaluation returned {}", result_text(result))
+}
+
+#[cfg(test)]
+#[test]
+pub(super) fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+    for (result, name) in [
+        (0xBAD0_0001, "FeatureNotSupported"),
+        (0xBAD0_0004, "FeatureNotFound"),
+    ] {
+        assert!(refused_at_any_size(result), "{name}");
+        assert!(
+            result_text(result).contains(&format!("({name}: ")),
+            "{name}"
+        );
+    }
+    // A success, and refusals of a picture's size, format or memory.
+    for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+        assert!(!refused_at_any_size(result), "{}", result_text(result));
+    }
 }
 
 #[cfg(test)]

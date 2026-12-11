@@ -409,6 +409,11 @@ pub(super) fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let resource = match super::super::host::make(&view, at) {
         Some((resource, shift)) => {
             super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+            super::super::host::write_view_addr(
+                heap.view_addrs.as_deref(),
+                heap.base + slot,
+                super::super::host::view_title_address(&view),
+            );
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -420,6 +425,11 @@ pub(super) fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         None if null => {
             super::super::host::null_for(&view, at);
             super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::super::host::write_view_addr(
+                heap.view_addrs.as_deref(),
+                heap.base + slot,
+                super::super::host::view_title_address(&view),
+            );
             None
         }
         None => {

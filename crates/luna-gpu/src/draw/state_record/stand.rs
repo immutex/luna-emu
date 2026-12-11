@@ -1,5 +1,156 @@
 use super::*;
 
+/// Whether `LARP_SHARED_TABLES` (`LUNA_SHARED_TABLES`) opts in: `1`, `on`
+/// or `true`; anything else (unset included) is off. Experimental, off by
+/// default until an A/B shows a gain with no visual corruption, then
+/// promoted to default-on or removed (docs/environment-variables.md).
+#[inline]
+fn opt_shared_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = shared_tables_opt_in(luna_core::config::env_var("SHARED_TABLES").as_deref());
+        tracing::info!(
+            on,
+            "perf: inter-list shared persistent table cache (LARP_SHARED_TABLES)"
+        );
+        on
+    })
+}
+
+fn shared_tables_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Immutable snapshot of a persistent descriptor table (`Described::Persistent`)
+/// shared across command lists and recording threads (`LARP_SHARED_TABLES`,
+/// upstream #5402).
+///
+/// Only tables whose entries are all `Own::None` (global staged slots or
+/// `title_null`) and that have no `bytes` (`bytes_word`) entries are cached.
+/// Non-null entries are marked `OWED` (`Lasts::Counts`) so each receiving
+/// `HostList` still runs `read_entry` on the entries its own stage reads.
+struct SharedTable {
+    writes: u64,
+    moved: u64,
+    in_heap: u32,
+    count: u32,
+    entries: Vec<u32>,
+    owing: Vec<u64>,
+    owed: u32,
+    at: Vec<u16>,
+    words: Vec<u32>,
+}
+
+impl SharedTable {
+    fn from_built(
+        built: &Built,
+        writes: u64,
+        moved: u64,
+        in_heap: u32,
+        title_null: u32,
+    ) -> Option<Self> {
+        if !built.made
+            || !built.bytes.is_empty()
+            || built.entries.iter().any(|&e| Own::of(e) != Own::None)
+        {
+            return None;
+        }
+        let mut entries = built.entries.clone();
+        let mut owing = vec![0u64; built.words.len().div_ceil(64)];
+        let mut owed = 0u32;
+        // A null word in the heap is a slot whose constant or view was not
+        // there at this build (`State::list_entry`): another list's build
+        // may find it, and nothing that `matches` reads moves when it
+        // comes. Such a table is not shared; only the null of a slot past
+        // the heap (`in_heap`), which stays null while `in_heap` does, is.
+        if built.entries.iter().any(|&e| {
+            let k = e & crate::tablefill::INDEX;
+            k < in_heap && built.words.get(k as usize).copied() == Some(title_null)
+        }) {
+            return None;
+        }
+        for e in &mut entries {
+            let k = (*e & crate::tablefill::INDEX) as usize;
+            if built.words.get(k).copied() == Some(title_null) {
+                *e = (*e & !(OWED | 3 << LASTS_SHIFT)) | (Lasts::List as u32) << LASTS_SHIFT;
+            } else {
+                *e = (*e & !(3 << LASTS_SHIFT)) | OWED | (Lasts::Counts as u32) << LASTS_SHIFT;
+                if let Some(w) = owing.get_mut(k / 64) {
+                    *w |= 1 << (k % 64);
+                    owed += 1;
+                }
+            }
+        }
+        Some(Self {
+            writes,
+            moved,
+            in_heap,
+            count: built.count,
+            entries,
+            owing,
+            owed,
+            at: built.at.clone(),
+            words: built.words.clone(),
+        })
+    }
+
+    fn matches(&self, writes: u64, moved: u64, in_heap: u32) -> bool {
+        self.writes == writes && self.moved == moved && self.in_heap == in_heap
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_to(
+        &self,
+        built: &mut Built,
+        writes: u64,
+        part: u64,
+        list_id: u64,
+        live: u64,
+        heap: usize,
+        now: Counts,
+    ) {
+        built.entries.clear();
+        built.entries.extend_from_slice(&self.entries);
+        built.owing.clear();
+        built.owing.extend_from_slice(&self.owing);
+        built.owed = self.owed;
+        built.at.clear();
+        built.at.extend_from_slice(&self.at);
+        built.words.clear();
+        built.words.extend_from_slice(&self.words);
+        built.bytes.clear();
+        built.before.clear();
+        built.before_bytes.clear();
+        built.records.clear();
+        built.found.clear();
+        built.prior = false;
+        built.layout = 0;
+        built.count = self.count;
+        built.part = part;
+        built.list = list_id;
+        built.live = live;
+        built.heap = heap;
+        built.writes = writes;
+        built.counts = now;
+        built.made = true;
+    }
+}
+
+/// Most persistent tables the shared cache keeps before it is emptied whole
+/// (each is built again at a miss).
+const SHARED_TABLES_MOST: usize = 4096;
+
+type SharedTableMap = std::collections::HashMap<(usize, u64, u32), std::sync::Arc<SharedTable>>;
+
+fn shared_tables() -> &'static std::sync::RwLock<SharedTableMap> {
+    static CACHE: std::sync::LazyLock<std::sync::RwLock<SharedTableMap>> =
+        std::sync::LazyLock::new(Default::default);
+    &CACHE
+}
+
 impl super::State {
     /// Makes `built` the list of the view table at `table`, descriptor
     /// `first` of `heap`, as `described` lays it out, for a bind by a stage
@@ -44,7 +195,47 @@ impl super::State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
-        if !stands {
+        let persistent_idx = match described {
+            Described::Persistent(i) => Some(i),
+            _ => None,
+        };
+        // A persistent table another list built from the same words
+        // (`LARP_SHARED_TABLES`): its words are taken where they still name
+        // the same staged slots for this list. The cache's read lock is
+        // held only for the lookup; the word check runs unlocked.
+        let shared = match persistent_idx {
+            Some(i) if !stands && staged_here && opt_shared_tables() => {
+                let cache = shared_tables().read().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .get(&(heap_key, table, i))
+                    .filter(|s| s.matches(writes, now.moved, in_heap))
+                    .cloned()
+            }
+            _ => None,
+        };
+        let shared_hit = if let Some(shared) = shared
+            && self.shared_words_stand(&shared, host.title_null(), title, handle)
+        {
+            shared.apply_to(
+                built,
+                writes,
+                self.part,
+                list.id(),
+                self.live.serial(),
+                heap_key,
+                now,
+            );
+            let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset) = place;
+            tablefill::add(N::Found, 1);
+            true
+        } else {
+            false
+        };
+        if !stands && !shared_hit {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -165,7 +356,7 @@ impl super::State {
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
                     Some(old) if Own::of(old) != Own::Place => {
-                        Some((Own::of(old), built.words[k as usize]))
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
                     }
                     _ => None,
                 };
@@ -217,6 +408,20 @@ impl super::State {
             );
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
+            if let Some(i) = persistent_idx
+                && staged_here
+                && opt_shared_tables()
+                && tablefill::writes(i) == writes
+                && crate::descriptor::stage::moved() == now.moved
+                && let Some(shared) =
+                    SharedTable::from_built(built, writes, now.moved, in_heap, host.title_null())
+            {
+                let mut cache = shared_tables().write().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= SHARED_TABLES_MOST && !cache.contains_key(&(heap_key, table, i)) {
+                    cache.clear();
+                }
+                cache.insert((heap_key, table, i), std::sync::Arc::new(shared));
+            }
             if !from_before {
                 return Some(());
             }
@@ -242,7 +447,8 @@ impl super::State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let slot_raw = title(k).map(|_| crate::descriptor::RawSlot::read(handle(k)));
                 let staged = slot_raw.and_then(|r| r.staged_record());
@@ -355,5 +561,156 @@ impl super::State {
             tablefill::add(N::WorkedEntries, worked);
         }
         Some(())
+    }
+
+    /// Whether the words of `shared`, built by another list, name for this
+    /// state the slots they named for that one: every word but the null
+    /// slot is the staged slot `stage::find_named` gives now, under this
+    /// state's own `live`, for the entry's record. Only such a look makes
+    /// the slot stand while this state is live: a set that ends or a view
+    /// let go as idle gives its slots back uncounted by `stage::moved`,
+    /// once the list that named them has ended, so `SharedTable::matches`
+    /// alone does not keep them. Each slot found is noted as named, as a
+    /// take of it would be.
+    fn shared_words_stand(
+        &mut self,
+        shared: &SharedTable,
+        title_null: u32,
+        title: impl Fn(u32) -> Option<u32>,
+        handle: impl Fn(u32) -> u64,
+    ) -> bool {
+        use crate::descriptor::stage;
+        for &e in &shared.entries {
+            let k = e & crate::tablefill::INDEX;
+            let Some(&word) = shared.words.get(k as usize) else {
+                return false;
+            };
+            if word == title_null {
+                continue;
+            }
+            let found = title(k)
+                .and_then(|_| crate::descriptor::staged_record(handle(k)))
+                .and_then(|r| stage::find_named(&r, &self.live));
+            if found.is_none_or(|taken| taken.index() != table_word_slot(word)) {
+                return false;
+            }
+            if let Some(n) = stage::numbered(table_word_slot(word)) {
+                self.seen.named.set(n);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod shared_table_tests {
+    use super::{
+        Built, Counts, LASTS_SHIFT, Lasts, OWED, Own, SharedTable, shared_tables_opt_in,
+        table_word_slot,
+    };
+
+    const TITLE_NULL: u32 = 999;
+
+    fn sample_built() -> Built {
+        let mut built = Built::default();
+        built.made = true;
+        built.count = 3;
+        built.words = vec![42, TITLE_NULL, 77];
+        built.at = vec![1, 2, 3];
+        built.entries = vec![
+            0 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
+            1 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
+            2 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
+        ];
+        built
+    }
+
+    #[test]
+    fn shared_table_rejects_per_list_owned_or_bytes_entries() {
+        let mut with_view = sample_built();
+        with_view.entries[0] = (Own::View as u32) << super::OWN_SHIFT;
+        assert!(SharedTable::from_built(&with_view, 1, 2, 3, TITLE_NULL).is_none());
+
+        let mut with_refused = sample_built();
+        with_refused.entries[0] = (Own::Refused as u32) << super::OWN_SHIFT;
+        assert!(SharedTable::from_built(&with_refused, 1, 2, 3, TITLE_NULL).is_none());
+
+        let mut with_bytes = sample_built();
+        with_bytes.bytes.push(0);
+        assert!(SharedTable::from_built(&with_bytes, 1, 2, 3, TITLE_NULL).is_none());
+    }
+
+    #[test]
+    fn shared_table_refuses_a_null_word_in_the_heap() {
+        // Slot 1 is in the heap (3 entries) and null: its constant or view
+        // was not there at this build, and may be at another list's.
+        assert!(SharedTable::from_built(&sample_built(), 1, 2, 3, TITLE_NULL).is_none());
+        assert!(SharedTable::from_built(&sample_built(), 1, 2, 2, TITLE_NULL).is_none());
+        // Past the heap, the null stays while `in_heap` does.
+        assert!(SharedTable::from_built(&sample_built(), 1, 2, 1, TITLE_NULL).is_some());
+    }
+
+    #[test]
+    fn shared_table_marks_non_null_entries_owed_and_validates_generations() {
+        let built = sample_built();
+        // In the heap: slot 0 only; the null of slot 1 is past it.
+        let shared = SharedTable::from_built(&built, 10, 20, 1, TITLE_NULL)
+            .expect("pure staged/null built table should be shareable");
+
+        assert_eq!(shared.owed, 2);
+        assert_eq!(shared.owing, vec![0b101]);
+        assert!(shared.entries[0] & OWED != 0);
+        assert!(Lasts::of(shared.entries[0]) == Lasts::Counts);
+        assert_eq!(shared.entries[1] & OWED, 0);
+        assert!(Lasts::of(shared.entries[1]) == Lasts::List);
+        assert!(shared.entries[2] & OWED != 0);
+
+        assert!(shared.matches(10, 20, 1));
+        assert!(!shared.matches(11, 20, 1));
+        assert!(!shared.matches(10, 21, 1));
+        assert!(!shared.matches(10, 20, 2));
+
+        let mut target = Built::default();
+        let now = Counts {
+            moved: 20,
+            buffers: 1,
+            textures: 2,
+            objects: 3,
+        };
+        shared.apply_to(&mut target, 10, 5, 6, 7, 8, now);
+        assert!(target.made);
+        assert_eq!(target.words, vec![42, TITLE_NULL, 77]);
+        assert_eq!(target.owed, 2);
+        assert!(target.owes(0));
+        assert!(!target.owes(1));
+        assert!(target.owes(2));
+        assert_eq!(
+            (
+                target.part,
+                target.list,
+                target.live,
+                target.heap,
+                target.writes
+            ),
+            (5, 6, 7, 8, 10)
+        );
+    }
+
+    #[test]
+    fn shared_table_word_slot_masks_packed_bits() {
+        assert_eq!(table_word_slot(42), 42);
+        assert_eq!(table_word_slot(42 | (3 << 28)), 42);
+        assert_eq!(table_word_slot(0x0FFF_FFFF), 0x0FFF_FFFF);
+    }
+
+    #[test]
+    fn shared_tables_opt_in_defaults_off_and_honors_enable_values() {
+        assert!(!shared_tables_opt_in(None));
+        assert!(!shared_tables_opt_in(Some("0")));
+        assert!(!shared_tables_opt_in(Some("off")));
+        assert!(!shared_tables_opt_in(Some("")));
+        for v in ["1", "on", "ON", "true", " 1 ", "\ton\r\n"] {
+            assert!(shared_tables_opt_in(Some(v)), "{v:?} should enable");
+        }
     }
 }

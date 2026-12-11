@@ -115,6 +115,7 @@ impl Drop for Ended {
                 // Per-frame views describe placed memory inline. Their title object is never needed.
                 super::super::host::null_for(&f.view, cpu(heap, f.slot));
                 super::super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                super::super::host::write_view_addr(heap.view_addrs.as_deref(), f.index, 0);
                 heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock_or_poison().extend(slots);

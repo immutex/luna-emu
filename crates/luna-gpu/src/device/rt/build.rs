@@ -1139,9 +1139,36 @@ pub(super) fn next_indexed<'a, T>(
     Some(item)
 }
 
+/// Pushes `resource` onto `resources` unless an equal one (by `same`) is
+/// already there: the deduplication the targeted UAV barrier lists share.
+pub(super) fn push_unique_resource<T>(
+    resources: &mut Vec<T>,
+    resource: T,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    if resources.iter().any(|r| same(r, &resource)) {
+        return false;
+    }
+    resources.push(resource);
+    true
+}
+
 #[cfg(test)]
 mod indexed_table_tests {
-    use super::next_indexed;
+    use super::{next_indexed, push_unique_resource};
+
+    #[test]
+    fn push_unique_resource_deduplicates_by_the_given_equality() {
+        let mut resources: Vec<u32> = Vec::new();
+        assert!(push_unique_resource(&mut resources, 7, |a, b| a == b));
+        assert!(!push_unique_resource(&mut resources, 7, |a, b| a == b));
+        assert!(push_unique_resource(&mut resources, 9, |a, b| a == b));
+        assert_eq!(resources, [7, 9]);
+        // Equality by a projection (a resource's identity, not its value):
+        // both 7 and 9 are odd, so 11 joins neither under odd-equality.
+        assert!(!push_unique_resource(&mut resources, 11, |a, b| a % 2 == b % 2));
+        assert_eq!(resources, [7, 9]);
+    }
 
     #[test]
     fn sorted_cursor_matches_linear_lookup_for_sparse_indices() {

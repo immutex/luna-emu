@@ -28,6 +28,9 @@ pub(super) struct Heap {
     pub(super) next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::super::host::write_shift`).
     pub(super) shifts: Option<Arc<super::super::host::Shifts>>,
+    /// The heap's table of view title addresses
+    /// (`super::super::host::write_view_addr`).
+    pub(super) view_addrs: Option<Arc<super::super::host::ViewAddrs>>,
     /// Slots given back.
     pub(super) free: Apart<Mutex<Vec<u32>>>,
     /// Of each staging slot, the serial of the set of views of per-frame
@@ -94,6 +97,7 @@ pub(crate) fn use_region(
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::super::host::Shifts>>,
+    view_addrs: Option<Arc<super::super::host::ViewAddrs>>,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
@@ -101,6 +105,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
+        view_addrs,
         free: Apart(Mutex::new(Vec::new())),
         base,
         slots,
