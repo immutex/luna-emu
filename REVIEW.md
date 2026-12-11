@@ -1838,6 +1838,49 @@ recurrence now names the exact call among draw/dispatch recording,
 plane pass, view creation, heap set/resolve, or title-texture creation
 in one run (a `LARP_D3D12_GBV=1` run is the next rung if it persists).
 
+Fifth update (round 5: "work towards 100%, fix warnings too" — two
+audits: remaining unguarded recording-time driver calls, and the
+`heap_buffers` first-pass gate design): implemented the gate (siblings
+whose bind needs `SLOT_STRIDES` now wait, bounded 2 s with
+device-removed bail and degrade-to-old-behavior on expiry, on the
+existing monotonic `COMPLETED` stamp via the `DONE` condvar pattern;
+winner publishes before notifying; +2 tests; the winner-list-only
+refresh-ordering residual is recorded as a separate follow-up).
+Completed the view-creation guard surface: sampler descriptions are
+sanitized on both paths (address modes 1–5, comparison 0–8, finite
+ordered LODs/bias/border, named filter encodings only, anisotropy
+clamp; +3 tests — the audit's reduction-type concern checked out as
+valid `MAXIMUM`); `rtv` rewrites cross-family formats to the typed
+copy's own (null on typeless copies) and drops the description when
+nulled; clears skip guarded-out views entirely (no transition, no
+clear) and mask stencil clears by format family; the DSV slice guard
+gained the Texture2D arm; the twin plane pass validates its twin's
+format/flags and bounds its loop by the plane's own shape; present
+planes take their typed format and refuse `DENY_SHADER_RESOURCE`;
+NIS checks the output's UAV flag; mvfg views typed resources in their
+own format; `stage_clear_uav` gained the sampler check on the
+bound-heap branch. `poolheap::send` (tile mappings) now runs before
+the prefix flush so copies never land in still-null tiles. Root
+slots/bounds capped (64 slots, 1024 constant dwords) at the `set`
+funnel and `set_table`/`set_constants` — garbage title values can no
+longer resize allocations unboundedly on recording threads (panics
+proven absent elsewhere in recording paths). `input_buffers` drops
+the draw when a layout-required vertex slot has no host copy (was a
+zero view into execution). Warnings sweep: the `diagnostics` feature
+did not compile at all (386 errors: `Arc<HostPipeline>` migration
+breakage in diag-only code + import rot) — fixed; workspace clippy
+`--all-targets` is now zero warnings in default config and under
+`-D warnings` with diagnostics for luna-gpu/luna-hle/luna-loader
+(imports gated by exact config presence computed from all four
+target/feature combinations, test-module placement and style lints
+fixed, two test-only re-export barrels pruned). `tools/verify.ps1
+-Full` VERIFY OK; diagnostics test suites pass (luna-gpu 941,
+luna-hle 464). Hardware confirmation still owed (CardTimes bat):
+every recording-time driver call is now either guarded above or
+proven benign-by-construction per the round-5 audit; what remains
+theoretical is driver-internal/NGX behavior and the recorded
+refresh-ordering residual.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
