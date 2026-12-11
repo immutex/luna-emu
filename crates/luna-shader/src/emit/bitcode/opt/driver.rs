@@ -3,8 +3,8 @@ use super::*;
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects =
-            (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0).then(|| self.effects());
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | COALESCE) != 0)
+            .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
@@ -54,6 +54,15 @@ impl Module {
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 let effects = effects.as_deref().expect("effects computed");
                 self.merge(passes, effects, &mut None);
+            }
+        }
+        if passes & COALESCE != 0 {
+            let effects = effects.as_deref().expect("effects computed");
+            if self.coalesce_raw_loads_i32(effects) {
+                dead_clean = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    self.merge(passes, effects, &mut None);
+                }
             }
         }
         if passes & DEAD != 0 {

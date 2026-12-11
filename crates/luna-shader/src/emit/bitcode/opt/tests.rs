@@ -5763,4 +5763,196 @@ mod fold_tests {
         ));
         m.write();
     }
+
+    #[test]
+    fn known_u32_max_and_f32_finiteness_bounds() {
+        let mut k = kit();
+        let (i1t, i8t, i32t, f32t) = (k.m.int(1), k.m.int(8), k.m.int(32), k.m.float());
+        let (k0, k1, k2, k4, k5) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(4), k.m.i32(5));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let cond = k.m.cmp(k.b, pred::NE, x, k0);
+
+        // DXIL intrinsic helpers for known_u32_max.
+        let bin_i32_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(bin_i32_ty);
+        let bin_i32 =
+            k.m.function("dx.op.binary.i32", bin_i32_ty, Some(Attr::ReadNone), false);
+        let unary_bits_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        k.m.ptr(unary_bits_ty);
+        let unary_bits = k.m.function(
+            "dx.op.unaryBits.i32",
+            unary_bits_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let id0_ty = k.m.func_ty(i32t, vec![i32t]);
+        k.m.ptr(id0_ty);
+        let flat_tid = k.m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            id0_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let lane_fn = k.m.function(
+            "dx.op.waveGetLaneIndex",
+            id0_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let tid_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        k.m.ptr(tid_ty);
+        let tid_fn = k.m.function(
+            "dx.op.threadIdInGroup.i32",
+            tid_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+
+        let op96 = k.m.i32(96);
+        let op95 = k.m.i32(95);
+        let op111 = k.m.i32(111);
+        let op31 = k.m.i32(31);
+        let op32 = k.m.i32(32);
+        let op39 = k.m.i32(39);
+        let op40 = k.m.i32(40);
+        let bt = k.m.bool(true);
+
+        let v_flat = k.m.call(k.b, flat_tid, vec![op96]);
+        let v_tid = k.m.call(k.b, tid_fn, vec![op95, k0]);
+        let v_lane = k.m.call(k.b, lane_fn, vec![op111]);
+        let v_cnt = k.m.call(k.b, unary_bits, vec![op31, x]);
+        let v_fblo = k.m.call(k.b, unary_bits, vec![op32, x]);
+        let v_umax = k.m.call(k.b, bin_i32, vec![op39, v_lane, v_cnt]);
+        let v_umin = k.m.call(k.b, bin_i32, vec![op40, x, k4]);
+        let v_or44 = k.m.bin(k.b, Bin::Or, v_umin, v_umin);
+        let v_lshr_dyn = k.m.bin(k.b, Bin::LShr, v_lane, x);
+        let v_mul_ok = k.m.bin(k.b, Bin::Mul, v_flat, k4);
+        let v_mul_ovf = k.m.bin(k.b, Bin::Mul, x, k4);
+        let v_zext_i1 = k.m.cast(k.b, Cast::ZExt, cond, i32t);
+        let v_i8_k = k.m.i8(255);
+        let v_zext_i8 = k.m.cast(k.b, Cast::ZExt, v_i8_k, i32t);
+        let v_urem = k.m.bin(k.b, Bin::URem, x, k5);
+        let v_udiv = k.m.bin(k.b, Bin::UDiv, v_flat, k2);
+        let v_add_ok = k.m.bin(k.b, Bin::Add, v_lane, v_cnt);
+
+        assert_eq!(k.m.known_u32_max(bt, 8), 1);
+        assert_eq!(k.m.known_u32_max(v_i8_k, 8), 255);
+        assert_eq!(k.m.known_u32_max(v_zext_i1, 8), 1);
+        assert_eq!(k.m.known_u32_max(v_zext_i8, 8), 255);
+        assert_eq!(k.m.known_u32_max(v_flat, 8), 1023);
+        assert_eq!(k.m.known_u32_max(v_tid, 8), 1023);
+        assert_eq!(k.m.known_u32_max(v_lane, 8), 127);
+        assert_eq!(k.m.known_u32_max(v_cnt, 8), 32);
+        assert_eq!(k.m.known_u32_max(v_fblo, 8), u32::MAX);
+        assert_eq!(k.m.known_u32_max(v_umax, 8), 127);
+        assert_eq!(k.m.known_u32_max(v_umin, 8), 4);
+        // Critical soundness check: max(a)=4, max(b)=4 -> a|b can be 3|4 = 7, NOT 4!
+        assert_eq!(k.m.known_u32_max(v_or44, 8), 7);
+        assert_eq!(k.m.known_u32_max(v_lshr_dyn, 8), 127);
+        assert_eq!(k.m.known_u32_max(v_mul_ok, 8), 1023 * 4);
+        assert_eq!(k.m.known_u32_max(v_mul_ovf, 8), u32::MAX);
+        assert_eq!(k.m.known_u32_max(v_urem, 8), 4);
+        assert_eq!(k.m.known_u32_max(v_udiv, 8), 1023 / 2);
+        assert_eq!(k.m.known_u32_max(v_add_ok, 8), 159);
+        assert_eq!(k.m.known_u32_max(v_flat, 0), u32::MAX);
+
+        // S5: f32 nonzero-finite & max_abs_f32 / is_provably_finite_f32 checks.
+        let unary_f32_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        k.m.ptr(unary_f32_ty);
+        let unary_f32 =
+            k.m.function("dx.op.unary.f32", unary_f32_ty, Some(Attr::ReadNone), false);
+        let bin_f32_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        k.m.ptr(bin_f32_ty);
+        let bin_f32 =
+            k.m.function("dx.op.binary.f32", bin_f32_ty, Some(Attr::ReadNone), false);
+        let ter_f32_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        k.m.ptr(ter_f32_ty);
+        let ter_f32 = k.m.function(
+            "dx.op.tertiary.f32",
+            ter_f32_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+
+        let f0 = k.m.f32(0.0f32.to_bits());
+        let f1 = k.m.f32(1.0f32.to_bits());
+        let f1_5 = k.m.f32(1.5f32.to_bits());
+        let fn2 = k.m.f32((-2.0f32).to_bits());
+        let f_sub = k.m.f32(1);
+        let f_huge = k.m.f32(1.0e20f32.to_bits());
+        let f_unk = k.m.cast(k.b, Cast::Bitcast, y, f32t);
+        let op6 = k.m.i32(6);
+        let op7 = k.m.i32(7);
+        let op13 = k.m.i32(13);
+        let op35 = k.m.i32(35);
+        let op36 = k.m.i32(36);
+        let op46 = k.m.i32(46);
+
+        let nz_sel_ok = k.m.select(k.b, cond, f1_5, fn2);
+        let nz_sel_bad = k.m.select(k.b, cond, f1_5, f0);
+        let nz_neg = k.m.bin(k.b, Bin::Sub, f0, f1_5);
+        let nz_fabs = k.m.call(k.b, unary_f32, vec![op6, fn2]);
+        let nz_fabs_zero = k.m.call(k.b, unary_f32, vec![op6, f0]);
+
+        assert!(k.m.is_provably_nonzero_finite_f32(f1_5));
+        assert!(!k.m.is_provably_nonzero_finite_f32(f0));
+        assert!(!k.m.is_provably_nonzero_finite_f32(f_sub));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_sel_ok));
+        assert!(!k.m.is_provably_nonzero_finite_f32(nz_sel_bad));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_neg));
+        assert!(k.m.is_provably_nonzero_finite_f32(nz_fabs));
+        assert!(!k.m.is_provably_nonzero_finite_f32(nz_fabs_zero));
+
+        let f_ui = k.m.cast(k.b, Cast::UiToFp, x, f32t);
+        let f_sat = k.m.call(k.b, unary_f32, vec![op7, f_unk]);
+        let f_sin_ok = k.m.call(k.b, unary_f32, vec![op13, f_sat]);
+        let f_sin_bad = k.m.call(k.b, unary_f32, vec![op13, f_unk]);
+        let f_add = k.m.bin(k.b, Bin::Add, f_sat, f1_5);
+        let f_mul_ok = k.m.bin(k.b, Bin::Mul, f_sat, fn2);
+        let f_mul_ovf = k.m.bin(k.b, Bin::Mul, f_huge, f_huge);
+        let f_mad_ok = k.m.call(k.b, ter_f32, vec![op46, f_sat, fn2, f1_5]);
+        let f_clamp = {
+            let lo = k.m.call(k.b, bin_f32, vec![op35, f_unk, f0]);
+            k.m.call(k.b, bin_f32, vec![op36, lo, f1])
+        };
+
+        // Acyclic diamond PHI vs cyclic loop PHI.
+        let b_l = k.m.new_block();
+        let b_r = k.m.new_block();
+        let b_j = k.m.new_block();
+        let b_loop = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, b_l, b_r));
+        k.m.terminate(b_l, Term::Br(b_j));
+        k.m.terminate(b_r, Term::Br(b_j));
+        let phi_acyc = k.m.phi(b_j, f32t);
+        k.m.set_phi(phi_acyc, vec![(f_sat, b_l), (f1_5, b_r)]);
+        k.m.terminate(b_j, Term::Br(b_loop));
+        let phi_cyc = k.m.phi(b_loop, f32t);
+        let cyc_next = k.m.bin(b_loop, Bin::Add, phi_cyc, f1);
+        k.m.set_phi(phi_cyc, vec![(f0, b_j), (cyc_next, b_loop)]);
+        k.m.terminate(b_loop, Term::Ret);
+
+        let _ = (i1t, i8t);
+        assert!(k.m.is_provably_finite_f32(f_ui, 6));
+        assert!(k.m.is_provably_finite_f32(f_sat, 6));
+        assert!(k.m.is_provably_finite_f32(f_sin_ok, 6));
+        assert!(!k.m.is_provably_finite_f32(f_sin_bad, 6));
+        assert!(k.m.is_provably_finite_f32(f_add, 6));
+        assert!(k.m.is_provably_finite_f32(f_mul_ok, 6));
+        assert!(
+            !k.m.is_provably_finite_f32(f_mul_ovf, 6),
+            "1e20 * 1e20 exceeds finite bound"
+        );
+        assert!(k.m.is_provably_finite_f32(f_mad_ok, 6));
+        assert!(k.m.is_provably_finite_f32(f_clamp, 6));
+        assert!(
+            k.m.is_provably_finite_f32(phi_acyc, 6),
+            "acyclic finite PHI must be finite"
+        );
+        assert!(
+            !k.m.is_provably_finite_f32(phi_cyc, 6),
+            "cyclic loop PHI must be rejected"
+        );
+    }
 }
