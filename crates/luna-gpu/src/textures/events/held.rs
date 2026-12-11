@@ -314,7 +314,7 @@ pub(super) fn same_but_place(
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
+/// [`handle_sent`]) makes it again ([`mip_slots_to_remake`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -361,8 +361,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
-            if !released {
+            if released {
+                r.forget_creation_slot(handle);
+            } else {
                 r.show(handle, view, &texture);
+            }
+            if matches!(texture.texture, Err(Miss::Creation)) {
+                r.wait_for_mip(address, handle);
             }
             return (texture, Err(released));
         };

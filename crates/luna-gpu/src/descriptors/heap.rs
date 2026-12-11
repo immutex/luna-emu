@@ -67,8 +67,6 @@ pub(crate) use records::{
 };
 pub(crate) use rtv::RtvRecord;
 pub(crate) use rtv::{create_dsv, create_rtv};
-#[cfg(test)]
-pub(crate) use shaderheaps::test_view_heap;
 pub use shaderheaps::view_slot_freed;
 pub use shaderheaps::view_slot_freeing;
 #[cfg(any(feature = "diagnostics", test))]
@@ -77,6 +75,8 @@ pub(crate) use shaderheaps::{
     mirror_now, release_dynamic, remake, shader_slot, structure_address, structure_view_at,
     unmake_shown, view_slot_returning,
 };
+#[cfg(test)]
+pub(crate) use shaderheaps::{test_mirrored_view_heap, test_view_heap};
 #[cfg(any(feature = "diagnostics", test))]
 pub(crate) use stripes::Writing;
 #[cfg(any(feature = "diagnostics", test))]

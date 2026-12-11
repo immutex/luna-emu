@@ -86,6 +86,8 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
+    pub(crate) remakes: Vec<u64>,
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -105,12 +107,15 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    if filled_on() {
+        filled_watch();
+    }
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture workers have not reached yet (in parallel when >= 2 wait),
     // and only then waits for uploads a worker is already reading so head-of-line
     // reads never block waiting detiles.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mirrors, unbind, remakes) = loop {
         let (waiting, reading) = with_queue(|q| {
             let mut waiting = Vec::new();
             let mut reading = Vec::new();
@@ -144,7 +149,11 @@ pub(crate) fn take() -> Option<Drained> {
             {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if q.uploads.is_empty()
+                && q.mirrors.is_empty()
+                && q.unbind.is_empty()
+                && q.remakes.is_empty()
+            {
                 return Some(None);
             }
             q.bytes = 0;
@@ -152,6 +161,7 @@ pub(crate) fn take() -> Option<Drained> {
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
                 std::mem::take(&mut q.unbind),
+                std::mem::take(&mut q.remakes),
             )))
         });
         match taken {
@@ -190,6 +200,7 @@ pub(crate) fn take() -> Option<Drained> {
         unbind,
         uploads,
         mirrors,
+        remakes,
     })
 }
 

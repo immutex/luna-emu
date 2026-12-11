@@ -74,13 +74,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         key,
         shown: None,
         shown_name: None,
-        shown_whole: false,
         shown_hashes: None,
-        target: 0,
         requested_target: 0,
         changes: VecDeque::new(),
         next_change: 0,
-        cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: Some(Box::new(Loading {
             field: false,

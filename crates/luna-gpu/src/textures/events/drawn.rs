@@ -47,8 +47,9 @@ pub(super) enum Reader {
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
 /// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// diagnostics builds or with `LARP_FILLED_LEVELS`, the bytes of the runs
+/// that were not there (by 64 KiB block, `crate::texture::mapped_bytes`;
+/// 0 otherwise).
 pub(super) fn with_runs<R>(
     address: u64,
     size: usize,
@@ -62,7 +63,6 @@ pub(super) fn with_runs<R>(
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -72,8 +72,7 @@ pub(super) fn with_runs<R>(
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") || filled_on() {
                     missing += (len as u64)
                         .saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
@@ -128,13 +127,12 @@ pub(super) fn not_there(
     follow(NOT_THERE, entry, None, frame, seen);
 }
 
-/// Diagnostics: the first title level of `shape` from which every level's
+/// The first title level of `shape` from which every level's
 /// bytes at `address` are there now (by 64 KiB block,
 /// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
 /// [`runs`] gives for `l` (the smaller levels first in each slice). Where
 /// the layout's slices are not the title's (3D, thick), all or nothing.
-/// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
+/// `NONE_THERE`: not even the smallest level.
 pub(super) fn complete_from(address: u64, shape: &Shape) -> u32 {
     let there = |pieces: &[(u64, u64)]| {
         pieces.iter().all(|&(at, len)| {
@@ -146,7 +144,7 @@ pub(super) fn complete_from(address: u64, shape: &Shape) -> u32 {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(crate::texlevels::NONE_THERE)
+        .unwrap_or(NONE_THERE)
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
@@ -167,7 +165,7 @@ pub(super) fn drawn(view: &View, e: &Entry) {
     let held = e.shape.held;
     let shown = first.max(held);
     let present = e.hosted.present.load(Relaxed);
-    let kind = if present == crate::texlevels::NEVER_READ {
+    let kind = if present == NEVER_READ {
         if e.hosted.ready() {
             crate::texlevels::NEVER
         } else {
@@ -394,7 +392,10 @@ pub(crate) fn placed(view: &View) {
 /// that reads the record finds it noted, and one that reads the record
 /// before finds the note before.
 pub(crate) fn slot_writing(handle: u64, key: u64) {
-    with_registry(|r| r.written.insert(handle, key));
+    with_registry(|r| {
+        r.forget_creation_slot(handle);
+        r.written.insert(handle, key);
+    });
 }
 
 /// The record of an event was written at `handle` ([`slot_writing`]): its

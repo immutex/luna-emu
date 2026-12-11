@@ -251,7 +251,10 @@ pub fn landed(into: Destination, ok: bool) {
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
+        c.read_failed |= b.failed;
+        if let (Some(shape), Some(hosted), false) =
+            (c.shape.clone(), c.hosted.clone(), c.read_failed)
+        {
             let image = (r.range.shifted && c.first > 0)
                 .then(|| (shifted_layout(&r.key, c.first), c.first));
             return Some((
@@ -268,7 +271,7 @@ pub fn landed(into: Destination, ok: bool) {
                 },
             ));
         }
-        // (Nothing to detile: the change goes on without it.)
+        // Retire this buffer even when the change cannot publish.
         c.open -= 1;
         advance(&mut m.store, handle, r);
         None
@@ -367,26 +370,23 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else {
             return;
         };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
-        queue(d.gpu);
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
-        if r.range.cpu_read && r.cpu_image.is_none() {
-            r.cpu_image = cpu_image_of(r, &shape);
-        }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else {
             return;
         };
-        c.done.extend(d.done);
-        c.hashes.extend(
-            d.hashes
-                .into_iter()
-                .map(|(piece, hash)| (piece, (hash, origin.0, origin.1))),
-        );
+        // Queued under the handles' lock, before a completion it allows.
+        if !c.read_failed {
+            if let Some(upload) = d.upload {
+                queue([upload]);
+            }
+            queue(d.gpu);
+            c.cpu_slices.extend(d.cpu);
+            c.done.extend(d.done);
+            c.hashes.extend(
+                d.hashes
+                    .into_iter()
+                    .map(|(piece, hash)| (piece, (hash, origin.0, origin.1))),
+            );
+        }
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });

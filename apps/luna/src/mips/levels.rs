@@ -93,12 +93,17 @@ pub(super) fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held = set_levels(handle, class.first(w))
+            .map_or(cur, |end| class.entries().saturating_sub(end));
+        (handle, held)
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
+    if held >= w {
+        layer::issued(handle);
+        return;
+    }
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
@@ -121,34 +126,27 @@ pub(super) fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
             return;
         }
     }
-    if (held as u8) < (w as u8) {
-        let mut k = held;
-        loop {
-            k += 1;
-            let at = class.first(k);
-            // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
-            // first dword, level entry)`.
-            let level = unsafe {
-                t.call2(
-                    t.m.calls.level_bytes,
-                    u64::from(get::<u32>(texinfo)),
-                    u64::from(at),
-                )
-            } as u32;
-            if slices != 0 {
-                let part = level & 0xFFF_0000;
-                let mut from = 0u32;
-                for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at))
-                        .wrapping_add(slice.wrapping_mul(u32::from(class.stride())))
-                        << 12;
-                    // 0x1443C4B41
-                    t.read_for(handle, wants, texinfo, at, from, to, part);
-                    from = from.wrapping_add(part);
-                }
-            }
-            if k == w {
-                break;
+    for k in held + 1..=w {
+        let at = class.first(k);
+        // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
+        // first dword, level entry)`.
+        let level = unsafe {
+            t.call2(
+                t.m.calls.level_bytes,
+                u64::from(get::<u32>(texinfo)),
+                u64::from(at),
+            )
+        } as u32;
+        if slices != 0 {
+            let part = level & 0xFFF_0000;
+            let mut from = 0u32;
+            for slice in 0..u32::from(slices) {
+                let to = u32::from(class.offset(at))
+                    .wrapping_add(slice.wrapping_mul(u32::from(class.stride())))
+                    << 12;
+                // 0x1443C4B41
+                t.read_for(handle, wants, texinfo, at, from, to, part);
+                from = from.wrapping_add(part);
             }
         }
     }
@@ -195,7 +193,7 @@ pub(super) fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i3
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);

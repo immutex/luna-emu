@@ -373,15 +373,13 @@ pub(super) fn detile(
     d
 }
 
-/// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
-/// slices was detiled.
-pub(super) fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
+/// The plain image of level 0 of `shape`, once each of its slices was detiled.
+pub(super) fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
-    if (r.cpu_slices.len() as u32) < layout.slices {
+    if (slices.len() as u32) < layout.slices {
         return None;
     }
     let m = layout.mips.first()?;
-    let slices = std::mem::take(&mut r.cpu_slices);
     let bytes: Vec<u8> = slices.into_values().flatten().collect();
     Some(CpuImage {
         bytes: bytes.into(),
@@ -393,8 +391,7 @@ pub(super) fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
-/// Completes `r`'s changes that are complete, oldest first: each only once
-/// the one before it is.
+/// Resolves `r`'s changes whose reads have retired, oldest first.
 pub(super) fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else {
@@ -404,19 +401,37 @@ pub(super) fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
-/// The change `c` of `handle` is complete: the levels it keeps are copied on
-/// the card from the texture the handle shows into its own, which the
-/// handle shows from now on, and the drain makes the slots showing the
-/// handle again after those copies. Its texture enters the store if it
-/// holds every piece of its levels; the texture shown before is let go
-/// ([`Store::release`]). A change found in the store shows its texture with
-/// no copy (module comment, "Kept textures": the order).
+/// Publishes `c` once its own uploads and inherited copies cover every
+/// required piece. The drain makes the slots again after those copies.
+/// The prior texture loses its handle at the exchange ([`Store::release`]).
+/// A change found in the store already has all its pieces (module comment,
+/// "Kept textures": the order).
 pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    if c.read_failed {
+        premise(PLACE, || {
+            format!(
+                "handle {handle:#x}: a read of its change to level {} failed; the last complete texture stays",
+                c.first
+            )
+        });
+        return;
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else {
+        premise(PLACE, || {
+            format!(
+                "handle {handle:#x}: its change to level {} has no shape or texture; not published",
+                c.first
+            )
+        });
         return;
     };
     if c.found {
-        let Some(name) = c.name else { return };
+        let Some(name) = c.name else {
+            premise(PLACE, || {
+                format!("handle {handle:#x}: a found change with no name; not published")
+            });
+            return;
+        };
         // The texture it shows already: the change's hold is let go.
         if r.shown
             .as_ref()
@@ -437,10 +452,19 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
             store.release(old_name, old);
         }
         r.shown = Some((c.first, shape, hosted));
-        (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
+        (r.shown_name, r.shown_hashes) = (Some(name), c.found_hashes);
         return;
     }
     let layout = shape.layout();
+    if c.first >= layout.desc.mips {
+        premise(PLACE, || {
+            format!(
+                "handle {handle:#x}: first level {} is outside its texture",
+                c.first
+            )
+        });
+        return;
+    }
     let slices = if layout.desc.dimension == luna_formats::texture::Dimension::Tex3d {
         1
     } else {
@@ -458,6 +482,7 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
                 c.new.0, c.new.1
             )
         });
+        return;
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1
@@ -467,71 +492,63 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
     {
         return;
     }
-    // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
+    // Validate every inherited piece before queuing any of the copies.
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips)
-        .filter(|l| !(c.new.0..c.new.1).contains(l))
-        .collect();
+    let mut copied_bytes = 0;
+    let kept = c.new.1..layout.desc.mips;
     if !kept.is_empty() {
-        match &r.shown {
-            Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
-                let mut subresources = Vec::new();
-                let mut lacking = 0;
-                let mut bytes = 0;
-                for &level in &kept {
-                    for slice in 0..slices {
-                        match (
-                            subresource(old_shape, old, level, slice),
-                            subresource(&shape, &hosted, level, slice),
-                        ) {
-                            (Some(from), Some(to)) => {
-                                subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
-                                if let Some(&h) =
-                                    r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice)))
-                                {
-                                    hashes.insert((level, slice), h);
-                                }
-                            }
-                            _ => lacking += 1,
-                        }
-                    }
-                }
-                if lacking > 0 {
-                    whole = false;
+        let Some((_, old_shape, old)) = &r.shown else {
+            premise(PLACE, || {
+                format!(
+                    "handle {handle:#x}: no complete texture supplies inherited levels {kept:?}"
+                )
+            });
+            return;
+        };
+        let mut subresources = Vec::new();
+        for level in kept {
+            for slice in 0..slices {
+                let (Some(from), Some(to)) = (
+                    subresource(old_shape, old, level, slice),
+                    subresource(&shape, &hosted, level, slice),
+                ) else {
                     premise(PLACE, || {
                         format!(
-                            "handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"
+                            "handle {handle:#x}: cannot copy inherited level {level} slice {slice}"
                         )
                     });
+                    return;
+                };
+                subresources.push((from, to));
+                copied_bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
+                    hashes.insert((level, slice), h);
                 }
-                add(CARD_COPIES, subresources.len() as u64);
-                add(CARD_BYTES, bytes);
-                if !subresources.is_empty() {
-                    ops.push(Op::Copy {
-                        from: old.clone(),
-                        into: hosted.clone(),
-                        subresources,
-                    });
-                }
-            }
-            None => {
-                whole = false;
-                premise(PLACE, || {
-                    format!(
-                        "handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded"
-                    )
-                });
             }
         }
+        ops.push(Op::Copy {
+            from: old.clone(),
+            into: hosted.clone(),
+            subresources,
+        });
+    }
+    // The uploads may have drained already. The result of creating this
+    // resource, including an allocation failure, is fixed for this change.
+    if hosted.texture(crate::texevents::Maker::Thread).is_none() {
+        premise(PLACE, || {
+            format!("handle {handle:#x}: its host texture could not be made; not published")
+        });
+        return;
+    }
+    if let [Op::Copy { subresources, .. }] = ops.as_slice() {
+        add(CARD_COPIES, subresources.len() as u64);
+        add(CARD_BYTES, copied_bytes);
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store
+        Some(name) => store
             .enter(name, r.key, &hosted, hashes.clone())
             .then_some(name),
         _ => None,
@@ -539,8 +556,11 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
+    if r.range.cpu_read && r.cpu_image.is_none() {
+        r.cpu_image = cpu_image_of(c.cpu_slices, &shape);
+    }
     r.shown = Some((c.first, shape, hosted));
-    (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+    (r.shown_name, r.shown_hashes) = (indexed, hashes);
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -678,6 +698,7 @@ pub(super) struct Job {
 /// stranded, and with it no landing is never told.)
 pub(super) fn send_detile(job: Job) -> Result<(), Job> {
     static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+    static RUNNING: OnceLock<bool> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let work = move || {
@@ -700,17 +721,13 @@ pub(super) fn send_detile(job: Job) -> Result<(), Job> {
                 job.land.land();
             }
         };
-        match std::thread::Builder::new()
-            .name("luna-detile".into())
-            .spawn(work)
-        {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!(
-                    "mips: no detile thread, loaded textures detile on the placing thread: {e}"
-                );
-                None
-            }
+        // Started through `super::workers::running`: a refused spawn is
+        // said once there, and the jobs then run on the placing thread
+        // (the `None` arm below), as they did before the thread.
+        if super::workers::running(&RUNNING, "luna-detile", work) {
+            Some(Mutex::new(send))
+        } else {
+            None
         }
     });
     match thread {
@@ -947,13 +964,10 @@ mod loaded_detile_tests {
             key: crate::resource::placed_desc_key(&desc),
             shown: None,
             shown_name: None,
-            shown_whole: false,
             shown_hashes: None,
-            target: 0,
             requested_target: 0,
             changes: std::collections::VecDeque::new(),
             next_change: 0,
-            cpu_slices: std::collections::BTreeMap::new(),
             cpu_image: None,
             loaded: Some(Box::new(Loading {
                 field: false,

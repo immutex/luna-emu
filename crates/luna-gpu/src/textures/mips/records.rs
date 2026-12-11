@@ -138,6 +138,9 @@ pub(super) fn open_change(
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
     let fresh = (!found).then(|| hosted.clone()).flatten();
+    if let Some(h) = &fresh {
+        super::workers::make_soon(h.clone());
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -149,7 +152,6 @@ pub(super) fn open_change(
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
     r.changes.push_back(Change {
         id,
         first,
@@ -159,7 +161,9 @@ pub(super) fn open_change(
         hosted,
         open: 0,
         issued: false,
+        read_failed: false,
         done: BTreeSet::new(),
+        cpu_slices: BTreeMap::new(),
         name,
         found,
         found_hashes,
@@ -200,19 +204,15 @@ fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
         key,
         shown: None,
         shown_name: None,
-        shown_whole: false,
         shown_hashes: None,
-        target: range.first,
         requested_target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
-        cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
     };
     let mips = levels_of(&record);
     let first = effective_first_with_cap(&record, range.first, max_dim);
-    record.target = first;
     let capped = first > range.first;
     open_change(
         &mut m.store,
@@ -221,7 +221,11 @@ fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
         (first, mips.max(first)),
         capped,
     );
-    insert(m, record)
+    let handle = insert(m, record);
+    if handle != HANDLE {
+        crate::texevents::handle_created(handle);
+    }
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -282,24 +286,45 @@ pub(super) fn free(m: &mut Mips, handle: u64) {
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
-/// shows its levels as before until the change is complete. A change may be
+/// shows its levels as before until the change is resolved. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
-/// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
-    let precreate = with_mips(|m| set_levels_in(m, handle, first, max_tex_dim()));
+/// resolve in the order they were opened. Returns the exclusive end of the
+/// mip interval to read, or `None` if the handle is invalid.
+pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
+    let (end, precreate) = with_mips(|m| set_levels_in(m, handle, first, max_tex_dim()));
     if let Some(hosted) = precreate {
         let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
+    end
 }
 
-fn set_levels_in(m: &mut Mips, handle: u64, requested: u32, max_dim: u32) -> Option<Arc<Hosted>> {
+/// The level set in play before a new change: the last queued change's
+/// first level (only if it succeeds can it supply the next change's
+/// inherited levels), else the level set actually shown, else every
+/// level there is.
+fn before_of(r: &Record, all: u32) -> u32 {
+    r.changes
+        .back()
+        .map(|c| c.first)
+        .or_else(|| r.shown.as_ref().map(|(first, ..)| *first))
+        .unwrap_or(all)
+}
+
+fn set_levels_in(
+    m: &mut Mips,
+    handle: u64,
+    requested: u32,
+    max_dim: u32,
+) -> (Option<u32>, Option<Arc<Hosted>>) {
     if let Err(kind) = mip_record(m, handle).map(|_| ()) {
         premise(kind, || format!("set_levels({handle:#x}, {requested})"));
-        return None;
+        return (None, None);
     }
-    let r = record_in(&mut m.slots, handle).ok()?;
+    let Some(r) = record_in(&mut m.slots, handle).ok() else {
+        return (None, None);
+    };
     let prev_requested = r.requested_target;
-    let before = r.target;
+    let before = before_of(r, levels_of(r));
     let mut first = effective_first_with_cap(r, requested, max_dim);
     // Keep any unread gap `[prev_requested, before)` closed if the cap later
     // relaxes: the title assumes `[prev_requested, mips)` is already resident
@@ -310,10 +335,11 @@ fn set_levels_in(m: &mut Mips, handle: u64, requested: u32, max_dim: u32) -> Opt
     r.requested_target = requested;
     let capped = first > requested;
     add(if first < before { GROWN } else { SHRUNK }, 1);
-    let fresh = open_change(&mut m.store, r, first, (first, before.max(first)), capped);
+    let end = before.max(first);
+    let fresh = open_change(&mut m.store, r, first, (first, end), capped);
     // Shrinks issue no storage reads (`read_done` never runs), so pre-create
     // the host texture here outside `with_mips` instead of stalling `mips_send`.
-    (requested >= before).then_some(fresh).flatten()
+    (Some(end), (requested >= before).then_some(fresh).flatten())
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -488,9 +514,10 @@ pub fn release(handle: u64) {
 
 #[cfg(test)]
 mod max_tex_dim_tests {
-    use super::{Content, Kind, Range, issued, record_in, release, wants_reads, with_mips};
+    use super::{Content, Kind, Range, Record, issued, record_in, release, wants_reads, with_mips};
     use super::{
-        clamped_first_mip, combine_max_tex_dim, hand_out_in, parse_max_tex_dim, set_levels_in,
+        before_of, clamped_first_mip, combine_max_tex_dim, hand_out_in, parse_max_tex_dim,
+        set_levels_in,
     };
 
     #[test]
@@ -567,6 +594,12 @@ mod max_tex_dim_tests {
         );
     }
 
+    /// The level set in play (the `target` these tests asserted before it
+    /// was removed): [`before_of`] with no levels known.
+    fn target_of(r: &Record) -> u32 {
+        before_of(r, 0)
+    }
+
     fn test_range_4k_bc7_inplace(
         first: u32,
         path: u32,
@@ -638,7 +671,7 @@ mod max_tex_dim_tests {
             let handle = with_mips(|m| hand_out_in(m, &range, 1024));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 1);
                 let c = r.changes.back().expect("initial change");
                 assert_eq!(c.first, 2);
@@ -651,7 +684,6 @@ mod max_tex_dim_tests {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 if let Some((shown_first, ..)) = &r.shown {
                     assert_eq!(*shown_first, 2);
-                    assert!(r.shown_whole);
                 }
             });
 
@@ -661,7 +693,8 @@ mod max_tex_dim_tests {
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 assert_eq!(
-                    r.target, 2,
+                    target_of(r),
+                    2,
                     "must stay clamped at mip 2 while unread gap [1, 2) exists"
                 );
                 assert_eq!(r.requested_target, 0);
@@ -676,7 +709,6 @@ mod max_tex_dim_tests {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 if let Some((shown_first, ..)) = &r.shown {
                     assert_eq!(*shown_first, 2, "must never install uninitialized mip 1");
-                    assert!(r.shown_whole);
                 }
             });
 
@@ -684,7 +716,7 @@ mod max_tex_dim_tests {
             with_mips(|m| set_levels_in(m, handle, 2, recovered_cap));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 2);
                 let c = r.changes.back().expect("drop change");
                 assert_eq!(c.first, 2);
@@ -698,7 +730,7 @@ mod max_tex_dim_tests {
             with_mips(|m| set_levels_in(m, handle, 0, recovered_cap));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, expected_first);
+                assert_eq!(target_of(r), expected_first);
                 assert_eq!(r.requested_target, 0);
                 let c = r.changes.back().expect("resumed growth change");
                 assert_eq!(c.first, expected_first);
@@ -711,7 +743,6 @@ mod max_tex_dim_tests {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 if let Some((shown_first, ..)) = &r.shown {
                     assert_eq!(*shown_first, expected_first);
-                    assert!(r.shown_whole);
                 }
             });
 
@@ -726,7 +757,7 @@ mod max_tex_dim_tests {
             let handle = with_mips(|m| hand_out_in(m, &range, 1024));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 0);
                 let c = r.changes.back().expect("initial change");
                 assert_eq!(c.first, 2);
@@ -741,7 +772,8 @@ mod max_tex_dim_tests {
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 assert_eq!(
-                    r.target, 2,
+                    target_of(r),
+                    2,
                     "drop 0 -> 1 must NEVER expand into unread mip 1"
                 );
                 assert_eq!(r.requested_target, 1);
@@ -755,14 +787,13 @@ mod max_tex_dim_tests {
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 assert!(r.changes.is_empty());
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 1);
                 if let Some((shown_first, ..)) = &r.shown {
                     assert_eq!(
                         *shown_first, 2,
                         "must not install 2048x2048 texture with blank mip 1"
                     );
-                    assert!(r.shown_whole);
                 }
             });
 
@@ -770,7 +801,7 @@ mod max_tex_dim_tests {
             with_mips(|m| set_levels_in(m, handle, 0, recovered_cap));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 0);
                 let c = r.changes.back().expect("clamped growth change");
                 assert_eq!(c.first, 2);
@@ -784,7 +815,7 @@ mod max_tex_dim_tests {
             with_mips(|m| set_levels_in(m, handle, 2, recovered_cap));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 2);
+                assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 2);
                 let c = r.changes.back().expect("gap-closing drop");
                 assert_eq!(c.first, 2);
@@ -796,7 +827,7 @@ mod max_tex_dim_tests {
             with_mips(|m| set_levels_in(m, handle, 1, recovered_cap));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                assert_eq!(r.target, 1);
+                assert_eq!(target_of(r), 1);
                 assert_eq!(r.requested_target, 1);
                 let c = r.changes.back().expect("uncapped growth after gap closed");
                 assert_eq!(c.first, 1);
@@ -809,7 +840,6 @@ mod max_tex_dim_tests {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 if let Some((shown_first, ..)) = &r.shown {
                     assert_eq!(*shown_first, 1);
-                    assert!(r.shown_whole);
                 }
             });
 
@@ -829,7 +859,7 @@ mod max_tex_dim_tests {
         with_mips(|m| set_levels_in(m, handle, 1, 1024));
         with_mips(|m| {
             let r = record_in(&mut m.slots, handle).expect("live record");
-            assert_eq!(r.target, 2);
+            assert_eq!(target_of(r), 2);
             assert_eq!(r.requested_target, 1);
             let c = r.changes.back().expect("tightened drop");
             assert_eq!(c.first, 2);
@@ -841,7 +871,6 @@ mod max_tex_dim_tests {
             let r = record_in(&mut m.slots, handle).expect("live record");
             if let Some((shown_first, ..)) = &r.shown {
                 assert_eq!(*shown_first, 2);
-                assert!(r.shown_whole);
             }
         });
 
@@ -849,7 +878,7 @@ mod max_tex_dim_tests {
         with_mips(|m| set_levels_in(m, handle, 0, 0));
         with_mips(|m| {
             let r = record_in(&mut m.slots, handle).expect("live record");
-            assert_eq!(r.target, 2);
+            assert_eq!(target_of(r), 2);
             assert_eq!(r.requested_target, 0);
             let c = r.changes.back().expect("clamped growth");
             assert_eq!(c.first, 2);
@@ -866,7 +895,7 @@ mod max_tex_dim_tests {
         with_mips(|m| set_levels_in(m, handle, 0, 0));
         with_mips(|m| {
             let r = record_in(&mut m.slots, handle).expect("live record");
-            assert_eq!(r.target, 0);
+            assert_eq!(target_of(r), 0);
             assert_eq!(r.requested_target, 0);
             let c = r.changes.back().expect("uncapped growth");
             assert_eq!(c.first, 0);
@@ -879,7 +908,6 @@ mod max_tex_dim_tests {
             let r = record_in(&mut m.slots, handle).expect("live record");
             if let Some((shown_first, ..)) = &r.shown {
                 assert_eq!(*shown_first, 0);
-                assert!(r.shown_whole);
             }
         });
 

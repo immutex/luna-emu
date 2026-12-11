@@ -146,7 +146,6 @@ fn fabricated_hosted() -> std::sync::Arc<Hosted> {
         left: std::sync::atomic::AtomicBool::new(false),
         entries: Default::default(),
         rest: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(0),
-        #[cfg(feature = "diagnostics")]
         present: std::sync::atomic::AtomicU32::new(0),
     })
 }

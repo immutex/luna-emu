@@ -68,6 +68,12 @@ pub(super) struct Registry {
     /// is not the slot's own ([`hold`]).
     pub(super) written: BTreeMap<u64, u64>,
     pub(super) by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+    /// Live streamed mip handles awaiting their first publication.
+    pub(super) mip_creations: BTreeSet<u64>,
+    /// The one slot index: a title slot whose mirror found no texture for
+    /// a creating handle, by slot to its handle. A slot waited under a new
+    /// handle overwrites its entry here and is that handle's from then on.
+    pub(super) creation_slots: BTreeMap<u64, u64>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
@@ -108,6 +114,11 @@ impl Registry {
     }
 
     pub(super) fn forget_slot(&mut self, handle: u64) {
+        self.forget_creation_slot(handle);
+        self.forget_shown(handle);
+    }
+
+    pub(super) fn forget_shown(&mut self, handle: u64) {
         self.lingering.remove(&handle);
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else {
             return;
@@ -118,6 +129,30 @@ impl Registry {
                 self.by_address.remove(&at);
             }
         }
+    }
+
+    pub(super) fn forget_creation_slot(&mut self, slot: u64) {
+        self.creation_slots.remove(&slot);
+    }
+
+    pub(super) fn wait_for_mip(&mut self, handle: u64, slot: u64) {
+        if self.mip_creations.contains(&handle) {
+            self.creation_slots.insert(slot, handle);
+        }
+    }
+
+    pub(super) fn take_creation_slots(&mut self, handle: u64) -> BTreeSet<u64> {
+        self.mip_creations.remove(&handle);
+        let mut slots = BTreeSet::new();
+        self.creation_slots.retain(|slot, h| {
+            if *h == handle {
+                slots.insert(*slot);
+                false
+            } else {
+                true
+            }
+        });
+        slots
     }
 
     /// No entry at `address` after an event that makes none; the event is
@@ -134,6 +169,10 @@ impl Registry {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
         }
+        self.remove_waiting(address);
+    }
+
+    pub(super) fn remove_waiting(&mut self, address: u64) {
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
@@ -354,9 +393,12 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted
+    let before = late
+        .hosted
         .read_for_copy(late.address, &late.shape, _missing);
+    if filled_on() {
+        filled_read(late, before);
+    }
     // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
@@ -380,6 +422,191 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
                 }
             }
         });
+    }
+}
+
+/// `LARP_FILLED_LEVELS` (off by default; `1`, `on` or `true` turns it on):
+/// a placed texture whose read found pages of its finer levels not there
+/// (zeros, black) is shown from the first level whose bytes were all there
+/// ([`find`], [`shown_from`]); its slots are made again when that level
+/// changes ([`filled_read`]), and its memory is looked at again every
+/// [`WATCH_FRAMES`] frames until all its levels are there, read again once
+/// more of them are ([`filled_watch`]).
+/// Whether `LARP_FILLED_LEVELS`'s value turns it on: `1`, `on` or `true`.
+pub(super) fn filled_asked(value: &str) -> bool {
+    let v = value.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
+pub(super) fn filled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = luna_core::config::env_var("FILLED_LEVELS").is_some_and(|v| filled_asked(&v));
+        tracing::info!(
+            on,
+            "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)"
+        );
+        on
+    })
+}
+
+/// The first title level a view of an entry shows: `held`, or with
+/// [`filled_on`] the first level whose bytes were there at its last read
+/// (`present`) where that is a later level below `end` (the host
+/// texture's last level + 1, in title levels).
+pub(super) fn shown_from(held: u32, present: u32, end: u32) -> u32 {
+    if filled_on() {
+        shown_from_levels(held, present, end)
+    } else {
+        held
+    }
+}
+
+pub(super) fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
+    if present > held && present < end {
+        present
+    } else {
+        held
+    }
+}
+
+/// Frames between looks at the memory of textures that lack levels.
+const WATCH_FRAMES: u64 = 8;
+/// Textures looked at in one pass, at most.
+const WATCH_MOST: usize = 256;
+
+/// The starts of the entries whose last read lacked levels ([`filled_watch`]).
+static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Since the start: reads that lacked levels, slots made again for a change
+/// of the first level with bytes, reads again for levels come since.
+static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+    LACKING.lock_or_poison()
+}
+
+/// After `late`'s read ([`read_late`]), whose texture noted `before` as its
+/// first level with bytes at the read before: one that lacks levels is
+/// watched, and if the level its views start at changed, the slots showing
+/// it are made again at the drain that sends this copy (the view's kept
+/// copies end, `crate::descriptor::stage::left`).
+fn filled_read(late: &Late, before: u32) {
+    let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
+    let now = late.hosted.present.load(Relaxed);
+    if now != held {
+        lacking().insert(late.address);
+        let n = FILLED[0].fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                reads = n,
+                remade = FILLED[1].load(Relaxed),
+                read_again = FILLED[2].load(Relaxed),
+                address = format_args!("{:#x}", late.address),
+                held,
+                first_with_bytes = now,
+                "textures: a read found levels without bytes; its views start at the first level with bytes (LARP_FILLED_LEVELS; said at powers of two)"
+            );
+        }
+    }
+    if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
+        return;
+    }
+    let slots = super::linger::slots_showing(late.address);
+    crate::descriptor::stage::left(late.address, late.address + 1);
+    FILLED[1].fetch_add(slots.len() as u64, Relaxed);
+    with_queue(|q| q.remakes.extend(slots));
+}
+
+/// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
+/// lacked levels are looked at again, and one with more levels there now
+/// is read again, as an event of the same view would ([`placed`]).
+pub(super) fn filled_watch() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    if frame < last + WATCH_FRAMES
+        || LAST
+            .compare_exchange(last, frame, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    // Rotating window over the lacking set: starting every pass at the
+    // lowest address would starve everything past the first WATCH_MOST
+    // while the head of the set pends (never read, or a read queued).
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let cursor = CURSOR.load(Relaxed);
+    let mut addresses: Vec<u64> = {
+        let lacking = lacking();
+        let mut v: Vec<u64> = lacking
+            .range((
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            ))
+            .copied()
+            .collect();
+        v.extend(
+            lacking
+                .range((
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Included(cursor),
+                ))
+                .copied(),
+        );
+        v
+    };
+    addresses.truncate(WATCH_MOST);
+    if let Some(last) = addresses.last() {
+        CURSOR.store(*last, Relaxed);
+    }
+    let mut done = Vec::new();
+    for address in addresses {
+        let Some((shape, hosted)) = with_registry(|r| {
+            r.entries
+                .get(&address)
+                .map(|e| (e.shape.clone(), e.hosted.clone()))
+        }) else {
+            done.push(address);
+            continue;
+        };
+        let present = hosted.present.load(Relaxed);
+        if present == shape.held {
+            done.push(address);
+            continue;
+        }
+        // (Not read yet, or a read queued: that read notes the levels.)
+        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
+            continue;
+        }
+        if complete_from(address, &shape) >= present {
+            continue;
+        }
+        let _one = EVENT.lock_or_poison();
+        with_registry(|r| {
+            if !r
+                .entries
+                .get(&address)
+                .is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted))
+            {
+                return;
+            }
+            FILLED[2].fetch_add(1, Relaxed);
+            hosted.queued.fetch_add(1, Relaxed);
+            let late = Late::new(hosted.clone(), shape.clone(), address);
+            with_queue(|q| {
+                q.uploads.push(Pending {
+                    late: late.clone(),
+                    frame,
+                })
+            });
+            send_late(&late);
+        });
+    }
+    if !done.is_empty() {
+        let mut l = lacking();
+        for address in done {
+            l.remove(&address);
+        }
     }
 }
 
@@ -438,5 +665,31 @@ pub(super) fn send_late(late: &Arc<Late>) {
     if let Some(pool) = pool {
         pool.queue.lock_or_poison().push_back(late.clone());
         pool.ready.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod filled_tests {
+    use super::{filled_asked, shown_from_levels};
+
+    #[test]
+    fn filled_switch_accepts_only_its_on_values() {
+        for on in ["1", "on", "ON", "true", "True", " on "] {
+            assert!(filled_asked(on), "{on:?}");
+        }
+        for off in ["0", "off", "false", "", "2", "yes"] {
+            assert!(!filled_asked(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn shown_from_levels_uses_first_level_with_bytes_only_inside() {
+        assert_eq!(shown_from_levels(0, 0, 4), 0);
+        assert_eq!(shown_from_levels(0, 2, 4), 2);
+        assert_eq!(shown_from_levels(1, 3, 4), 3);
+        // Not later than the held level, or at/past the last level: held stands.
+        assert_eq!(shown_from_levels(2, 1, 4), 2);
+        assert_eq!(shown_from_levels(0, 4, 4), 0);
+        assert_eq!(shown_from_levels(0, 9, 4), 0);
     }
 }

@@ -135,14 +135,16 @@ pub(super) fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-pub(super) fn set_levels(handle: u64, first: u32) {
+/// Opens a change to the levels from `first` on and returns the exclusive
+/// end of the read range.
+pub(super) fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || {
             format!("an in-place texture's memory is no handle ({handle:#x})")
         });
+        None
     }
 }
 

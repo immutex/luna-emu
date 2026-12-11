@@ -249,6 +249,8 @@ use crate::texevents::{Hosted, Shape};
 
 mod counts;
 mod detile;
+#[cfg(test)]
+mod gpu_readback;
 mod handed;
 mod handles;
 mod images;
@@ -262,8 +264,11 @@ mod pages;
 mod plan;
 mod records;
 mod store;
+#[cfg(test)]
+mod tests;
 mod trim;
 mod types;
+mod workers;
 
 pub(crate) use counts::{line, remade};
 pub use detile::CpuImage;

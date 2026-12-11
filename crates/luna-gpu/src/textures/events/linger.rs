@@ -343,6 +343,13 @@ pub(crate) fn handle_released(handle: u64) {
     let _ = release(handle, 1, HANDLE_RELEASES);
 }
 
+/// A live streamed mip handle whose first texture is still being filled.
+pub(crate) fn handle_created(handle: u64) {
+    with_registry(|r| {
+        r.mip_creations.insert(handle);
+    });
+}
+
 /// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
 /// description `key` from title level `first` on, from now on (its
 /// exchange, queued behind the texture's copies under the ops queue's
@@ -362,17 +369,17 @@ pub(crate) fn handle_released(handle: u64) {
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
 /// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
+/// handle again ([`mip_slots_to_remake`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a
 /// submission in its drain among them.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
-/// Either way a staged view of the handle is made again at its next use.
+/// at once, and those waiting before it are passed over. An unsent first
+/// streamed texture also waits. Its creation views stay null until the
+/// drain submits its copies. A first loaded texture keeps its existing
+/// path through the registry.
 pub(crate) fn handle_shows(
     handle: u64,
     key: [u32; 14],
@@ -383,7 +390,8 @@ pub(crate) fn handle_shows(
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0
+            && (r.entries.contains_key(&handle) || r.mip_creations.contains(&handle));
         hosted.enter();
         let entry = Entry {
             key,
@@ -443,13 +451,11 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         for e in ahead {
             e.hosted.leave();
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
+        // A release takes the waiting entries too. With no entry, this
+        // matching waiting texture is the handle's first publication.
+        if let Some(old) = r.entries.insert(handle, entry) {
+            old.hosted.leave();
+        }
         add(HANDLE_SENT, 1);
         true
     });
@@ -483,21 +489,68 @@ fn collect_slots_showing<T>(
     out
 }
 
-/// All distinct title slots whose host slot shows a texture at any of
-/// `addresses` (mip handles', `crate::mips`), gathered under one registry
-/// lock instead of one lock per handle.
-pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
-    if addresses.is_empty() {
-        return Vec::new();
+/// Title slots showing any of `handles` (as [`collect_slots_showing`]) and
+/// the creation views that first get a texture of one of them at this
+/// drain, under one registry lock. Creation views use the current record's
+/// mirror path in case the title has rewritten the slot since the null
+/// mirror.
+pub(crate) fn mip_slots_to_remake(handles: &[u64]) -> (Vec<u64>, BTreeSet<u64>) {
+    if handles.is_empty() {
+        return (Vec::new(), BTreeSet::new());
     }
-    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
+    with_registry(|r| {
+        let shown = collect_slots_showing(handles, &r.by_address);
+        let mut created = BTreeSet::new();
+        for &handle in handles {
+            created.append(&mut r.take_creation_slots(handle));
+        }
+        (shown, created)
+    })
+}
+
+/// The title slots whose host slot shows a texture of the entry at
+/// `address` (`LARP_FILLED_LEVELS`, `filled_read`).
+pub(super) fn slots_showing(address: u64) -> Vec<u64> {
+    with_registry(|r| {
+        r.by_address
+            .get(&address)
+            .map(|v| v.iter().map(|(h, _)| *h).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them, and the staging arena
 /// index (`crate::mips`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8, Option<usize>)> {
+    #[cfg(test)]
+    if FAIL_NEXT_UPLOAD.with(std::cell::Cell::take) {
+        return None;
+    }
     upload_then(len, |_| true, |_, cut| cut)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_upload_for_test(complete_read: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_NEXT_UPLOAD.with(std::cell::Cell::take);
+        }
+    }
+
+    assert!(!FAIL_NEXT_UPLOAD.with(|fail| fail.replace(true)));
+    let _reset = Reset;
+    complete_read();
+    assert!(
+        !FAIL_NEXT_UPLOAD.with(std::cell::Cell::get),
+        "read did not attempt an upload"
+    );
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries
@@ -514,6 +567,10 @@ pub(super) fn release(start: u64, len: u64, why: usize) -> u64 {
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
     with_registry(|r| {
+        if why == HANDLE_RELEASES {
+            r.take_creation_slots(start);
+            r.remove_waiting(start);
+        }
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
             r.remove_entry(*a);
@@ -608,7 +665,7 @@ pub(crate) fn ours(at: usize, len: usize) {
 }
 
 #[cfg(test)]
-mod slots_showing_batch_tests {
+mod collect_slots_showing_tests {
     use std::collections::BTreeMap;
 
     use super::collect_slots_showing;

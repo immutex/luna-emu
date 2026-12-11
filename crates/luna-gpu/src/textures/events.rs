@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use luna_core::LockOrPoison as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -128,10 +128,12 @@ use drawn::{Reader, with_runs};
 pub(crate) use drawn::{left, placed, slot_writing, slot_written};
 pub(crate) use held::{Hold, due, hold, slot_made};
 pub(crate) use hosted::{Hosted, Maker};
+#[cfg(test)]
+pub(crate) use linger::fail_next_upload_for_test;
 pub(crate) use linger::{
-    flips_took, freed_held, handle_released, handle_sent, handle_shows, linger, linger_over,
-    lingered, ours, record_as_made, released, slot_freed, slot_returning, slots_showing_batch,
-    tried, unmapped, upload_memory,
+    flips_took, freed_held, handle_created, handle_released, handle_sent, handle_shows, linger,
+    linger_over, lingered, mip_slots_to_remake, ours, record_as_made, released, slot_freed,
+    slot_returning, tried, unmapped, upload_memory,
 };
 pub(crate) use lookup::{Miss, lookup, not_held, not_shown, unshown};
 #[cfg(feature = "diagnostics")]

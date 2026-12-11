@@ -59,6 +59,9 @@ pub(super) struct Queue {
     pub(super) uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     pub(super) mirrors: Vec<u64>,
+    /// Title slots showing a texture whose levels with bytes changed, made
+    /// again at the drain after its copy (`LARP_FILLED_LEVELS`).
+    pub(super) remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     pub(super) unbind: Vec<(u64, Arc<Hosted>)>,
@@ -75,6 +78,7 @@ impl Default for Queue {
         Self {
             uploads: Vec::new(),
             mirrors: Vec::new(),
+            remakes: Vec::new(),
             unbind: Vec::new(),
             bytes: 0,
             staging: crate::staging::Staging::new_aligned(

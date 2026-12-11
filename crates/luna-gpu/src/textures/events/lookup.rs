@@ -215,7 +215,13 @@ pub(super) fn find(r: &Registry, view: &View) -> Found {
             clamped,
         };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let held = shown_from(
+        e.shape.held,
+        e.hosted.present.load(Relaxed),
+        e.shape.base + e.shape.levels,
+    );
+    // (A view with no levels, multisampled, is left as it was where it held all.)
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found {
             texture: Err(Miss::Other),
             miss: Some(NO_TEXTURE_OTHER),
@@ -267,7 +273,7 @@ pub(super) fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    with_registry(|r| r.forget_shown(handle));
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.

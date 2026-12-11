@@ -87,8 +87,12 @@ pub(super) struct Change {
     /// Its buffers not yet landed and detiled.
     pub(super) open: u32,
     pub(super) issued: bool,
+    /// At least one of its storage reads failed.
+    pub(super) read_failed: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     pub(super) done: BTreeSet<(u32, u32)>,
+    /// With `range.cpu_read`: level 0's slices detiled for this change.
+    pub(super) cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// The name of its texture, if the handle's content has one.
     pub(super) name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -111,25 +115,22 @@ pub(super) struct Record {
     /// change is complete.
     pub(super) shown: Option<(u32, Arc<Shape>, Arc<Hosted>)>,
     /// The name under which the store has the texture shown, if it is the
-    /// store's (the handle is one of its users); whether it holds every
-    /// piece of its levels; with [`kept_check`], its pieces' hashes.
+    /// store's (the handle is one of its users); with [`kept_check`], its
+    /// pieces' hashes.
     pub(super) shown_name: Option<Name>,
-    pub(super) shown_whole: bool,
     pub(super) shown_hashes: Option<Arc<Hashes>>,
-    /// The first level of the last change opened.
-    pub(super) target: u32,
     /// The first level the title last requested (`range.first` at hand-out,
-    /// updated on each [`set_levels`]). While `requested_target < target`,
-    /// `[requested_target, target)` was skipped by an earlier cap and never
-    /// read; even if the cap later relaxes, [`set_levels`] keeps `first`
-    /// clamped at `target` until the title drops to `requested >= target`.
+    /// updated on each [`set_levels`]). While `requested_target` is below
+    /// the last change's first level, `[requested_target, first)` was
+    /// skipped by an earlier cap and never read; even if the cap later
+    /// relaxes, [`set_levels`] keeps `first` clamped there until the title
+    /// drops to `requested >= first`.
     pub(super) requested_target: u32,
-    /// Changes not complete, oldest first.
+    /// Changes not resolved, oldest first.
     pub(super) changes: VecDeque<Change>,
     pub(super) next_change: u64,
-    /// With `range.cpu_read`: level 0's slices detiled so far, and the
-    /// image once they all are.
-    pub(super) cpu_slices: BTreeMap<u32, Vec<u8>>,
+    /// With `range.cpu_read`: the first successfully uploaded image of
+    /// level 0.
     pub(super) cpu_image: Option<CpuImage>,
     /// A loaded handle's own ([`hand_out_loaded`]); none for a mip handle.
     /// A loaded handle's `range` is its texture as one load: the texture
