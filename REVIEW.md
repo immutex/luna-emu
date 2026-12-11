@@ -1545,6 +1545,21 @@ Checked against fork markers, not ported yet:
   hunk-by-hunk with upstream's interpreter tests (`buffer_tests.rs` +2,224
   lines) alongside, validating IR-count deltas against the corpus baseline
   (40,632,602 IR instructions, 26,148 programs) before any in-game A/B.
+  Slices landed 2026-12-10 (all corpus-neutral on `shaders.rpf` today —
+  their patterns arise from the mesh slice — suite green, pipeline counts
+  at baseline 14247/2289/8765): `known_u32_max`/`known_align`/finiteness
+  bounds into `opt/bounds.rs` (+ upstream test), guarded i32
+  `rawBufferLoad` coalescing beside the f32 one, `factor_select_i1`,
+  wider-mask narrowing CSE in `merge`, `u32_bound` strengthening at the
+  umin/umax folds. Remaining core: the mesh-lowering hunk itself
+  (`MeshUniformCtx`/`MeshConeBuilder`/`find_mesh_alloc`, ~2,000 lines in
+  upstream monolith `lower.rs` around `branch_regions`) plus t252 shift
+  packing in `lower.rs`/`structure.rs`. Fork homes: new uniformity/cone
+  code belongs in `lower/analysis.rs` (register any new file in
+  `luna_shader::sources()`), wiring at fork's mesh lowering sites in
+  `lower/lanes.rs`/`lower/mem.rs`; port `m1_*`/`p3c1_*`/`p4_1_*` buffer
+  tests with it and require mesh-program IR to drop with emitted counts
+  unchanged (8765 mesh baseline) before in-game A/B.
 - **#5629 FG midpoint pacer**: DONE (fork-adapted `dlssfg/midframe.rs`).
   Default off on native Windows; opt in with `LARP_FG_MIDFRAME=1`, promote
   only on A/B confirmation (see `docs/environment-variables.md`).
