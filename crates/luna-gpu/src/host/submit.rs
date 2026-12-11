@@ -1146,7 +1146,7 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            if (late && list.ends_at_write()) || list.discarded() {
                 ends.push(lists.len());
             }
         }
@@ -1157,6 +1157,9 @@ impl Host {
             && let Some(behind) =
                 crate::copyback::behind(self, runs, this_submission, &mut noted.moves)
         {
+            // Behind the lists that wrote them, in its own scope: no
+            // access here follows a discard in any of them.
+            ends.push(lists.len());
             lists.push(Some(behind));
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -1394,6 +1397,27 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
+        ends.retain(|&end| end < lists.len());
+        fn at_ends<'a>(
+            lists: &'a [Option<ID3D12CommandList>],
+            ends: &[usize],
+        ) -> Vec<&'a [Option<ID3D12CommandList>]> {
+            let mut groups = Vec::new();
+            let mut start = 0;
+            for &end in ends {
+                if end > start && end <= lists.len() {
+                    groups.push(&lists[start..end]);
+                    start = end;
+                }
+            }
+            if start < lists.len() {
+                groups.push(&lists[start..]);
+            }
+            if groups.is_empty() {
+                groups.push(lists);
+            }
+            groups
+        }
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
             firsts
@@ -1401,11 +1425,17 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
-        } else {
+        } else if ends.is_empty() {
             vec![&lists[..]]
+        } else {
+            at_ends(&lists, &ends)
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if ends.is_empty() {
+            vec![&lists[..]]
+        } else {
+            at_ends(&lists, &ends)
+        };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -1859,13 +1889,14 @@ impl Host {
     /// A host render target view of `resource` in this thread's render
     /// target slot `slot` (below [`TARGET_SLOTS`]), valid until it is
     /// recorded or this thread makes another view at that slot
-    /// ([`TargetViews`]).
+    /// ([`TargetViews`]). The second result: whether the view is real
+    /// (not a typed null view, `in_texture` below).
     pub(crate) fn rtv(
         &self,
         slot: u32,
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, bool) {
         debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
@@ -1887,6 +1918,7 @@ impl Host {
             }
             _ => resource,
         };
+        let real = resource.is_some();
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // with a description (a typed null view).
         unsafe {
@@ -1894,7 +1926,7 @@ impl Host {
             handle.ptr += (slot * self.rtv_size) as usize;
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
+            (handle, real)
         }
     }
 

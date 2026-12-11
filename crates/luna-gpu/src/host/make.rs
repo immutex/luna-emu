@@ -192,6 +192,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                discarded: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -544,20 +545,21 @@ impl Host {
         Ok(())
     }
 
-    /// Executes any buffered internal graphics-queue prefix lists in one
-    /// `ExecuteCommandLists` call ahead of `sparse::send`, `card_before`, and
-    /// `sends_signal`, preserving async compute overlap (`sends_at`).
+    /// Executes any buffered internal graphics-queue prefix lists, each in
+    /// its own `ExecuteCommandLists` call, ahead of `sparse::send`,
+    /// `card_before`, and `sends_signal`, preserving async compute overlap
+    /// (`sends_at`): one scope per list, so a bracket back to `UNDEFINED`
+    /// in one (the texture objects' uploads) is not followed by an access
+    /// in the next within the same scope.
     pub(super) fn flush_graphics_prefix(&self, prefix: &mut Vec<Option<ID3D12CommandList>>) {
-        if prefix.is_empty() {
-            return;
-        }
-        crate::submitzones::host(|| {
-            // SAFETY: every element is a closed direct command list on GRAPHICS.
-            self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
-                q.ExecuteCommandLists(prefix)
+        for one in prefix.drain(..) {
+            crate::submitzones::host(|| {
+                // SAFETY: a closed direct command list on GRAPHICS.
+                self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                    q.ExecuteCommandLists(&[one])
+                });
             });
-        });
-        self.card_sent(crate::queues::GRAPHICS);
-        prefix.clear();
+            self.card_sent(crate::queues::GRAPHICS);
+        }
     }
 }

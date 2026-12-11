@@ -43,6 +43,11 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     pub(super) has_barrier: std::sync::atomic::AtomicBool,
+    /// A barrier recorded on this list took a texture to `UNDEFINED`
+    /// (`SyncAfter = NONE`): no access to it may follow in the same
+    /// `ExecuteCommandLists` scope, so submissions split after this list
+    /// (`HostList::mark_discarded`, `host::submit`).
+    pub(super) discarded: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.

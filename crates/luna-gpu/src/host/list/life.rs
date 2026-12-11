@@ -245,6 +245,7 @@ impl HostList {
             self.away.lock_or_poison().reuse();
         }
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.discarded.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         let sparse = self.sparse_flags.swap(0, Ordering::Relaxed);
         if sparse & LIST_SPARSE_TWINS != 0 {

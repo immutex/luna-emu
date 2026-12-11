@@ -273,22 +273,49 @@ mod table_word_tests {
     }
 }
 
-/// A draw whose declared target is unbound (or a typed null in slot 0)
-/// would remove the device; `prepare_for` drops it instead. Depth-only
-/// pipelines (no declared targets) always run.
+/// A draw whose declared target is unbound, a typed null, or bound in
+/// another format would remove the device; `prepare_for` drops it
+/// instead. Depth-only pipelines (no declared targets) always run, and
+/// an unknown declared format accepts any bound view.
 #[test]
 fn declared_rt_without_real_slot_is_unbound() {
     use super::state_bind::rt_unbound;
+    let none = [false; 8];
+    let zero = [0; 8];
     let one = (1, [28, 0, 0, 0, 0, 0, 0, 0]);
-    assert!(rt_unbound(one, 0, false));
-    assert!(rt_unbound(one, 1, false), "typed null in slot 0");
-    assert!(!rt_unbound(one, 1, true));
-    assert!(!rt_unbound((0, [0; 8]), 0, false), "depth-only pipeline");
-    let two = (2, [28, 28, 0, 0, 0, 0, 0, 0]);
-    assert!(rt_unbound(two, 1, true), "second declared target unbound");
-    assert!(!rt_unbound(two, 2, true));
+    assert!(rt_unbound(one, 0, none, zero));
     assert!(
-        !rt_unbound((2, [28, 0, 0, 0, 0, 0, 0, 0]), 1, true),
-        "unknown second target"
+        rt_unbound(one, 1, none, [28, 0, 0, 0, 0, 0, 0, 0]),
+        "typed null in slot 0"
+    );
+    let real0 = [true, false, false, false, false, false, false, false];
+    assert!(!rt_unbound(one, 1, real0, [28, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(
+        rt_unbound(one, 1, real0, [29, 0, 0, 0, 0, 0, 0, 0]),
+        "wrong format in slot 0"
+    );
+    assert!(
+        !rt_unbound((0, [0; 8]), 0, none, zero),
+        "depth-only pipeline"
+    );
+    let two = (2, [28, 28, 0, 0, 0, 0, 0, 0]);
+    assert!(
+        rt_unbound(two, 1, real0, [28, 0, 0, 0, 0, 0, 0, 0]),
+        "second target unbound"
+    );
+    assert!(
+        rt_unbound(two, 2, real0, [28, 28, 0, 0, 0, 0, 0, 0]),
+        "second slot typed null"
+    );
+    let real01 = [true, true, false, false, false, false, false, false];
+    assert!(!rt_unbound(two, 2, real01, [28, 28, 0, 0, 0, 0, 0, 0]));
+    assert!(
+        !rt_unbound(
+            (2, [28, 0, 0, 0, 0, 0, 0, 0]),
+            1,
+            real0,
+            [28, 0, 0, 0, 0, 0, 0, 0]
+        ),
+        "unknown second target may be unbound"
     );
 }

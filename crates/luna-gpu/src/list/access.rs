@@ -161,13 +161,9 @@ pub(super) fn defer() -> Defer {
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU, marking the draw state dirty unless `mark_used` is
-/// false (a reset that may skip a redundant clear on a recycled spare).
-fn with_state_raw(
-    this: This,
-    mark_used: bool,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
+/// is a host GPU, marking the draw state used (a reset that may skip a
+/// redundant clear on a recycled spare must not skip a mutated one).
+fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     if this.is_null() {
         return;
     }
@@ -181,9 +177,7 @@ fn with_state_raw(
     let started = std::time::Instant::now();
     // SAFETY: disjoint from `host`; single-threaded per list while recording.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
-    if mark_used {
-        state.mark_used();
-    }
+    state.mark_used();
     f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -272,7 +266,7 @@ pub(crate) fn with_state_now(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     drain(this);
-    with_state_raw(this, true, f);
+    with_state_raw(this, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'

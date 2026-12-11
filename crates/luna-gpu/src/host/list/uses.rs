@@ -134,6 +134,19 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
+    /// A barrier recorded on this list took a texture to `UNDEFINED`
+    /// (`SyncAfter = NONE`): submissions split after this list, so no
+    /// access follows it in the same `ExecuteCommandLists` scope
+    /// (enhanced-barrier ID 1417).
+    pub(crate) fn mark_discarded(&self) {
+        self.discarded.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`HostList::mark_discarded`] was called for this recording.
+    pub(crate) fn discarded(&self) -> bool {
+        self.discarded.load(Ordering::Relaxed)
+    }
+
     /// A barrier of the title's just read for this list leaves the
     /// subresources `sub` of host texture `copy` in host layout `layout`
     /// (`crate::barriers` `title_groups`); `written`: the title writes
@@ -148,6 +161,9 @@ impl HostList {
         layout: u32,
         written: bool,
     ) {
+        if layout == crate::barriers::LAYOUT_UNDEFINED {
+            self.mark_discarded();
+        }
         {
             let mut named = self.named.lock_or_poison();
             named

@@ -50,7 +50,7 @@ pub(super) extern "system" fn clear_rtv(
         format!("colour to {color:?}, {count} rectangles")
     });
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    let rtv = host.rtv(0, Some(texture), record.desc().as_ref()).0;
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);

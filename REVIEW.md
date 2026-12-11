@@ -1703,6 +1703,30 @@ loading transition (CardTimes or CrashDiag bat) and check the warn
 line's `targets_set`/`target_views` fields if it fires — that says
 whether loading draws lacked targets entirely or only host copies.
 
+Update (the fix's first two hardware runs crashed again at the same
+loading window, guard silent, no RTV errors): the §19 guard never fired
+and the first diag run's null-RTV draw messages were downstream of
+recording into an already-removed device, not the cause. The standing
+invalid call was enhanced-barrier discard scope: title discards to
+`UNDEFINED` and layer brackets back to `UNDEFINED` emit
+`SyncAfter=NONE` (debug id 1417, fired once at menu in both diag runs
+on the 3840×2160 HDR target), while Luna batches following accesses —
+later title lists, copyback-behind, prefix uploads — into the same
+`ExecuteCommandLists` scope. At loading the follower is a racing read
+of the discarded subresources, which removes the device at
+ExecuteCommandLists validation (no list in flight, no page fault —
+matches all three logs). Fix: lists mark discards
+(`HostList::discarded`, set from title texture entries and in-list
+brackets back to `UNDEFINED`); submissions split after such lists and
+before copyback-behind on both late and sync paths; prefix lists execute
+singleton-scoped. Guard hardened meanwhile: per-slot realness and bound
+formats (`Host::rtv` reports downgrades), format comparison, first-16
+warn; `set_again` marks used and zeroes bound tracking; `reset` canary;
+`with_state_raw` no longer takes an optional mark. Barriers/passes/list
+code is byte-identical since `b9d89943` — a pre-existing breach that
+loading-time concurrency turned fatal. Hardware confirmation owed on
+the deployed build (CardTimes bat; CrashDiag bat only if it recurs).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh

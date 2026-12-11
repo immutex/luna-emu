@@ -1029,7 +1029,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let Some(pipeline) = pipeline(host, pass, format) else {
             return false;
         };
-        let rtv = host.rtv(0, Some(back), None);
+        let rtv = host.rtv(0, Some(back), None).0;
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
         let words = [

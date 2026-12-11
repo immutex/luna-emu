@@ -1,13 +1,23 @@
 use super::*;
 
 /// Whether a pipeline declaring `rts` (count and formats, 0 unknown) may
-/// not draw against `bound` bound slots of which slot 0 is real only as
-/// `slot0_real`: a declared slot beyond the bound ones, or a typed null
-/// view in slot 0, removes the device at the draw on D3D12 (the console
-/// discards such writes).
-pub(super) fn rt_unbound(rts: (u32, [u32; 8]), bound: u32, slot0_real: bool) -> bool {
+/// not draw against `bound` bound slots with per-slot realness and
+/// formats: a declared slot beyond the bound ones, a typed null view in
+/// a declared slot, or a bound format other than the declared one
+/// removes the device at the draw on D3D12 (the console discards such
+/// writes; an unknown declared format accepts any bound view).
+pub(super) fn rt_unbound(
+    rts: (u32, [u32; 8]),
+    bound: u32,
+    bound_real: [bool; 8],
+    bound_formats: [u32; 8],
+) -> bool {
     let (num, declared) = rts;
-    (0..num.min(8)).any(|i| declared[i as usize] != 0 && (i >= bound || (i == 0 && !slot0_real)))
+    (0..num.min(8)).any(|i| {
+        let i = i as usize;
+        declared[i] != 0
+            && ((i as u32) >= bound || !bound_real[i] || bound_formats[i] != declared[i])
+    })
 }
 
 impl State {
@@ -39,6 +49,7 @@ impl State {
     }
 
     pub(super) fn set_again(&mut self, list: &HostList) {
+        self.mark_used();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -51,6 +62,9 @@ impl State {
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            self.bound_rtvs = 0;
+            self.bound_real = [false; 8];
+            self.bound_formats = [0; 8];
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -261,19 +275,22 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        if rt_unbound(p.rts, self.bound_rtvs, self.slot0_real) {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
+        if rt_unbound(p.rts, self.bound_rtvs, self.bound_real, self.bound_formats) {
+            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                let num = p.rts.0.min(8) as usize;
                 tracing::warn!(
                     pipeline = %p.name,
                     targets_set = self.targets_set,
                     target_views = self.target_views.len(),
                     bound = self.bound_rtvs,
-                    slot0_real = self.slot0_real,
+                    bound_real = ?&self.bound_real[..num],
+                    bound_formats = ?&self.bound_formats[..num],
+                    declared = ?&p.rts.1[..num],
                     depth = self.depth != 0,
                     "draw: dropped, its pipeline declares a render target that is not bound"
-                )
-            });
+                );
+            }
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {

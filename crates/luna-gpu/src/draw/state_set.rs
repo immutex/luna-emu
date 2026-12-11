@@ -12,6 +12,17 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
+        } else {
+            // The skip is only sound on a genuinely cleared state: every
+            // mutation path marks used (`mark_used`), so a clean spare
+            // holds none of these. A canary for a future unmarked path.
+            debug_assert!(
+                self.host_pipeline == 0
+                    && self.heaps == [0, 0]
+                    && !self.targets_set
+                    && self.bound_rtvs == 0
+                    && self.target_views.is_empty()
+            );
         }
         self.pipeline = pipeline as usize;
     }
@@ -102,7 +113,8 @@ impl State {
             input_copies,
             recycled_clean,
             bound_rtvs,
-            slot0_real,
+            bound_real,
+            bound_formats,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -126,7 +138,8 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *bound_rtvs = 0;
-        *slot0_real = false;
+        *bound_real = [false; 8];
+        *bound_formats = [0; 8];
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -612,6 +625,9 @@ impl State {
     /// views its handles named then.
     pub(super) fn targets_viewed(&mut self, list: &HostList) {
         let Some(host) = crate::host::host() else {
+            self.bound_rtvs = 0;
+            self.bound_real = [false; 8];
+            self.bound_formats = [0; 8];
             return;
         };
         #[cfg(feature = "diagnostics")]
@@ -620,7 +636,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let mut pushed_real: Option<bool> = None;
+        let mut bound_real = [false; 8];
+        let mut bound_formats = [0u32; 8];
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -633,20 +650,27 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
-                    if pushed_real.is_none() {
-                        pushed_real = Some(false);
+                    let (handle, _real) = host.rtv(rtvs.len() as u32, None, Some(&desc));
+                    if rtvs.len() < 8 {
+                        bound_formats[rtvs.len()] = desc.Format.0 as u32;
                     }
+                    rtvs.push(handle);
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
-            if pushed_real.is_none() {
-                pushed_real = Some(true);
+            let desc = record.desc();
+            let (handle, real) = host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref());
+            if rtvs.len() < 8 {
+                bound_real[rtvs.len()] = real;
+                bound_formats[rtvs.len()] = desc.map_or_else(
+                    || unsafe { texture.GetDesc() }.Format.0 as u32,
+                    |d| d.Format.0 as u32,
+                );
             }
+            rtvs.push(handle);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -665,7 +689,8 @@ impl State {
             << 2
             | 2;
         self.bound_rtvs = rtvs.len() as u32;
-        self.slot0_real = pushed_real.unwrap_or(false);
+        self.bound_real = bound_real;
+        self.bound_formats = bound_formats;
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(

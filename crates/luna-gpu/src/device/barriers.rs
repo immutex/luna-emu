@@ -443,6 +443,11 @@ pub(crate) fn bracket_in_list(
         there.push(to);
         back.push(from);
     }
+    // Bracketing back to UNDEFINED ends this list's scope for the texture
+    // (`SyncAfter = NONE`): the submission splits after this list.
+    if back.iter().any(|b| b.layout[1] == LAYOUT_UNDEFINED) {
+        list.mark_discarded();
+    }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
