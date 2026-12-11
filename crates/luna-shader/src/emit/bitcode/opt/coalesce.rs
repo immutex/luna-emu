@@ -210,8 +210,8 @@ impl Module {
                     }
                     loads.sort_by_key(|l| (l.offset, l.pos));
 
-                    let base_max: u64 = base.map_or(0, |bv| u64::from(self.max_u32_bound(bv, 4)));
-                    let shift_max: u64 = shift.map_or(0, |sv| u64::from(self.max_u32_bound(sv, 4)));
+                    let base_max: u64 = base.map_or(0, |bv| u64::from(self.u32_bound(bv)));
+                    let shift_max: u64 = shift.map_or(0, |sv| u64::from(self.u32_bound(sv)));
 
                     let mut entries: Vec<(u32, RawLoadInfo, Vec<u32>)> = Vec::new();
                     for l in loads {
@@ -376,24 +376,6 @@ impl Module {
         }
 
         any_changed
-    }
-
-    /// Whether `f` with `args` is `dx.op.binary.i32` `UMin` (opcode 40),
-    /// returning its two operands `(a, b)`.
-    fn umin_args(&self, f: u32, args: &[V]) -> Option<(V, V)> {
-        if args.len() == 3
-            && self.int_k(args[0]) == Some((32, 40))
-            && self.funcs[f as usize].name == "dx.op.binary.i32"
-        {
-            Some((args[1], args[2]))
-        } else {
-            None
-        }
-    }
-
-    /// Whether `v` is a `Const::Undef`.
-    fn is_undef(&self, v: V) -> bool {
-        matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
     }
 
     /// Classifies handles provably safe from straddling for same-BB scalar

@@ -356,14 +356,156 @@ impl Module {
                     (38, k) if k == i32::MIN as u32 => Some(self.i32(i32::MIN as u32)),
                     (39, 0) => Some(dyn_v),
                     (39, u32::MAX) => Some(self.i32(u32::MAX)),
-                    (39, k) if self.max_u32_bound(dyn_v, 4) <= k => Some(self.i32(k)),
+                    (39, k) if self.u32_bound(dyn_v) <= k => Some(self.i32(k)),
                     (40, 0) => Some(self.i32(0)),
                     (40, u32::MAX) => Some(dyn_v),
-                    (40, k) if self.max_u32_bound(dyn_v, 4) <= k => Some(dyn_v),
+                    (40, k) if self.u32_bound(dyn_v) <= k => Some(dyn_v),
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    /// Rewrites single-use `select i1 (c, a, and(a, b))` into `and(a, or(c, b))`
+    /// and `select i1 (c, or(a, b), a)` into `or(a, and(c, b))` in place (2 -> 2
+    /// ops, zero new allocations) when the inner `and`/`or` is in the same block
+    /// and `c` dominates it, unlocking `FACTS` `learn(And/Or)` and CSE.
+    pub(super) fn factor_select_i1(&mut self) -> bool {
+        let n_insts = self.insts.len();
+        if self.blocks.is_empty() || n_insts == 0 {
+            return false;
+        }
+        let reached = self.reached();
+        let mut use_count = vec![0u32; n_insts];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        use_count[src as usize] = use_count[src as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                use_count[c as usize] = use_count[c as usize].saturating_add(1);
+            }
+        }
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut def_pos = vec![0usize; n_insts];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+                def_pos[p as usize] = 0;
+            }
+            for (k, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                def_pos[id as usize] = k + 1;
+            }
+        }
+
+        let mut mutated = vec![false; n_insts];
+        let mut changed = false;
+
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let body_len = self.blocks[b].body.len();
+            for idx in 0..body_len {
+                let id = self.blocks[b].body[idx];
+                let ty = self.insts[id as usize].ty;
+                if mutated[id as usize] || self.int_bits(ty) != Some(1) {
+                    continue;
+                }
+                let Op::Select(c, t, f) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.is_undef(c)
+                    || self.int_k(c).is_some()
+                    || self.is_undef(t)
+                    || self.is_undef(f)
+                {
+                    continue;
+                }
+                let c_doms_u = |u: u32| -> bool {
+                    match c {
+                        V::Inst(cid) => {
+                            let cb = def_block[cid as usize];
+                            if cb == usize::MAX {
+                                false
+                            } else if cb == b {
+                                def_pos[cid as usize] < def_pos[u as usize]
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
+                    }
+                };
+
+                // Pattern 1: `select(c, a, u)` where single-use `u = and(a, b)` ->
+                // `u = or(c, b)`, `id = and(a, u)`.
+                if let V::Inst(u) = f
+                    && u != id
+                    && use_count[u as usize] == 1
+                    && !mutated[u as usize]
+                    && def_block[u as usize] == b
+                    && self.insts[u as usize].ty == ty
+                    && c_doms_u(u)
+                    && let Op::Bin(Bin::And, x, y) = self.insts[u as usize].op
+                {
+                    let other = if x == t {
+                        Some(y)
+                    } else if y == t {
+                        Some(x)
+                    } else {
+                        None
+                    };
+                    if let Some(other) = other
+                        && !self.is_undef(other)
+                    {
+                        self.insts[u as usize].op = Op::Bin(Bin::Or, c, other);
+                        self.insts[id as usize].op = Op::Bin(Bin::And, t, V::Inst(u));
+                        mutated[u as usize] = true;
+                        mutated[id as usize] = true;
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                // Pattern 2: `select(c, u, a)` where single-use `u = or(a, b)` ->
+                // `u = and(c, b)`, `id = or(a, u)`.
+                if let V::Inst(u) = t
+                    && u != id
+                    && use_count[u as usize] == 1
+                    && !mutated[u as usize]
+                    && def_block[u as usize] == b
+                    && self.insts[u as usize].ty == ty
+                    && c_doms_u(u)
+                    && let Op::Bin(Bin::Or, x, y) = self.insts[u as usize].op
+                {
+                    let other = if x == f {
+                        Some(y)
+                    } else if y == f {
+                        Some(x)
+                    } else {
+                        None
+                    };
+                    if let Some(other) = other
+                        && !self.is_undef(other)
+                    {
+                        self.insts[u as usize].op = Op::Bin(Bin::And, c, other);
+                        self.insts[id as usize].op = Op::Bin(Bin::Or, f, V::Inst(u));
+                        mutated[u as usize] = true;
+                        mutated[id as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 }

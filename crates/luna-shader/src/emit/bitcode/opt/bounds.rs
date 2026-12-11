@@ -1,6 +1,24 @@
 use super::*;
 
 impl Module {
+    /// Whether `f` with `args` is `dx.op.binary.i32` `UMin` (opcode 40),
+    /// returning its two operands `(a, b)`.
+    pub(super) fn umin_args(&self, f: u32, args: &[V]) -> Option<(V, V)> {
+        if args.len() == 3
+            && self.int_k(args[0]) == Some((32, 40))
+            && self.funcs[f as usize].name == "dx.op.binary.i32"
+        {
+            Some((args[1], args[2]))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `v` is a `Const::Undef`.
+    pub(super) fn is_undef(&self, v: V) -> bool {
+        matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
+    }
+
     /// If `v` is a dword read from one of the host's own root SRV tables
     /// (`SLOT_TABLES` or `SLOT_SHIFTS` in `ROOT_CBV_SPACE`, SRV class 0),
     /// returns that table's register slot.
@@ -324,6 +342,14 @@ impl Module {
         let V::Inst(s) = s else { return false };
         matches!(self.insts[s as usize].op,
             Op::Bin(Bin::And, a, k) if a == x && self.int_k(k) == Some((32, 31)))
+    }
+
+    /// The stronger of [`Self::max_u32_bound`] and [`Self::known_u32_max`]:
+    /// both are sound upper bounds, so their minimum is too, and proves
+    /// strictly more (the newer analysis knows umin/umax/urem/udiv/mul
+    /// overflow and type widths the older one does not).
+    pub(super) fn u32_bound(&self, v: V) -> u32 {
+        self.max_u32_bound(v, 4).min(self.known_u32_max(v, 12))
     }
 
     pub fn known_u32_max(&self, v: V, depth: u32) -> u32 {

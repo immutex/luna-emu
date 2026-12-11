@@ -16,7 +16,11 @@ impl Module {
             // `simplify_cfg` changes the CFG.
             let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects, &mut tree);
+                let mut changed = false;
+                if passes & FOLD != 0 {
+                    changed |= self.factor_select_i1();
+                }
+                changed |= self.merge(passes, effects, &mut tree);
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.split_i64_pair_eq();
