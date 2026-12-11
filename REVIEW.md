@@ -1578,6 +1578,99 @@ prompts captures, Moonshot shedding A/B (`LARP_SHED_DXIL=0` control),
 #5402 A/B (`LARP_SHARED_TABLES=1`), #4420 flicker A/B
 (`LARP_SLFG_NO_CAMERA=1` control).
 
+## 18. Remaining-optimizations round (2026-12-11, reviewed + verified; hardware A/B owed)
+
+Landed in the tree (125 files incl. 5 new, uncommitted) by four parallel
+lanes under a no-build constraint (user gaming; heavy CPU/GPU forbidden),
+then put through a two-reviewer deslop + thermo-nuclear review (one per
+lane pair) plus integrator fixes, then the full verification run once
+heavy runs were cleared. Review fixes applied before verification:
+drain reentrancy guard + `Defer` enum + concrete `Carried`/`CarriedVec` +
+borrowed off-path slices in `list::state`/`rects` (no per-draw copies with
+`LARP_DEFER_RECORD` unset); single-index creation slots; `filled_watch`
+cursor rotation; maker queue moved to `workers.rs` on mpsc;
+`LiveBuffer`/`SpareLiveBuffer` merged; RT targeted-barrier helper +
+dead-predicate deletion; DPP guard on the `wave64_ballots` cache
+(blocker: a DPP-modified guard poisoned the block-guard key) with the
+valuop cache logic collapsed into `readfirstlane_exchanged`;
+`exchange_vals` core under both exchange paths; `FirstLane` struct;
+`tag13_gate` documented as the superset it is (witness pins both
+directions); scoped/aux path lists single-sourced from `build.rs`
+(`SCOPED_PATHS`/`AUX_PATHS` generated, contents tied by test);
+`at_in_reach` proof carrier for the constants loads; `host_slot_load`
+helper; `by_hash` tests extracted to `emit/by_hash/{tests,
+tiled_shadow_tests}.rs` (file back under 1,000 lines; also fixed a
+textual-port brace drop there and in the sources oracle). Verification
+(observed): `tools/verify.ps1 -Full` **VERIFY OK** (workspace check +
+fmt + clippy `-D warnings` lib/bins + full workspace tests: luna-shader
+257, luna-gpu 947, luna-hle 474 lib tests listed, all passing incl. new
+p4_4/by_hash-scoped/workers/filled/mips tests + python suites); dxc
+build via the luna app build compiles all 156 replacement shaders
+(`-enable-16bit-types` in `apps/luna/build.rs:155`, merged fb515ca9
+output rebuilt); corpus `translate` on `shaders.rpf` identical to §17
+(26,084/26,084 programs, IR 40,587,437, VP 14247 / CS 2677-of-2682 /
+mesh 8765 emitted); `--pipelines` identical too (VP 14247 / CS 2289 /
+mesh 8765 pipelines, same 389 pre-existing CS `E_INVALIDARG` class, no
+new failures). In-game A/Bs below remain owed (ordering captures,
+flicker captures, TLAS VA reuse, CardTimes FPS) on the deployed build.
+
+- **Lane A — #5405 transactional mip publication (Half A, always-on)** +
+  filled-level views (Half B, `LARP_FILLED_LEVELS` opt-in, default off):
+  `Change.read_failed`/`cpu_slices`; `complete()` publishes only when every
+  required piece is uploaded or inherited-copyable, all-or-nothing
+  validation before any copy queues; last complete texture stays on
+  failure; texevents creation-slot tracking (`handle_created`,
+  `mip_slots_to_remake`) so slots are remade correctly around the exchange.
+  Detile-off-thread landing preserved. New test modules ported textual-only
+  (`mips/tests.rs` #[ignore]d hardware tests, `gpu_readback.rs`); pure
+  `filled_tests` added at integration. In-game owed: flicker captures on a
+  failed/partial read route before any Half B default promotion.
+- **Lane B — `luna-shader` (Cache: FULL):** #5478 `p4_4` wave64 emulation
+  production (paired v_readfirstlane exchange slot, `wave64_ballot` negated
+  path + dedup, ballot tests ported); `raw_buffer_load_i32` migration at 14
+  sites with upstream `proven_in_bounds` derivations (DXIL-changing:
+  `.i32` ResRet loads, clamp dropped only where proven); #3099 remainder
+  (package version out of the GPU build hash); #3683 CodeFeatures slice
+  (scoped alike/own_bits/rayquery digests as tags 11/12/13 in `rules_for`,
+  scoped+aux sources excluded from `TRANSLATOR_DIGEST`; #3875 sites-planner
+  reshape deliberately not taken — the seam matches upstream post-#3683).
+  One-time cache rotation for affected programs.
+- **Lane C — #5475 Load4/fp16 three-way merges + #5698 subset:** 60/60
+  replacement shaders merged (53 clean, 3 conflicts resolved to fork #3586
+  negative-tmin clamps, 4 took-theirs, 5 already-matched); fork markers
+  verified present (view-heap include, shadow-ray hoist, both SKIP forms,
+  #3586 clamps); brace sanity pass. #5698: `workers::running` spawn-refusal
+  wrapper (detile + make-ahead threads fall back to caller-thread work)
+  and make-ahead mip textures (`make_soon` queue in records.rs); parallel
+  recorder and compaction thread skipped per scope. DXIL compile-unverified
+  until the dxc build in step (4).
+- **Lane D — deferred list recording stages 1–2 + #5476 LiveBuffer:**
+  `LARP_DEFER_RECORD` (unset/`0` off = direct calls unchanged; `1` at-once;
+  `lazy`/`2`; `worker`/`3` falls back to lazy with a note — no worker pool
+  yet). Queue guards only its own vec; no state mutex reintroduced; all
+  `with_state` callers converted to owning (`move`/copied/`Carried`)
+  closures; drain at host-list reads, tables_done, detach/cut, reset;
+  title-answer-waited upscaler dispatches stay direct (`with_state_now`).
+  Known unconditional cost in all modes: slice-valued entry points copy
+  inputs at call time (upstream stage-1 ownership shape). LiveBuffer spare
+  pool (max 8, best-fit): consecutive TLAS builds with unchanged bottoms
+  reuse the same GPU VA, zero scratch copies; `title_scratch` returns the
+  backing resource; targeted pre/post barriers replace the earlier
+  predicates (global UAV barrier only for dynamic BLAS). In-game owed:
+  ordering captures (barriers/copies/PIX) per mode, nested-drain audit,
+  back-to-back TLAS VA-reuse check.
+- Switches added/documented with promote-or-remove criteria in
+  `docs/environment-variables.md`: `LARP_DEFER_RECORD` (off),
+  `LARP_FILLED_LEVELS` (off). No other new env vars.
+
+FPS honesty: this round removes known per-frame costs (mesh/wave64
+lowering barriers, raw-load clamps, RT Load4/fp16 shader bodies, TLAS
+scratch copies, mip-texture creation on the submission thread, failed-read
+publication churn) but **40/50/60 FPS average remains unproven** until the
+CardTimes run on a verified build. Presented rate with DLSS-G 2× is roughly
+double the base-rendered rate; the 40→50→60 targets should be judged on
+base-rendered average from the card-times log.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
