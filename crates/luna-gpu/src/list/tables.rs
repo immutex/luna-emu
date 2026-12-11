@@ -113,7 +113,8 @@ pub(super) static ALLOCATOR_FUNCTIONS: Table<24> = {
 pub(super) extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = luna_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    let pipeline = super::access::Carried(pipeline);
+    with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -208,9 +209,8 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u32, alignment: 
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     // Moving the vector keeps its heap block where it is.
     list.uploads.push(block);
-    if list.host.is_some() {
-        list.state.upload_block(at as u64, size);
-    }
+    let address = at as u64;
+    with_state(this, move |_, s| s.upload_block(address, size));
     at
 }
 

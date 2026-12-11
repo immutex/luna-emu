@@ -247,8 +247,123 @@ where
 pub(super) struct Live {
     pub(super) table: Vec<u64>,
     pub(super) offsets: Vec<u32>,
+    /// The cached GPU upload of `table`/`offsets` ([`upload_live`]), with
+    /// the offsets' byte offset in it; none when no buffer could be made
+    /// (the instance pass uploads per build, as before).
+    pub(super) upload: Option<(Arc<LiveBuffer>, u64)>,
     pub(super) holds: Arc<Holds>,
     pub(super) ranges: Arc<Vec<Arc<Range>>>,
+}
+
+/// Reusable mapped GPU buffer (`GPU_UPLOAD` VRAM when supported, else upload heap) holding a
+/// packed `(table, offsets)` snapshot for [`Live`]. Returned to [`LIVE_SPARES`] when the last
+/// holder (`Live` and every command list that bound it) drops it.
+pub(super) struct LiveBuffer {
+    pub(super) resource: Option<ID3D12Resource>,
+    pub(super) gpu: u64,
+    pub(super) data: *mut u8,
+    pub(super) cap: u64,
+}
+// SAFETY: D3D12 objects are free-threaded; `data` is written only while uniquely owned before
+// sharing inside `Arc<LiveBuffer>`.
+unsafe impl Send for LiveBuffer {}
+// SAFETY: as above.
+unsafe impl Sync for LiveBuffer {}
+
+const LIVE_SPARES_MAX: usize = 8;
+/// Idle [`LiveBuffer`]s (their resource is `Some`), reused by [`upload_live`].
+static LIVE_SPARES: Mutex<Vec<LiveBuffer>> = Mutex::new(Vec::new());
+
+impl Drop for LiveBuffer {
+    fn drop(&mut self) {
+        let Some(resource) = self.resource.take() else {
+            return;
+        };
+        let excess = {
+            let mut spares = LIVE_SPARES.lock_or_poison();
+            if spares.len() < LIVE_SPARES_MAX {
+                spares.push(LiveBuffer {
+                    resource: Some(resource),
+                    gpu: self.gpu,
+                    data: self.data,
+                    cap: self.cap,
+                });
+                None
+            } else {
+                Some(resource)
+            }
+        };
+        drop(excess);
+    }
+}
+
+/// Packed layout of `table` (`u64` pairs) followed by `offsets` (`u32`) in one GPU buffer:
+/// returns `(offsets_byte_offset, total_bytes)`, both 256-byte aligned and at least 16 bytes
+/// per section so empty tables still bind a valid GPU address.
+pub(super) fn live_upload_layout(table_len: usize, offsets_len: usize) -> (u64, u64) {
+    let table_bytes = (table_len as u64 * 8).max(16).next_multiple_of(256);
+    let offsets_bytes = (offsets_len as u64 * 4).max(16);
+    let total = (table_bytes + offsets_bytes).next_multiple_of(256);
+    (table_bytes, total)
+}
+
+/// Uploads `table` and `offsets` once into a cached [`LiveBuffer`] (`GPU_UPLOAD` VRAM when
+/// supported, else upload heap) so consecutive TLAS builds while [`BOTTOMS`] is unchanged reuse
+/// the exact same GPU virtual addresses with zero per-build scratch copies.
+pub(super) fn upload_live(table: &[u64], offsets: &[u32]) -> Option<(Arc<LiveBuffer>, u64)> {
+    let (offsets_at, need) = live_upload_layout(table.len(), offsets.len());
+    let max_cap = need.saturating_mul(4).max(256 << 10);
+    let reused = {
+        let mut spares = LIVE_SPARES.lock_or_poison();
+        let idx = spares
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.cap >= need && s.cap <= max_cap)
+            .min_by_key(|(_, s)| s.cap)
+            .map(|(i, _)| i);
+        idx.map(|i| spares.swap_remove(i))
+    };
+    let buffer = match reused {
+        Some(s) => s,
+        None => {
+            let host = crate::host::host()?;
+            let cap = need.next_power_of_two().max(64 << 10);
+            let (resource, data) = host
+                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+            crate::host::name(&resource, || {
+                "host ray tracing: live bottom-level table".into()
+            });
+            // SAFETY: a live buffer we own.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            LiveBuffer {
+                resource: Some(resource),
+                gpu,
+                data,
+                cap,
+            }
+        }
+    };
+    let data = buffer.data;
+    // SAFETY: `data` maps `cap >= need` bytes of uniquely owned upload/GPU_UPLOAD memory.
+    unsafe {
+        if table.is_empty() {
+            std::ptr::write_bytes(data, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8);
+        }
+        let offsets_dst = data.add(offsets_at as usize);
+        if offsets.is_empty() {
+            std::ptr::write_bytes(offsets_dst, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(
+                offsets.as_ptr().cast::<u8>(),
+                offsets_dst,
+                offsets.len() * 4,
+            );
+        }
+    }
+    Some((Arc::new(buffer), offsets_at))
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -301,9 +416,11 @@ pub(super) fn live() -> Arc<Live> {
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
+    let upload = upload_live(&table, &offsets);
     let live = Arc::new(Live {
         table,
         offsets,
+        upload,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds {
             buffers,
@@ -312,7 +429,9 @@ pub(super) fn live() -> Arc<Live> {
         }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    let old = kept.replace((at, live.clone()));
+    drop(kept);
+    drop(old);
     live
 }
 

@@ -105,7 +105,7 @@ pub(crate) use access::host_list;
 pub(crate) use access::host_parts;
 #[cfg(test)]
 use access::{List, OpenEvents};
-pub(crate) use access::{host_lists_of, tables_done, with_recording, with_state};
+pub(crate) use access::{host_lists_of, tables_done, with_recording, with_state, with_state_now};
 #[cfg(test)]
 use barriers::Barrier;
 #[cfg(test)]

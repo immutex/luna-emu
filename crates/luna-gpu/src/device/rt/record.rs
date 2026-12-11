@@ -130,21 +130,37 @@ pub(super) fn record_jobs(
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else {
-            continue;
-        };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe {
-            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8)
-        };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else {
-            continue;
-        };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe {
-            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4)
+        // The cached upload (`Live::upload`): the same GPU addresses on
+        // every build while the bottom levels are unchanged, and no
+        // per-build scratch copies; the list holds the buffer until it
+        // has run. `None` (no buffer could be made): upload per build.
+        let (table_gpu, offsets_gpu) = if let Some((upload, offsets_at)) = &live.upload {
+            if l.first(Arc::as_ptr(upload) as usize) {
+                l.hold(Box::new(upload.clone()));
+            }
+            (upload.gpu, upload.gpu + *offsets_at)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((table_gpu, data)) = l.scratch(bytes) else {
+                continue;
+            };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe {
+                std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8)
+            };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((offsets_gpu, data)) = l.scratch(bytes) else {
+                continue;
+            };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    offsets.as_ptr().cast::<u8>(),
+                    data,
+                    offsets.len() * 4,
+                )
+            };
+            (table_gpu, offsets_gpu)
         };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
@@ -180,9 +196,12 @@ pub(super) fn record_jobs(
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
+        let mut barriers =
+            Vec::with_capacity(written.len() + if tables.is_empty() { 0 } else { 2 });
+        if !tables.is_empty() {
+            barriers.push(uav_barrier_for(&ready.counts));
+            barriers.push(uav_barrier_for(&ready.copies._pool));
+        }
         barriers.extend(written.iter().map(|w| {
             transition(
                 w,
@@ -203,6 +222,11 @@ pub(super) fn record_jobs(
     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
+    // Distinct written resources for the targeted UAV barriers before and
+    // after the builds (instead of full-GPU NULL UAV drains).
+    let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut scratch_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut has_bottom_level = false;
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -319,21 +343,32 @@ pub(super) fn record_jobs(
             } else {
                 info.ScratchDataSizeInBytes
             };
-            let scratch_pos = match job.scratch {
+            let scratch_pos = match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, range)) if need > range => {
+                Some((_, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => Ok(at),
+                Some((at, _, scratch_res)) => {
+                    push_unique_resource(&mut scratch_resources, scratch_res.clone(), |a, b| {
+                        a.as_raw() == b.as_raw()
+                    });
+                    Ok(*at)
+                }
                 None => {
                     let offset = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
                     Err(offset)
                 }
             };
+            push_unique_resource(&mut dest_resources, resource.clone(), |a, b| {
+                a.as_raw() == b.as_raw()
+            });
+            if !job.top {
+                has_bottom_level = true;
+            }
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
@@ -522,15 +557,21 @@ pub(super) fn record_jobs(
     let base = scratch
         .as_ref()
         .map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it. The global flush only where
-    // that can be so (`pre_build_needs_global_uav`); the post-build
-    // buffer's transition always, when there is one.
-    let mut before = Vec::new();
-    if pre_build_needs_global_uav(passes, !writes.is_empty(), post.is_some()) {
-        before.push(uav_barrier());
-    }
+    // Pre-build barrier:
+    // - Non-rehydrate BLAS builds may read skinned vertices written by title shaders earlier on
+    //   this list, so keep a global UAV barrier there.
+    // - TLAS-only batches and static rehydrates only need targeted UAV barriers on the resources
+    //   they write (dest AS, title scratch, and `_pool` if `write_copies` runs and `tables` did
+    //   not already barrier `_pool` immediately above), plus the `post` transition.
+    let mut before = if pre_build_needs_global_uav(rehydrate, has_bottom_level) {
+        vec![uav_barrier()]
+    } else {
+        targeted_uav_barriers(
+            (!writes.is_empty() && tables.is_empty()).then_some(&ready.copies._pool),
+            &dest_resources,
+            &scratch_resources,
+        )
+    };
     if let Some(p) = &post {
         before.push(transition(
             &p.resource,
@@ -583,47 +624,25 @@ pub(super) fn record_jobs(
             );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // Targeted trailing barriers on the builds' destination buffers
-        // where they are known (`trailing_targeted_barriers_suffice`):
-        // the global flush only when none could be collected.
-        let dest_resources: Vec<ID3D12Resource> = {
-            let mut found: Vec<ID3D12Resource> = Vec::new();
-            if let Some(m) = map_read().as_ref() {
-                for (_, k, _) in &descs {
-                    if let Some(s) = m.get(&jobs[*k].dest) {
-                        push_unique_resource(&mut found, s.resource.clone(), |a, b| {
-                            a.as_raw() == b.as_raw()
-                        });
-                    }
-                }
-            }
-            found
-        };
-        if trailing_targeted_barriers_suffice(dest_resources.len()) {
-            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
-                dest_resources.iter().map(uav_barrier_for).collect();
-            if let Some(post) = &post {
-                barriers.push(transition(
-                    &post.resource,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ));
-            }
-            l4.ResourceBarrier(&barriers);
-        } else if let Some(post) = &post {
-            l4.ResourceBarrier(&[
-                uav_barrier(),
-                transition(
-                    &post.resource,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-            ]);
-        } else {
-            l4.ResourceBarrier(&[uav_barrier()]);
+        // Single post-build barrier batch: targeted UAV barriers on the written AS buffers, title
+        // scratch, and positions pool (if written), merged with `post`'s UAV -> COPY_SOURCE
+        // transition (no redundant back-to-back global NULL UAV barrier in `give_sizes`).
+        let mut after = targeted_uav_barriers(
+            (!writes.is_empty()).then_some(&ready.copies._pool),
+            &dest_resources,
+            &scratch_resources,
+        );
+        if let Some(p) = &post {
+            after.push(transition(
+                &p.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
+            l.keep(&p.resource);
         }
-        if let Some(post) = &post {
-            l.keep(&post.resource);
+        if !after.is_empty() {
+            // SAFETY: an open list; all written buffers live while the list holds them.
+            l4.ResourceBarrier(&after);
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
@@ -637,25 +656,11 @@ pub(super) fn record_jobs(
     passes
 }
 
-/// Whether the global UAV barrier ahead of the builds and the position
-/// copies is needed (#5476 remainder): only what this recording wrote
-/// through UAVs (the decode/instance passes), what the copies read that
-/// shaders may have written (`writes`), or the post-build buffer's
-/// transition needs ordering a bare global flush would give; with none of
-/// them the builds read host copies brought up to date by copy operations
-/// (ordered by the queue, and by the title's barriers recorded ahead of
-/// this call), and the flush only stalls the queue.
-pub(super) fn pre_build_needs_global_uav(passes: bool, writes: bool, post: bool) -> bool {
-    passes || writes || post
-}
-
-/// Whether the targeted per-resource trailing barriers suffice in place of
-/// the global UAV flush after the builds (#5476 remainder): with at least
-/// one destination resource known, barriers on exactly those buffers (and
-/// the post-build transition, when there is one) order the builds' writes;
-/// with none known the global flush stays.
-pub(super) fn trailing_targeted_barriers_suffice(dest_resources: usize) -> bool {
-    dest_resources > 0
+/// Whether the pre-build barrier in [`record_jobs`] needs a global NULL UAV barrier (dynamic/title
+/// BLAS builds that may read skinned vertices written by earlier shaders on the same list) rather
+/// than targeted UAV barriers on the written AS/scratch/pool resources.
+pub(super) fn pre_build_needs_global_uav(rehydrate: bool, has_bottom_level: bool) -> bool {
+    !rehydrate && has_bottom_level
 }
 
 /// D3D12's (and the title's build descriptions') AS build flags.
@@ -1117,29 +1122,45 @@ pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
     }
 }
 
+/// The targeted UAV barrier batch over the written resources, in order:
+/// the positions pool (when an instance pass wrote it), the destination
+/// structures, the scratch buffers.
+pub(super) fn targeted_uav_barriers(
+    pool: Option<&ID3D12Resource>,
+    dests: &[ID3D12Resource],
+    scratches: &[ID3D12Resource],
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut out = Vec::with_capacity(dests.len() + scratches.len() + usize::from(pool.is_some()));
+    if let Some(pool) = pool {
+        out.push(uav_barrier_for(pool));
+    }
+    out.extend(dests.iter().map(uav_barrier_for));
+    out.extend(scratches.iter().map(uav_barrier_for));
+    out
+}
+
 // ---- our passes ----
 
 #[cfg(test)]
 mod record_tests {
     #[test]
-    fn pre_build_global_uav_only_where_uav_writes_precede_the_builds() {
-        use super::pre_build_needs_global_uav;
-        // Nothing of ours wrote through UAVs, no position copies, no post
-        // buffer: the builds read copy-uploaded host copies only.
-        assert!(!pre_build_needs_global_uav(false, false, false));
-        // Any one of the three keeps the flush.
-        assert!(pre_build_needs_global_uav(true, false, false));
-        assert!(pre_build_needs_global_uav(false, true, false));
-        assert!(pre_build_needs_global_uav(false, false, true));
-        assert!(pre_build_needs_global_uav(true, true, true));
-    }
+    fn barrier_skip_predicates_match_spec_requirements() {
+        use super::{live_upload_layout, pre_build_needs_global_uav};
 
-    #[test]
-    fn trailing_targeted_barriers_suffice_only_with_a_known_destination() {
-        use super::trailing_targeted_barriers_suffice;
-        assert!(!trailing_targeted_barriers_suffice(0));
-        assert!(trailing_targeted_barriers_suffice(1));
-        assert!(trailing_targeted_barriers_suffice(17));
+        // Pre-build global NULL UAV barrier only needed for non-rehydrate BLAS builds (skinned vertices).
+        assert!(pre_build_needs_global_uav(false, true));
+        assert!(!pre_build_needs_global_uav(false, false)); // TLAS-only
+        assert!(!pre_build_needs_global_uav(true, true)); // rehydrate BLAS
+        assert!(!pre_build_needs_global_uav(true, false));
+
+        // Live table packed layout keeps both sections >= 16 B and 256-byte aligned.
+        let (off0, tot0) = live_upload_layout(0, 0);
+        assert_eq!((off0, tot0), (256, 512));
+        let (off1, tot1) = live_upload_layout(100, 50);
+        assert_eq!(off1 % 256, 0);
+        assert!(off1 >= 100 * 8);
+        assert_eq!(tot1 % 256, 0);
+        assert!(tot1 >= off1 + 50 * 4);
     }
 
     #[test]

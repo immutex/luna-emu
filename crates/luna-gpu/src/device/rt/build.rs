@@ -39,10 +39,10 @@ pub(super) struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     pub(super) span: Option<(Arc<Span>, u64)>,
-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
-    pub(super) scratch: Option<(u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host address, the bytes, and the
+    /// backing host resource ([`title_scratch`]). `None` for a rehydrate's: the title gives a
+    /// rehydrate no scratch, and the layer's own is used.
+    pub(super) scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     pub(super) posts: Vec<u64>,
@@ -129,7 +129,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-pub(super) fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+pub(super) fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, ID3D12Resource)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -160,8 +160,9 @@ pub(super) fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    let resource = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some((gpu, range, resource))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build

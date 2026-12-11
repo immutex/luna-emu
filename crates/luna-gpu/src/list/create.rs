@@ -56,6 +56,8 @@ pub(super) fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        queued: Default::default(),
+        draining: std::sync::atomic::AtomicBool::new(false),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
@@ -123,6 +125,8 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     recording_priority();
     let _zone = luna_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
+    // What the last recording queued, run before the list is cleared.
+    drain(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists, and neither records
     // into it nor submits it during its reset.

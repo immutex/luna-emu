@@ -1,6 +1,7 @@
 //! The title's draw state (decision 0007, step 3), kept for its draws or
 //! set on the host list at once. Without a host GPU these do nothing.
 
+use super::access::{CarriedVec, Defer, defer, with_state_now};
 use super::{This, with_state};
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -16,49 +17,74 @@ fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
 }
 
 pub(super) extern "system" fn topology(this: This, topology: u32) {
-    with_state(this, |list, s| s.set_topology(list, topology));
+    with_state(this, move |list, s| s.set_topology(list, topology));
 }
 pub(super) extern "system" fn viewports(this: This, count: u32, viewports: *const D3D12_VIEWPORT) {
     // (Through the draw state, which keeps them for the host list
-    // that continues this one after a cut: `State::replay`.)
-    with_state(this, |list, s| {
-        s.set_viewports(list, items(viewports, count))
-    });
+    // that continues this one after a cut: `State::replay`.) Deferred
+    // recording queues owned copies; direct calls borrow the title's.
+    if defer() == Defer::Off {
+        with_state_now(this, |list, s| {
+            s.set_viewports(list, items(viewports, count))
+        });
+    } else {
+        let viewports = items(viewports, count).to_vec();
+        with_state(this, move |list, s| s.set_viewports(list, &viewports));
+    }
 }
 pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-    with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+    if defer() == Defer::Off {
+        with_state_now(this, |list, s| s.set_scissors(list, items(rects, count)));
+    } else {
+        let rects = items(rects, count).to_vec();
+        with_state(this, move |list, s| s.set_scissors(list, &rects));
+    }
 }
 pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-    with_state(this, |list, s| {
-        // SAFETY: the title passes four floats or null.
-        s.set_blend_factor(list, unsafe { factor.as_ref() })
+    // SAFETY: the title passes four floats or null.
+    let factor = unsafe { factor.as_ref() }.copied();
+    with_state(this, move |list, s| {
+        s.set_blend_factor(list, factor.as_ref())
     });
 }
 pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-    with_state(this, |list, s| s.set_stencil_ref(list, reference));
+    with_state(this, move |list, s| s.set_stencil_ref(list, reference));
 }
 pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-    with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    with_state(this, move |list, s| s.set_depth_bounds(list, min, max));
 }
 pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-    with_state(this, |_, s| s.set_quad_mask(mask));
+    with_state(this, move |_, s| s.set_quad_mask(mask));
 }
 pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-    with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+    if defer() == Defer::Off {
+        with_state_now(this, |_, s| s.set_heaps(items(heaps, count)));
+    } else {
+        let heaps = CarriedVec(items(heaps, count).to_vec());
+        with_state(this, move |_, s| s.set_heaps(&heaps.take()));
+    }
 }
 pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
     let _zone = luna_tracy::zone_fine!("list: table");
-    with_state(this, |_, s| s.set_table(true, slot, handle));
+    // The thread's fill note, taken as the title binds (a queued
+    // command may run after the thread's next fill).
+    let noted = crate::tablefill::noted(handle);
+    with_state(this, move |_, s| s.set_table(true, slot, handle, noted));
 }
 pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
     let _zone = luna_tracy::zone_fine!("list: table");
-    with_state(this, |_, s| s.set_table(false, slot, handle));
+    let noted = crate::tablefill::noted(handle);
+    with_state(this, move |_, s| s.set_table(false, slot, handle, noted));
 }
 pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-    with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+    with_state(this, move |_, s| {
+        s.set_constants(true, slot, &[value], offset)
+    });
 }
 pub(super) extern "system" fn graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
-    with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+    with_state(this, move |_, s| {
+        s.set_constants(false, slot, &[value], offset)
+    });
 }
 pub(super) extern "system" fn compute_constants(
     this: This,
@@ -68,9 +94,16 @@ pub(super) extern "system" fn compute_constants(
     offset: u32,
 ) {
     let _zone = luna_tracy::zone_fine!("list: constants");
-    with_state(this, |_, s| {
-        s.set_constants(true, slot, items(values, count), offset)
-    });
+    if defer() == Defer::Off {
+        with_state_now(this, |_, s| {
+            s.set_constants(true, slot, items(values, count), offset)
+        });
+    } else {
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| {
+            s.set_constants(true, slot, &values, offset)
+        });
+    }
 }
 pub(super) extern "system" fn graphics_constants(
     this: This,
@@ -80,22 +113,29 @@ pub(super) extern "system" fn graphics_constants(
     offset: u32,
 ) {
     let _zone = luna_tracy::zone_fine!("list: constants");
-    with_state(this, |_, s| {
-        s.set_constants(false, slot, items(values, count), offset)
-    });
+    if defer() == Defer::Off {
+        with_state_now(this, |_, s| {
+            s.set_constants(false, slot, items(values, count), offset)
+        });
+    } else {
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| {
+            s.set_constants(false, slot, &values, offset)
+        });
+    }
 }
 /// Root constant buffer, shader resource and unordered access views.
 pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     #[cfg(feature = "diagnostics")]
     crate::writers::view(true, slot, address, false);
-    with_state(this, |_, s| s.set_view(true, slot, address, 0));
+    with_state(this, move |_, s| s.set_view(true, slot, address, 0));
 }
 pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     #[cfg(feature = "diagnostics")]
     crate::writers::view(false, slot, address, false);
-    with_state(this, |_, s| s.set_view(false, slot, address, 0));
+    with_state(this, move |_, s| s.set_view(false, slot, address, 0));
 }
 /// The size the engine's setter stored for a root view bound now on
 /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -118,27 +158,28 @@ fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
 pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     let size = root_size(true, false, slot, address);
-    with_state(this, |_, s| s.set_view(true, slot, address, size));
+    with_state(this, move |_, s| s.set_view(true, slot, address, size));
 }
 pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     let size = root_size(false, false, slot, address);
-    with_state(this, |_, s| s.set_view(false, slot, address, size));
+    with_state(this, move |_, s| s.set_view(false, slot, address, size));
 }
 pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     let size = root_size(true, true, slot, address);
-    with_state(this, |_, s| s.set_view(true, slot, address, size));
+    with_state(this, move |_, s| s.set_view(true, slot, address, size));
 }
 pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
     let _zone = luna_tracy::zone_fine!("list: root view");
     let size = root_size(false, true, slot, address);
-    with_state(this, |_, s| s.set_view(false, slot, address, size));
+    with_state(this, move |_, s| s.set_view(false, slot, address, size));
 }
 pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
     let _zone = luna_tracy::zone_fine!("list: index buffer");
     // SAFETY: the title passes a view or null.
-    with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+    let view = unsafe { view.as_ref() }.copied();
+    with_state(this, move |_, s| s.set_index_buffer(view.as_ref()));
 }
 pub(super) extern "system" fn vertex_buffers(
     this: This,
@@ -147,13 +188,21 @@ pub(super) extern "system" fn vertex_buffers(
     views: *const VertexView,
 ) {
     let _zone = luna_tracy::zone_fine!("list: vertex buffers");
-    with_state(this, |_, s| {
-        if views.is_null() {
-            s.clear_vertex_buffers(start, count);
-        } else {
-            s.set_vertex_buffers(start, items(views, count));
-        }
-    });
+    if defer() == Defer::Off {
+        with_state_now(this, |_, s| {
+            if views.is_null() {
+                s.clear_vertex_buffers(start, count)
+            } else {
+                s.set_vertex_buffers(start, items(views, count))
+            }
+        });
+    } else {
+        let views = (!views.is_null()).then(|| items(views, count).to_vec());
+        with_state(this, move |_, s| match &views {
+            None => s.clear_vertex_buffers(start, count),
+            Some(views) => s.set_vertex_buffers(start, views),
+        });
+    }
 }
 /// `(count, handles, one range, depth)`: with one range, the handles
 /// follow the first at the render target view size (128 bytes).
@@ -199,7 +248,12 @@ pub(super) extern "system" fn targets(
     };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-    with_state(this, |list, s| s.set_targets(list, handles, depth));
+    if defer() == Defer::Off {
+        with_state_now(this, |list, s| s.set_targets(list, handles, depth));
+    } else {
+        let handles = handles.to_vec();
+        with_state(this, move |list, s| s.set_targets(list, &handles, depth));
+    }
 }
 pub(super) extern "system" fn draw(
     this: This,
@@ -210,19 +264,19 @@ pub(super) extern "system" fn draw(
 ) {
     let _zone = luna_tracy::zone_fine!("list: draw");
     super::count_draw();
-    with_state(this, |list, s| {
+    with_state(this, move |list, s| {
         s.draw(list, vertices, instances, first, first_instance)
     });
 }
 pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
     let _zone = luna_tracy::zone_fine!("list: dispatch");
     super::count_dispatch();
-    with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+    with_state(this, move |list, s| s.dispatch(list, x, y, z, false));
 }
 /// `DispatchX`; `threads`: x, y and z count threads.
 pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
     super::count_dispatch();
-    with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+    with_state(this, move |list, s| s.dispatch(list, x, y, z, threads));
 }
 /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
 /// programs take `x` groups only.
@@ -240,7 +294,7 @@ pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) 
             )
         });
     }
-    with_state(this, |list, s| s.dispatch_mesh(list, x));
+    with_state(this, move |list, s| s.dispatch_mesh(list, x));
 }
 /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
 /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -259,7 +313,7 @@ pub(super) extern "system" fn dispatch_mesh_x(
         ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
         return;
     }
-    with_state(this, |list, s| s.dispatch_mesh(list, x));
+    with_state(this, move |list, s| s.dispatch_mesh(list, x));
 }
 pub(super) extern "system" fn draw_indexed(
     this: This,
@@ -271,7 +325,7 @@ pub(super) extern "system" fn draw_indexed(
 ) {
     let _zone = luna_tracy::zone_fine!("list: draw");
     super::count_draw();
-    with_state(this, |list, s| {
+    with_state(this, move |list, s| {
         s.draw_indexed(list, indices, instances, first, base, first_instance)
     });
 }

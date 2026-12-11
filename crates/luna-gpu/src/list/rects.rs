@@ -214,7 +214,7 @@ pub(super) fn note_uav_clear_use(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn clear_uav_with<T>(
+pub(super) fn clear_uav_with<T: Copy + Send + 'static>(
     this: This,
     gpu: u64,
     cpu: u64,
@@ -229,7 +229,8 @@ pub(super) fn clear_uav_with<T>(
         &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         &[T; 4],
         &[windows::Win32::Foundation::RECT],
-    ),
+    ) + Send
+    + 'static,
 ) {
     // SAFETY: the title passes four scalar clear values (null is tolerated).
     let Some(values) = (unsafe { values.as_ref() }) else {
@@ -251,18 +252,38 @@ pub(super) fn clear_uav_with<T>(
     let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
         return;
     };
+    // Direct calls borrow the title's values and rects; the queued form
+    // below owns copies of them.
+    if defer() == Defer::Off {
+        let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
+            // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
+            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        } else {
+            &[]
+        };
+        with_state_now(this, |list, state| {
+            let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+                return;
+            };
+            note_uav_clear_use(list, &view, track, &host_res);
+            record_clear(list, host_gpu, host_cpu, &host_res, values, rects);
+        });
+        return;
+    }
     let rects = if count > 0 && !rects.is_null() {
         // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
     } else {
         Vec::new()
     };
-    with_state(this, |list, state| {
+    let values = *values;
+    let track = super::access::Carried(track);
+    with_state(this, move |list, state| {
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };
-        note_uav_clear_use(list, &view, track, &host_res);
-        record_clear(list, host_gpu, host_cpu, &host_res, values, &rects);
+        note_uav_clear_use(list, &view, track.take(), &host_res);
+        record_clear(list, host_gpu, host_cpu, &host_res, &values, &rects);
     });
 }
 

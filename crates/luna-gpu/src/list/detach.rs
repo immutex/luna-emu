@@ -22,6 +22,15 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -188,6 +197,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 pub(super) fn cut(this: This, wait: ValueWait) {
+    drain(this);
     cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
 }
 
@@ -308,6 +318,7 @@ pub(super) fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 pub(super) fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    drain(this);
     end_at_write_with(
         this,
         address,
@@ -388,6 +399,7 @@ pub(super) fn waits_in(list: &List) -> bool {
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 pub(crate) fn cut_list(this: This) -> bool {
+    drain(this);
     if this.is_null() {
         return false;
     }
@@ -417,6 +429,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -525,6 +538,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }

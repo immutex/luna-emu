@@ -102,7 +102,7 @@ fn table_gen_bumps_on_table_overwrite_and_resets_cleanly() {
     let mut s = State::default();
     assert_eq!(s.table_gen, [0, 0]);
     // Setting a table on graphics bumps graphics gen, not compute gen.
-    s.set_table(false, 2, 0x1000);
+    s.set_table(false, 2, 0x1000, crate::tablefill::noted(0x1000));
     let g1 = s.table_gen[0];
     assert!(g1 > 0);
     assert_eq!(s.table_gen[1], 0);
@@ -111,7 +111,7 @@ fn table_gen_bumps_on_table_overwrite_and_resets_cleanly() {
     let g2 = s.table_gen[0];
     assert!(g2 > g1);
     // Re-binding the old table handle over the view bumps graphics gen again.
-    s.set_table(false, 2, 0x1000);
+    s.set_table(false, 2, 0x1000, crate::tablefill::noted(0x1000));
     let g3 = s.table_gen[0];
     assert!(g3 > g2);
     // Overwriting slot 2 with constants bumps graphics gen.

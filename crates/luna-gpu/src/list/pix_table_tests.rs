@@ -13,6 +13,8 @@ fn test_list(host: crate::host::HostList) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        queued: Default::default(),
+        draining: std::sync::atomic::AtomicBool::new(false),
         host: Some(host),
         state: Default::default(),
         earlier: Vec::new(),

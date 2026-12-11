@@ -36,7 +36,8 @@ pub(super) extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let counted = !count.is_null();
+    let signature = signature as usize;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -47,8 +48,8 @@ pub(super) extern "system" fn execute_indirect(
         } else {
             *kind
         };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        with_state(this, move |list, s| {
+            let ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind == DISPATCH {
                 // The distant-window emissive cull's indirect form: order
                 // its writes before later work on this list, as a direct
@@ -59,6 +60,9 @@ pub(super) extern "system" fn execute_indirect(
             } else {
                 s.queried(list, ran);
             }
+            if !ran {
+                indirect_dropped(signature, stride, max, Some(address), counted);
+            }
         });
     } else {
         #[cfg(feature = "diagnostics")]
@@ -67,21 +71,24 @@ pub(super) extern "system" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+        indirect_dropped(signature, stride, max, address, counted);
     }
-    if ran {
-        return;
-    }
+}
+
+/// An indirect execution not run: counted, and said once per signature.
+fn indirect_dropped(signature: usize, stride: u32, max: u32, address: Option<u64>, counted: bool) {
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock_or_poison();
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&signature) {
+        seen.push(signature);
+        let args = crate::signature::layout(signature as This).map(|(_, args)| format!("{args:?}"));
         tracing::warn!(
             stride,
-            ?args,
+            args = args.as_deref().unwrap_or("?"),
             max,
             address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
+            counted,
             "indirect execution: dropped (said once per signature)"
         );
     }

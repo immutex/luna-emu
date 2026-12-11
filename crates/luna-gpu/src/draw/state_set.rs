@@ -486,7 +486,10 @@ impl State {
     /// another address is a persistent table's or nothing described it,
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
-    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+    /// `noted`: the layout of the binding thread's fill of `handle`
+    /// (`crate::tablefill::noted`), taken at the title's call (stage 2 of
+    /// deferred recording may run this after the thread's next fill).
+    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let s = slot as usize;
         let same_root =
             matches!(self.roots_ref(compute).get(s), Some(Root::Table(prev)) if *prev == handle);
@@ -496,7 +499,7 @@ impl State {
         }
         let at = &mut slots[s];
         let mut changed = !same_root;
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
