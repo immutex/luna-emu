@@ -41,9 +41,15 @@ fn test_only(src: &Path, rel: &str) -> bool {
         })
 }
 
-/// Mirrors `build.rs`: per-program data tables and test files are excluded.
+/// Mirrors `build.rs`: per-program data tables, scoped subsystems, aux
+/// sources and test files are excluded. The scoped/aux lists are the
+/// generated `luna_shader::SCOPED_PATHS` / `AUX_PATHS` themselves.
 fn included(src: &Path, rel: &str) -> bool {
-    if rel.starts_with("emit/by_hash/") || rel == "emit/sites/table.rs" {
+    if rel.starts_with("emit/by_hash/")
+        || rel == "emit/sites/table.rs"
+        || luna_shader::SCOPED_PATHS.contains(&rel)
+        || luna_shader::AUX_PATHS.contains(&rel)
+    {
         return false;
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -92,6 +98,176 @@ fn translator_digest_matches_the_sources_on_disk() {
         hash.finalize().as_bytes(),
         &luna_shader::TRANSLATOR_DIGEST,
         "TRANSLATOR_DIGEST is stale: build.rs and this test disagree on the source set"
+    );
+}
+
+/// The scoped buckets (`luna_shader::scoped_sources` /
+/// `luna_shader::aux_sources`) are disjoint, and none of their files is in
+/// the digest's file set (`included` mirrors `build.rs`).
+#[test]
+fn scoped_and_aux_sources_are_out_of_the_digest() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let scoped = luna_shader::scoped_sources();
+    let aux = luna_shader::aux_sources();
+    assert_eq!(scoped.len(), 3);
+    assert_eq!(aux.len(), 4);
+    for s in scoped {
+        assert!(!aux.contains(s), "scoped source overlapped aux sources");
+    }
+    for name in luna_shader::SCOPED_PATHS
+        .iter()
+        .chain(luna_shader::AUX_PATHS.iter())
+    {
+        assert!(!included(&src, name), "{name} in the translator digest");
+    }
+    // build.rs's lists name exactly the files `lib.rs` includes, in order:
+    // the three lists cannot drift apart silently.
+    let on_disk = |rel: &str| {
+        std::fs::read_to_string(src.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(luna_shader::SCOPED_PATHS.len(), scoped.len());
+    for (path, contents) in luna_shader::SCOPED_PATHS.iter().zip(scoped) {
+        assert_eq!(on_disk(path), contents.replace("\r\n", "\n"), "{path}");
+    }
+    assert_eq!(luna_shader::AUX_PATHS.len(), aux.len());
+    for (path, contents) in luna_shader::AUX_PATHS.iter().zip(aux) {
+        assert_eq!(on_disk(path), contents.replace("\r\n", "\n"), "{path}");
+    }
+}
+
+/// Core files reference the scoped subsystems only at the known sites
+/// (upstream #3683, adapted to the split `lower/` files).
+#[test]
+fn core_reaches_scoped_only_at_known_sites() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+
+    let mut actual_refs: Vec<(String, String)> = Vec::new();
+    for path in &files {
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if luna_shader::SCOPED_PATHS.contains(&name.as_str())
+            || luna_shader::AUX_PATHS.contains(&name.as_str())
+            || name.starts_with("emit/by_hash/")
+            || name == "emit/sites/table.rs"
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            // `.synthetic(inst, ..)` is `rayquery::OpenQuery::synthetic`'s
+            // one core call; `planned.synthetic(..)` is the sites planner's
+            // own API, not the scoped subsystem.
+            if trimmed.contains("own_bits::")
+                || trimmed.contains("alike::")
+                || trimmed.contains("rayquery::")
+                || trimmed.contains(".synthetic(inst,")
+            {
+                actual_refs.push((name.clone(), trimmed.to_owned()));
+            }
+        }
+    }
+
+    let expected_refs: Vec<(String, String)> = vec![
+        (
+            "emit/lower/analysis.rs",
+            "return super::super::alike::find(p, st, &res.waterfall.reads)?",
+        ),
+        ("emit/lower/inst.rs", ".synthetic(inst, b, i, s)"),
+        (
+            "emit/lower/setup.rs",
+            "let mut alike: Option<super::super::alike::Alike> = None;",
+        ),
+        (
+            "emit/lower/setup.rs",
+            "alike = super::super::alike::find(p, x.st, &x.res.waterfall.reads);",
+        ),
+        (
+            "emit/lower/setup.rs",
+            "let own_bits: super::super::own_bits::OwnBits = match &exchange {",
+        ),
+        (
+            "emit/lower/setup.rs",
+            "Some((_, false, _)) if !LOCAL_WAVES.get() => super::super::own_bits::find(p, x.st),",
+        ),
+        ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
+        ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
+        (
+            "emit/lower.rs",
+            "ray_queries: HashMap<u32, rayquery::OpenQuery>,",
+        ),
+    ]
+    .into_iter()
+    .map(|(f, s)| (f.to_owned(), s.to_owned()))
+    .collect();
+    assert_eq!(
+        actual_refs, expected_refs,
+        "core references to scoped subsystems changed; audit cache keys!"
+    );
+
+    let extract_exports = |rel: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(src.join(rel)).unwrap();
+        let mut items = Vec::new();
+        let mut prev_cfg_test = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                prev_cfg_test = true;
+                continue;
+            }
+            if trimmed.starts_with("mod tests") {
+                break;
+            }
+            let exported = trimmed
+                .strip_prefix("pub(super) ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) "))
+                .or_else(|| trimmed.strip_prefix("pub "));
+            if let Some(rest) = exported {
+                let is_item = rest.starts_with("fn ")
+                    || rest.starts_with("struct ")
+                    || rest.starts_with("enum ")
+                    || rest.starts_with("static ")
+                    || rest.starts_with("const ")
+                    || rest.starts_with("type ");
+                if is_item {
+                    if prev_cfg_test {
+                        prev_cfg_test = false;
+                        continue;
+                    }
+                    let sig = rest.split(['{', '(']).next().unwrap().trim().to_owned();
+                    items.push(sig);
+                } else {
+                    prev_cfg_test = false;
+                }
+            } else if !trimmed.starts_with("//") && !trimmed.is_empty() {
+                prev_cfg_test = false;
+            }
+        }
+        items
+    };
+
+    assert_eq!(
+        extract_exports("emit/alike.rs"),
+        vec!["struct Alike", "fn holds", "fn branches_around", "fn find"]
+    );
+    assert_eq!(
+        extract_exports("emit/own_bits.rs"),
+        vec!["struct OwnBits", "fn find"]
+    );
+    assert_eq!(
+        extract_exports("emit/rayquery.rs"),
+        vec!["struct OpenQuery", "fn synthetic"]
     );
 }
 

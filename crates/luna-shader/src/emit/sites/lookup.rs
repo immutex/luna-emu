@@ -103,6 +103,16 @@ pub(super) fn first_ordinal(hash: u64) -> u32 {
 /// its counters and samples in the translation ([`SLOT_RT_COUNTS`]) and follows from the
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
+#[cfg(test)]
+pub(crate) fn first_table_hash() -> u64 {
+    TABLE[0].hash
+}
+
+#[cfg(test)]
+pub(crate) fn table_hashes() -> Vec<u64> {
+    TABLE.iter().map(|e| e.hash).collect()
+}
+
 pub(crate) fn feed(hash: u64, f: &mut super::super::by_hash::Feed) -> bool {
     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
         return false;

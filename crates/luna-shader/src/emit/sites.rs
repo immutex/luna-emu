@@ -82,6 +82,8 @@ pub use lookup::{
     counter_site, has_bodies, has_body, is_rtas_slot, listed, program, program_hash, sites_listed,
     view_slot,
 };
+#[cfg(test)]
+pub(crate) use lookup::{first_table_hash, table_hashes};
 pub(crate) use synth::{Kind, Synthetic};
 pub(crate) use types::{Commit, Meaning, SPARES, Site, Tmin};
 pub use types::{

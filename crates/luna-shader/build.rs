@@ -6,8 +6,12 @@
 //! exactly when the translator's behavior can change — and never for test-only
 //! edits. Excluded by path (not by file content): the per-program data tables
 //! (`emit/by_hash/*.rs`, `emit/sites/table.rs`), whose own digest already
-//! enters each program's key (`emit::rules_for`), and any file whose name
-//! contains `test`. File contents are LF-normalised before hashing, so the
+//! enters each program's key (`emit::rules_for`); the scoped subsystems
+//! (`emit/alike.rs`, `emit/own_bits.rs`, `emit/rayquery.rs`), keyed per
+//! program there too; the aux sources (`emit/host.rs`, `emit/rect.rs`,
+//! `emit/validator.rs`, `emit/buffer_tests.rs`); any file whose name
+//! contains `test`; and any module its parent declares only for tests.
+//! File contents are LF-normalised before hashing, so the
 //! digest is stable across checkout line-ending settings.
 
 use std::fs;
@@ -66,10 +70,30 @@ fn test_only(src_dir: &Path, rel: &str) -> bool {
         })
 }
 
+/// Per-program scoped subsystems (`crate::scoped_sources`, keyed in
+/// `emit::rules_for`), slash-separated relative to `src/`, in the order
+/// `scoped_sources` includes them. Emitted as `luna_shader::SCOPED_PATHS`
+/// below: the one list `included` and the tests share.
+const SCOPED: &[&str] = &["emit/alike.rs", "emit/own_bits.rs", "emit/rayquery.rs"];
+/// Aux sources (`crate::aux_sources`), in the order `aux_sources` includes
+/// them. Emitted as `luna_shader::AUX_PATHS`.
+const AUX: &[&str] = &[
+    "emit/buffer_tests.rs",
+    "emit/host.rs",
+    "emit/rect.rs",
+    "emit/validator.rs",
+];
+
 /// Whether `rel` (slash-separated, relative to `src/`) is hashed into the
 /// translator digest. Mirrored by `tests/sources.rs`.
 fn included(src_dir: &Path, rel: &str) -> bool {
-    if rel.starts_with("emit/by_hash/") || rel == "emit/sites/table.rs" {
+    // The scoped subsystems and aux sources stay out of the global digest,
+    // as the data tables do.
+    if rel.starts_with("emit/by_hash/")
+        || rel == "emit/sites/table.rs"
+        || SCOPED.contains(&rel)
+        || AUX.contains(&rel)
+    {
         return false;
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -112,12 +136,27 @@ fn main() {
         .iter()
         .map(|b| format!("{b:#04x}"))
         .collect();
+    let quoted = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let generated = format!(
         "/// BLAKE3 of the translator sources (see `build.rs`): part of every\n\
          /// kept translation's cache key. Test files and the per-program data\n\
          /// tables are excluded by path; contents are LF-normalised.\n\
-         pub const TRANSLATOR_DIGEST: [u8; 32] = [{}];\n",
-        hex.join(", ")
+         pub const TRANSLATOR_DIGEST: [u8; 32] = [{}];\n\
+         /// The scoped subsystems excluded from the digest (`SCOPED` in\n\
+         /// `build.rs`), in the order [`crate::scoped_sources`] includes them.\n\
+         pub const SCOPED_PATHS: &[&str] = &[{}];\n\
+         /// The aux sources excluded from the digest (`AUX` in `build.rs`),\n\
+         /// in the order [`crate::aux_sources`] includes them.\n\
+         pub const AUX_PATHS: &[&str] = &[{}];\n",
+        hex.join(", "),
+        quoted(SCOPED),
+        quoted(AUX)
     );
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));

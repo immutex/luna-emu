@@ -212,6 +212,35 @@ impl<'a> Lower<'a> {
             .unwrap_or(self.cur_ir)
     }
 
+    /// Exchanges wave-uniform `vals` between the halves at `bases` (one
+    /// 2-dword slot per value, [`Self::exchange_pair`]): store each at its
+    /// half's dword, one group barrier, load both halves of each, and the
+    /// barrier again (the slots are written again only after every thread
+    /// read them). Returns (lower half's, upper half's) per value.
+    pub(super) fn exchange_vals(&mut self, at: usize, bases: &[V], vals: &[V]) -> Vec<(V, V)> {
+        debug_assert_eq!(bases.len(), vals.len());
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let lds = self.s.lds();
+        for (&base, &val) in bases.iter().zip(vals) {
+            let index = self.s.m.bin(at, Bin::Add, base, half);
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, val);
+        }
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let mut out = Vec::with_capacity(bases.len());
+        for &base in bases {
+            let k1 = self.s.m.bin(at, Bin::Add, base, one);
+            let p0 = self.s.m.element(at, lds, base);
+            let p1 = self.s.m.element(at, lds, k1);
+            out.push((self.s.m.load(at, p0), self.s.m.load(at, p1)));
+        }
+        self.group_sync(at);
+        out
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     pub(super) fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
@@ -232,25 +261,9 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        // the pair of dwords of this thread's console wave, exchanged for both halves
         let pair = self.exchange_pair(slot);
-        let cl = self.console_lane();
-        let five = self.s.m.i32(5);
-        let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
-        let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
-        (lo, hi)
+        self.exchange_vals(at, &[pair], &[mine])[0]
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -271,6 +284,178 @@ impl<'a> Lower<'a> {
         v
     }
 
+    /// The first dword of the second exchange slot (`exchange_extra`) for this thread's
+    /// console wave, computed once in the entry block.
+    pub(super) fn exchange_pair_extra(&mut self, slot: u32, extra: u32) -> V {
+        if let Some(v) = self.pair_extra {
+            return v;
+        }
+        let pair = self.exchange_pair(slot);
+        let e = self.s.entry;
+        let delta = self.s.m.i32(extra - slot);
+        let v = self.s.m.bin(e, Bin::Add, pair, delta);
+        self.pair_extra = Some(v);
+        v
+    }
+
+    /// P4-4 (4.1): exchanges two wave-uniform dwords `(a, b)` between the two 32-lane
+    /// halves of a console wave64 in a single pair of group barriers (4 -> 2 barriers)
+    /// when `exchange_extra` fits within the 32 KiB LDS budget; otherwise falls back
+    /// cleanly to two `exchange_halves` calls.
+    pub(super) fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+            let z = self.s.m.i32(0);
+            return ((a, z), (b, z));
+        };
+        if small || self.local {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        }
+        let Some(extra) = self.exchange_extra else {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        };
+        let pair_a = self.exchange_pair(slot);
+        let pair_b = self.exchange_pair_extra(slot, extra);
+        let r = self.exchange_vals(at, &[pair_a, pair_b], &[a, b]);
+        (r[0], r[1])
+    }
+
+    /// P4-4 (4.4): unified Wave64-emulated ballot of `m` (or `!m` when `negated` is true)
+    /// returning `(lo_u32, hi_u32)` and caching per `(ir_blk, m, negated)` when `can_cache`
+    /// holds (unguarded top-level spine or finished `tail[b]` / `entry`).
+    pub(super) fn wave64_ballot(
+        &mut self,
+        ir_blk: Option<usize>,
+        at: usize,
+        m: Bool,
+        negated: bool,
+        can_cache: bool,
+    ) -> Result<(V, V), Why> {
+        let key = (ir_blk, m, negated);
+        if can_cache && let Some(&xy) = self.wave64_ballots.get(&key) {
+            return Ok(xy);
+        }
+        let mut bit = self.boolean(m, at)?;
+        if negated {
+            let t = self.s.m.bool(true);
+            bit = self.s.m.bin(at, Bin::Xor, bit, t);
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self
+            .s
+            .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let half = self.s.m.extract(at, r, 0);
+        let xy = self.exchange_halves(at, half);
+        if can_cache {
+            self.wave64_ballots.insert(key, xy);
+        }
+        Ok(xy)
+    }
+
+    /// The DXIL block a ballot of a value made in `made` runs in: the entry
+    /// block for a program input, the current block for this block's own,
+    /// else the tail of the block that made it.
+    pub(super) fn ballot_at(&self, made: Option<usize>) -> Result<usize, Why> {
+        match made {
+            None => Ok(self.s.entry),
+            Some(b) if b == self.cur_ir => Ok(self.cur),
+            Some(b) => self.tail[b].ok_or("a lane mask written after its use"),
+        }
+    }
+
+    /// Whether a ballot made in `made` (run at [`Self::ballot_at`]) may be
+    /// cached: a finished block's ballot, or this block's own taken
+    /// unguarded and unspanned.
+    pub(super) fn ballot_can_cache(&self, made: Option<usize>) -> bool {
+        made != Some(self.cur_ir) || (self.span.is_none() && self.guard_depth == 0)
+    }
+
+    /// [`Self::wave64_ballot`] compared against 0 as `any` requires: some
+    /// lane holds (or, negated by the caller, every lane does: the negated
+    /// ballot is empty).
+    pub(super) fn wave64_test(
+        &mut self,
+        ir_blk: Option<usize>,
+        at: usize,
+        m: Bool,
+        negated: bool,
+        can_cache: bool,
+        any: bool,
+    ) -> Result<V, Why> {
+        let (lo, hi) = self.wave64_ballot(ir_blk, at, m, negated, can_cache)?;
+        let both = self.s.m.bin(at, Bin::Or, lo, hi);
+        let z = self.s.m.i32(0);
+        Ok(self
+            .s
+            .m
+            .cmp(at, if any { pred::NE } else { pred::EQ }, both, z))
+    }
+
+    /// `v_readfirstlane_b32` across the two host waves of a console wave64
+    /// ([`Self::first_lane`]). On a cache hit the guard's ballot for this
+    /// block (keyed by its guard boolean) is already known and only the
+    /// lane value crosses; on a miss the ballot dword and the value cross
+    /// in one paired exchange, and the ballot is cached when `can_cache`
+    /// — which needs a DPP-free instruction (a DPP-modified guard ballots
+    /// a different predicate than the block guard the cache is keyed by)
+    /// in an unguarded, unspanned, non-inner position.
+    pub(super) fn readfirstlane_exchanged(
+        &mut self,
+        a: V,
+        guard: Option<V>,
+        g_bool: Option<Bool>,
+        dpp_free: bool,
+    ) -> V {
+        let c = self.cur;
+        let can_cache = dpp_free
+            && guard.is_some()
+            && g_bool.is_some()
+            && self.span.is_none()
+            && self.guard_depth == 0
+            && self.inner.get(self.cur_ir).copied().flatten().is_none();
+        let hit = can_cache
+            .then(|| {
+                self.wave64_ballots
+                    .get(&(Some(self.cur_ir), g_bool.expect("checked"), false))
+                    .copied()
+            })
+            .flatten();
+        let ((lo_has, hi_has), (lo, hi)) = match hit {
+            Some((lo_b, hi_b)) => {
+                let cl = self.console_lane();
+                let k32 = self.s.m.i32(32);
+                let is_lo = self.s.m.cmp(c, pred::IULT, cl, k32);
+                let my_half = self.s.m.select(c, is_lo, lo_b, hi_b);
+                let mine = self.first_lane_from_half_ballot(a, my_half);
+                ((lo_b, hi_b), self.exchange_halves(c, mine))
+            }
+            None => {
+                let fl = self.first_lane(a, guard);
+                let i32t = self.s.t.i32;
+                let has_or_ballot = match fl.ballot_lo {
+                    Some(w) => w,
+                    None => self.s.m.cast(c, Cast::ZExt, fl.any, i32t),
+                };
+                let ((lo_has, hi_has), (lo, hi)) =
+                    self.exchange_halves_pair(c, has_or_ballot, fl.value);
+                if can_cache && fl.ballot_lo.is_some() {
+                    self.wave64_ballots.insert(
+                        (Some(self.cur_ir), g_bool.expect("checked"), false),
+                        (lo_has, hi_has),
+                    );
+                }
+                ((lo_has, hi_has), (lo, hi))
+            }
+        };
+        let z = self.s.m.i32(0);
+        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+        // neither half has a lane in EXEC: the console reads lane 0
+        let hi = self.s.m.select(c, in_hi, hi, lo);
+        self.s.m.select(c, in_lo, lo, hi)
+    }
+
     /// The console's decision of the branch closing IR block `b`, which the wave takes
     /// together ([`Structured::wide`]): `when` is the lane's own bit, and the branch is taken
     /// when some lane's `when` holds (`execnz`, `vccnz`, SCC of a mask operation set) or
@@ -289,29 +474,22 @@ impl<'a> Lower<'a> {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
-        let at = match made {
-            None => self.s.entry,
-            Some(b) if b == self.cur_ir => self.cur,
-            Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
-        };
-        let bit = self.boolean(m, at)?;
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self
-            .s
-            .op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
-        self.s.flags |= flags::WAVE_OPS;
+        let at = self.ballot_at(made)?;
         if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+            let bit = self.boolean(m, at)?;
+            let i1t = self.s.t.i1;
+            let some = self
+                .s
+                .op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
+            self.s.flags |= flags::WAVE_OPS;
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
-        let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(at, some);
-        let both = self.s.m.bin(at, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        Ok(self.s.m.cmp(at, pred::NE, both, z))
+        let can_cache = self.ballot_can_cache(made);
+        self.wave64_test(made, at, m, false, can_cache, true)
     }
 
     pub(super) fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
@@ -351,30 +529,17 @@ impl<'a> Lower<'a> {
             return Err(WHY);
         }
         let c = self.cur;
-        let mine = self.boolean(when, c)?;
-        // what the halves exchange is "some lane speaks against" either way (for `any`:
-        // some lane's `when` holds; else: some lane's does not), so a half with no lane says
-        // nothing
-        let set = if any {
-            mine
+        let can_cache = self.span.is_none() && self.guard_depth == 0;
+        // For `any == false` (every lane satisfies `when`), ballot `!when` and test
+        // `(lo_not | hi_not) == 0` so partial waves (`group % 64 != 0`) are exact.
+        let (target_b, negated) = if any {
+            (when, false)
+        } else if let Some(not_when) = self.x.st.bools.lookup_not(when) {
+            (not_when, false)
         } else {
-            let t = self.s.m.bool(true);
-            self.s.m.bin(c, Bin::Xor, mine, t)
+            (when, true)
         };
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self
-            .s
-            .op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
-        self.s.flags |= flags::WAVE_OPS;
-        let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(c, some);
-        let c = self.cur;
-        let both = self.s.m.bin(c, Bin::Or, lo, hi);
-        let z = self.s.m.i32(0);
-        Ok(self
-            .s
-            .m
-            .cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+        self.wave64_test(Some(b), c, target_b, negated, can_cache, any)
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).

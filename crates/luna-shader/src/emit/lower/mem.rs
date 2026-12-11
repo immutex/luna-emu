@@ -147,8 +147,7 @@ impl<'a> Lower<'a> {
                                 r
                             }
                         };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
@@ -598,27 +597,15 @@ impl<'a> Lower<'a> {
         off: V,
         format: u8,
         channels: u32,
+        proven_in_bounds: bool,
     ) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
-        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
-            let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                l.s.t.res_ret,
-                139,
-                &[h, at, u, mask, align],
-            );
-            (0..n)
-                .map(|k| {
-                    let x = l.s.m.extract(c, r, k);
-                    l.as_int(x)
-                })
-                .collect()
+            let mask = (1u8 << n) - 1;
+            let r = l.s.raw_buffer_load_i32(c, h, at, mask, proven_in_bounds);
+            (0..n).map(|k| l.s.m.extract(c, r, k)).collect()
         };
         let words = if total < 32 {
             // A byte or half inside the dword that holds it.
@@ -1350,22 +1337,23 @@ impl<'a> Lower<'a> {
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
     /// buffer `h` ([`Self::table_constants`]), as the load's result: four
-    /// floats to read as integers.
+    /// 32-bit integers (`ResRet.i32`).
+    /// Whether `at` is proven to stay below `CONSTANTS_REACH`
+    /// (`0x7fff_0000`): the constant 0 (a direct view's), or a value
+    /// [`Self::table_constants`] bounded as it made it. Anything else is
+    /// not proven, whatever its other bounds.
+    fn at_in_reach(&self, at: V) -> bool {
+        self.s.m.int_k(at).is_some_and(|(_, v)| v == 0) || self.s.bounded.contains(&at)
+    }
+
     pub(super) fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
         let k = self.s.m.i32(row << 4);
         let byte = self.s.m.bin(c, Bin::Add, at, k);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
-        self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        )
+        // `at` in reach (`at_in_reach`) plus `row << 4 <= 0xffc0`
+        // (`row <= 4092`) guarantees `byte <= 0x7fff_ffc0`.
+        let proven = self.at_in_reach(at) && row.checked_shl(4).is_some_and(|off| off <= 0xffc0);
+        self.s.raw_buffer_load_i32(c, h, byte, 15, proven)
     }
 
     /// The dword at the computed byte `a` (taken down to a dword's start,
@@ -1375,20 +1363,10 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
+        let proven = self.at_in_reach(at) && self.s.m.known_u32_max(a, 12) <= 0xffc0;
         let byte = self.s.m.bin(c, Bin::Add, at, a);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, proven);
+        self.s.m.extract(c, r, 0)
     }
 
     /// A read of the table's constant view `src` names, for
@@ -1558,6 +1536,24 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// The load result (in `ResRet.i32` form) of the host slot table
+    /// `table` at heap slot `index`, shifted by `shift` per entry, in the
+    /// current block: the index is clamped inside the table whatever it
+    /// is (lanes that do not run compute one too; a root view has no
+    /// bounds of its own), so the byte offset is proven in bounds.
+    pub(super) fn host_slot_load(&mut self, index: V, table: u8, shift: u32, mask: u8) -> V {
+        let c = self.cur;
+        let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let k = self.s.m.i32(shift);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, k);
+        let h = self.s.root_srv_handle(table);
+        self.s.raw_buffer_load_i32(c, h, byte, mask, true)
+    }
+
     /// The host's dword for the buffer view `src` names, if the program
     /// picks it from the view heap: its stride and kind
     /// ([`crate::emit::shader::SLOT_STRIDES`]), in the current block.
@@ -1579,29 +1575,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self
-            .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        let r = self.host_slot_load(slot, crate::emit::shader::SLOT_STRIDES, 2, 1);
+        let v = self.s.m.extract(c, r, 0);
         self.strides.insert(key, v);
         Ok(Some(v))
     }
@@ -1672,29 +1647,8 @@ impl<'a> Lower<'a> {
     /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
     pub(super) fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
-        // Inside the table whatever the index: a root view has no bounds of
-        // its own (the heap's slots all lie below its end).
-        let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self
-            .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(crate::emit::shader::SLOT_SHIFTS);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        let r = self.host_slot_load(index, crate::emit::shader::SLOT_SHIFTS, 2, 1);
+        let v = self.s.m.extract(c, r, 0);
         // (The host's shifts are 0, 4, 8 or 12.)
         self.s.shifts.insert(v);
         v
@@ -1717,19 +1671,11 @@ impl<'a> Lower<'a> {
                 Some(shift) => self.shifted(a, shift),
                 None => a,
             };
-            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
-            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, a, u, mask, al],
-            );
+            let proven = self.s.m.known_u32_max(a, 12) <= 0x7fff_ffc0;
+            let mask = ((1u32 << n) - 1) as u8;
+            let r = self.s.raw_buffer_load_i32(c, h, a, mask, proven);
             for k in 0..n {
-                let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                out.push(self.s.m.extract(c, r, k));
             }
         }
         out
@@ -1925,19 +1871,9 @@ impl<'a> Lower<'a> {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 let h = self.s.root_srv_handle(crate::emit::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
+                let r = self.s.raw_buffer_load_i32(c, h, byte, 1, true);
+                self.s.m.extract(c, r, 0)
             }
             RootType::ResourceHeap => match crate::emit::shader::view_title_limit() {
                 0 => index,

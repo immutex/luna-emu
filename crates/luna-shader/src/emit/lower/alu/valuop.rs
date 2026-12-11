@@ -1185,14 +1185,15 @@ impl<'a> super::Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
-                let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let g_bool = self.x.st.guards[self.cur_ir][self.cur_inst];
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
                         // a loop whose exit is per console wave).
+                        let mine = self.first_lane(a, guard).value;
                         return int(self, mine);
                     }
                     let c = self.cur;
@@ -1204,22 +1205,16 @@ impl<'a> super::Lower<'a> {
                         // has. No half needs to ask the other whether it has
                         // a lane (an exchange of the constant 1: two group
                         // barriers), and the lower half's value is the answer.
+                        let mine = self.first_lane(a, None).value;
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
                     } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
-                        let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // P4-4: ballot (cached per block guard where legal) and
+                        // value cross in one paired exchange.
+                        self.readfirstlane_exchanged(a, guard, g_bool, v.dpp.is_none())
                     }
                 } else {
-                    mine
+                    self.first_lane(a, guard).value
                 };
                 let r = self.helper_reads_own(a, r);
                 int(self, r)

@@ -785,7 +785,7 @@ impl<'a> Lower<'a> {
     /// `2 * i + 1` of the host's table at heap slot `i` ([`super::super::shader::SLOT_VIEW_ADDR`]),
     /// in the current block. [`Self::view_address`] for a fixed place.
     pub(super) fn dynamic_view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::super::shader::{SLOT_STRIDES_COUNT, SLOT_VIEW_ADDR};
+        use super::super::shader::SLOT_VIEW_ADDR;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
         if !matches!(rp.root, RootType::Table | RootType::ResourceHeap) || a.dynamic.is_none() {
@@ -793,28 +793,9 @@ impl<'a> Lower<'a> {
         }
         let index = self.heap_index(site, 0, false).ok()?;
         let c = self.cur;
-        // Inside the table whatever the index (as `shift_at`).
-        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self
-            .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        let eight = self.s.m.i32(8);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, eight);
-        let h = self.s.root_srv_handle(SLOT_VIEW_ADDR);
-        let iu = self.s.m.undef(i32t);
-        let mask = self.s.m.i8(3);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
+        let r = self.host_slot_load(index, SLOT_VIEW_ADDR, 8, 3);
         let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        Some((self.as_int(lo), self.as_int(hi)))
+        Some((lo, hi))
     }
 
     /// For a program of `by_hash::COUNTED_VIEWS`: the used-resource entry of the buffer view

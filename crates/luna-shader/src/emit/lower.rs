@@ -106,7 +106,7 @@ mod mem;
 mod perm;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
-mod rayquery;
+pub(super) mod rayquery;
 #[path = "lower/tex.rs"]
 mod tex;
 
@@ -1231,6 +1231,9 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Second 2-dword-per-console-wave exchange slot for paired exchanges (`exchange_halves_pair`),
+    /// reserved only when total compute LDS stays `<= 8192` dwords (32 KiB).
+    exchange_extra: Option<u32>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1268,6 +1271,14 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// The first dword of the second exchange slot for this thread's console wave.
+    pair_extra: Option<V>,
+    /// Cached Wave64-emulated ballots `(lo_u32, hi_u32)` by `(ir_block, bool, negated)`,
+    /// populated only on the unguarded top-level spine (`span.is_none() && guard_depth == 0`)
+    /// or finished `tail[b]` / `entry`.
+    wave64_ballots: HashMap<(Option<usize>, Bool, bool), (V, V)>,
+    /// Nesting depth inside `begin_guarded` / `end_guarded` blocks.
+    guard_depth: u32,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,

@@ -4510,4 +4510,289 @@ mod gpu {
             "reversed 4-way MUX should have more ops than original ({reord4} vs {orig4})"
         );
     }
+    #[test]
+    fn p4_4_wave64_emulation_readfirstlane_pair_and_ballot_dedup() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+
+        // 1. Wave64-emulated compute shader (`threads = [64, 1, 1]`, `TEST_HOST_WAVE32 = true`)
+        //    combining guarded `v_readfirstlane_b32` (4.1: 4 -> 2 barriers + caches ballot)
+        //    with `s_bcnt1_i32_b64` (`mask_dword` on `vcc`) and `s_cmp_lg_u64` on a distinct
+        //    mask SSA value `s[24:25] = vcc & exec` with the SAME `Bool` `m` (`v0 >= s0`)
+        //    in BB0 (4.4: 0 extra barriers each!).
+        let body: Vec<u32> = vec![
+            vopc(0xC3, 0, 0),             // v_cmp_le_u32 vcc, s0, v0  (m: v0 >= s0)
+            s_and_saveexec_vcc64(20),     // s_and_saveexec_b64 s[20:21], vcc
+            vop1(0x002, 22, vgpr(0)), // v_readfirstlane_b32 s22, v0 (guarded by m -> 2 bars + cache)
+            sop1(0x04, 126, 20),      // s_mov_b64 exec, s[20:21]
+            sop1(0x10, 23, 106),      // s_bcnt1_i32_b64 s23, vcc (`wave64_ballots` hit -> 0 bars)
+            sop2(0x0F, 24, 106, 126), // s_and_b64 s[24:25], vcc, exec (distinct Value, same Bool m)
+            sopc(0x13, 24, 128),      // s_cmp_lg_u64 s[24:25], 0 (`wave64_ballots` hit -> 0 bars)
+            sop2(0x0A, 24, 129, 128), // s_cselect_b32 s24, 1, 0
+            sop2(0x1E, 23, 23, 128 + 8), // s_lshl_b32 s23, s23, 8
+            sop2(0x1E, 24, 24, 128 + 16), // s_lshl_b32 s24, s24, 16
+            sop2(0x10, 22, 22, 23),   // s_or_b32 s22, s22, s23
+            sop2(0x10, 22, 22, 24),   // s_or_b32 s22, s22, s24
+            vop1(0x001, 0, sgpr(22)), // v_mov_b32 v0, s22
+        ];
+        struct ResetWave32(Option<u32>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE.replace(Some(32)));
+        let (shader, ops) = super::super::shader::recording(|| {
+            build_cs_with(&body, false, [64, 1, 1], true, false)
+        });
+        let barriers = ops.iter().filter(|o| *o == "barrier").count();
+        assert!(
+            barriers <= 3,
+            "P4-4 must reduce 9 barriers (1 wave_base + 4 readfirstlane + 2 mask_dword + 2 scc_some) to <= 3, got {barriers}: {ops:?}"
+        );
+
+        // 2. Partial-wave (`threads = [48, 1, 1]`, `group % 64 != 0`) `wave_wide(any = false)`
+        //    via `structure_wide` on `s_cbranch_execz`:
+        //    must test `(lo_not | hi_not) == 0`, NEVER `(lo & hi) == u32::MAX`!
+        let mut partial_words = vec![s_mov_b32(5, 0x80)];
+        partial_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            partial_words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        partial_words.extend_from_slice(&[
+            s_mov_b32(22, 128),       // s_mov_b32 s22, 0
+            vopc(0xC3, 0, 0),         // v_cmp_le_u32 vcc, s0, v0 (v0 >= s0)
+            s_and_saveexec_vcc64(20), // s_and_saveexec_b64 s[20:21], vcc
+            s_cbranch_execz(1),       // skip s_mov_b32 s22, 7 when exec == 0 across wave
+            s_mov_b32(22, 128 + 7),   // s_mov_b32 s22, 7
+            s_or_exec64(20),          // s_or_b64 exec, exec, s[20:21]
+            vop1(0x001, 0, sgpr(22)), // v_mov_b32 v0, s22
+        ]);
+        partial_words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        partial_words.push(S_ENDPGM);
+        let partial_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [48, 1, 1],
+            }),
+            code: partial_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pp = ir::build(&partial_native.code, true, partial_native.vgprs).expect("ir::build");
+        let wide: std::collections::HashSet<usize> = [0].into_iter().collect();
+        let pst = structure::structure_wide(&pp, &wide).expect("structure_wide");
+        assert_eq!(
+            pst.wave_any.first().copied().flatten(),
+            Some(false),
+            "block 0 s_cbranch_execz must have wave_any == Some(false)"
+        );
+        let pres =
+            resource::track(&pp, &partial_native.layout, HwStage::Cs, Some(&pst)).expect("res");
+        let pio = io::raise(&pp, &partial_native).expect("io");
+        let pl = lower::lower(&lower::Parts {
+            native: &partial_native,
+            p: &pp,
+            st: &pst,
+            io: &pio,
+            res: &pres,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower partial-wave wave_wide(any=false)");
+        let partial_shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: pl.dxil,
+            user_data: pl.user_data,
+            static_samplers: Vec::new(),
+            samplers: pl.samplers,
+            root_cbvs: pl.root_cbvs,
+            root_srvs: pl.root_srvs,
+            root_uavs: pl.root_uavs,
+            root_indexed_views: pres.root_indexed_views,
+            half_views: pl.half_views,
+            half_accesses: pl.half_accesses,
+            lds_meetings: pl.lds_meetings,
+            constant_reads: pl.constant_reads,
+            slot_views: pl.slot_views,
+            direct_constants: pl.direct_constants,
+        };
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = partial_shader.dxil.clone();
+            v.validate(&mut copy)
+                .expect("partial_shader DXIL validation failed");
+        }
+
+        // 3. Execute BOTH shaders bit-exact on hardware GPU and WARP.
+        let cases = [
+            [10u32, 0, 0, 0], // both halves active: first=10, count=54, some=1
+            [40u32, 0, 0, 0], // upper half only: first=40, count=24, some=1
+            [64u32, 0, 0, 0], // neither half active: first=0 (lane 0), count=0, some=0
+        ];
+        let expected = [
+            10u32 | (54 << 8) | (1 << 16),
+            40u32 | (24 << 8) | (1 << 16),
+            0u32,
+        ];
+        let partial_cases = [
+            [0u32, 0, 0, 0],  // all 48 lanes active -> branch not taken -> 7
+            [40u32, 0, 0, 0], // lanes 40..47 active -> branch not taken -> 7
+            [48u32, 0, 0, 0], // 0 of 48 lanes active (partial wave!) -> branch taken -> 0
+        ];
+        let partial_expected = [7u32, 7, 0];
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            // These shaders are compiled for wave32 hosts (`WaveSize(32)`); skip adapters
+            // (such as WARP, whose wave size is 4..16) that cannot run WaveSize(32) PSOs.
+            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let supports_wave32 = unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        std::ptr::from_mut(&mut opts1).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                    )
+                    .is_ok()
+            } && opts1.WaveLaneCountMin <= 32
+                && opts1.WaveLaneCountMax >= 32;
+            if !supports_wave32 {
+                continue;
+            }
+            let got = run(&host, &shader, &cases, None)
+                .unwrap_or_else(|e| panic!("{label} P4-4 readfirstlane/ballot: {e}"));
+            assert_eq!(
+                got, expected,
+                "{label}: P4-4 readfirstlane_pair + ballot_dedup mismatch"
+            );
+            let got_partial = run(&host, &partial_shader, &partial_cases, None)
+                .unwrap_or_else(|e| panic!("{label} P4-4 partial-wave wave_wide: {e}"));
+            assert_eq!(
+                got_partial, partial_expected,
+                "{label}: P4-4 partial-wave wave_wide(any=false) mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_reachability_witness() {
+        let plain: Vec<u32> = Vec::new();
+        let skip32 = per_lane_skip();
+        let skip64 = per_lane_skip64();
+        // `v_mbcnt_lo_u32_b32 v1, -1, 0`: crosses 32-lane halves so wave64>32 on a
+        // wave32 host enters split-wave lowering and calls `own_bits::find`.
+        let cross_half = [0xD765_0001u32, 193 | (128 << 9)];
+        let mut saw_own_positive = false;
+        let mut saw_superset = false;
+        for wave64 in [false, true] {
+            let skip = if wave64 { &skip64 } else { &skip32 };
+            let bodies: [(&str, &[u32]); 3] = [
+                ("plain", &plain),
+                ("per_lane_skip", skip),
+                ("cross_half", &cross_half),
+            ];
+            for threads in [32u32, 64, 128] {
+                for host_wave32 in [false, true] {
+                    for (label, body) in bodies {
+                        super::super::own_bits::FIND_HITS.set(0);
+                        super::super::alike::FIND_HITS.set(0);
+                        lower::rayquery::SYNTHETIC_HITS.set(0);
+                        let was =
+                            lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
+                        let _ = build_cs_with(body, false, [threads, 1, 1], wave64, true);
+                        lower::TEST_HOST_WAVE.set(was);
+
+                        let program = NativeProgram {
+                            stage: HwStage::Cs,
+                            wave64,
+                            vgprs: 8,
+                            layout: Vec::new(),
+                            used: Vec::new(),
+                            io: StageIo::Cs(ComputeIo {
+                                rsrc2: 0,
+                                threads: [threads, 1, 1],
+                            }),
+                            code: Vec::new(),
+                        };
+                        let gate13 = super::super::by_hash::tag13_gate(&program, host_wave32);
+                        let own_hits = super::super::own_bits::FIND_HITS.get();
+                        let alike_hits = super::super::alike::FIND_HITS.get();
+                        let syn_hits = lower::rayquery::SYNTHETIC_HITS.get();
+                        assert!(
+                            own_hits == 0 || gate13,
+                            "own_bits ran without tag 13 gate ({label}, wave64={wave64}, threads={threads}, host32={host_wave32})"
+                        );
+                        if own_hits > 0 {
+                            saw_own_positive = true;
+                        }
+                        if gate13 && own_hits == 0 {
+                            saw_superset = true;
+                        }
+                        assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        assert_eq!(syn_hits, 0, "synthetic ran for unlisted shader");
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_own_positive,
+            "expected at least one wave64>32 on wave32-host case to run own_bits::find"
+        );
+        assert!(
+            saw_superset,
+            "expected tag 13's gate to admit a case own_bits::find never runs (it is a superset)"
+        );
+    }
 }

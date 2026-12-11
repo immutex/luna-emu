@@ -58,6 +58,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut exchange_extra: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -234,6 +235,20 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
+            // P4-4 (4.1): reserve a second 2-dword-per-console-wave exchange slot for
+            // paired exchanges (`v_readfirstlane_b32`, `active_f64_sum`: 4 -> 2 barriers),
+            // strictly respecting the 32 KiB (8192-dword) compute LDS limit.
+            const MAX_CS_LDS_DWORDS: u32 = 8192;
+            if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() {
+                let extra = 2 * group.div_ceil(64);
+                if s.lds_dwords
+                    .checked_add(extra)
+                    .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+                {
+                    exchange_extra = Some(s.lds_dwords);
+                    s.lds_dwords += extra;
+                }
+            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
@@ -392,8 +407,12 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            exchange_extra,
             clane: None,
             pair: None,
+            pair_extra: None,
+            wave64_ballots: HashMap::new(),
+            guard_depth: 0,
             halves,
             wave_base: None,
             flat: None,
@@ -575,6 +594,17 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        let bias = if a.param == CODE {
+            None
+        } else {
+            self.root_bias(a.param)
+        };
+        let max_bias = if bias.is_some() { 15 } else { 0 };
+        let max_step = if sub.is_some() { 0 } else { 4 * (n - 1) };
+        // `root_bias` is at most 15 and `4 * k <= max_step`, so
+        // `off <= 0x7fff_ffc0 - max_bias - max_step` guarantees every dword
+        // byte offset stays `<= 0x7fff_ffc0`.
+        let proven = self.s.m.known_u32_max(off, 12) <= 0x7fff_ffc0 - max_bias - max_step;
         let h = if a.param == CODE {
             None
         } else {
@@ -583,7 +613,7 @@ impl<'a> Lower<'a> {
                 bits: 0,
                 words: [0, 0],
             };
-            if let Some(bias) = self.root_bias(a.param) {
+            if let Some(bias) = bias {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
             Some(self.handle((b, i), &src, false, (11, 0))?)
@@ -593,17 +623,8 @@ impl<'a> Lower<'a> {
                 None => l.code_dword(byte),
                 Some(h) => {
                     let c = l.cur;
-                    let (u, mask, al) = (l.s.m.undef(l.s.t.i32), l.s.m.i8(1), l.s.m.i32(4));
-                    let r = l.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        139,
-                        &[h, byte, u, mask, al],
-                    );
-                    let x = l.s.m.extract(c, r, 0);
-                    Ok(l.as_int(x))
+                    let r = l.s.raw_buffer_load_i32(c, h, byte, 1, proven);
+                    Ok(l.s.m.extract(c, r, 0))
                 }
             }
         };
@@ -945,8 +966,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_pair(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s

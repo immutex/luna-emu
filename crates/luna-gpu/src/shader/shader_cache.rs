@@ -53,8 +53,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// What identifies this translator: `luna_shader::TRANSLATOR_DIGEST` (a
 /// build-time BLAKE3 over the translator's non-test sources; the rules by
 /// hash are not among them, each program's key takes its own, [`cached`]),
-/// of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// of this file (the entries' encoding),
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `luna_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
@@ -70,7 +70,6 @@ fn build() -> &'static [u8; 32] {
         let mut hash = blake3::Hasher::new();
         hash.update(&luna_shader::TRANSLATOR_DIGEST);
         hash.update(include_str!("shader_cache.rs").as_bytes());
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         // Probe view heap limits before snapshotting CompileTarget so every
         // target capability, float lowering bit, opt pass, and switch is hashed
         // from one single source of truth (`luna_shader::CompileTarget`).
@@ -651,4 +650,94 @@ fn page_boundary_shader_cache_replays_dispatch() {
         "warm dispatch must load from disk"
     );
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "larp-shader-scoped-{}-{unique}",
+        std::process::id()
+    ));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(
+                &cache,
+                "shader.dxil",
+                &build_digest,
+                true,
+                false,
+                &rules[i],
+                c,
+                |_| {
+                    misses.fetch_add(1, Ordering::Relaxed);
+                    Ok(stub(tag))
+                },
+            )
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(
+            run_pass(&mutated),
+            1,
+            "bucket {bucket} flip must miss exactly 1 entry"
+        );
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }

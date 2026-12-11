@@ -247,6 +247,9 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(node_byte);
             let byte = self.s.m.bin(c, Bin::Add, byte, k);
             let mask = self.s.m.i8((1u8 << n) - 1);
+            // Stays `rawBufferLoad.f32` (upstream parity: the BVH node
+            // loads are the one raw load not migrated to `.i32`): clamped
+            // like every `op` load, its dwords bitcast back below.
             let r = self.s.op(
                 c,
                 "rawBufferLoad.f32",

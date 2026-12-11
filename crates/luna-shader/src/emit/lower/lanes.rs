@@ -1,5 +1,15 @@
 use super::*;
 
+/// [`Lower::first_lane`]'s answer.
+pub(super) struct FirstLane {
+    /// `x` of the first lane where the guard holds (else the wave's first lane's).
+    pub(super) value: V,
+    /// Whether such a lane exists.
+    pub(super) any: V,
+    /// The guard's ballot low dword in this host wave (`None` unguarded).
+    pub(super) ballot_lo: Option<V>,
+}
+
 impl<'a> Lower<'a> {
     /// This pixel lane's position in its quad (0 top left, 1 top right, 2 bottom left, 3
     /// bottom right): the quad lane whose lane index is this lane's, asked at the program's
@@ -144,10 +154,12 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
-    /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
-    /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
-    /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
-    pub(super) fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
+    /// `x` in the first lane of this host wave where `guard` holds, whether it has such a
+    /// lane, and (when `guard` is `Some`) the low 32-bit ballot dword of `guard` in this
+    /// host wave: the console reads the first lane of EXEC, and a lane that got here with
+    /// EXEC clear (a guard, not a branch) is not one. With none, `x` of the wave's first
+    /// lane here.
+    pub(super) fn first_lane(&mut self, x: V, guard: Option<V>) -> FirstLane {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
@@ -155,7 +167,11 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
         let Some(g) = guard else {
-            return (first, self.s.m.bool(true));
+            return FirstLane {
+                value: first,
+                any: self.s.m.bool(true),
+                ballot_lo: None,
+            };
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self
@@ -186,7 +202,36 @@ impl<'a> Lower<'a> {
         };
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
-        (self.s.m.select(c, any, at, first), any)
+        FirstLane {
+            value: self.s.m.select(c, any, at, first),
+            any,
+            ballot_lo: Some(lo),
+        }
+    }
+
+    /// `first_lane` for a 32-lane host wave when this half's 32-bit ballot dword is
+    /// already cached in `self.wave64_ballots` (skips emitting another `waveActiveBallot`).
+    pub(super) fn first_lane_from_half_ballot(&mut self, x: V, half_ballot: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let first = self
+            .s
+            .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let z = self.s.m.i32(0);
+        let flo = self
+            .s
+            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
+        let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
+        let me = if LANE_PAIRS.get() {
+            z
+        } else {
+            self.s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+        };
+        let lane = self.s.m.select(c, any, flo, me);
+        let at = self.read_lane(x, lane);
+        self.s.m.select(c, any, at, first)
     }
 
     pub(super) fn read_lane(&mut self, x: V, lane: V) -> V {

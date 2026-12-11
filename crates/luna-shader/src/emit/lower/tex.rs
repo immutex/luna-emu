@@ -1583,11 +1583,12 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
-        {
-            off = self.shifted(off, shift);
+        let mut raw_in_bounds = false;
+        if (!typed || format.is_some()) && index.is_none() {
+            if let Some(shift) = self.view_shift(src)? {
+                off = self.shifted(off, shift);
+            }
+            raw_in_bounds = self.s.m.known_u32_max(off, 12) <= 0x7fff_ffc0;
         }
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
@@ -1611,21 +1612,11 @@ impl<'a> Lower<'a> {
             let may_straddle =
                 bits == 16 && (self.s.m.mod4_mask(byte, &self.s.shifts) & (1 << 3)) != 0;
             if !store {
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
-                    let r = l.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        139,
-                        &[h, at, iu, mask, align],
-                    );
-                    let f = l.s.m.extract(c, r, 0);
-                    l.as_int(f)
+                let dword = |l: &mut Self, at: V, proven: bool| {
+                    let r = l.s.raw_buffer_load_i32(c, h, at, 1, proven);
+                    l.s.m.extract(c, r, 0)
                 };
-                let low = dword(self, aligned);
+                let low = dword(self, aligned, raw_in_bounds);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if may_straddle {
                     let four = self.s.m.i32(4);
@@ -1633,7 +1624,7 @@ impl<'a> Lower<'a> {
                     let zero = self.s.m.i32(0);
                     let k8 = self.s.m.i32(8);
                     let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
-                    let high = dword(self, next);
+                    let high = dword(self, next, false);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
                     x = self.s.m.bin(c, Bin::Or, x, high);
@@ -1869,7 +1860,11 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            for (k, x) in self
+                .format_load(h, off, f, count, raw_in_bounds)?
+                .into_iter()
+                .enumerate()
+            {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1911,20 +1906,26 @@ impl<'a> Lower<'a> {
                 )
             }
         } else {
-            let mask = self.s.m.i8((1u8 << count) - 1);
-            let align = self.s.m.i32(4);
+            let mask_bits = (1u8 << count) - 1;
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, off, iu, mask, align],
-                    )
+                    if d16 {
+                        let mask = self.s.m.i8(mask_bits);
+                        let align = self.s.m.i32(4);
+                        self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, off, iu, mask, align],
+                        )
+                    } else {
+                        self.s
+                            .raw_buffer_load_i32(c, h, off, mask_bits, raw_in_bounds)
+                    }
                 }
             }
         };
