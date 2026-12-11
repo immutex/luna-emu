@@ -302,6 +302,17 @@ impl super::State {
             }
             built.reset_owing();
             for i in 0..built.entries.len() {
+                if i % 64 == 63
+                    && let Some(why) = crate::descriptor::host::device_removed()
+                {
+                    tracing::error!(
+                        why,
+                        entry = i,
+                        "descriptor tables: device removed while a table was built"
+                    );
+                    crate::host::log_removal_context();
+                    return None;
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;

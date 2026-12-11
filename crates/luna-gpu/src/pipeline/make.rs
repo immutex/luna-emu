@@ -58,6 +58,7 @@ pub(crate) use done::{ready, waiting};
 #[cfg(test)]
 pub(crate) use pending::key_of;
 pub(crate) use pending::{Pending, key_of_described};
+pub(crate) use pending::{evict_idle_to, heap_budget, track};
 #[cfg(feature = "diagnostics")]
 pub(crate) use pending::{missing, note_dropped};
 pub use preconfig::configure_preload_threads;

@@ -272,7 +272,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if rt_unbound(p.rts, self.bound_rtvs, self.bound_real, self.bound_formats) {
@@ -475,6 +475,29 @@ impl State {
         }
     }
 
+    /// Whether the device is already gone, said once at `stage` with the
+    /// trail and the debug queue drained: the poll that localises a
+    /// removal discovered at bind time to the stage recording then.
+    fn removed_at(&self, stage: &'static str, list: &HostList) -> bool {
+        let Some(why) = crate::descriptor::host::device_removed() else {
+            return false;
+        };
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::error!(
+                why,
+                stage,
+                list = list.id(),
+                "draw bind: device already removed"
+            );
+            crate::host::log_removal_context();
+            if let Some(host) = crate::host::host() {
+                let _ = host.log_messages();
+            }
+        }
+        true
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -493,6 +516,16 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        // Trackers are the previous list's until keyed to this one: a
+        // fresh list has nothing set, whatever a recycled state carried.
+        let lid = list.id();
+        if self.kept_list_id != lid {
+            self.kept_list_id = lid;
+            self.kept_psos.clear();
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+        }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || {
                 crate::cardzones::pipeline(p)
@@ -506,7 +539,9 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        self.sync_heaps(list);
+        if !self.sync_heaps(list) || self.removed_at("heaps", list) {
+            return false;
+        }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
@@ -527,15 +562,14 @@ impl State {
             self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list;
-            // keep each (pso, root) pair at most once per host list id.
-            let lid = list.id();
-            if self.kept_list_id != lid {
-                self.kept_psos.clear();
-                self.kept_list_id = lid;
-            }
+            // keep each (pso, root) pair at most once per host list id
+            // (keyed at bind entry).
             if self.kept_psos.insert((pso_raw, root)) {
                 list.keep_pair(&p.pso, &p.root);
             }
+        }
+        if self.removed_at("pipeline", list) {
+            return false;
         }
         for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
@@ -863,6 +897,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        if self.removed_at("tables", list) {
+            return false;
         }
         true
     }

@@ -55,7 +55,7 @@ pub(super) extern "system" fn execute_indirect(
                 // its writes before later work on this list, as a direct
                 // dispatch is ordered (`crate::draw::State::dispatch`).
                 if ran && let Some(p) = crate::pipeline::host_pipeline(s.bound_pipeline() as This) {
-                    crate::draw::order_compute_output(list, p);
+                    crate::draw::order_compute_output(list, &p);
                 }
             } else {
                 s.queried(list, ran);

@@ -1182,6 +1182,10 @@ pub(crate) fn pipeline(
     pipeline_in(store(), name, kind, create, cached_blob)
 }
 
+/// `E_OUTOFMEMORY`, the only refusal a create here tries again after
+/// (shader-heap relief: idle pipelines let go, then once more).
+const OOM: windows::core::HRESULT = windows::core::HRESULT(crate::object::E_OUTOFMEMORY);
+
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -1189,6 +1193,16 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    // A create refused for lack of memory: let idle pipelines go (their
+    // driver shader heap is freed), then create once more. Any other
+    // refusal is returned at once, as before.
+    let create = |cached: Option<&[u8]>| match create(cached) {
+        Err(e) if e.code() == OOM => {
+            super::make::evict_idle_to(super::make::heap_budget() * 3 / 4);
+            create(cached)
+        }
+        other => other,
+    };
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
@@ -1232,7 +1246,7 @@ fn pipeline_in<T>(
                         first
                     };
                     if first {
-                        tracing::debug!(
+                        tracing::warn!(
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                              build, or a damaged blob), the pipeline is made without it and its entry replaced; the \

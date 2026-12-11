@@ -1,5 +1,59 @@
 use super::*;
 
+/// Submission group boundaries and each run's group, from the per-run
+/// facts recorded in `submit` (`after`: the lists' length after the run,
+/// whether it discarded a texture to `UNDEFINED`, and whether it ends
+/// at a bottom-of-pipe write; `behind_at`: the lists' length where the
+/// copyback-behind list goes). A run ends a group when it discarded
+/// (no access may follow in the same scope) or, only when sent late,
+/// when it ends at such a write. Boundaries are deduped and below
+/// `final_len`; `groups_of[i]` is the group run `i`'s list is in.
+fn group_ends(
+    after: &[(usize, bool, bool)],
+    late: bool,
+    behind_at: Option<usize>,
+    final_len: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut ends: Vec<usize> = Vec::new();
+    let mut groups_of = Vec::with_capacity(after.len());
+    for &(len, discarded, ends_at_write) in after {
+        groups_of.push(ends.len());
+        if ((late && ends_at_write) || discarded) && len > 0 && ends.last() != Some(&len) {
+            ends.push(len);
+        }
+    }
+    if let Some(at) = behind_at
+        && at > 0
+        && ends.last() != Some(&at)
+    {
+        ends.push(at);
+    }
+    ends.retain(|&end| end < final_len);
+    (ends, groups_of)
+}
+
+/// `lists` split at `ends` (each below its length, rising).
+fn at_ends<'a>(
+    lists: &'a [Option<ID3D12CommandList>],
+    ends: &[usize],
+) -> Vec<&'a [Option<ID3D12CommandList>]> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for &end in ends {
+        if end > start && end <= lists.len() {
+            groups.push(&lists[start..end]);
+            start = end;
+        }
+    }
+    if start < lists.len() {
+        groups.push(&lists[start..]);
+    }
+    if groups.is_empty() {
+        groups.push(lists);
+    }
+    groups
+}
+
 impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
@@ -211,18 +265,23 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe {
-                q.ExecuteCommandLists(&lists[start..end])
-            });
+            // SAFETY: closed lists and our queue. An empty group (two
+            // boundaries at one place) signals without executing.
+            if end > start {
+                self.with_queue(queue, |q| unsafe {
+                    q.ExecuteCommandLists(&lists[start..end])
+                });
+            }
             let mark = self.signal(submitted, queue)?;
             marks.push(mark);
-            crate::host::trail(|| {
-                format!(
-                    "submission group sent queue={} lists={start}..{end} fence={mark}",
-                    crate::queues::name(queue)
-                )
-            });
+            if end > start {
+                crate::host::trail(|| {
+                    format!(
+                        "submission group sent queue={} lists={start}..{end} fence={mark}",
+                        crate::queues::name(queue)
+                    )
+                });
+            }
             crate::queues::marked(queue);
             start = end;
         }
@@ -1063,10 +1122,12 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
-        // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
-        let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        // Per run: the lists' length after it, whether it discarded a
+        // texture, and whether it ends at a bottom-of-pipe write; the
+        // group boundaries are computed from these at the send
+        // (`group_ends`).
+        let mut run_ends: Vec<(usize, bool, bool)> = Vec::with_capacity(runs.len());
+        let mut behind_at: Option<usize> = None;
         let any_waits =
             PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
@@ -1142,13 +1203,12 @@ impl Host {
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
             }
-            // A list that ends at a bottom-of-pipe value write a queue may
-            // wait for ends a group: the fence is signalled behind it, and
-            // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
-            if (late && list.ends_at_write()) || list.discarded() {
-                ends.push(lists.len());
-            }
+            // Recorded for the group boundaries at the send (a list that
+            // ends at a bottom-of-pipe value write a queue may wait for
+            // ends a group: the fence is signalled behind it, and the
+            // write counts from there, not from the end of the flight;
+            // a list that discarded a texture ends one too).
+            run_ends.push((lists.len(), list.discarded(), list.ends_at_write()));
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -1159,7 +1219,7 @@ impl Host {
         {
             // Behind the lists that wrote them, in its own scope: no
             // access here follows a discard in any of them.
-            ends.push(lists.len());
+            behind_at = Some(lists.len());
             lists.push(Some(behind));
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -1311,6 +1371,9 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            // A group that would end with the submission's last list
+            // is the submission itself (retained inside `group_ends`).
+            let (ends, groups_of) = group_ends(&run_ends, true, behind_at, lists.len());
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -1319,9 +1382,6 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
-                // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -1396,34 +1456,20 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
-        ends.retain(|&end| end < lists.len());
-        fn at_ends<'a>(
-            lists: &'a [Option<ID3D12CommandList>],
-            ends: &[usize],
-        ) -> Vec<&'a [Option<ID3D12CommandList>]> {
-            let mut groups = Vec::new();
-            let mut start = 0;
-            for &end in ends {
-                if end > start && end <= lists.len() {
-                    groups.push(&lists[start..end]);
-                    start = end;
-                }
-            }
-            if start < lists.len() {
-                groups.push(&lists[start..]);
-            }
-            if groups.is_empty() {
-                groups.push(lists);
-            }
-            groups
-        }
+        // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`),
+        // split further at the group boundaries.
+        let (ends, _groups_of) = group_ends(&run_ends, false, behind_at, lists.len());
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+            let mut bounds: Vec<usize> = firsts.clone();
+            bounds.extend(&ends);
+            bounds.push(lists.len());
+            bounds.sort_unstable();
+            bounds.dedup();
+            bounds
+                .windows(2)
+                .map(|w| &lists[w[0]..w[1]])
+                .filter(|g| !g.is_empty())
                 .collect()
         } else if ends.is_empty() {
             vec![&lists[..]]
@@ -2023,5 +2069,72 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod group_ends_tests {
+    use super::group_ends;
+
+    #[test]
+    fn discarded_middle_run_ends_its_scope() {
+        let after = [(1, false, false), (2, true, false), (3, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, None, 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 0, 1]);
+    }
+
+    #[test]
+    fn discarded_last_run_makes_no_trailing_group() {
+        let after = [(1, false, false), (2, true, false)];
+        let (ends, groups_of) = group_ends(&after, false, None, 2);
+        assert_eq!(ends, [] as [usize; 0]);
+        assert_eq!(groups_of, [0, 0]);
+    }
+
+    #[test]
+    fn consecutive_discards_split_each_time() {
+        let after = [(1, true, false), (2, true, false), (3, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, None, 3);
+        assert_eq!(ends, [1, 2]);
+        assert_eq!(groups_of, [0, 1, 2]);
+    }
+
+    #[test]
+    fn ends_at_write_only_splits_when_late() {
+        let after = [(1, false, true), (2, false, false)];
+        assert_eq!(group_ends(&after, false, None, 2).0, [] as [usize; 0]);
+        assert_eq!(group_ends(&after, true, None, 2).0, [1]);
+    }
+
+    #[test]
+    fn skipped_run_does_not_duplicate_ends() {
+        // The middle run is skipped (released or empty): it pushed no
+        // list, so its length repeats the previous run's.
+        let after = [(2, true, false), (2, false, false), (3, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, None, 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 1, 1]);
+    }
+
+    #[test]
+    fn prelude_of_next_run_lands_in_next_group() {
+        // Run 0 ends at lists.len()==1 (discarded); run 1's prelude and
+        // list take it to 3. The boundary is after run 0, so the prelude
+        // at index 1 is in the next group.
+        let after = [(1, true, false), (3, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, None, 3);
+        assert_eq!(ends, [1]);
+        assert_eq!(groups_of, [0, 1]);
+    }
+
+    #[test]
+    fn copyback_behind_is_always_its_own_scope() {
+        let after = [(1, false, false), (2, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, Some(2), 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 0]);
+        // No behind list: no boundary.
+        assert_eq!(group_ends(&after, false, None, 3).0, [] as [usize; 0]);
     }
 }

@@ -59,7 +59,7 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked
@@ -75,13 +75,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::super::created::note_drawn(&p.key);
         }
     }
-    if p.made.get().is_none() {
+    if !p.made_present() {
         start(p, REQUESTED);
         if crate::cullfirst::on() && p.shaders.iter().any(|s| s.cull) {
             // The culling chain waits for its pipelines however long they
             // take: a draw without one reads another frame's counts.
             wait_for(p, frame);
-            return p.made.get()?.as_ref();
+            return p.made_arc();
         }
         if super::budget::skips_new(p) {
             // New to the cache: a worker makes it, asked ahead of the queue
@@ -89,10 +89,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // about a millisecond, so this draw waits a few for that; on a
             // first compile it is skipped, not held for the compile.
             super::budget::wait_skip_new(p, frame);
-            if p.made.get().is_none() {
+            if !p.made_present() {
                 super::budget::note_skipped(p);
             }
-            return p.made.get()?.as_ref();
+            return p.made_arc();
         }
         match budgeted_wait(
             p.lasting(),
@@ -108,7 +108,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
+                if !p.made_present() {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
@@ -137,9 +137,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none()
-                        && p.lasting()
-                        && p.asked.load(Ordering::Relaxed) == frame
+                    if !p.made_present() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame
                     {
                         wait_lasting(p, frame);
                     }
@@ -147,5 +145,5 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made_arc()
 }

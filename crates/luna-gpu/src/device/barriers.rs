@@ -479,6 +479,23 @@ pub(crate) fn around(
         LAYOUT_UNORDERED_ACCESS => (SYNC_ALL, ACCESS_UNORDERED_ACCESS),
         _ => (SYNC_ALL, ACCESS_COMMON),
     };
+    // Back to UNDEFINED would end the scope (`SyncAfter = NONE`): any
+    // later access in this list or submission (ID 1417; at loading the
+    // runtime removes the device for it) is invalid, and splitting
+    // submissions cannot help inside one list. Back to COMMON instead:
+    // contents preserved, fully ordered, and a later barrier from
+    // UNDEFINED is wildcard-legal against an actual COMMON.
+    let (back_layout, back_sync, back_access) = if layout == LAYOUT_UNDEFINED {
+        static FROM_UNDEFINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if FROM_UNDEFINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "barriers: a bracket takes a texture from UNDEFINED and back to COMMON instead of UNDEFINED"
+            );
+        }
+        (LAYOUT_COMMON, SYNC_ALL, ACCESS_COMMON)
+    } else {
+        (layout, sync, held)
+    };
     [
         Texture {
             sync: [sync, used],
@@ -489,9 +506,9 @@ pub(crate) fn around(
             flags: 0,
         },
         Texture {
-            sync: [used, sync],
-            access: [access, held],
-            layout: [to, layout],
+            sync: [used, back_sync],
+            access: [access, back_access],
+            layout: [to, back_layout],
             resource,
             sub,
             flags: 0,

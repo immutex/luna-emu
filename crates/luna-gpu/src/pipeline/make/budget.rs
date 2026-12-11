@@ -256,7 +256,7 @@ pub(super) fn note_made_after_skips(p: &Pending) {
     if nth <= 16 || nth.is_power_of_two() {
         tracing::info!(
             ms = crate::host::now_ms().saturating_sub(first),
-            made = p.made.get().is_some_and(Option::is_some),
+            made = p.made_present(),
             shaders = ?p.shaders,
             nth,
             new_pipelines_skipped = SKIPPED_NEW.load(Ordering::Relaxed),

@@ -30,7 +30,7 @@ pub(super) static SHARED_EVICTED: AtomicU64 = AtomicU64::new(0);
 /// how many went.
 pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> usize {
     let before = map.len();
-    map.retain(|_, p| !(Arc::strong_count(p) == 1 && p.made.get().is_some()));
+    map.retain(|_, p| !(Arc::strong_count(p) == 1 && p.is_done()));
     let evicted = before - map.len();
     if evicted > 0 {
         SHARED_EVICTED.fetch_add(evicted as u64, Ordering::Relaxed);
@@ -54,6 +54,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
         evict_completed(map);
     }
     let pending = Arc::new(p);
+    track(&pending);
     map.insert(pending.key.clone(), pending.clone());
     pending
 }
@@ -139,7 +140,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && g.takes_quad_mask()
     {
         let q = shared(Pending::quad_of(&p));
-        if q.made.get().is_none() {
+        if !q.made_present() {
             queue(&q);
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }

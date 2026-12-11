@@ -1951,6 +1951,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                    output = format_args!("{}x{}", upscale[0], upscale[1]),
+                    auto_exposure,
+                    "DLSS: making feature on this list"
+                );
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
@@ -2011,6 +2017,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
+            static FIRST_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let eval_n = FIRST_EVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if eval_n < 3 {
+                tracing::info!(
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    output = format_args!("{}x{}", upscale[0], upscale[1]),
+                    reset,
+                    "DLSS: evaluating feature ({eval_n} first)"
+                );
+            }
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe {
                 (ngx.evaluate)(
@@ -2020,6 +2036,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     std::ptr::null(),
                 )
             };
+            if eval_n == 0 {
+                tracing::info!(result, "DLSS: first evaluate returned");
+            }
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };

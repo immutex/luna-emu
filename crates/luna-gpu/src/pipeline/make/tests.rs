@@ -953,9 +953,9 @@ fn the_commit_pause_ends_once_headroom_is_back_above_the_band() {
 fn shared_evicts_only_completed_unheld_pipelines() {
     let mut map: HashMap<String, Arc<Pending>> = HashMap::new();
     let done = Arc::new(Pending::new(Vec::new(), None));
-    let _ = done.made.set(None);
+    done.finish_with(None);
     let held = Arc::new(Pending::new(Vec::new(), None));
-    let _ = held.made.set(None);
+    held.finish_with(None);
     let held_clone = Arc::clone(&held);
     // Never made: in flight (or queued), held by its worker's clone too.
     let making = Arc::new(Pending::new(Vec::new(), None));
@@ -1449,7 +1449,7 @@ fn a_waiter_leaves_a_worker_that_finished_or_gave_up_its_pipeline() {
                 let _making = Making::new(&p.maker, worker_id(2));
                 p.maker.store(worker_id(3), Ordering::Release);
             } else {
-                let _ = p.made.set(None);
+                p.finish_with(None);
                 drop(Making::new(&p.maker, worker_id(2)));
             }
             drop(held);
@@ -1478,7 +1478,7 @@ fn a_waiter_leaves_a_worker_that_finished_or_gave_up_its_pipeline() {
     // Made before the first look: nothing to raise.
     let p = pending("pixel", "made");
     p.maker.store(worker_id(1), Ordering::Release);
-    let _ = p.made.set(None);
+    p.finish_with(None);
     assert!(!boost_maker_in(&p, &locks, &marks, |_| panic!(
         "made already"
     )));
@@ -1757,7 +1757,8 @@ fn done_waiters_skips_lock_when_zero_and_never_misses_a_wakeup() {
             });
             let notifier = s.spawn(|| {
                 ready.wait();
-                let _ = p.made.set(None);
+                *p.made.lock_or_poison() = None;
+                p.made_failed.store(true, Ordering::Relaxed);
                 p.done.store(true, Ordering::SeqCst);
                 notify_done_in(&waiters, &done);
             });
@@ -1765,7 +1766,7 @@ fn done_waiters_skips_lock_when_zero_and_never_misses_a_wakeup() {
             notifier.join().unwrap();
         });
         assert!(p.is_done(), "waiter timed out or missed wakeup");
-        assert!(p.made.get().is_some());
+        assert!(p.made_failed.load(Ordering::Relaxed), "completed refused");
     }
     assert_eq!(waiters.load(Ordering::SeqCst), 0);
 }

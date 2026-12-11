@@ -230,7 +230,7 @@ pub(super) fn boost_maker_in(
     marks: &[AtomicU8],
     raise: impl FnOnce(usize) -> bool,
 ) -> bool {
-    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
+    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.is_done());
     let Some(i) = target() else { return false };
     let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else {
         return false;

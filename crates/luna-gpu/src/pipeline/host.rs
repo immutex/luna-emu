@@ -695,6 +695,12 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
+        // Out of memory: the relief retry already happened inside the
+        // create (`blobs::pipeline`); without the geometry stage would
+        // only spend the same again.
+        Err(e) if gs && e.code() == windows::core::HRESULT(crate::object::E_OUTOFMEMORY) => {
+            (Err(e), gs)
+        }
         Err(_) if gs => {
             retrying();
             (make(false), false)

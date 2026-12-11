@@ -139,12 +139,12 @@ impl HostList {
     /// access follows it in the same `ExecuteCommandLists` scope
     /// (enhanced-barrier ID 1417).
     pub(crate) fn mark_discarded(&self) {
-        self.discarded.store(true, Ordering::Relaxed);
+        self.discarded.store(true, Ordering::Release);
     }
 
     /// Whether [`HostList::mark_discarded`] was called for this recording.
     pub(crate) fn discarded(&self) -> bool {
-        self.discarded.load(Ordering::Relaxed)
+        self.discarded.load(Ordering::Acquire)
     }
 
     /// A barrier of the title's just read for this list leaves the

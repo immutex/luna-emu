@@ -14,7 +14,14 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     pub(super) maker: AtomicU32,
-    pub(super) made: OnceLock<Option<HostPipeline>>,
+    pub(super) made: Mutex<Option<Arc<HostPipeline>>>,
+    /// Its retained bytes in the driver shader heap (its shaders'
+    /// containers), 0 while not retained: eviction accounting
+    /// ([`evict_idle_to`]).
+    pub(super) resident: AtomicU64,
+    /// A make finished refused (no host pipeline), vs evicted (made
+    /// once, let go under heap pressure): for diagnostics (`missing`).
+    pub(super) made_failed: AtomicBool,
     /// What identifies it across runs (shader containers and state).
     pub(super) key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -60,6 +67,67 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// Bytes of live host pipelines in the driver shader heap, by their
+/// shaders' containers: the retention budget's account (`heap_budget`).
+pub(super) static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Every pipeline ever made this run, weakly: eviction's candidate set
+/// (`evict_idle_to`), pruned as they die.
+static REGISTRY: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
+
+/// The live-pipeline budget in bytes (`LARP_PIPELINE_HEAP_MB`, default
+/// 1024 MiB: the freed pipelines reload from their blobs on next ask).
+pub(crate) fn heap_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        luna_core::config::env_var_result("PIPELINE_HEAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| *mb > 0)
+            .unwrap_or(1024)
+            << 20
+    })
+}
+
+/// Registers `p` for eviction (`evict_idle_to`).
+pub(crate) fn track(p: &Arc<Pending>) {
+    REGISTRY.lock_or_poison().push(Arc::downgrade(p));
+}
+
+/// Lets go idle retained pipelines (least recently asked first, never
+/// asked first of all) until live bytes are at most `target` or none
+/// remain idle: an idle pipeline's only holder is its `Pending`, so
+/// dropping it frees its driver shader heap; the next ask remakes it
+/// from its blob (`ready`). Returns the bytes freed.
+pub(crate) fn evict_idle_to(target: u64) -> u64 {
+    let mut candidates: Vec<Arc<Pending>> = {
+        let mut registry = REGISTRY.lock_or_poison();
+        registry.retain(|w| w.upgrade().is_some());
+        registry.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    candidates.sort_by_key(|p| {
+        let asked = p.asked.load(Ordering::Relaxed);
+        if asked == u64::MAX { 0 } else { asked + 1 }
+    });
+    let mut freed = 0u64;
+    for p in &candidates {
+        if LIVE_BYTES.load(Ordering::Relaxed) <= target {
+            break;
+        }
+        if let Some(bytes) = p.evict_if_idle() {
+            freed += bytes;
+        }
+    }
+    if freed > 0 {
+        tracing::warn!(
+            freed_mb = freed >> 20,
+            live_mb = LIVE_BYTES.load(Ordering::Relaxed) >> 20,
+            "pipelines: let go idle host pipelines under shader-heap pressure (they reload from their blobs on next use)"
+        );
+    }
+    freed
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);
@@ -80,7 +148,9 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Mutex::new(None),
+            resident: AtomicU64::new(0),
+            made_failed: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -105,7 +175,9 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Mutex::new(None),
+            resident: AtomicU64::new(0),
+            made_failed: AtomicBool::new(false),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -134,7 +206,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     pub(super) fn make(&self) {
-        if self.made.get().is_some() {
+        if self.made_present() {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
@@ -254,14 +326,21 @@ impl Pending {
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = always_keep
+        // Under driver shader-heap pressure, idle pipelines are let go
+        // first, and this one is not retained either while live bytes
+        // fill the budget (its blob is saved; the next ask reloads it).
+        if LIVE_BYTES.load(Ordering::Relaxed) >= heap_budget() {
+            evict_idle_to(heap_budget() * 3 / 4);
+        }
+        let keep_finished = (always_keep
             || (made.is_some()
                 && retain_built_graphics(
                     guarded,
                     &GUARDED_BUILDS,
                     &DRAWN_COMMIT_LOW,
                     refresh_drawn_commit_guard,
-                ));
+                )))
+            && LIVE_BYTES.load(Ordering::Relaxed) < heap_budget();
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -272,7 +351,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            self.store_made(made);
             self.done.store(true, Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -345,8 +424,57 @@ impl Pending {
         self.done.load(Ordering::SeqCst)
     }
 
+    /// The retained host pipeline, if made and not evicted.
+    pub(super) fn made_arc(&self) -> Option<Arc<HostPipeline>> {
+        self.made.lock_or_poison().clone()
+    }
+
+    /// Whether a host pipeline is retained (made and not evicted).
+    pub(super) fn made_present(&self) -> bool {
+        self.made.lock_or_poison().is_some()
+    }
+
+    /// Its shaders' containers in bytes: its share of the driver shader
+    /// heap while retained.
+    fn resident_bytes(&self) -> u64 {
+        self.shaders.iter().map(|s| s.container_len() as u64).sum()
+    }
+
+    /// Stores `made` as the retained host pipeline (or its refusal for
+    /// good), accounting its bytes live in the driver shader heap.
+    fn store_made(&self, made: Option<HostPipeline>) {
+        let (arc, bytes) = match made {
+            Some(made) => (Some(Arc::new(made)), self.resident_bytes()),
+            None => (None, 0),
+        };
+        self.made_failed.store(arc.is_none(), Ordering::Relaxed);
+        self.resident.store(bytes, Ordering::Relaxed);
+        if bytes > 0 {
+            LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+        *self.made.lock_or_poison() = arc;
+    }
+
+    /// Lets go the retained host pipeline if nothing else holds it (no
+    /// in-flight list kept it): its driver shader heap is freed and the
+    /// next ask remakes it from its blob. Returns bytes freed.
+    fn evict_if_idle(&self) -> Option<u64> {
+        if !self.done.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut made = self.made.lock_or_poison();
+        let arc = made.as_ref()?;
+        if Arc::strong_count(arc) != 1 {
+            return None;
+        }
+        let bytes = self.resident.swap(0, Ordering::Relaxed);
+        *made = None;
+        LIVE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        Some(bytes)
+    }
+
     pub(super) fn finish_with(&self, made: Option<HostPipeline>) {
-        let _ = self.made.set(made);
+        self.store_made(made);
         self.done.store(true, Ordering::SeqCst);
         notify_done();
     }
@@ -471,10 +599,13 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
+    match &*p.made.lock_or_poison() {
+        Some(_) => None,
+        None if !p.done.load(Ordering::SeqCst) => Some("being made".into()),
+        None if !p.made_failed.load(Ordering::Relaxed) => {
+            Some("evicted under shader-heap pressure".into())
+        }
+        None => {
             let failed: Vec<String> = p
                 .shaders
                 .iter()

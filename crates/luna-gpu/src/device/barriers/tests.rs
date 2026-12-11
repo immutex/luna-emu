@@ -276,6 +276,366 @@ fn warp_accepts_shader_resource_copy_bracket_round_trip() {
     }
 }
 
+/// A discard to `UNDEFINED` followed by an access in the NEXT
+/// `ExecuteCommandLists` scope executes cleanly (the submission split
+/// the layer now makes at discards); the fused-scope form is the
+/// debug-layer ID 1417 breach (see the ignored spike below).
+#[test]
+fn warp_executes_split_discard_scopes_cleanly() {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    // SAFETY: plain WARP D3D12 setup, as in the bracket test above.
+    let setup = unsafe {
+        (|| -> windows::core::Result<(ID3D12Device10, ID3D12CommandQueue, ID3D12Fence)> {
+            let adapter: IDXGIAdapter =
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                    .EnumWarpAdapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            let device = device.expect("device").cast::<ID3D12Device10>()?;
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
+            let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((device, queue, fence))
+        })()
+    };
+    let (device, queue, fence) = match setup {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("WARP ID3D12Device10/queue unavailable ({e}): skipped");
+            return;
+        }
+    };
+    let make_tex = |layout: D3D12_BARRIER_LAYOUT| -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid enhanced-barrier texture creation on a live device.
+        unsafe {
+            device
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    layout,
+                    None,
+                    None,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        tex
+    };
+    let (Some(a), Some(b)) = (
+        make_tex(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        make_tex(D3D12_BARRIER_LAYOUT_COPY_DEST),
+    ) else {
+        eprintln!("WARP textures unavailable: skipped");
+        return;
+    };
+    let make_list = |device: &ID3D12Device10| -> windows::core::Result<(
+        ID3D12CommandAllocator,
+        ID3D12GraphicsCommandList7,
+    )> {
+        // SAFETY: plain WARP list creation on a live device.
+        unsafe {
+            let alloc = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+            Ok((alloc, list))
+        }
+    };
+    let Ok((alloc1, list1)) = make_list(&device) else {
+        eprintln!("WARP lists unavailable: skipped");
+        return;
+    };
+    let Ok((alloc2, list2)) = make_list(&device) else {
+        eprintln!("WARP lists unavailable: skipped");
+        return;
+    };
+    let _ = (&alloc1, &alloc2);
+    // List 1 discards A to UNDEFINED (the SyncAfter=NONE promise).
+    record(
+        &list1,
+        &[],
+        &[Texture {
+            sync: [super::SYNC_ALL, super::SYNC_NONE],
+            access: [super::ACCESS_SHADER_RESOURCE, super::ACCESS_NO_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED],
+            resource: a.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }],
+    );
+    // List 2 re-enters A from UNDEFINED and copies it into B.
+    record(
+        &list2,
+        &[],
+        &[Texture {
+            sync: [super::SYNC_NONE, super::SYNC_COPY],
+            access: [super::ACCESS_NO_ACCESS, super::ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE],
+            resource: a.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }],
+    );
+    // SAFETY: open lists; the copy's textures are live and whole.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&b),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&a),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        list2.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    // SAFETY: closed-list execution on our queue with both textures live.
+    unsafe {
+        list1.Close().expect("discard list closes");
+        list2.Close().expect("access list closes");
+        queue.ExecuteCommandLists(&[Some(list1.cast().expect("list1 casts"))]);
+        queue.Signal(&fence, 1).expect("signal 1");
+        queue.ExecuteCommandLists(&[Some(list2.cast().expect("list2 casts"))]);
+        queue.Signal(&fence, 2).expect("signal 2");
+        let event = CreateEventW(None, false, false, None).expect("event");
+        fence
+            .SetEventOnCompletion(2, event)
+            .expect("event on fence");
+        assert_eq!(
+            WaitForSingleObject(event, 10_000),
+            WAIT_OBJECT_0,
+            "split discard scopes execute and signal"
+        );
+    }
+    assert!(
+        // SAFETY: a plain query on a live device.
+        unsafe { device.GetDeviceRemovedReason() }.is_ok(),
+        "device survives split discard scopes"
+    );
+}
+
+/// Spike (run alone: enabling the debug layer poisons other devices in
+/// the process): the fused form — discard and access in ONE
+/// `ExecuteCommandLists` — must be named by ID 1417 if this host's
+/// debug layer reports it. Spiked 2026-12-11 on this machine: the
+/// process itself aborts under the debug layer before the assertion
+/// (the breach is fatal even on WARP), so this stays a documented
+/// spike, not a gate; the split-scope test above is the regression lock.
+#[test]
+#[ignore = "requires Graphics Tools debug layer; run alone with --exact"]
+fn warp_debug_layer_names_fused_discard_scope() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+    use windows::core::Interface;
+
+    // SAFETY: enabling the debug layer before any device exists.
+    unsafe {
+        let mut debug: Option<ID3D12Debug> = None;
+        let layer = D3D12GetDebugInterface(&mut debug);
+        let Some(layer) = (layer.is_ok()).then(|| debug).flatten() else {
+            eprintln!("debug layer unavailable: skipped");
+            return;
+        };
+        layer.EnableDebugLayer();
+    }
+    // SAFETY: plain WARP setup as in the split-scope test above.
+    let setup = unsafe {
+        (|| -> windows::core::Result<(
+            ID3D12Device10,
+            ID3D12CommandQueue,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList7,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList7,
+        )> {
+            let adapter: IDXGIAdapter =
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                    .EnumWarpAdapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            let device = device.expect("device").cast::<ID3D12Device10>()?;
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
+            let alloc1 = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list1: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc1, None)?;
+            let alloc2 = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list2: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc2, None)?;
+            Ok((device, queue, alloc1, list1, alloc2, list2))
+        })()
+    };
+    let (device, queue, _alloc1, list1, _alloc2, list2) = match setup {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("WARP setup unavailable ({e}): skipped");
+            return;
+        }
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut a: Option<ID3D12Resource> = None;
+    let mut b: Option<ID3D12Resource> = None;
+    // SAFETY: valid enhanced-barrier texture creation on a live device.
+    unsafe {
+        device
+            .CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                None,
+                None,
+                None,
+                &mut a,
+            )
+            .expect("create A");
+        device
+            .CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_COPY_DEST,
+                None,
+                None,
+                None,
+                &mut b,
+            )
+            .expect("create B");
+    }
+    let (a, b) = (a.expect("A"), b.expect("B"));
+    record(
+        &list1,
+        &[],
+        &[Texture {
+            sync: [super::SYNC_ALL, super::SYNC_NONE],
+            access: [super::ACCESS_SHADER_RESOURCE, super::ACCESS_NO_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED],
+            resource: a.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }],
+    );
+    record(
+        &list2,
+        &[],
+        &[Texture {
+            sync: [super::SYNC_NONE, super::SYNC_COPY],
+            access: [super::ACCESS_NO_ACCESS, super::ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE],
+            resource: a.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }],
+    );
+    // SAFETY: open lists; fused into one scope on purpose (the breach).
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&b),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&a),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        list2.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list1.Close().expect("discard list closes");
+        list2.Close().expect("access list closes");
+        queue.ExecuteCommandLists(&[
+            Some(list1.cast().expect("list1 casts")),
+            Some(list2.cast().expect("list2 casts")),
+        ]);
+    }
+    let saw_1417 = match device.cast::<ID3D12InfoQueue>() {
+        Ok(info) => {
+            // SAFETY: the queue's stored messages, drained as in production.
+            unsafe {
+                let mut found = false;
+                for i in 0..info.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if info.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if info.GetMessage(i, Some(message), &mut size).is_ok()
+                        && (*message).ID.0 == 1417
+                    {
+                        found = true;
+                    }
+                }
+                info.ClearStoredMessages();
+                found
+            }
+        }
+        Err(_) => false,
+    };
+    assert!(
+        saw_1417,
+        "fused discard scope must be named ID 1417 by this host's debug layer (spike: if silent, only the split-scope test guards this)"
+    );
+}
+
 #[test]
 fn twin_side_preserves_valid_enhanced_barrier_sync_and_access_scopes() {
     assert_eq!(

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 impl State {
     pub(super) fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
@@ -345,7 +346,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p
                 .stages
                 .first()
@@ -363,12 +364,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    pub(super) fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    pub(super) fn quad_pipeline(&mut self, p: Arc<HostPipeline>) -> Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -413,26 +414,37 @@ impl State {
         }
     }
 
-    pub(super) fn sync_heaps(&mut self, list: &HostList) {
-        if self.host_heaps != self.heaps {
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n = 0usize;
-            for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
+    /// Sets the title's heaps on `list`, if changed. False when a heap
+    /// the title set has no host heap yet: not synced then (a later bind
+    /// retries), and the draw must not run tables into unset heaps.
+    pub(super) fn sync_heaps(&mut self, list: &HostList) -> bool {
+        if self.host_heaps == self.heaps {
+            return true;
+        }
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n = 0usize;
+        let mut whole = true;
+        for &h in &self.heaps {
+            if h != 0 {
+                match crate::descriptor::heap(h as This).host() {
+                    Some(host_heap) => {
+                        list.keep(&host_heap.heap);
+                        if n < heaps.len() {
+                            heaps[n] = Some(host_heap.heap.clone());
+                            n += 1;
+                        }
                     }
+                    None => whole = false,
                 }
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
         }
+        // SAFETY: an open list and shader-visible heaps.
+        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+        if whole {
+            self.host_heaps = self.heaps;
+        }
+        self.host_roots = [0; 2];
+        whole
     }
 
     /// Stages a matching shader-visible UAV descriptor for `ClearUnorderedAccessView*`

@@ -7,7 +7,7 @@
 //! the default while the profile stays in place, so a player who fixed it
 //! once crashes again without having changed anything.
 //!
-//! So when `luna run` reads less than 1024 MiB for this `larp.exe`, it runs
+//! So when `luna run` reads less than 2048 MiB for this `larp.exe`, it runs
 //! `luna nv-profile --mb 2048` as Administrator itself (Windows asks once
 //! with its own prompt), waits for it, and reads the heap again before the
 //! device is made. Refusing the prompt only leaves things as they were: the
@@ -27,7 +27,7 @@ pub fn should_offer(read: Option<(Option<u32>, bool)>, no_advisor: Option<&str>)
     // No NVIDIA driver, or a basename lookup that found another profile:
     // nothing to say for certain, so nothing is changed.
     let Some((mb, true)) = read else { return false };
-    mb.is_none_or(|mb| mb < 1024)
+    mb.is_none_or(|mb| mb < AUTO_MB)
 }
 
 /// `nv-profile --mb 2048`, with the title's executable named too when it is
@@ -143,7 +143,7 @@ pub fn apply(
     }
     let Some(exe) = exe else { return false };
     println!(
-        "nvidia         shader heap below 1024 MiB (a cause of 0x887A0005 crashes): asking Windows to set {AUTO_MB} MiB as Administrator"
+        "nvidia         shader heap below {AUTO_MB} MiB (a cause of 0x887A0005 crashes): asking Windows to set {AUTO_MB} MiB as Administrator"
     );
     match elevate::run_as_admin(exe, &params(Some(title)), 120_000) {
         Some(0) => {
@@ -172,7 +172,7 @@ mod tests {
     fn offered_only_for_a_small_heap_in_this_programs_own_profile() {
         assert!(should_offer(Some((None, true)), None));
         assert!(should_offer(Some((Some(512), true)), None));
-        assert!(!should_offer(Some((Some(1024), true)), None));
+        assert!(should_offer(Some((Some(1024), true)), None));
         assert!(!should_offer(Some((Some(2048), true)), None));
         // Another profile answered the basename lookup: not ours to change.
         assert!(!should_offer(Some((None, false)), None));

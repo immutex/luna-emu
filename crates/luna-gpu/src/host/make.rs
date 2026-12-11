@@ -552,14 +552,18 @@ impl Host {
     /// in one (the texture objects' uploads) is not followed by an access
     /// in the next within the same scope.
     pub(super) fn flush_graphics_prefix(&self, prefix: &mut Vec<Option<ID3D12CommandList>>) {
-        for one in prefix.drain(..) {
-            crate::submitzones::host(|| {
-                // SAFETY: a closed direct command list on GRAPHICS.
-                self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
-                    q.ExecuteCommandLists(&[one])
-                });
-            });
-            self.card_sent(crate::queues::GRAPHICS);
+        if prefix.is_empty() {
+            return;
         }
+        crate::submitzones::host(|| {
+            // SAFETY: every element is a closed direct command list on
+            // GRAPHICS, each in its own scope under one lock hold.
+            self.with_queue(crate::queues::GRAPHICS, |q| {
+                for one in prefix.drain(..) {
+                    unsafe { q.ExecuteCommandLists(&[one]) };
+                }
+            });
+        });
+        self.card_sent(crate::queues::GRAPHICS);
     }
 }
