@@ -551,13 +551,11 @@ impl Module {
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
                         _ => type_max,
                     }
-                } else if (name == "dx.op.flattenedThreadIdInGroup.i32"
+                } else if ((name == "dx.op.flattenedThreadIdInGroup.i32"
                     || name == "dx.op.flattenedThreadIdInGroup")
-                    && args.first().and_then(|&a| self.int_value(a)) == Some(96)
-                {
-                    1023
-                } else if (name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
-                    && args.first().and_then(|&a| self.int_value(a)) == Some(95)
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(96))
+                    || ((name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
+                        && args.first().and_then(|&a| self.int_value(a)) == Some(95))
                 {
                     1023
                 } else if name == "dx.op.waveGetLaneIndex"
@@ -653,6 +651,8 @@ impl Module {
 
     /// Whether `v` is a provably finite, non-zero, normal `f32` value (never 0,
     /// subnormal, Inf, or NaN).
+    // Used by the P3c3a fold slice when it lands; until then only tests call it.
+    #[allow(dead_code)]
     pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
         if self.is_provably_nonzero_finite_f32_rec(v, 4) {
             return true;
@@ -670,6 +670,7 @@ impl Module {
         false
     }
 
+    #[allow(dead_code)]
     fn is_provably_nonzero_finite_f32_rec(&self, v: V, depth: u32) -> bool {
         if self.float_k(v).is_some_and(|k| k.is_normal()) {
             return true;
@@ -1216,7 +1217,7 @@ impl Module {
                             }
                         }
                         // Round_{ne,ni,pi,z}: always finite iff input finite; grows by <= 1.
-                        Some(26 | 27 | 28 | 29) => self
+                        Some(26..=29) => self
                             .max_abs_f32(args[1], next, visiting)
                             .map(|m| (m + 1.0).min(f64::from(f32::MAX))),
                         _ => None,
@@ -1349,6 +1350,8 @@ impl Module {
     }
 
     /// Whether `v` (an `f32` value) is provably finite (never `±Inf` or `NaN`).
+    // Used by the P3c3a fold slice when it lands; until then only tests call it.
+    #[allow(dead_code)]
     pub fn is_provably_finite_f32(&self, v: V, depth: u32) -> bool {
         let mut visiting = Vec::new();
         self.max_abs_f32(v, depth, &mut visiting).is_some()
@@ -1356,6 +1359,7 @@ impl Module {
 
     /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
     /// (never `-0.0` or negative).
+    #[allow(dead_code)]
     pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
         if let Some(k) = self.float_k(v) {
             return !k.is_nan() && k.is_sign_positive();
