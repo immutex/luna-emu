@@ -426,6 +426,9 @@ pub(crate) struct State {
     bound_rtvs: u32,
     bound_real: [bool; 8],
     bound_formats: [u32; 8],
+    /// Host descriptor heaps (by raw pointer) the last sync set on the
+    /// list: `stage_lists` binds roots only into one of these.
+    bound_heaps: [usize; 2],
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,

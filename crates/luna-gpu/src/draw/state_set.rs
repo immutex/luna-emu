@@ -116,6 +116,7 @@ impl State {
             bound_rtvs,
             bound_real,
             bound_formats,
+            bound_heaps,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -141,6 +142,7 @@ impl State {
         *bound_rtvs = 0;
         *bound_real = [false; 8];
         *bound_formats = [0; 8];
+        *bound_heaps = [0; 2];
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -422,6 +424,7 @@ impl State {
             return true;
         }
         let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut bound = [0usize; 2];
         let mut n = 0usize;
         let mut whole = true;
         for &h in &self.heaps {
@@ -430,6 +433,7 @@ impl State {
                     Some(host_heap) => {
                         list.keep(&host_heap.heap);
                         if n < heaps.len() {
+                            bound[n] = host_heap.heap.as_raw() as usize;
                             heaps[n] = Some(host_heap.heap.clone());
                             n += 1;
                         }
@@ -440,6 +444,7 @@ impl State {
         }
         // SAFETY: an open list and shader-visible heaps.
         unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+        self.bound_heaps = bound;
         if whole {
             self.host_heaps = self.heaps;
         }
@@ -642,6 +647,17 @@ impl State {
             self.bound_formats = [0; 8];
             return;
         };
+        if let Some(why) = crate::descriptor::host::device_removed() {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                tracing::error!(why, "draw: device already removed at the targets bind");
+                crate::host::log_removal_context();
+            }
+            self.bound_rtvs = 0;
+            self.bound_real = [false; 8];
+            self.bound_formats = [0; 8];
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;

@@ -236,6 +236,17 @@ impl super::State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         use crate::descriptor::stage::{self, Found, Got};
+        if let Some(why) = crate::descriptor::host::device_removed() {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                tracing::error!(
+                    why,
+                    "descriptor tables: device already removed at a table entry"
+                );
+                crate::host::log_removal_context();
+            }
+            return None;
+        }
         let count = |_what: usize| {
             #[cfg(feature = "diagnostics")]
             drawstat::add(_what, 1);

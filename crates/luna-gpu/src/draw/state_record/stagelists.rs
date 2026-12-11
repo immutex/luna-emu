@@ -46,6 +46,12 @@ impl super::State {
             return None;
         };
         let host = heap.host()?;
+        // Bound by this bind's heap sync (not merely made since): roots
+        // naming its descriptors would otherwise bind into a heap the
+        // list does not have set.
+        if !self.bound_heaps.contains(&(host.heap.as_raw() as usize)) {
+            return None;
+        }
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view

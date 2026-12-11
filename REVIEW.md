@@ -1727,6 +1727,34 @@ code is byte-identical since `b9d89943` — a pre-existing breach that
 loading-time concurrency turned fatal. Hardware confirmation owed on
 the deployed build (CardTimes bat; CrashDiag bat only if it recurs).
 
+Second update (the scope-split build crashed again at the same window;
+five-auditor swarm): the guard never fired and no RTV errors recurred —
+the first run's RTV messages were downstream of recording into an
+already-removed device. Two standing defects remained. (1) Intra-list
+discards: `around()` brackets back to `UNDEFINED` with `SyncAfter=NONE`
+mid-list (dlssfg dispatched, texture alias, hudless), which splitting
+cannot fix; they now bracket back to `COMMON` with full sync (contents
+preserved; later from-`UNDEFINED` barriers are wildcard-legal), warned
+once. (2) Driver shader-heap exhaustion: every run preloads 7,730
+pipelines (~0.95 GB estimated) against the 1024 MiB profile heap, nothing
+ever evicted an asked-for pipeline, and no make discriminated
+`E_OUTOFMEMORY`. Now: live-byte accounting (`LARP_PIPELINE_HEAP_MB`,
+default 1024), idle-PSD eviction (unasked first, then LRU; in-flight
+lists keep theirs), retention gated by the budget at finish,
+evict-and-retry-once on OOM at the single blob-create funnel (and no
+rect-fallback retry on OOM), auto-raise threshold widened to <2048 MiB.
+Also from the audits: `sync_heaps` honesty (a missing host heap no
+longer marks synced; the draw drops instead), stage_lists binds only
+into sync-bound heaps, bind trackers keyed by list id, removal polls at
+bind stages / stand entries / targets bind (localizes any residual
+removal to the exact stage), DLSS first-create/evaluate logging, `!ran`
+lease-drop warning. Tests: submission-grouping pure suite (7 cases,
+would have caught the scope breach), extended RT-guard cases, WARP
+split-scope execution test (fused form aborts the process under the
+debug layer even on WARP — documented spike). Hardware confirmation
+owed on the deployed build; if it recurs, the bind/stand polls and
+DLSS entry logs name the exact stage/call in one run.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
