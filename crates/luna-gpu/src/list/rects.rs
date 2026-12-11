@@ -103,7 +103,7 @@ pub(super) extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let dsv = host.dsv(Some(texture), record.depth_desc().as_ref()).0;
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list.ClearDepthStencilView(
@@ -529,6 +529,31 @@ pub(super) extern "system" fn discard_resource(
     };
     let layouts = list.layouts_now(&copy);
     let steps = plan_discard(&layouts, first, count, total, region.is_null(), has_rects);
+    // Instrumentation (loading-crash hunt): did the title discard at all,
+    // and did any discard take the legacy `Api` step? First few of each.
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        static DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static API_DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let api = steps
+            .iter()
+            .filter(|s| matches!(s, DiscardStep::Api { .. }))
+            .count();
+        let shown = DISCARDS.fetch_add(1, Relaxed) < 16
+            || (api > 0 && API_DISCARDS.fetch_add(1, Relaxed) < 16);
+        if shown {
+            tracing::warn!(
+                first,
+                count,
+                total,
+                has_rects,
+                whole = region.is_null(),
+                api_steps = api,
+                steps = format!("{steps:?}").chars().take(300).collect::<String>(),
+                "list: discard resource from the title"
+            );
+        }
+    }
     if steps.is_empty() {
         return;
     }

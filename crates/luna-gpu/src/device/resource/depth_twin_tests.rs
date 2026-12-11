@@ -123,14 +123,16 @@ fn depth_twin_exists_before_the_first_uav_descriptor_or_copy() {
     const COPY_SOURCE: u32 = 0x800;
     const DEPTH: f32 = 0.375;
     let depth_texture = &ordinary.copy.texture;
-    let dsv = host.dsv(
-        depth_texture,
-        Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
-            Format: DXGI_FORMAT_D32_FLOAT,
-            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        }),
-    );
+    let dsv = host
+        .dsv(
+            Some(depth_texture),
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }),
+        )
+        .0;
     // SAFETY: a live DSV in the initial depth-write state.
     unsafe {
         list.list

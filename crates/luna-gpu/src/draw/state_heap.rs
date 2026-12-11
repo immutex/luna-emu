@@ -266,11 +266,11 @@ impl State {
         let mut stale_taken_skipped = std::mem::take(&mut picks.stale_taken_skipped);
         let befores: Vec<Option<Picked>> = slots.iter().map(|&index| picks.take(index)).collect();
         drop(kept);
-        // Whether the device was there before the pass: a view that removes
-        // it is named below.
-        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive =
-            !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Whether the device was there before this pass: a view that
+        // removes it is named below. Latched per pass, not globally: a
+        // sibling pass's observation must not silence this pass's own
+        // poll in the same crash window.
+        let mut alive = crate::descriptor::host::device_removed().is_none();
         // (slot, its new pick, its previous pick to keep when skipped).
         let mut results: Vec<(u32, Option<Picked>, Option<Picked>)> =
             Vec::with_capacity(slots.len());
@@ -315,7 +315,6 @@ impl State {
                         && let Some(why) = crate::descriptor::host::device_removed()
                     {
                         alive = false;
-                        GONE.store(true, Ordering::Relaxed);
                         let last: Vec<String> = slots[n - 63..=n]
                             .iter()
                             .filter_map(|&i| {
@@ -791,6 +790,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.removed_at("after-dispatch", list);
         order_compute_output(list, &p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

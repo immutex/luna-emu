@@ -13,17 +13,25 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
-        } else {
+        } else if self.host_pipeline != 0
+            || self.heaps != [0, 0]
+            || self.targets_set
+            || self.bound_rtvs != 0
+            || !self.target_views.is_empty()
+            || self.bound_heaps != [0, 0]
+            || self.bound_real.iter().any(|real| *real)
+            || self.bound_formats.iter().any(|format| *format != 0)
+            || self.bound_dsv_real
+            || self.bound_dsv_format != 0
+            || self.depth_view.is_some()
+            || !self.dynamic.is_empty()
+        {
             // The skip is only sound on a genuinely cleared state: every
             // mutation path marks used (`mark_used`), so a clean spare
-            // holds none of these. A canary for a future unmarked path.
-            debug_assert!(
-                self.host_pipeline == 0
-                    && self.heaps == [0, 0]
-                    && !self.targets_set
-                    && self.bound_rtvs == 0
-                    && self.target_views.is_empty()
-            );
+            // holds none of these. Anything else here is an unmarked
+            // mutation path: clear in full instead of shipping stale
+            // bind state into the recycled list (release builds too).
+            self.clear();
         }
         self.pipeline = pipeline as usize;
     }
@@ -117,6 +125,8 @@ impl State {
             bound_real,
             bound_formats,
             bound_heaps,
+            bound_dsv_real,
+            bound_dsv_format,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -149,6 +159,8 @@ impl State {
         *bound_real = [false; 8];
         *bound_formats = [0; 8];
         *bound_heaps = [0; 2];
+        *bound_dsv_real = false;
+        *bound_dsv_format = 0;
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -421,6 +433,16 @@ impl State {
                 // pointer would be cast at sync time. A heap not live
                 // never enters the state (the draw drops instead).
                 let Some(samplers) = crate::descriptor::heap::live_kind(h as usize) else {
+                    // Instrumentation (loading-crash hunt): a title heap
+                    // already dead (or never registered) at bind-set time.
+                    static REJECTED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            heap = format_args!("{:#x}", h as usize),
+                            "draw: title heap not live at set_heaps, not stored"
+                        );
+                    }
                     continue;
                 };
                 let slot = usize::from(samplers);
@@ -742,13 +764,18 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.bound_dsv_real = false;
+        self.bound_dsv_format = 0;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let (handle, real, format) = host.dsv(Some(texture), record.depth_desc().as_ref());
+            self.bound_dsv_real = real;
+            self.bound_dsv_format = format;
+            Some(handle)
         });
         self.targets_key = self
             .targets
@@ -768,6 +795,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.removed_at("targets-set", list);
         self.scratch.rtvs = rtvs;
     }
 

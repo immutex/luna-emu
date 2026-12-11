@@ -319,3 +319,27 @@ fn declared_rt_without_real_slot_is_unbound() {
         "unknown second target may be unbound"
     );
 }
+
+/// The depth analogue: a pipeline declaring a depth format drawing
+/// against no depth view, a guarded-out null view, or another format
+/// would remove the device; `prepare_for` drops it instead. A pipeline
+/// declaring none always runs.
+#[test]
+fn declared_dsv_without_real_view_is_unbound() {
+    use super::state_bind::dsv_unbound;
+    assert!(dsv_unbound(40, false, 0), "no depth view bound");
+    assert!(dsv_unbound(40, false, 40), "null view in the depth slot");
+    assert!(!dsv_unbound(40, true, 40));
+    assert!(dsv_unbound(40, true, 45), "wrong format");
+    assert!(!dsv_unbound(0, false, 0), "depthless pipeline");
+}
+
+#[test]
+fn recycled_clean_with_stale_depth_state_clears_in_full() {
+    let mut state = Box::<State>::default();
+    state.clear_for_recycle();
+    state.bound_dsv_real = true;
+    state.bound_dsv_format = 40;
+    state.reset(std::ptr::null());
+    assert!(!state.bound_dsv_real && state.bound_dsv_format == 0);
+}

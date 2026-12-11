@@ -20,6 +20,18 @@ pub(super) fn rt_unbound(
     })
 }
 
+/// Whether a pipeline declaring depth format `declared` (0: none) may not
+/// draw against a depth view bound with realness `bound_real` and format
+/// `bound_format`: none bound, a guarded-out null view, or a format other
+/// than the declared one (its stand-in accepted) removes the device at
+/// the draw, the depth analogue of [`rt_unbound`].
+pub(super) fn dsv_unbound(declared: u32, bound_real: bool, bound_format: u32) -> bool {
+    declared != 0
+        && (!bound_real
+            || (bound_format != declared
+                && bound_format != crate::resource::target_format(declared)))
+}
+
 impl State {
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
@@ -66,6 +78,8 @@ impl State {
             self.bound_real = [false; 8];
             self.bound_formats = [0; 8];
             self.bound_heaps = [0; 2];
+            self.bound_dsv_real = false;
+            self.bound_dsv_format = 0;
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -294,6 +308,24 @@ impl State {
             }
             return false;
         }
+        if dsv_unbound(p.dsv_format, self.bound_dsv_real, self.bound_dsv_format) {
+            // The depth analogue of the render-target guard above: a
+            // pipeline declaring a depth format drawing against a null
+            // (or guarded-out, or other-format) depth view removes the
+            // device.
+            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    pipeline = %p.name,
+                    declared = p.dsv_format,
+                    bound_real = self.bound_dsv_real,
+                    bound_format = self.bound_dsv_format,
+                    depth_set = self.depth != 0,
+                    "draw: dropped, its pipeline declares a depth target that is not bound"
+                );
+            }
+            return false;
+        }
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
@@ -398,6 +430,15 @@ impl State {
                     "draw: dropped, clamped index buffer length is 0",
                 );
             }
+            if !matches!(v.format, 42 | 57) {
+                // R32_UINT / R16_UINT are the only index formats the host
+                // takes; any other value removes the device at the draw.
+                once!(
+                    format = v.format,
+                    "draw: dropped, index buffer format is not R16_UINT or R32_UINT"
+                );
+                return false;
+            }
             shadow.refresh(list, v.address, len, Ask::sized(Who::Index, len));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -487,10 +528,19 @@ impl State {
         // silence the culprit stage's own poll on another thread.
         static SAID: [std::sync::atomic::AtomicBool; 16] =
             [const { std::sync::atomic::AtomicBool::new(false) }; 16];
-        let slot = stage
-            .bytes()
-            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize))
-            % 16;
+        // One slot per known stage, no hash collisions: a victim stage's
+        // poll must never silence the culprit stage's discriminator.
+        let slot = match stage {
+            "bind-entry" => 0,
+            "heaps-make" => 1,
+            "heaps" => 2,
+            "pipeline" => 3,
+            "tables" => 4,
+            "targets-set" => 5,
+            "after-draw" => 6,
+            "after-dispatch" => 7,
+            _ => 8,
+        };
         if !SAID[slot].swap(true, Ordering::Relaxed) {
             tracing::error!(
                 why,

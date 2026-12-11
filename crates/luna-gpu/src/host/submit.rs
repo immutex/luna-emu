@@ -2000,6 +2000,33 @@ impl Host {
             }
             _ => resource,
         };
+        // A host copy without the render-target permission refuses views
+        // (and removes the device for them): a typed null view instead,
+        // which `prepare_for`'s guard drops the draw for.
+        let resource = match resource {
+            Some(texture) => {
+                // SAFETY: a live resource.
+                let flags = unsafe { texture.GetDesc() }.Flags.0;
+                let allowed = flags
+                    & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        .0
+                    != 0;
+                if allowed {
+                    Some(texture)
+                } else {
+                    static REFUSED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            flags,
+                            "texture view: host copy is not a render target, view left null"
+                        );
+                    }
+                    None
+                }
+            }
+            None => None,
+        };
         let real = resource.is_some();
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // with a description (a typed null view).
@@ -2014,18 +2041,83 @@ impl Host {
 
     /// A host depth view of `resource` in this thread's depth slot, valid
     /// until it is recorded or this thread makes another depth view
-    /// ([`TargetViews`]).
+    /// ([`TargetViews`]). The other results: whether the view is real (not
+    /// a guarded-out null view), and the view's format. A depth view the
+    /// host cannot make (no depth permission, a colour texture, a format
+    /// outside the texture's depth family, a mip or slice it does not
+    /// have) is made null instead: the host refuses such views and
+    /// removes the device for the direct call
+    /// (`crate::descriptor::host::stores`), and `prepare_for`'s depth
+    /// guard drops the draws it would have fed.
     pub(crate) fn dsv(
         &self,
-        resource: &ID3D12Resource,
+        resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        // SAFETY: this thread's depth slot and a live resource.
+    ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, bool, u32) {
+        let mut view_format = 0u32;
+        let resource = resource.filter(|texture| {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            let own = d.Format.0 as u32;
+            view_format = desc.map_or(own, |x| x.Format.0 as u32);
+            let family = crate::resource::family(own);
+            let depth = u32::from(d.DepthOrArraySize).max(1);
+            let mips = u32::from(d.MipLevels).max(1);
+            let within = |first: u32, count: u32| {
+                first < depth
+                    && (count == 0 || count == u32::MAX || first.saturating_add(count) <= depth)
+            };
+            let slices = match desc {
+                None => true,
+                Some(x) => {
+                    let w = crate::descriptor::host::view_words(x);
+                    match w[1] {
+                        // Texture1D, Texture2DArray (a mip word first),
+                        // the MS arrays and cube arrays.
+                        1 => within(w[3], w[4]),
+                        3 => w[3] < mips && within(w[4], w[5]),
+                        5 | 7 => within(w[3], w[4]),
+                        // TextureCube: the face.
+                        6 => w[3] < 6,
+                        _ => true,
+                    }
+                }
+            };
+            let real = d.Flags.0
+                & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+                != 0
+                && matches!(family, 19 | 39 | 44 | 53)
+                && crate::resource::family(view_format) == family
+                && slices;
+            if !real {
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        flags = d.Flags.0,
+                        own,
+                        view_format,
+                        slices,
+                        "texture view: host copy cannot take this depth view, left null"
+                    );
+                }
+            }
+            real
+        });
+        let real = resource.is_some();
+        // SAFETY: this thread's depth slot, a live resource or none (a
+        // null view, its description dropped with it).
         unsafe {
             let handle = self.target_views().1;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
+            self.device.CreateDepthStencilView(
+                resource,
+                if real {
+                    desc.map(|d| d as *const _)
+                } else {
+                    None
+                },
+                handle,
+            );
+            (handle, real, view_format)
         }
     }
 

@@ -91,7 +91,11 @@ pub(crate) struct Heap {
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
-    // SAFETY: called from descriptor heap methods only.
+    // SAFETY: from descriptor heap methods (the title holds the heap
+    // across its own call), and from draw code on `State.heaps` pointers
+    // only: `set_heaps` stored them live-validated and AddRef-held for
+    // the state's life, so the object cannot be freed under the cast.
+    // Any other pointer must go through `live_kind`/`live_host_heap`.
     unsafe { &*this.cast::<Heap>() }
 }
 

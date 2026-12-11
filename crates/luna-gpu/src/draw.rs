@@ -429,6 +429,12 @@ pub(crate) struct State {
     /// Host descriptor heaps (by raw pointer) the last sync set on the
     /// list: `stage_lists` binds roots only into one of these.
     bound_heaps: [usize; 2],
+    /// Whether the last [`State::targets_viewed`] bound a real depth view,
+    /// and its format: a draw whose pipeline declares a depth format may
+    /// not run without one (`prepare_for` drops it; D3D12 removes the
+    /// device), the depth analogue of the render-target guard.
+    bound_dsv_real: bool,
+    bound_dsv_format: u32,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,

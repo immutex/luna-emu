@@ -558,6 +558,27 @@ pub(super) fn host_texture(
                     }
                 }
             };
+            // Flight trail (loading-crash hunt): this funnel previously
+            // had none, leaving the causal window unobserved for the
+            // title/pool creations.
+            crate::host::trail(|| {
+                format!(
+                    "title texture made {} {}x{}x{} dim={} mips={} fmt={} layout={state} casts={} -> {:?}",
+                    if matches!(place, crate::poolheap::Where::Tiled(..)) {
+                        "tiled"
+                    } else {
+                        "placed"
+                    },
+                    desc1.Width,
+                    desc1.Height,
+                    desc1.DepthOrArraySize,
+                    desc1.Dimension.0,
+                    desc1.MipLevels,
+                    desc1.Format.0,
+                    casts.len(),
+                    made.as_ref().err()
+                )
+            });
             let held = |t: &ID3D12Resource| match place {
                 crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
                 crate::poolheap::Where::Tiled(pool_heap, tiles) => {
@@ -600,6 +621,19 @@ pub(super) fn host_texture(
                 &mut texture,
             )
         };
+        crate::host::trail(|| {
+            format!(
+                "title texture made committed {}x{}x{} dim={} mips={} fmt={} layout={state} casts={} -> {:?}",
+                desc1.Width,
+                desc1.Height,
+                desc1.DepthOrArraySize,
+                desc1.Dimension.0,
+                desc1.MipLevels,
+                desc1.Format.0,
+                casts.len(),
+                made.as_ref().err()
+            )
+        });
         made.map(|()| texture)
     };
     let mut made = make(&casts);

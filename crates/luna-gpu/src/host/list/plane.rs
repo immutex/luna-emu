@@ -302,7 +302,7 @@ pub(crate) fn record_plane_pass(
                 },
                 ..Default::default()
             };
-            let target = host.dsv(depth, Some(&target));
+            let target = host.dsv(Some(depth), Some(&target)).0;
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
@@ -333,6 +333,15 @@ pub(crate) fn record_plane_pass(
                     bottom: height as i32,
                 }]);
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Some(why) = crate::descriptor::host::device_removed() {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    tracing::error!(
+                        why,
+                        "host list: device already removed after a twin plane pass draw"
+                    );
+                }
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }

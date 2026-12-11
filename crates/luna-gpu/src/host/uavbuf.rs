@@ -155,11 +155,8 @@ impl super::Host {
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
-                crate::residency::set_resource(
-                    &self.device,
-                    b,
-                    crate::residency::Priority::Elevated,
-                );
+                // No residency priority: a reserved resource takes none
+                // (`crate::residency` is for committed/heap resources).
                 note_buffer("unordered access", b, size);
             }),
             Err(error) => {

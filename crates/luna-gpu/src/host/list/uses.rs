@@ -421,6 +421,16 @@ impl HostList {
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
+        {
+            static TWIN_OUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if TWIN_OUTS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    sub = ?sub,
+                    shape = ?depth.shape(),
+                    "host list: twin depth plane pass runs (the next bind re-sets state)"
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
