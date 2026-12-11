@@ -170,12 +170,17 @@ impl super::State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let half = hud.is_none() && self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             if hud.is_some() {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
+            if half {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }

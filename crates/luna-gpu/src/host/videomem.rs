@@ -58,12 +58,19 @@ impl super::Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| {
+                let end = d
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.Description.len());
+                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+            })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -176,5 +183,35 @@ impl super::Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+}
+
+/// Whether an adapter with this vendor id and description is AMD's
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports an NVIDIA card with
+/// AMD's vendor id unless NVAPI is enabled (`dxgi.hideNvidiaGpu`); the
+/// description keeps the card's name, so such a card is not taken for AMD.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    vendor == 0x1002 && !description.to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+mod amd_adapter_tests {
+    use super::amd_adapter;
+
+    #[test]
+    fn an_amd_card_is_amd() {
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    #[test]
+    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+    }
+
+    #[test]
+    fn other_vendors_are_not_amd() {
+        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
     }
 }

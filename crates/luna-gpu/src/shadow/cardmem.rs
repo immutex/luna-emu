@@ -62,6 +62,10 @@ pub(super) static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::
 /// ([`Shadow::card_changed`]) and cleared when [`card_dirty`] drains them.
 pub(super) static CARD_DIRTY_ANY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Lock-free fast-path hint for [`card_dirty`]: how many cards hold
+/// unmerged `sent` ranges, so a sweep with nothing dirty still runs to
+/// prune them (and a sweep with neither hint set takes no lock at all).
+pub(super) static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Reusable buffer for [`crate::watch::writes_into`] across parallel refresh workers.
@@ -86,11 +90,13 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED
-        .lock_or_poison()
-        .iter()
-        .filter(|w| w.strong_count() > 0)
-        .count() as u64;
+    // Pruned here as [`card_dirty`] prunes: a dead copy's weak entry
+    // otherwise stays in the vec for the run, counted around forever.
+    {
+        let mut carded = CARDED.lock_or_poison();
+        carded.retain(|w| w.strong_count() > 0);
+        out[7] = carded.len() as u64;
+    }
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out

@@ -203,20 +203,24 @@ pub(super) fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     crate::ownedslab::queue_zero_range(&copy.buffer, 0, needs_zero_size);
                 }
             }
+            // Registered before the copy is published (#5561): a sweep
+            // that finds the entry must already find it in CARDED.
+            if copy.card.is_some() {
+                let mut carded = CARDED.lock_or_poison();
+                carded.retain(|w| w.strong_count() > 0);
+                carded.push(Arc::downgrade(&copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             if !direct_mapped {
                 match sends {
                     Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                    None if first => no_upload(&copy),
+                    None if first => no_upload(&copy, Upload::First),
                     None => {}
                 }
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock_or_poison().push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);

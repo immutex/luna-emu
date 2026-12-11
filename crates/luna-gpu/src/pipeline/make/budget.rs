@@ -21,7 +21,6 @@ pub(super) enum BudgetedWait {
 pub(super) fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    _dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -32,9 +31,11 @@ pub(super) fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     // The budget is per frame, not per pipeline: a prior dropped draw must
-    // not make later frames wait without a limit.
+    // not make later frames wait without a limit. A quad variant the
+    // caller waits for (`quad_variant_waits`) waits within the budget
+    // like any pipeline — before, any budget at all skipped it anyway,
+    // silently undoing `LARP_QUAD_VARIANT_WAIT=1`.
     match budget {
-        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) => BudgetedWait::Wait(d),
         None => BudgetedWait::DefaultPath,
     }
@@ -193,7 +194,7 @@ pub(super) fn skips_new(p: &Pending) -> bool {
 
 /// Whether a draw with `p` may be skipped at all while it is made
 /// ([`skips_new`]): new to the cache (not [`Pending::warmed`], and no
-/// blob of it named by the warm manifest, [`super::super::manifest::expected`]:
+/// blob of it named by the warm manifest, [`super::super::manifest::contains`]:
 /// one made from its blob in under a millisecond waits), not
 /// [`Pending::lasting`], and no program of it can store anything
 /// ([`Shader::stores_anything`]). A skipped draw then leaves nothing out
@@ -205,7 +206,7 @@ pub(super) fn may_skip(p: &Pending) -> bool {
         && !p.lasting()
         && !p.warmed.load(Ordering::Relaxed)
         && !p.shaders.iter().any(|s| s.stores_anything())
-        && super::super::manifest::expected(&p.key).is_none()
+        && !super::super::manifest::contains(&p.key)
 }
 
 /// Pipelines new to the cache whose draws waited, not skipped, because a
@@ -260,6 +261,7 @@ pub(super) fn note_made_after_skips(p: &Pending) {
             nth,
             new_pipelines_skipped = SKIPPED_NEW.load(Ordering::Relaxed),
             new_pipelines_kept_for_stores = KEPT_FOR_STORES.load(Ordering::Relaxed),
+            shared_pipelines_let_go = super::shared::SHARED_EVICTED.load(Ordering::Relaxed),
             "pipeline: draws with a new pipeline were skipped while a worker made it"
         );
     }

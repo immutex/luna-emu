@@ -771,6 +771,30 @@ pub(crate) fn save_created() {
 /// pipelines in the application's library.
 const APP_CACHE: &str = "pipeline_library_app_cache";
 
+/// The `VKD3D_CONFIG` to set ([`prepare_host`]): the option appended to
+/// `existing`, or `None` where it must not be set — no cache directory,
+/// not Wine, our own blobs off (vkd3d-proton then keeps its own shader
+/// cache, where disabling both at once left it with nowhere to write),
+/// or the option already there.
+fn vkd3d_app_cache_config(
+    has_dir: bool,
+    on_wine: bool,
+    blobs_enabled: bool,
+    existing: &str,
+) -> Option<String> {
+    if !has_dir || !on_wine || !blobs_enabled {
+        return None;
+    }
+    if existing.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+        return None;
+    }
+    Some(if existing.trim().is_empty() {
+        APP_CACHE.to_owned()
+    } else {
+        format!("{existing},{APP_CACHE}")
+    })
+}
+
 /// Called before the host device is made: under Wine (vkd3d-proton), with
 /// pipelines kept on disk, asks vkd3d-proton to keep no cache of its own,
 /// so that a pipeline's cached blob holds what it is made from.
@@ -797,14 +821,9 @@ pub(crate) fn prepare_host() {
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+    let existing = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let Some(config) = vkd3d_app_cache_config(true, true, blobs_on(), &existing) else {
         return;
-    }
-    let config = if config.trim().is_empty() {
-        APP_CACHE.to_owned()
-    } else {
-        format!("{config},{APP_CACHE}")
     };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while

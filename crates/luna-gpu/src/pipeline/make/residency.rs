@@ -11,6 +11,9 @@ pub(super) const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 pub(super) const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// Resume that retention once the headroom is back to 6 GiB or more: 2 GiB
+/// of hysteresis, so a reading hovering at the floor does not flap the guard.
+pub(super) const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 pub(super) const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 pub(super) const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -41,41 +44,61 @@ pub(super) fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-pub(super) fn apply_drawn_commit_sample(
-    sample: Option<&SystemCommit>,
-    low: &AtomicBool,
-    warned: &AtomicBool,
-) -> bool {
-    if low.load(Ordering::Relaxed) {
-        return true;
+/// Whether a commit sample is wanted this tick: a keeper asks, and a
+/// paused guard is looked at whatever the settings (a quad mask variant's
+/// worker pauses it with drawn-pipeline retention off).
+pub(super) fn commit_sample_wanted(keep_graphics: bool, keep_drawn: bool, paused: bool) -> bool {
+    keep_graphics || keep_drawn || paused
+}
+
+/// Whether the drawn-pipeline retention is paused after a reading of
+/// `headroom_bytes`, given whether it was (`paused`): it pauses below the
+/// floor, and resumes only from [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`] up.
+/// A pause used to last the rest of the run, so one low reading (a browser
+/// opening, or a page file Windows had not grown yet) stopped retention for
+/// the whole session (#2446).
+pub(super) fn drawn_commit_paused(paused: bool, headroom_bytes: u64) -> bool {
+    match paused {
+        true => headroom_bytes < DRAWN_RESUME_COMMIT_HEADROOM_BYTES,
+        false => drawn_commit_headroom_low(headroom_bytes),
     }
-    match sample {
-        Some(commit) => {
-            if !drawn_commit_headroom_low(commit.headroom()) {
-                return false;
+}
+
+/// Serializes [`refresh_drawn_commit_guard`] (and the progress thread's
+/// sampling, which takes it too before applying).
+pub(super) static GUARD_REFRESH: Mutex<()> = Mutex::new(());
+
+/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// the log when it changes. Called with [`GUARD_REFRESH`] held.
+pub(super) fn apply_drawn_commit_guard(commit: &SystemCommit) {
+    let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    let paused = drawn_commit_paused(was, commit.headroom());
+    if paused == was {
+        return;
+    }
+    DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
+    if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            page_file_can_grow_mib = commit.growable() >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+            resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
+            "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM until it is back to 6 GiB"
+        );
+    } else {
+        tracing::info!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            "pipelines: drawn-pipeline and quad mask variant retention {}",
+            if paused {
+                "paused again (Windows commit headroom below 4 GiB)"
+            } else {
+                "resumed (Windows commit headroom back to 6 GiB or more)"
             }
-            low.store(true, Ordering::Relaxed);
-            if !warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    used_mib = commit.used >> 20,
-                    limit_mib = commit.limit >> 20,
-                    headroom_mib = commit.headroom() >> 20,
-                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                    "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-                );
-            }
-            true
-        }
-        None => {
-            low.store(true, Ordering::Relaxed);
-            if !warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                    "pipelines: Windows commit headroom query unavailable; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-                );
-            }
-            true
-        }
+        );
     }
 }
 
@@ -97,15 +120,17 @@ pub(super) fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
+/// Reads the system commit and pauses or resumes the drawn-pipeline and
+/// quad mask variant retention ([`drawn_commit_paused`]).
 pub(super) fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    // One refresh at a time, the sample taken under the lock: two callers
+    // (workers, the progress thread) could otherwise store readings of
+    // different moments out of order, and an older one clear a newer pause.
+    let _one = GUARD_REFRESH.lock_or_poison();
+    let Some(commit) = SystemCommit::sample() else {
         return;
-    }
-    let _ = apply_drawn_commit_sample(
-        SystemCommit::sample().as_ref(),
-        &DRAWN_COMMIT_LOW,
-        &DRAWN_COMMIT_WARNED,
-    );
+    };
+    apply_drawn_commit_guard(&commit);
 }
 
 pub(super) fn drawn_set() -> &'static std::collections::HashSet<String> {

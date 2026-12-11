@@ -791,6 +791,35 @@ impl HostPipeline {
             .zip(&bound)
             .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
             .collect::<Option<_>>()?;
+        // Each stage's DXIL, held or reloaded from the shader cache once
+        // shed after warmup (`Shader::dxil_bytes`); the guard sheds again
+        // what this making reloaded, on every exit below.
+        let dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .zip(&bound)
+            .map(|(&(s, _, quad), b)| s.dxil_bytes(quad, b.lists))
+            .collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+            return None;
+        }
+        struct ShedAfter<'a>(Vec<(&'a Arc<Shader>, bool, bool)>);
+        impl Drop for ShedAfter<'_> {
+            fn drop(&mut self) {
+                if super::warmup_shed_active() {
+                    for &(s, quad, lists) in &self.0 {
+                        let _ = s.shed_dxil_if_safe(quad, lists);
+                    }
+                }
+            }
+        }
+        let _shed_after = ShedAfter(
+            stages
+                .iter()
+                .zip(&bound)
+                .map(|(&(s, _, quad), b)| (s, quad, b.lists))
+                .collect(),
+        );
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
@@ -858,16 +887,17 @@ impl HostPipeline {
             &root_blob_owned
         };
         let code = |i: usize| {
-            picked.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |t| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                }
-            })
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+            )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(picked.get(i).copied());
+        let dxil = |i: usize| dxils.get(i).and_then(|o| o.as_deref()).unwrap_or(&[]);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1000,7 +1030,7 @@ impl HostPipeline {
         let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
             let ps = picked.get(1);
-            let vs = &picked[0].host.dxil;
+            let vs = dxils[0].as_deref().unwrap_or(&[]);
             // The rect geometry stage depends only on the vertex and pixel programs'
             // exact content and the pixel's quad variant, so a non-replaced result is
             // cached by those full hashes. Replaced stages are never cached or served
@@ -1017,7 +1047,7 @@ impl HostPipeline {
             if let Some(cached) = cached {
                 rect_gs = Some(cached);
             } else {
-                match luna_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+                match luna_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                     Ok(gs) => {
                         let gs: Arc<[u8]> = Arc::from(gs);
                         if !replaced {
@@ -1486,13 +1516,6 @@ fn mesh_pipeline(
             g.depth,
         ))
     }
-}
-
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
 }
 
 type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
@@ -2332,7 +2355,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.
@@ -2596,6 +2618,7 @@ mod direct_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            dxil: std::sync::Mutex::new(None),
         };
         let plan = Plan::of(&t);
         assert_eq!(plan.direct, [d]);
@@ -2631,6 +2654,7 @@ mod direct_tests {
                 stores_images: false,
                 threads: None,
                 replaced: false,
+                dxil: std::sync::Mutex::new(None),
             }));
             cell
         };
@@ -2641,7 +2665,7 @@ mod direct_tests {
                 hash: stage.to_owned(),
                 full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
                 stores_any: OnceLock::new(),
-                container: Vec::new(),
+                container: crate::pipeline::ContainerSlot::empty(),
                 translated: translated(host),
                 quad: OnceLock::new(),
                 translation_state: std::sync::atomic::AtomicU8::new(

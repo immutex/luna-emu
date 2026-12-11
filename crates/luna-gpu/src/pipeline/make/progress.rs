@@ -132,26 +132,30 @@ pub(super) fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
+            let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+            if commit_sample_wanted(
+                keep_graphics_pipelines(),
+                keep_drawn_pipelines_enabled(),
+                paused,
+            ) && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                let sample = SystemCommit::sample();
-                if keep_drawn_pipelines_enabled() {
-                    let _ = apply_drawn_commit_sample(
-                        sample.as_ref(),
-                        &DRAWN_COMMIT_LOW,
-                        &DRAWN_COMMIT_WARNED,
-                    );
-                }
-                if let Some(commit) = sample
-                    && keep_graphics_pipelines()
-                {
-                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                    if low && !commit_warning_active {
-                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                let _one = GUARD_REFRESH.lock_or_poison();
+                if let Some(commit) = SystemCommit::sample() {
+                    if keep_graphics_pipelines() {
+                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                        if low && !commit_warning_active {
+                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                        }
+                        commit_warning_active = low;
                     }
-                    commit_warning_active = low;
+                    // Every sample, not only a low one: a pause ends once
+                    // the headroom is back (#2446). A paused guard is
+                    // looked at whatever the settings: a quad mask variant's
+                    // worker pauses it with drawn-pipeline retention off.
+                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                        apply_drawn_commit_guard(&commit);
+                    }
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -166,6 +170,9 @@ pub(super) fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
+                    // Warmup is over: shed translated DXIL (reloaded on
+                    // demand from the shader cache, `pipeline::shed_dxil`).
+                    crate::pipeline::shed_dxil();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -221,6 +228,7 @@ pub(super) fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
         publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
+        crate::pipeline::shed_dxil();
     }
 }
 

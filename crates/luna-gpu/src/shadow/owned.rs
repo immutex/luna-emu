@@ -28,12 +28,28 @@ impl super::Shadow {
         let pooled = if window {
             None
         } else {
-            crate::poolheap::buffer(start as usize, size)
+            crate::poolheap::buffer_where(start as usize, size)
         }
-        .and_then(|(heap, offset)| {
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        .and_then(|w| {
+            let host = host()?;
+            let (heap, buffer) = match &w {
+                crate::poolheap::Where::Placed(heap, offset) => {
+                    (heap, host.owned_title_buffer(size, Some((heap, *offset))))
+                }
+                crate::poolheap::Where::Tiled(heap, _) => {
+                    (heap, host.owned_title_buffer_reserved(size))
+                }
+            };
+            let buffer = buffer.filter(|buffer| crate::poolheap::hold(buffer, heap));
+            let buffer = match (&w, buffer) {
+                (crate::poolheap::Where::Tiled(heap, tiles), Some(buffer))
+                    if crate::poolheap::map(&buffer, heap, tiles) =>
+                {
+                    Some(buffer)
+                }
+                (crate::poolheap::Where::Tiled(..), _) => None,
+                (_, buffer) => buffer,
+            };
             if buffer.is_none() {
                 crate::poolheap::refused();
             }

@@ -82,11 +82,16 @@ impl super::State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let half = hud.is_none() && frontend.is_none() && self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if half {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
             if hud.is_some() {
                 scissors(list, &self.scissors);
             }
@@ -138,6 +143,56 @@ impl super::State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     pub(crate) fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// Whether the first bound colour target (or, with none, the depth
+    /// target) is a half-size interface/depth copy
+    /// (`crate::output_mode::ui_half`, upstream #5694). Luna keeps no
+    /// `half_target` field on `State` (that struct is `draw.rs`'s, outside
+    /// this lane's state_record scope), so it is asked per draw — but only
+    /// past the cheap gates: a copy was halved at all, and this draw's
+    /// viewports reach past the half copy.
+    pub(crate) fn half_target(&self) -> bool {
+        if !crate::output_mode::ui_half::any()
+            || !crate::output_mode::ui_half::exceeds(&self.viewports)
+        {
+            return false;
+        }
+        let this = if !self.targets.is_empty() {
+            self.targets[0]
+        } else if self.depth != 0 {
+            self.depth
+        } else {
+            return false;
+        };
+        crate::resource::host_copy_made(this as This)
+            .is_some_and(|copy| crate::output_mode::ui_half::is_halved(&copy.texture))
+    }
+
+    /// A draw into a half-size interface copy with the title's 4K
+    /// viewport: its viewports and scissors set halved, for the draw
+    /// (`crate::output_mode::ui_half`). Whether they were (the caller
+    /// puts them back).
+    pub(crate) fn half_ui(&mut self, list: &HostList) -> bool {
+        if !self.half_target() {
+            return false;
+        }
+        let mut halved = std::mem::take(&mut self.hud_scissors);
+        halved.clear();
+        halved.extend(
+            self.scissors
+                .iter()
+                .map(crate::output_mode::ui_half::scissor),
+        );
+        scissors(list, &halved);
+        self.hud_scissors = halved;
+        let mut vps = [D3D12_VIEWPORT::default(); 16];
+        let n = self.viewports.len().min(16);
+        for (to, v) in vps.iter_mut().zip(&self.viewports) {
+            *to = crate::output_mode::ui_half::viewport(v);
+        }
+        viewports(list, &vps[..n]);
+        true
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).

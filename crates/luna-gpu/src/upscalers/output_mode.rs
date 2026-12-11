@@ -2,6 +2,11 @@
 //! are independent. In particular a 1080p scene can carry a 4K UI plane.
 use std::sync::OnceLock;
 
+/// Half-size 4K interface copies on a small card with a 1080p output
+/// (upstream #5694; declared here so the path is crate-visible without
+/// touching `lib.rs`).
+pub(crate) mod ui_half;
+
 type Size = (u32, u32);
 static SELECTED: OnceLock<Size> = OnceLock::new();
 static MAX_IMPLICIT: OnceLock<Size> = OnceLock::new();
@@ -19,6 +24,24 @@ pub fn set_default_present_cap(width: u32, height: u32) {
     if width != 0 && height != 0 {
         let _ = MAX_IMPLICIT.set((width, height));
     }
+}
+
+/// Whether the output is known and fits in `width` x `height`: the size
+/// asked for at launch, else the cap on the title's own sizing
+/// (upstream #5694's `output_mode::fits`).
+pub(crate) fn fits(width: u32, height: u32) -> bool {
+    fits_size(
+        SELECTED.get().copied(),
+        MAX_IMPLICIT.get().copied(),
+        width,
+        height,
+    )
+}
+
+fn fits_size(selected: Option<Size>, cap: Option<Size>, width: u32, height: u32) -> bool {
+    selected
+        .or(cap)
+        .is_some_and(|(w, h)| w <= width && h <= height)
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
@@ -77,6 +100,30 @@ mod tests {
             resolve(None, None, (1920, 1200), [(2560, 1080)].into_iter()),
             (2560, 1200)
         );
+    }
+
+    #[test]
+    fn fits_matches_the_selected_or_capped_size_against_a_bound() {
+        // Unknown output: nothing fits.
+        assert!(!fits_size(None, None, 1920, 1080));
+        // The launch-selected size wins over the cap, as in `resolve`.
+        assert!(fits_size(
+            Some((1920, 1080)),
+            Some((3840, 2160)),
+            1920,
+            1080
+        ));
+        assert!(!fits_size(
+            Some((2560, 1440)),
+            Some((1920, 1080)),
+            1920,
+            1080
+        ));
+        // Else the cap on the title's own sizing.
+        assert!(fits_size(None, Some((1920, 1080)), 1920, 1080));
+        assert!(fits_size(None, Some((1280, 720)), 1920, 1080));
+        assert!(!fits_size(None, Some((3840, 2160)), 1920, 1080));
+        assert!(!fits_size(None, Some((3440, 1440)), 1920, 1080));
     }
 
     #[test]

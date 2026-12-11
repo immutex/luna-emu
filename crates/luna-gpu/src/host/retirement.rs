@@ -777,6 +777,7 @@ pub(super) fn sweep() {
     crate::pieces::trim_uploads(finished, now);
     trim_host_list_spares(now);
     crate::allocators::trim_idle(now);
+    crate::heaps::trim_idle();
 }
 
 /// The number of the last submission finished (waited for, or landed).

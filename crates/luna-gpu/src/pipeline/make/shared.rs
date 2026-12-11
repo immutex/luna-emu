@@ -17,14 +17,45 @@ pub(super) fn quad_key(key: &str) -> String {
 /// the same.
 pub(super) static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
+/// Bound on [`SHARED`] entries: past it, a completed pipeline nothing
+/// else holds (strong count 1 is the map alone) is let go — its blob on
+/// disk remakes it in milliseconds on its next creation — where work in
+/// flight holds clones and is never evicted. Without a bound the map (and
+/// every resident pipeline in it) grew for the whole run.
+pub(super) const SHARED_CAP: usize = 16_384;
+/// Completed pipelines let go by [`evict_completed`], in all.
+pub(super) static SHARED_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// Lets go the map's entries that are made and held by nobody else;
+/// how many went.
+pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> usize {
+    let before = map.len();
+    map.retain(|_, p| !(Arc::strong_count(p) == 1 && p.made.get().is_some()));
+    let evicted = before - map.len();
+    if evicted > 0 {
+        SHARED_EVICTED.fetch_add(evicted as u64, Ordering::Relaxed);
+        tracing::debug!(
+            evicted,
+            kept = map.len(),
+            "pipelines: let go completed pipelines nobody holds past the shared cap"
+        );
+    }
+    evicted
+}
+
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock_or_poison();
-    shared
-        .get_or_insert_with(HashMap::new)
-        .entry(p.key.clone())
-        .or_insert_with(|| Arc::new(p))
-        .clone()
+    let map = shared.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&p.key) {
+        return existing.clone();
+    }
+    if map.len() >= SHARED_CAP {
+        evict_completed(map);
+    }
+    let pending = Arc::new(p);
+    map.insert(pending.key.clone(), pending.clone());
+    pending
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -264,7 +295,7 @@ pub(super) fn manifest_would_skip(p: &Pending, resident: bool) -> bool {
     {
         return false;
     }
-    super::super::manifest::expected(p.key()).is_some()
+    super::super::manifest::contains(p.key())
 }
 
 pub(super) fn collect_pretranslate_shaders(

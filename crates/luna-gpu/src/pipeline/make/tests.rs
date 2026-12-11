@@ -102,6 +102,7 @@ fn commit_headroom_saturates_at_zero() {
     let commit = SystemCommit {
         used: 60 << 30,
         limit: 64 << 30,
+        ceiling: 64 << 30,
     };
     assert_eq!(commit.headroom(), 4 << 30);
     let over_limit = SystemCommit {
@@ -220,7 +221,7 @@ fn graphics(stores: [bool; 2]) -> Pending {
             cull: false,
             hash: stage.to_owned(),
             full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
-            container: Default::default(),
+            container: crate::pipeline::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             stores_any: OnceLock::from(stores),
@@ -240,7 +241,7 @@ fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
             cull: false,
             hash: hash.to_owned(),
             full_hash: *blake3::hash(hash.as_bytes()).as_bytes(),
-            container: Default::default(),
+            container: crate::pipeline::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             stores_any: OnceLock::from(stores),
@@ -290,7 +291,7 @@ fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pendi
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
-        container: vec![0xab; bytes],
+        container: crate::pipeline::ContainerSlot::new(&vec![0xab; bytes]),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
         translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
@@ -336,7 +337,7 @@ fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
-        container: Default::default(),
+        container: crate::pipeline::ContainerSlot::empty(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
         translation_state: AtomicU8::new(0),
@@ -792,38 +793,185 @@ fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
 }
 
 #[test]
-fn unavailable_commit_sample_fails_closed_for_drawn_retention() {
-    let low = AtomicBool::new(false);
-    let warned = AtomicBool::new(false);
-    let healthy = SystemCommit {
-        used: 8 << 30,
-        limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES,
+fn headroom_counts_what_the_page_file_can_still_grow() {
+    const GIB: u64 = 1 << 30;
+    // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
+    let pf = PageFile {
+        size: 8 * GIB,
+        most: 24 * GIB,
+        volume_free: 500 * GIB,
     };
-    assert!(!apply_drawn_commit_sample(Some(&healthy), &low, &warned));
-    assert!(!low.load(Ordering::Relaxed));
-    assert!(!warned.load(Ordering::Relaxed));
-    assert!(kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
-    assert!(keeps_quad_variant(true, low.load(Ordering::Relaxed)));
-
-    assert!(apply_drawn_commit_sample(None, &low, &warned));
-    assert!(low.load(Ordering::Relaxed));
-    assert!(warned.load(Ordering::Relaxed));
-    assert!(!kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
-    assert!(!keeps_quad_variant(true, low.load(Ordering::Relaxed)));
-
-    let low_headroom_flag = AtomicBool::new(false);
-    let low_headroom_warned = AtomicBool::new(false);
-    let constrained = SystemCommit {
-        used: 8 << 30,
-        limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1,
+    let growable = growth_of(&[(pf, 'C')]);
+    assert_eq!(growable, 16 * GIB);
+    let commit = SystemCommit {
+        used: 37_387 << 20,
+        limit: 40_084 << 20,
+        ceiling: (40_084 << 20) + growable,
     };
-    assert!(apply_drawn_commit_sample(
-        Some(&constrained),
-        &low_headroom_flag,
-        &low_headroom_warned,
-    ));
-    assert!(low_headroom_flag.load(Ordering::Relaxed));
-    assert!(low_headroom_warned.load(Ordering::Relaxed));
+    assert!(commit.headroom() > 18 * GIB);
+    assert!(!drawn_commit_headroom_low(commit.headroom()));
+    assert_eq!(commit.growable(), 16 * GIB);
+
+    // A fixed page file (maximum = size) adds nothing; a full volume caps the growth.
+    assert_eq!(
+        growth_of(&[(
+            PageFile {
+                most: 8 * GIB,
+                ..pf
+            },
+            'C'
+        )]),
+        0
+    );
+    assert_eq!(
+        growth_of(&[(
+            PageFile {
+                volume_free: 3 * GIB,
+                ..pf
+            },
+            'C'
+        )]),
+        3 * GIB
+    );
+    // Two files on one volume share its free space; another volume adds its own.
+    let d = PageFile {
+        size: GIB,
+        most: 5 * GIB,
+        volume_free: 2 * GIB,
+    };
+    assert_eq!(
+        growth_of(&[
+            (
+                PageFile {
+                    volume_free: 10 * GIB,
+                    ..pf
+                },
+                'C'
+            ),
+            (d, 'C')
+        ]),
+        10 * GIB
+    );
+    assert_eq!(growth_of(&[(pf, 'C'), (d, 'D')]), 18 * GIB);
+    // Nothing read: nothing added.
+    assert_eq!(growth_of(&[]), 0);
+}
+
+#[test]
+fn page_file_names_give_their_drive() {
+    assert_eq!(page_file_volume("\\??\\C:\\pagefile.sys"), Some('C'));
+    assert_eq!(page_file_volume("d:\\pagefile.sys"), Some('D'));
+    assert_eq!(
+        page_file_volume("\\Device\\HarddiskVolume3\\pagefile.sys"),
+        None
+    );
+    assert_eq!(page_file_volume(""), None);
+}
+
+#[test]
+fn a_page_file_grown_after_the_reading_is_not_counted_twice() {
+    const GIB: u64 = 1 << 30;
+    // Read: limit 40 GiB, the page file can grow 16 GiB more.
+    let ceiling = 40 * GIB + 16 * GIB;
+    // Windows then grows the file by 4 GiB: a fresh limit of 44 GiB,
+    // 50 GiB in use. The kept ceiling still holds: 6 GiB left, not 10.
+    let grown = SystemCommit {
+        used: 50 * GIB,
+        limit: 44 * GIB,
+        ceiling,
+    };
+    assert_eq!(grown.headroom(), 6 * GIB);
+    assert_eq!(grown.growable(), 12 * GIB);
+    // A limit past the kept ceiling (a page file made larger since)
+    // counts as it is.
+    let raised = SystemCommit {
+        used: 50 * GIB,
+        limit: 60 * GIB,
+        ceiling,
+    };
+    assert_eq!(raised.headroom(), 10 * GIB);
+    assert_eq!(raised.growable(), 0);
+}
+
+#[test]
+fn the_page_file_list_is_walked_only_over_whole_entries() {
+    // Entries of 48 bytes; `next` gives each entry's offset to the next.
+    let chain = |nexts: &'static [(usize, u32)]| {
+        move |at: usize| nexts.iter().find(|n| n.0 == at).map_or(0, |n| n.1)
+    };
+    // Nothing written.
+    assert_eq!(entry_offsets(0, 48, chain(&[])), Vec::<usize>::new());
+    // Less than one entry.
+    assert_eq!(entry_offsets(40, 48, chain(&[])), Vec::<usize>::new());
+    // One entry, the last.
+    assert_eq!(entry_offsets(48, 48, chain(&[(0, 0)])), vec![0]);
+    // Three chained.
+    assert_eq!(
+        entry_offsets(160, 48, chain(&[(0, 56), (56, 56), (112, 0)])),
+        vec![0, 56, 112]
+    );
+    // The second entry is cut off by the end of what was written.
+    assert_eq!(entry_offsets(80, 48, chain(&[(0, 56)])), vec![0]);
+    // An offset that does not move past its entry (a loop, an overlap).
+    assert_eq!(entry_offsets(200, 48, chain(&[(0, 8)])), vec![0]);
+    // An offset far past the end.
+    assert_eq!(entry_offsets(100, 48, chain(&[(0, u32::MAX)])), vec![0]);
+}
+
+#[test]
+fn the_page_file_query_reads_on_this_machine() {
+    // Whatever the setup, the query answers without fault; a system with
+    // a page file below its maximum reports some growth.
+    let _ = page_file_growth();
+}
+
+#[test]
+fn the_commit_pause_ends_once_headroom_is_back_above_the_band() {
+    const GIB: u64 = 1 << 30;
+    // Running: pauses below 4 GiB only.
+    assert!(!drawn_commit_paused(false, 5 * GIB));
+    assert!(!drawn_commit_paused(false, 4 * GIB));
+    assert!(drawn_commit_paused(false, 4 * GIB - 1));
+    // Paused: stays paused inside the band, resumes from 6 GiB.
+    assert!(drawn_commit_paused(true, 2 * GIB));
+    assert!(drawn_commit_paused(true, 5 * GIB));
+    assert!(drawn_commit_paused(true, 6 * GIB - 1));
+    assert!(!drawn_commit_paused(true, 6 * GIB));
+    assert!(!drawn_commit_paused(true, 16 * GIB));
+
+    // #2446's run: one sample at 2.6 GiB, then the page file grows.
+    let mut paused = false;
+    let mut seen = Vec::new();
+    for headroom_mib in [9000u64, 2696, 3500, 5000, 7000, 7500, 4500, 3000] {
+        paused = drawn_commit_paused(paused, headroom_mib << 20);
+        seen.push(paused);
+    }
+    assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+}
+
+#[test]
+fn shared_evicts_only_completed_unheld_pipelines() {
+    let mut map: HashMap<String, Arc<Pending>> = HashMap::new();
+    let done = Arc::new(Pending::new(Vec::new(), None));
+    let _ = done.made.set(None);
+    let held = Arc::new(Pending::new(Vec::new(), None));
+    let _ = held.made.set(None);
+    let held_clone = Arc::clone(&held);
+    // Never made: in flight (or queued), held by its worker's clone too.
+    let making = Arc::new(Pending::new(Vec::new(), None));
+    map.insert("done".into(), done);
+    map.insert("held".into(), held);
+    map.insert("making".into(), making);
+
+    assert_eq!(evict_completed(&mut map), 1);
+    assert!(!map.contains_key("done"), "completed and unheld goes");
+    assert!(map.contains_key("held"), "held elsewhere stays");
+    assert!(map.contains_key("making"), "not made yet stays");
+
+    drop(held_clone);
+    assert_eq!(evict_completed(&mut map), 1);
+    assert!(!map.contains_key("held"));
+    assert!(map.contains_key("making"));
 }
 
 #[test]
@@ -832,40 +980,31 @@ fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_reapply_each_frame
     // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
     for lasting in [false, true] {
         for is_quad in [false, true] {
-            for dropped_once in [false, true] {
-                assert_eq!(
-                    budgeted_wait(lasting, is_quad, dropped_once, None, true),
-                    BudgetedWait::DefaultPath
-                );
-            }
+            assert_eq!(
+                budgeted_wait(lasting, is_quad, None, true),
+                BudgetedWait::DefaultPath
+            );
         }
     }
     // Lasting pipelines keep the default wait path.
     assert_eq!(
-        budgeted_wait(true, false, false, b, true),
+        budgeted_wait(true, false, b, true),
         BudgetedWait::DefaultPath
     );
     assert_eq!(
-        budgeted_wait(true, true, false, b, true),
+        budgeted_wait(true, true, b, true),
         BudgetedWait::DefaultPath
     );
-    // Non-lasting quad_mask variants skip spending wait budget (base fallback).
+    // With LARP_QUAD_VARIANT_WAIT=1 a quad variant waits within the
+    // budget like any pipeline (a budget used to skip it anyway,
+    // silently undoing the opt-in).
     assert_eq!(
-        budgeted_wait(false, true, false, b, true),
-        BudgetedWait::SkipQuadVariant
-    );
-    assert_eq!(
-        budgeted_wait(false, true, true, b, true),
-        BudgetedWait::SkipQuadVariant
-    );
-    // Normal non-lasting pipelines get a fresh per-frame budget, even
-    // after an earlier frame dropped the draw.
-    assert_eq!(
-        budgeted_wait(false, false, false, b, true),
+        budgeted_wait(false, true, b, true),
         BudgetedWait::Wait(Duration::from_millis(8))
     );
+    // Normal non-lasting pipelines get a fresh per-frame budget.
     assert_eq!(
-        budgeted_wait(false, false, true, b, true),
+        budgeted_wait(false, false, b, true),
         BudgetedWait::Wait(Duration::from_millis(8))
     );
 }
@@ -882,7 +1021,7 @@ fn synthetic_ab_caps_repeated_pso_wait_after_a_dropped_draw() {
 
     let budget = Some(Duration::from_millis(8));
     let legacy = BudgetedWait::DefaultPath;
-    let current = budgeted_wait(false, false, true, budget, true);
+    let current = budgeted_wait(false, false, budget, true);
 
     // Reproduce the issue's two worker-completion times. The old
     // dropped-once path waits for the full compile; the fixed path is
@@ -912,29 +1051,27 @@ fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
 fn quad_mask_variants_are_not_waited_for_by_default() {
     let b = Some(Duration::from_millis(8));
     for budget in [None, b] {
-        for dropped_once in [false, true] {
-            assert_eq!(
-                budgeted_wait(false, true, dropped_once, budget, false),
-                BudgetedWait::SkipQuadVariant
-            );
-            // A lasting variant (a bake target) keeps the default wait.
-            assert_eq!(
-                budgeted_wait(true, true, dropped_once, budget, false),
-                BudgetedWait::DefaultPath
-            );
-        }
+        assert_eq!(
+            budgeted_wait(false, true, budget, false),
+            BudgetedWait::SkipQuadVariant
+        );
+        // A lasting variant (a bake target) keeps the default wait.
+        assert_eq!(
+            budgeted_wait(true, true, budget, false),
+            BudgetedWait::DefaultPath
+        );
     }
     // Other pipelines are unchanged by it.
     assert_eq!(
-        budgeted_wait(false, false, false, None, false),
+        budgeted_wait(false, false, None, false),
         BudgetedWait::DefaultPath
     );
     assert_eq!(
-        budgeted_wait(true, false, false, None, false),
+        budgeted_wait(true, false, None, false),
         BudgetedWait::DefaultPath
     );
     assert_eq!(
-        budgeted_wait(false, false, false, b, false),
+        budgeted_wait(false, false, b, false),
         BudgetedWait::Wait(Duration::from_millis(8))
     );
 }
@@ -1765,7 +1902,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             stores_any: OnceLock::new(),
-            container: vec![1u8; bytes],
+            container: crate::pipeline::ContainerSlot::new(&vec![1u8; bytes]),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
@@ -1808,7 +1945,7 @@ fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
         hash: "shared-vs".to_owned(),
         full_hash: *blake3::hash(b"shared-vs").as_bytes(),
         stores_any: OnceLock::new(),
-        container: vec![0xcd; 2048],
+        container: crate::pipeline::ContainerSlot::new(&vec![0xcd; 2048]),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
         translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),

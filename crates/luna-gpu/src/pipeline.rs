@@ -19,7 +19,7 @@
 use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -71,7 +71,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// The full content hash, for caches keyed by exact shader identity.
     pub(crate) full_hash: [u8; 32],
-    container: Vec<u8>,
+    container: ContainerSlot,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -95,11 +95,125 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// A container's bytes, let go once they are stored in `created-shaders.bin`
+/// ([`Shader::mark_persisted`]) and read back from that file when a
+/// translation asks for them again ([`created::load_shader_bytes`]).
+/// Upstream MiniXS Moonshot v3 shedding (`179d80e6`), adapted to Luna's
+/// Weak registry and Drop-balanced [`KEPT`] counters (see `Drop for
+/// Shader`): the bytes are in a Mutex slot so they can be let go through
+/// a shared `&Shader` (the `OnceLock` translations themselves are never
+/// taken out — only the bytes they hold, in `Translated::dxil`).
+pub(crate) struct ContainerSlot {
+    len: usize,
+    bytes: Mutex<Option<Arc<[u8]>>>,
+    persisted: std::sync::atomic::AtomicBool,
+}
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+impl ContainerSlot {
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len(),
+            bytes: Mutex::new(Some(Arc::from(bytes))),
+            persisted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// No container (a quad mask stage, a test's shader).
+    pub(crate) fn empty() -> Self {
+        Self {
+            len: 0,
+            bytes: Mutex::new(None),
+            persisted: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Whether containers are let go once stored (always outside tests, whose
+/// shaders have no cache folder to read them back from).
+static RELEASE_CONTAINERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+/// Whether translated DXIL blobs are shed once warmup finishes (default
+/// on, as upstream; `LARP_SHED_DXIL=0` disables). Documented in
+/// `docs/environment-variables.md` (`LARP_SHED_DXIL` row: opt-out for
+/// A/B; remove the switch once the shed path has soaked a release).
+fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn shed_dxil_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shed_dxil_enabled_from(luna_core::config::env_var("SHED_DXIL").as_deref()))
+}
+
+static WARMUP_SHED_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn warmup_shed_active() -> bool {
+    WARMUP_SHED_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Drops translated DXIL bytecodes from non-replaced shaders once warmup
+/// has finished, reclaiming the translations' host code while keeping
+/// binding metadata (`host`, `used`, stores flags) resident. Late
+/// pipelines reload DXIL on demand from the on-disk shader cache without
+/// re-pinning it ([`Shader::dxil_bytes`]). Called at warmup's end (the
+/// hold release in `pipeline::make::progress`, beside its phase publish;
+/// idempotent, and pipelines made later re-shed after use through
+/// `host`'s shed-after guard while [`warmup_shed_active`]).
+pub(crate) fn shed_dxil() {
+    if !shed_dxil_enabled() || !crate::shader_cache::cache_present() {
+        return;
+    }
+    WARMUP_SHED_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    let snapshot: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock_or_poison();
+        guard
+            .as_ref()
+            .map(|m| m.values().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default()
+    };
+    let mut count = 0u64;
+    let mut freed = 0u64;
+    for s in &snapshot {
+        for (quad, lists) in [(false, false), (true, false), (false, true)] {
+            if let Some(bytes) = s.shed_dxil_if_safe(quad, lists) {
+                count += 1;
+                freed += bytes;
+            }
+        }
+    }
+    if count > 0 {
+        tracing::info!(
+            count,
+            freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)),
+            "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)"
+        );
+    }
+}
+
+/// Every container seen, by full content hash. Weak: a container whose
+/// last strong holder (a pipeline being made or drawn with) is gone is
+/// let go — its bytes and translations are re-derivable (the title hands
+/// them again at creation, the caches on disk hold the translations) —
+/// where before the table kept every container and up to three
+/// translations of it for the whole run. Insertion prunes dead entries
+/// once the table grows past [`SHADERS_PRUNE_AT`].
+static SHADERS: Mutex<Option<HashMap<[u8; 32], Weak<Shader>>>> = Mutex::new(None);
+const SHADERS_PRUNE_AT: usize = 32_768;
+
+/// For the memory lines: containers kept now and their bytes, translations
+/// kept now and the bytes of their host code (live counts: incremented at
+/// creation/translation, decremented by [`Shader`]'s `Drop`).
 static KEPT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -124,27 +238,59 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock_or_poison();
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                cull: crate::cullfirst::of_container(stage, bytes),
-                hash: full.to_hex()[..16].to_owned(),
-                full_hash: *full.as_bytes(),
-                container: bytes.to_vec(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-                stores_any: OnceLock::new(),
-                translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
-                prequeued: std::sync::atomic::AtomicBool::new(false),
-                lists: OnceLock::new(),
-            })
-        })
-        .clone()
+    let map = shaders.get_or_insert_with(HashMap::new);
+    if let Some(shader) = map.get(full.as_bytes()).and_then(Weak::upgrade) {
+        return shader;
+    }
+    if map.len() > SHADERS_PRUNE_AT {
+        map.retain(|_, weak| weak.upgrade().is_some());
+    }
+    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let shader = Arc::new(Shader {
+        stage,
+        cull: crate::cullfirst::of_container(stage, bytes),
+        hash: full.to_hex()[..16].to_owned(),
+        full_hash: *full.as_bytes(),
+        container: ContainerSlot::new(bytes),
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+        stores_any: OnceLock::new(),
+        translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
+        prequeued: std::sync::atomic::AtomicBool::new(false),
+        lists: OnceLock::new(),
+    });
+    map.insert(*full.as_bytes(), Arc::downgrade(&shader));
+    shader
+}
+
+impl Drop for Shader {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Container bytes still held (not let go by `mark_persisted`, which
+        // decremented KEPT[0]/[1] when it took them): balance them here.
+        let held_container = self
+            .container
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.len() as u64);
+        if let Some(bytes) = held_container {
+            KEPT[0].fetch_sub(1, Relaxed);
+            KEPT[1].fetch_sub(bytes, Relaxed);
+        }
+        // Each translation whose DXIL slot still holds its bytes (not shed:
+        // `shed_dxil_if_safe` decremented KEPT[2]/[3] when it took them).
+        for cell in [&self.translated, &self.quad, &self.lists] {
+            if let Some(Some(t)) = cell.get()
+                && let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            {
+                KEPT[2].fetch_sub(1, Relaxed);
+                KEPT[3].fetch_sub(bytes.len() as u64, Relaxed);
+            }
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -165,9 +311,160 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Host DXIL bytecode, moved out of `host.dxil` when the translation is
+    /// stored ([`Translated::store_dxil`]) so it can be shed after warmup
+    /// ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand
+    /// ([`Shader::dxil_bytes`]); `host.dxil` itself is empty from then on,
+    /// so nothing reads it directly any more.
+    dxil: Mutex<Option<Arc<[u8]>>>,
+}
+
+impl Translated {
+    /// Moves `host.dxil` into the sheddable slot and records its bytes in
+    /// `KEPT` (balanced by [`Shader`]'s `Drop`, or by shedding).
+    fn store_dxil(&mut self) {
+        let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut self.host.dxil));
+        let len = bytes.len() as u64;
+        *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Shader {
+    /// Its container's size in bytes.
+    pub(crate) fn container_len(&self) -> usize {
+        self.container.len
+    }
+
+    /// Its container's bytes: the ones held, or read back from
+    /// `created-shaders.bin` once let go. None when they cannot be read back.
+    pub(crate) fn container_bytes(&self) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self
+            .container
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Some(Arc::clone(bytes));
+        }
+        if self.container.len == 0 {
+            return Some(Arc::from(&[][..]));
+        }
+        let short = u64::from_be_bytes(self.full_hash[..8].try_into().expect("8 bytes"));
+        created::load_shader_bytes(short)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn container_vec(&self) -> Vec<u8> {
+        self.container_bytes().expect("container bytes").to_vec()
+    }
+
+    /// Its container is stored in `created-shaders.bin`: the shader table
+    /// lets go of its bytes (read back if a translation asks again), and
+    /// `KEPT[0]/[1]` are decremented here instead of in `Drop`, exactly
+    /// once (the slot's `take` is the guard).
+    pub(crate) fn mark_persisted(&self) {
+        use std::sync::atomic::Ordering;
+        self.container.persisted.store(true, Ordering::Release);
+        if !RELEASE_CONTAINERS.load(Ordering::Relaxed) {
+            return;
+        }
+        let taken = self
+            .container
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(bytes) = taken {
+            KEPT[0].fetch_sub(1, Ordering::Relaxed);
+            KEPT[1].fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The container's bytes for a translation, said once per shader when
+    /// they cannot be read back.
+    fn bytes_for_translation(&self, what: &str) -> Option<Arc<[u8]>> {
+        let bytes = self.container_bytes();
+        if bytes.is_none() {
+            tracing::warn!(
+                stage = self.stage,
+                hash = %self.hash,
+                what,
+                "shader: its container's bytes were let go and could not be read back from created-shaders.bin"
+            );
+        }
+        bytes
+    }
+
+    /// Host DXIL bytecode for pipeline creation: returns the held buffer,
+    /// or reloads it from the on-disk shader cache once shed (without
+    /// re-pinning). `quad`/`lists` name the translation slot, as
+    /// `host::translation` picks it. A replaced translation is never shed,
+    /// so its held bytes are always the ones returned here.
+    pub(crate) fn dxil_bytes(&self, quad: bool, lists: bool) -> Option<Arc<[u8]>> {
+        let t = if quad {
+            self.quad_translated()?
+        } else if lists {
+            self.lists_translated()?
+        } else {
+            self.translated()?
+        };
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        let container = self.bytes_for_translation("dxil reload")?;
+        let reloaded = if quad {
+            crate::shader_cache::host_shader_quad_masked(&container)
+        } else if lists {
+            crate::shader_cache::host_shader_with_lists(&container)
+        } else {
+            crate::shader_cache::host_shader(&container)
+        };
+        match reloaded {
+            Ok(host) => Some(Arc::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    lists,
+                    error = %e,
+                    "shader: shed DXIL could not be reloaded from shader cache"
+                );
+                None
+            }
+        }
+    }
+
+    /// Sheds this shader's held DXIL bytes in one translation slot when
+    /// they can be safely reloaded from the on-disk shader cache
+    /// (non-synthetic, non-replaced). Returns bytes freed; `KEPT[2]/[3]`
+    /// are decremented here instead of in `Drop`, exactly once.
+    pub(crate) fn shed_dxil_if_safe(&self, quad: bool, lists: bool) -> Option<u64> {
+        if self.container.len == 0 || !shed_dxil_enabled() || !crate::shader_cache::cache_present()
+        {
+            return None;
+        }
+        let slot = if quad {
+            &self.quad
+        } else if lists {
+            &self.lists
+        } else {
+            &self.translated
+        };
+        let t = slot.get()?.as_ref()?;
+        if t.replaced {
+            return None;
+        }
+        let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let len = taken.len() as u64;
+        KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+        Some(len)
+    }
+
     /// Whether its code can store anything a later pass, a later frame or
     /// the title's CPU may read: a store or atomic to a buffer, to title
     /// memory by address, or to a texture through unordered access
@@ -177,7 +474,10 @@ impl Shader {
     pub(crate) fn stores_anything(&self) -> bool {
         *self.stores_any.get_or_init(|| match self.translated.get() {
             Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
-            _ => container_stores(&self.container),
+            _ => match self.container_bytes() {
+                Some(bytes) => container_stores(&bytes),
+                None => true,
+            },
         })
     }
 
@@ -210,17 +510,19 @@ impl Shader {
             &self.translation_state,
             &TRANSLATION_DONE_SEQ,
             || {
+                let container = self.bytes_for_translation("translation")?;
+                let container: &[u8] = &container;
                 let zone = luna_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 // A program with a replacement: its views read as the replacement's code reads
                 // them, through the lists (`shader_replace::has`).
                 let lists = crate::shader_replace::has(&self.hash, self.stage);
-                let mut done = translate(&self.container, false, lists);
+                let mut done = translate(container, false, lists);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -237,7 +539,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -258,7 +560,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -276,11 +578,7 @@ impl Shader {
                              since they met"
                         );
                     }
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(
-                        t.host.dxil.len() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    t.store_dxil();
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -307,7 +605,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = luna_shader::emit::live_quad_kills(&self.container);
+                    let kills = luna_shader::emit::live_quad_kills(container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -318,7 +616,7 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in luna_shader::emit::lane_reads(&self.container)
+                    for (k, n) in luna_shader::emit::lane_reads(container)
                         .into_iter()
                         .enumerate()
                     {
@@ -352,12 +650,14 @@ impl Shader {
                 }
                 return None;
             }
+            let container = self.bytes_for_translation("quad mask variant")?;
+            let container: &[u8] = &container;
             let zone = luna_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-            let done = translate(&self.container, true, false);
+            let done = translate(container, true, false);
             drop(zone);
             match done {
-                Ok(t) => {
-                    let first = depth_first(&self.container);
+                Ok(mut t) => {
+                    let first = depth_first(container);
                     let stores = t.stores || t.stores_images;
                     tracing::trace!(
                         hash = %self.hash,
@@ -367,6 +667,7 @@ impl Shader {
                     );
                     #[cfg(feature = "diagnostics")]
                     crate::draw::quad_variant_translated(first, stores);
+                    t.store_dxil();
                     Some(t)
                 }
                 Err(e) => {
@@ -387,9 +688,17 @@ impl Shader {
     /// 64 dwords (`host::bindings`).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            translate(&self.container, false, true)
-                .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
-                .ok()
+            let container = self.bytes_for_translation("lists translation")?;
+            match translate(&container, false, true) {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists");
+                    None
+                }
+            }
         })
     }
 }
@@ -488,13 +797,17 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`luna_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match luna_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = first.dxil_bytes(false, false)?;
+    let mut host = match luna_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
+    let dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
+    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[3].fetch_add(dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
@@ -504,6 +817,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        dxil: Mutex::new(Some(dxil)),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -511,7 +825,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
-        container: Vec::new(),
+        container: ContainerSlot::empty(),
         translated,
         quad: OnceLock::new(),
         stores_any: OnceLock::new(),
@@ -630,6 +944,7 @@ fn native_half(
         stores_images,
         threads,
         replaced: false,
+        dxil: Mutex::new(None),
     }
 }
 
@@ -645,7 +960,10 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Some(bytes) = shader.container_bytes() else {
+        return false;
+    };
+    let Ok(c) = Container::parse(&bytes) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -753,7 +1071,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -1547,6 +1865,116 @@ mod store_flags_tests {
                 ref_stores_by_address(&unaligned),
                 ref_stores_images(&unaligned)
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod shader_registry_tests {
+    use super::*;
+
+    #[test]
+    fn a_container_is_shared_while_held() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let bytes = format!(
+            "weak-registry-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let a = shader("pixel", bytes.as_bytes());
+        let b = shader("pixel", bytes.as_bytes());
+        assert!(Arc::ptr_eq(&a, &b), "the live container is shared");
+        // Let go: the weak entry no longer upgrades (its counters are
+        // balanced by `Shader`'s Drop, not asserted here: other tests
+        // create containers in parallel).
+        drop(a);
+        drop(b);
+        let c = shader("pixel", bytes.as_bytes());
+        assert_eq!(c.hash, a_hash(bytes.as_bytes()));
+    }
+
+    fn a_hash(bytes: &[u8]) -> String {
+        blake3::hash(bytes).to_hex()[..16].to_owned()
+    }
+
+    #[test]
+    fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
+        assert!(shed_dxil_enabled_from(None));
+        assert!(shed_dxil_enabled_from(Some("1")));
+        assert!(shed_dxil_enabled_from(Some("true")));
+        assert!(!shed_dxil_enabled_from(Some("0")));
+        assert!(!shed_dxil_enabled_from(Some("off")));
+        assert!(!shed_dxil_enabled_from(Some(" FALSE ")));
+    }
+
+    #[test]
+    fn store_dxil_moves_host_dxil_into_sheddable_slot() {
+        let mut t = Translated {
+            host: luna_shader::emit::HostShader {
+                stage: luna_shader::HwStage::Ps,
+                dxil: vec![1, 2, 3, 4],
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                direct_constants: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            dxil: Mutex::new(None),
+        };
+        let before = kept();
+        t.store_dxil();
+        assert!(t.host.dxil.is_empty());
+        assert_eq!(
+            t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            Some(&[1u8, 2, 3, 4][..])
+        );
+        let after = kept();
+        assert_eq!(after[2], before[2] + 1);
+        assert_eq!(after[3], before[3] + 4);
+        // Shed round-trip accounting: taking the slot decrements exactly once.
+        let taken = t
+            .dxil
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap();
+        KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_sub(taken.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(kept(), before);
+    }
+
+    #[test]
+    fn a_marked_container_keeps_its_len_without_bytes() {
+        // `mark_persisted` in tests never drops the bytes
+        // (`RELEASE_CONTAINERS` is false under cfg(test)), so the held
+        // bytes and the length agree; outside tests the bytes go and
+        // only the length stays for `container_bytes` reloads.
+        let s = shader("pixel", b"shed-slot-test-container");
+        assert_eq!(s.container_len(), b"shed-slot-test-container".len());
+        s.mark_persisted();
+        assert!(
+            s.container
+                .persisted
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(
+            s.container_bytes().expect("bytes").len(),
+            b"shed-slot-test-container".len()
         );
     }
 }

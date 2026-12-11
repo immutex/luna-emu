@@ -32,20 +32,26 @@
 //! byte before it is read too.
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
-//! for it, so that pieces gather in few heaps and the others empty. A heap
-//! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
+//! for it (the tightest piece inside it, [`tightest_piece`]), so that
+//! pieces gather in few heaps and the others empty. A heap with every
+//! piece free is released, but for the spares of its kind kept empty for
+//! the next buffers ([`spares`]: one, upload heaps
+//! `LARP_UPLOAD_HEAP_SPARES`): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
-//! one's number is taken by the next heap made. Releasing is safe once every
-//! piece is free: a buffer's piece is given back when the host destroys the
-//! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! use is past the layer's target, where it stays on a small card. Extra
+//! empty system-memory heaps sit out a 60 s grace first ([`PC_EMPTY_HOLD`],
+//! [`trim_idle`]); empty card heaps go at once, and [`trim_empty_card`]
+//! releases spare card heaps while the card is over its target. So
+//! memory the reserved buffers give back is the system/card's again, but
+//! for the spares. A heap's number stays its own while it lives (pieces
+//! name it); a released one's number is taken by the next heap made.
+//! Releasing is safe once every piece is free: a buffer's piece is given
+//! back when the host destroys the buffer, and a [`Tiles`] only once no
+//! tile is mapped to it and no submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
+//! The driver call that makes a heap is made with no lock held (serialized
+//! per kind by `MAKE_LOCK`, re-checked on reacquiring `POOLS`); the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
@@ -89,6 +95,14 @@ fn card_physical_vram() -> u64 {
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// Grace period before releasing an extra empty system-memory heap
+/// (`Upload`, `ReadBack`, `Shared`): upstream #5695-cluster commit
+/// `929487d8` (`PC_EMPTY_HOLD`). Stops bursty streaming frames from
+/// rapidly creating and destroying heaps (and triggering OS page-zeroing
+/// stutters), while [`trim_idle`] still returns truly idle heaps.
+/// `Kind::Card` (VRAM) keeps immediate release.
+const PC_EMPTY_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -122,6 +136,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap last became completely empty, if it is empty now.
+    empty_since: Option<std::time::Instant>,
 }
 
 #[inline]
@@ -172,43 +188,162 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock_or_poison()
 }
 
+/// Serializes slow-path `CreateHeap` per heap kind (upstream `929487d8`):
+/// concurrent callers that miss the fast path wait on their kind's lock
+/// and re-check for room (another take may have installed a heap
+/// meanwhile) instead of stampeding into duplicate heap creations.
+/// Lock ordering is strictly `MAKE_LOCK` -> `POOLS`; `POOLS` is never
+/// held across `CreateHeap`, so [`put_back`] and fast-path [`take`]
+/// stay unblocked.
+static MAKE_LOCK: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// The tightest free piece of `len` bytes or more: the smallest such
+/// piece (ties: the lowest offset, `BTreeMap` order), leaving larger
+/// pieces whole for larger buffers. Upstream's best-fit piece choice
+/// within the chosen heap (task 4d).
+fn tightest_piece(free: &BTreeMap<u64, u64>, len: u64) -> Option<(u64, u64)> {
+    free.iter()
+        .filter(|entry| *entry.1 >= len)
+        .min_by_key(|entry| (*entry.1, *entry.0))
+        .map(|entry| (*entry.0, *entry.1))
+}
+
+/// Takes a piece of `len` from the fullest heap that has a tightest
+/// piece that long (`pool` already locked).
+fn try_take_locked(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (at, n) = tightest_piece(&h.free, len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    let (_, i, at, n) = fullest?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.remove(&at);
+    if n > len {
+        h.free.insert(at + len, n - len);
+    }
+    h.free_bytes -= len;
+    h.empty_since = None;
+    Some((h.heap.clone(), i, at))
+}
+
+/// Empty heaps of a kind kept for the next buffers, others released: one,
+/// but for upload heaps `LARP_UPLOAD_HEAP_SPARES` (1-16; unset: 1;
+/// upstream `e9e5ec9d`). The texture uploads of a streaming burst take
+/// arenas from upload heaps; with one spare, the heaps a burst made were
+/// released as the card read them and made again at the next burst, each
+/// make (the driver zeroing the heap) on a storage worker the title
+/// waited on. Promote/remove plan: documented with the variable in
+/// `docs/environment-variables.md` (`LARP_UPLOAD_HEAP_SPARES` row).
+fn spares(kind: usize) -> usize {
+    if kind != Kind::Upload as usize {
+        return 1;
+    }
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_spares(luna_core::config::env_var("UPLOAD_HEAP_SPARES").as_deref());
+        if n != 1 {
+            tracing::info!(
+                spares = n,
+                "heaps: empty upload heaps kept for the next buffers (LARP_UPLOAD_HEAP_SPARES)"
+            );
+        }
+        n
+    })
+}
+
+/// `LARP_UPLOAD_HEAP_SPARES`'s value: 1 to 16, 1 if unset or not a number.
+fn parse_spares(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(1, |n| n.clamp(1, 16))
+}
+
+/// Indices of extra empty heaps (beyond `keep` spares) whose idle hold
+/// has expired, oldest first. Pure; `empty` is `(heap index, when it
+/// became empty)` per heap.
+fn expired_extra_empty(
+    empty: &[(usize, Option<std::time::Instant>)],
+    now: std::time::Instant,
+    hold: std::time::Duration,
+    keep: usize,
+) -> Vec<usize> {
+    let mut empties: Vec<(usize, std::time::Instant)> = empty
+        .iter()
+        .filter_map(|&(i, t)| t.map(|since| (i, since)))
+        .collect();
+    if empties.len() <= keep {
+        return Vec::new();
+    }
+    empties.sort_by_key(|&(_, since)| since);
+    let max_release = empties.len() - keep;
+    empties
+        .into_iter()
+        .take(max_release)
+        .filter(|&(_, since)| now.saturating_duration_since(since) >= hold)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Empty-heap indices a trim releases at once (no hold): the oldest
+/// beyond `keep` spares (`None` timestamps, never stamped, first).
+/// Pure; used by [`trim_empty_card`].
+#[allow(dead_code)] // until `trim_empty_card` is wired (its doc says where)
+fn trim_candidates(empty: &[(usize, Option<std::time::Instant>)], keep: usize) -> Vec<usize> {
+    if empty.len() <= keep {
+        return Vec::new();
+    }
+    let mut empties: Vec<(usize, Option<std::time::Instant>)> = empty.to_vec();
+    // `Option<Instant>` orders `None` before `Some(..)`: unstamped first.
+    empties.sort_by_key(|&(_, since)| since);
+    empties
+        .into_iter()
+        .take(empty.len() - keep)
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
-/// has room.
+/// comment, "Heaps go back"), the tightest such piece within it
+/// ([`tightest_piece`]); a heap is made when none has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// host gives back ([`put_back`]) or another take that finds room. The slow
+/// path is serialized per kind under [`MAKE_LOCK`] with a re-check of the
+/// table (a take ahead may have installed the heap this one needs), then
+/// the made heap is installed under `POOLS`, in a free number looked for
+/// again (one may have been released meanwhile), with its first piece cut
+/// from it. A heap is in `POOLS` only once installed, so nothing cuts from
+/// it or releases it before. A heap that empties goes by the rule for empty
+/// heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    // Slow path, one maker per kind at a time: re-check first, another
+    // take may have made the heap while this one waited.
+    let _making = MAKE_LOCK[kind as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
         }
         if pool.refused {
             return None;
@@ -246,8 +381,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let making = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    slow_heap_make(kind, heap_bytes, making.elapsed());
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -281,6 +418,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         size: heap_bytes,
         free,
         free_bytes: heap_bytes - len,
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -297,58 +435,252 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
+/// A heap make this long or longer is said ([`slow_heap_make`]; upstream
+/// `e9e5ec9d`).
+const SLOW_HEAP_MAKE: std::time::Duration = std::time::Duration::from_millis(20);
+
+const fn slow_make_too(took: std::time::Duration) -> bool {
+    took.as_millis() >= SLOW_HEAP_MAKE.as_millis()
+}
+
+/// Says a heap whose making took [`SLOW_HEAP_MAKE`] or more, at most one
+/// line a quarter second: the driver zeroes and maps a heap, on the thread
+/// that asked for a buffer (a storage worker the title waits on, for
+/// texture upload memory).
+fn slow_heap_make(kind: Kind, bytes: u64, took: std::time::Duration) {
+    if !slow_make_too(took) {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ms = EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 250 {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::info!(
+            kind = kind as usize,
+            ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+            mb = bytes >> 20,
+            "heaps: making a heap of placed buffers took long"
+        );
+    }
+}
+
+/// Makes the spare upload heaps ([`spares`]) at the first upload buffer
+/// (the title's loading), once (upstream `98c8a0e8`): each is taken whole
+/// and given back at once, so they stay as the empty heaps kept. Without
+/// it the first burst of streaming in play made them, a heap make of
+/// 20-91 ms each on a storage worker the title waited on. Nothing with
+/// one spare. (No background refill thread: upstream `a1ac0d43` is left
+/// out per this lane's brief — prewarm only.)
+fn prewarm_upload(device: &ID3D12Device) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let n = spares(Kind::Upload as usize);
+        if n <= 1 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let taken: Vec<(usize, u64)> = (0..n)
+            .filter_map(|_| take(device, Kind::Upload, HEAP).map(|(_, number, at)| (number, at)))
+            .collect();
+        let made = taken.len();
+        for (number, at) in taken {
+            put_back(Kind::Upload as usize, number, at, HEAP);
+        }
+        tracing::info!(
+            heaps = made,
+            mb = made as u64 * (HEAP >> 20),
+            ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+            "heaps: spare upload heaps made ahead (LARP_UPLOAD_HEAP_SPARES)"
+        );
+    });
+}
+
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: usize, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `put_back`'s work on one pool (already locked): merge the piece, stamp
+/// the heap empty-since, and take out the heaps to release (dropped by the
+/// caller outside the lock). A `Card` heap left empty beyond its spares is
+/// released at once; an extra empty system-memory heap only once it has
+/// sat empty for [`PC_EMPTY_HOLD`] ([`expired_extra_empty`]).
+fn put_back_locked(
+    pool: &mut Pool,
+    is_card: bool,
+    keep: usize,
+    heap: usize,
+    mut at: u64,
+    mut len: u64,
+    now: std::time::Instant,
+) -> Vec<Heap> {
+    let Some(Some(h)) = pool.heaps.get_mut(heap) else {
+        return Vec::new();
+    };
+    h.free_bytes += len;
+    if let Some((&before, &n)) = h.free.range(..at).next_back()
+        && before + n == at
+    {
+        h.free.remove(&before);
+        at = before;
+        len += n;
+    }
+    if let Some(&n) = h.free.get(&(at + len)) {
+        h.free.remove(&(at + len));
+        len += n;
+    }
+    h.free.insert(at, len);
+    let became_empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+    if became_empty && let Some(h) = pool.heaps[heap].as_mut() {
+        h.empty_since.get_or_insert(now);
+    }
+    let empties: Vec<(usize, Option<std::time::Instant>)> = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let h = slot.as_ref().filter(|h| h.empty())?;
+            Some((i, h.empty_since))
+        })
+        .collect();
+    if empties.len() <= keep {
+        return Vec::new();
+    }
+    let drop_now: Vec<usize> = if is_card {
+        // Immediate, as before: release this heap (only) once another
+        // empty spare remains.
+        if became_empty { vec![heap] } else { Vec::new() }
+    } else {
+        expired_extra_empty(&empties, now, PC_EMPTY_HOLD, keep)
+    };
+    let mut out = Vec::with_capacity(drop_now.len());
+    for idx in drop_now {
+        if let Some(h) = pool.heaps[idx].take() {
+            out.push(h);
+        }
+    }
+    out
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+/// "Heaps go back"); extra empty system-memory heaps wait out
+/// [`PC_EMPTY_HOLD`] first ([`trim_idle`] releases them at idle).
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let is_card = kind == Kind::Card as usize;
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else {
-            return;
-        };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
-        let other_empty = || {
-            pool.heaps
-                .iter()
-                .enumerate()
-                .any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
-        };
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
+        put_back_locked(
+            &mut pools[kind],
+            is_card,
+            spares(kind),
+            heap,
+            at,
+            len,
+            std::time::Instant::now(),
+        )
     };
-    // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        };
+    release_heaps(released, is_card);
+}
+
+/// Drops released heaps outside the lock, counted with `hostmem`.
+fn release_heaps(released: Vec<Heap>, is_card: bool) {
+    let place = if is_card {
+        crate::hostmem::Place::Card
+    } else {
+        crate::hostmem::Place::Pc
+    };
+    for h in released {
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`]
+/// grace has expired (upstream `929487d8`'s `trim_idle`, wired there into
+/// `host::sweep`). Skips immediately if `POOLS` is contended. The sweep
+/// call site is outside this lane (`host/submit.rs`/`host/make.rs`'s
+/// owner): add `crate::heaps::trim_idle();` there — until then expiry is
+/// driven by [`put_back`] alone. Returns heaps released.
+#[allow(dead_code)] // until the sweep call site lands (see doc)
+pub(crate) fn trim_idle() -> usize {
+    let released = {
+        let Ok(mut pools) = POOLS.try_lock() else {
+            return 0;
+        };
+        let now = std::time::Instant::now();
+        let mut out = Vec::new();
+        for (kind, pool) in pools.iter_mut().enumerate().skip(1) {
+            let empties: Vec<(usize, Option<std::time::Instant>)> = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let h = slot.as_ref().filter(|h| h.empty())?;
+                    Some((i, h.empty_since))
+                })
+                .collect();
+            for idx in expired_extra_empty(&empties, now, PC_EMPTY_HOLD, spares(kind)) {
+                if let Some(h) = pool.heaps[idx].take() {
+                    out.push(h);
+                }
+            }
+        }
+        out
+    };
+    let n = released.len();
+    release_heaps(released, false);
+    n
+}
+
+/// Over-target trim of spare empty `Card` heaps (task 4d): while the card
+/// is over its target (`over_target`, the caller's `cardmem` word), empty
+/// card heaps beyond the spare are released at once — VRAM held by an
+/// empty heap is budget the streamer cannot use. The over-target call
+/// site is outside this lane (`memory/cardmem.rs`'s owner, e.g. beside
+/// its pressure look): call `crate::heaps::trim_empty_card(bool)` there.
+/// Returns heaps released.
+#[allow(dead_code)] // until the over-target call site lands (see doc)
+pub(crate) fn trim_empty_card(over_target: bool) -> usize {
+    if !over_target {
+        return 0;
+    }
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let empties: Vec<(usize, Option<std::time::Instant>)> = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let h = slot.as_ref().filter(|h| h.empty())?;
+                Some((i, h.empty_since))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for idx in trim_candidates(&empties, spares(Kind::Card as usize)) {
+            if let Some(h) = pool.heaps[idx].take() {
+                out.push(h);
+            }
+        }
+        out
+    };
+    let n = released.len();
+    release_heaps(released, true);
+    n
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -443,6 +775,9 @@ pub(crate) fn buffer(
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
+    }
+    if kind == Kind::Upload {
+        prewarm_upload(device);
     }
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
@@ -585,7 +920,109 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, STEP, buffer, heap_is_empty, heap_size_for};
+    use super::{
+        HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, STEP, buffer, expired_extra_empty, heap_is_empty,
+        heap_size_for, parse_spares, slow_make_too, tightest_piece, trim_candidates,
+    };
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tightest_piece_takes_the_smallest_fit_and_leaves_large_pieces_whole() {
+        let mut free = BTreeMap::new();
+        free.insert(0, 10 * STEP);
+        free.insert(20 * STEP, 2 * STEP);
+        free.insert(30 * STEP, 5 * STEP);
+        assert_eq!(tightest_piece(&free, 3 * STEP), Some((30 * STEP, 5 * STEP)));
+        assert_eq!(tightest_piece(&free, 2 * STEP), Some((20 * STEP, 2 * STEP)));
+        assert_eq!(tightest_piece(&free, 10 * STEP), Some((0, 10 * STEP)));
+        assert_eq!(tightest_piece(&free, 11 * STEP), None);
+        // Ties go to the lowest offset.
+        let mut tied = BTreeMap::new();
+        tied.insert(9 * STEP, 4 * STEP);
+        tied.insert(3 * STEP, 4 * STEP);
+        assert_eq!(tightest_piece(&tied, STEP), Some((3 * STEP, 4 * STEP)));
+    }
+
+    #[test]
+    fn upload_heap_spares_default_to_one_and_are_clamped() {
+        assert_eq!(parse_spares(None), 1);
+        assert_eq!(parse_spares(Some("x")), 1);
+        assert_eq!(parse_spares(Some(" 4 ")), 4);
+        assert_eq!(parse_spares(Some("0")), 1);
+        assert_eq!(parse_spares(Some("99")), 16);
+        assert_eq!(parse_spares(Some("16")), 16);
+    }
+
+    #[test]
+    fn expired_extra_empty_keeps_spares_and_honors_the_hold() {
+        let hold = Duration::from_secs(60);
+        let base = Instant::now();
+        let now = base + Duration::from_secs(90);
+        // Nothing to spare beyond the keep count: keep all.
+        assert!(expired_extra_empty(&[(0, Some(base))], now, hold, 1).is_empty());
+        assert!(
+            expired_extra_empty(
+                &[(0, Some(base)), (1, Some(base + Duration::from_secs(80)))],
+                now,
+                hold,
+                2
+            )
+            .is_empty()
+        );
+        // Two empty, one spare, oldest expired: drop oldest only.
+        assert_eq!(
+            expired_extra_empty(
+                &[(0, Some(now - Duration::from_secs(1))), (2, Some(base))],
+                now,
+                hold,
+                1
+            ),
+            vec![2]
+        );
+        // Three empty, all expired, keep 1: drop the two oldest.
+        let t0 = now - Duration::from_secs(90);
+        let t1 = now - Duration::from_secs(75);
+        let t2 = now - Duration::from_secs(60);
+        assert_eq!(
+            expired_extra_empty(&[(0, Some(t1)), (1, Some(t2)), (2, Some(t0))], now, hold, 1),
+            vec![2, 0]
+        );
+        // Inside the hold: nothing goes.
+        assert!(
+            expired_extra_empty(
+                &[
+                    (0, Some(now - Duration::from_secs(15))),
+                    (1, Some(now - Duration::from_secs(1)))
+                ],
+                now,
+                hold,
+                1
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn trim_candidates_drop_the_oldest_beyond_the_spares() {
+        let base = Instant::now();
+        let empties = [
+            (0, Some(base + Duration::from_secs(2))),
+            (1, Some(base + Duration::from_secs(1))),
+            (2, None),
+        ];
+        assert_eq!(trim_candidates(&empties, 1), vec![2, 1]);
+        assert!(trim_candidates(&empties[..1], 1).is_empty());
+        assert!(trim_candidates(&empties, 3).is_empty());
+    }
+
+    #[test]
+    fn a_heap_make_of_twenty_milliseconds_or_more_is_said() {
+        assert!(!slow_make_too(Duration::from_millis(0)));
+        assert!(!slow_make_too(Duration::from_millis(19)));
+        assert!(slow_make_too(Duration::from_millis(20)));
+        assert!(slow_make_too(Duration::from_millis(250)));
+    }
 
     #[test]
     fn card_heaps_shrink_on_low_vram_cards_while_other_kinds_stay_unchanged() {

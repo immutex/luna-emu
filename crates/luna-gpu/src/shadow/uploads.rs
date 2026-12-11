@@ -261,22 +261,56 @@ pub(super) fn direct_uav_copy(size: u64) -> Option<(ID3D12Resource, *mut u8, u64
     Some((buffer, ptr, 0))
 }
 
+/// Chunks of title memory zeroed whole where they could not be read
+/// ([`read_title_piecewise`]), and their bytes: a substitute the caller
+/// cannot tell from a genuinely zero page unless it is counted and said.
+pub(crate) static UNREADABLE_CHUNKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNREADABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn note_unreadable_zeroed(bytes: u64) {
+    let chunks = UNREADABLE_CHUNKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = UNREADABLE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if chunks == 1 || chunks.is_multiple_of(1024) {
+        tracing::warn!(
+            chunks,
+            bytes = total,
+            "taken/buffer-object upload: title memory unreadable there, those bytes go up as zeros \
+             (a readable prefix is kept; counted)"
+        );
+    }
+}
+
+/// Copies `[src, src + dst.len())` of title memory into `dst` in 64 KiB
+/// chunks: a chunk that cannot be read goes up as zeros (counted,
+/// [`note_unreadable_zeroed`]) and the readable rest keeps its bytes —
+/// where the whole-range read failed on one page, the old `fill(0)`
+/// erased every readable byte with it. False where any chunk failed.
+pub(super) fn read_title_piecewise(src: u64, dst: &mut [u8]) -> bool {
+    const CHUNK: usize = 1 << 16;
+    let mut all = true;
+    for (i, chunk) in dst.chunks_mut(CHUNK).enumerate() {
+        let at = src + (i * CHUNK) as u64;
+        let ok = crate::safecopy::copy_known(at as *const u8, chunk.as_mut_ptr(), chunk.len())
+            || crate::host::read_title(at as *const u8, chunk);
+        if !ok {
+            chunk.fill(0);
+            note_unreadable_zeroed(chunk.len() as u64);
+            all = false;
+        }
+    }
+    all
+}
+
 /// Copies `[src, src + len)` from title memory into write-combined `dst`,
-/// zeroing if unreadable. Parts inside foreign taken buffers are put to 0
+/// zeroing unreadable chunks. Parts inside foreign taken buffers are put to 0
 /// after the copy (`regions::zero_foreign_taken`).
 pub(super) fn copy_title_to_direct(src: u64, dst: *mut u8, len: usize) {
     if len == 0 {
         return;
     }
-    if !crate::safecopy::copy_known(src as *const u8, dst, len) {
-        // SAFETY: `dst` points to `len` writable bytes of mapped `GPU_UPLOAD` memory.
-        let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-        if !crate::host::read_title(src as *const u8, into) {
-            into.fill(0);
-        }
-    }
     // SAFETY: `dst` points to `len` writable bytes of mapped `GPU_UPLOAD` memory.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let _ = read_title_piecewise(src, into);
     crate::regions::zero_foreign_taken(into, src as usize, src as usize);
 }
 
@@ -294,9 +328,7 @@ pub(super) fn owned_upload_direct(shadow: &Arc<Shadow>, why: Upload) {
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; len];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                let _ = read_title_piecewise(shadow.start, &mut beside);
                 crate::regions::zero_foreign_taken(
                     &mut beside,
                     shadow.start as usize,
@@ -343,25 +375,24 @@ pub(super) fn owned_upload_direct_bufobj_written(
     DIRECT_DIFF.with(|cell| {
         let (cur, spans) = &mut *cell.borrow_mut();
         cur.resize(len, 0);
-        let readable =
-            crate::safecopy::copy_known(shadow.start as *const u8, cur.as_mut_ptr(), len)
-                || crate::host::read_title(shadow.start as *const u8, cur);
-        if readable {
-            // Zeroed before the diff, so the mirror holds what the card holds.
-            crate::regions::zero_foreign_taken(
-                &mut cur[..len],
-                shadow.start as usize,
-                shadow.start as usize,
-            );
-        }
+        let readable = read_title_piecewise(shadow.start, cur);
+        // Zeroed before the diff, so the mirror holds what the card holds
+        // (unreadable chunks already read as zeros, counted there).
+        crate::regions::zero_foreign_taken(
+            &mut cur[..len],
+            shadow.start as usize,
+            shadow.start as usize,
+        );
         let mut mirror = shadow.bufobj_mirror.lock_or_poison();
         let dirty_len: usize;
         if !readable {
             if let Some(old) = mirror.take() {
                 release_bufobj_mirror_bytes(old.len() as u64);
             }
-            // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
-            unsafe { std::ptr::write_bytes(dst, 0, len) };
+            // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD`
+            // memory; `cur` holds the readable bytes and zeros where title
+            // memory could not be read.
+            unsafe { std::ptr::copy_nonoverlapping(cur.as_ptr(), dst, len) };
             wc_sfence();
             dirty_len = len;
         } else if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
@@ -442,7 +473,7 @@ pub(super) fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
-                        no_upload(shadow);
+                        no_upload(shadow, why);
                         return;
                     }
                 }
@@ -476,20 +507,22 @@ pub(super) fn owned_upload_bufobj_written(
         let outcome = DIFF_SCRATCH.with(|cell| {
             let (cur, spans) = &mut *cell.borrow_mut();
             cur.resize(len, 0);
-            let readable = crate::host::read_title(shadow.start as *const u8, cur);
-            if readable {
-                crate::regions::zero_foreign_taken(
-                    &mut cur[..len],
-                    shadow.start as usize,
-                    shadow.start as usize,
-                );
-            }
+            let readable = read_title_piecewise(shadow.start, cur);
+            // Unreadable chunks already read as zeros (counted there);
+            // foreign taken parts are zeroed either way.
+            crate::regions::zero_foreign_taken(
+                &mut cur[..len],
+                shadow.start as usize,
+                shadow.start as usize,
+            );
             let mut mirror = shadow.bufobj_mirror.lock_or_poison();
             if !readable {
+                // `cur` keeps its readable bytes (zeros only where title
+                // memory could not be read); the mirror goes, so the next
+                // readable close resyncs whole.
                 if let Some(old) = mirror.take() {
                     release_bufobj_mirror_bytes(old.len() as u64);
                 }
-                cur.fill(0);
                 spans.clear();
                 spans.push((0, len));
             } else if let Some(prev) = mirror.as_deref()
@@ -542,7 +575,7 @@ pub(super) fn owned_upload_bufobj_written(
                     }
                 }
             } else {
-                into.fill(0);
+                into.copy_from_slice(cur);
             }
             let owned_spans = if spans.len() == 1 {
                 OwnedSpans::Single {
@@ -589,7 +622,7 @@ pub(super) fn owned_upload_bufobj_written(
                     Some(m) => made = Some(m),
                     None => {
                         clear_bufobj_mirror(shadow);
-                        no_upload(shadow);
+                        no_upload(shadow, Upload::Written);
                         return;
                     }
                 }
@@ -598,14 +631,29 @@ pub(super) fn owned_upload_bufobj_written(
     }
 }
 
+/// Placed copies whose failed first upload was zero-filled on the GPU
+/// ([`no_upload`]).
+pub(crate) static ZEROED_NO_UPLOAD: AtomicU64 = AtomicU64::new(0);
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
-/// did not go up (counted; said once).
-pub(super) fn no_upload(shadow: &Shadow) {
+/// did not go up (counted; said once). A placed copy (`Shadow::uploaded_copy`)
+/// whose first upload this was holds whatever its piece held — a former
+/// buffer's bytes, which shaders would read as this buffer's data — so a
+/// GPU zero-fill is queued over it (the owned-slab zero source is 1 MiB,
+/// hence the chunks); a later upload queues behind it in the same sends.
+/// A failed later upload keeps the bytes already up instead.
+pub(super) fn no_upload(shadow: &Arc<Shadow>, why: Upload) {
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
-        // A placed copy is not zeroed: with no first upload its bytes are
-        // whatever its piece held (`Shadow::uploaded_copy`).
-        if UPLOADED_PLACED.load(Ordering::Relaxed)
+        if matches!(why, Upload::First) && UPLOADED_PLACED.load(Ordering::Relaxed) {
+            let mut at = 0u64;
+            while at < shadow.len {
+                let len = (shadow.len - at).min(1 << 20);
+                crate::ownedslab::queue_zero_range(&shadow.buffer, at, len);
+                at += len;
+            }
+            ZEROED_NO_UPLOAD.fetch_add(1, Ordering::Relaxed);
+        } else if UPLOADED_PLACED.load(Ordering::Relaxed)
             && !UPLOADED_UNFILLED.swap(true, Ordering::Relaxed)
         {
             tracing::error!(
@@ -653,9 +701,7 @@ pub(super) fn owned_upload_held(
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                let _ = read_title_piecewise(shadow.start, &mut beside);
                 crate::regions::zero_foreign_taken(
                     &mut beside,
                     shadow.start as usize,
@@ -666,9 +712,7 @@ pub(super) fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
+                let _ = read_title_piecewise(shadow.start, into);
                 crate::regions::zero_foreign_taken(
                     into,
                     shadow.start as usize,
@@ -682,9 +726,7 @@ pub(super) fn owned_upload_held(
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                let _ = read_title_piecewise(shadow.start, &mut beside);
                 crate::regions::zero_foreign_taken(
                     &mut beside,
                     shadow.start as usize,
@@ -692,10 +734,9 @@ pub(super) fn owned_upload_held(
                 );
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
             } else {
+                // Unreadable chunks read as zeros (counted piecewise).
+                let _ = read_title_piecewise(shadow.start, into);
                 crate::regions::zero_foreign_taken(
                     into,
                     shadow.start as usize,

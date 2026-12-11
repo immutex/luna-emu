@@ -452,6 +452,27 @@ impl OwnedIndex {
             .collect()
     }
 
+    /// Calls `f(start, end)` for each taken buffer sharing a byte with
+    /// `[at, at + len)`, without materializing the list: the fast path
+    /// (none, or the one taken buffer) allocates nothing, which the
+    /// per-fill callers ([`zero_foreign_taken`]) need — they run
+    /// thousands of times a frame for an almost always empty answer.
+    fn with_taken_meeting(&self, at: usize, len: usize, mut f: impl FnMut(usize, usize)) {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return;
+            }
+            if snap.taken_count == 1 {
+                f(snap.taken_min, snap.taken_max);
+                return;
+            }
+        }
+        for r in meeting(&self.read().map, at, end).filter(|r| r.2 == Owner::Taken) {
+            f(r.0, r.1);
+        }
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -970,14 +991,16 @@ pub(crate) fn zero_foreign_taken(buf: &mut [u8], start: usize, own_start: usize)
     if buf.is_empty() {
         return;
     }
-    for (a, b) in foreign_taken_parts(
-        start,
-        start + buf.len(),
-        &taken_ranges_meeting(start, buf.len()),
-        own_start,
-    ) {
-        buf[a - start..b - start].fill(0);
-    }
+    let end = start + buf.len();
+    OWNED.with_taken_meeting(start, buf.len(), |s, e| {
+        if s == own_start {
+            return;
+        }
+        let (a, b) = (s.max(start), e.min(end));
+        if a < b {
+            buf[a - start..b - start].fill(0);
+        }
+    });
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the

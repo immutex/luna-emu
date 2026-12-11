@@ -395,12 +395,10 @@ impl Pending {
             .shaders
             .iter()
             .map(|s| {
-                format!(
-                    "{} {} {}",
-                    s.stage,
-                    s.hash,
-                    entry_name(&s.container).unwrap_or("?")
-                )
+                let name = s
+                    .container_bytes()
+                    .and_then(|b| entry_name(&b).map(str::to_owned));
+                format!("{} {} {}", s.stage, s.hash, name.as_deref().unwrap_or("?"))
             })
             .collect();
         named.join(", ")

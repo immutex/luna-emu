@@ -14,16 +14,95 @@ pub(super) fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
 
-/// Bring-up kill-switch (`LUNA_FED_GPU_UPLOAD=0`) for direct `D3D12_HEAP_TYPE_GPU_UPLOAD`
-/// placement of the fed graphics heap (default ON when the adapter supports `GPU_UPLOAD`).
-/// Removal plan: delete this switch once RTX 5060 and AMD/Linux A/B runs confirm zero regressions.
-pub(super) fn fed_gpu_upload_enabled() -> bool {
+/// Whether copies may lie in card memory the CPU maps and be written
+/// there with no copies (the fed graphics heap's direct
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` placement and the taken-buffer direct
+/// copies). Upstream #5696 commit `9a067673`, mapped onto Luna's
+/// existing `FED_GPU_UPLOAD` kill-switch (`LUNA_FED_GPU_UPLOAD` /
+/// `LARP_FED_GPU_UPLOAD` via `luna_core::config`): by default on only
+/// for a discrete NVIDIA adapter under native Windows (not Wine), where
+/// the direct path was measured (CONTRIBUTING Rule 2); AMD and
+/// Linux/Proton keep the copy queue until validated. The variable keeps
+/// both directions: `0` turns the path off anywhere, `1` on anywhere
+/// (for those validation runs); any other value leaves the default.
+/// Removal plan: once AMD/Linux runs agree, the gate goes to every host
+/// with CPU-visible card memory and the switch is removed; delete the
+/// switch outright if the path regresses there.
+/// Asked before the host exists (no adapter to look at): no, and not
+/// kept, so the first call with the host decides.
+pub(super) fn fed_direct_allowed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let validated = host.is_discrete_nvidia() && !crate::host::on_wine();
     *ON.get_or_init(|| {
-        luna_core::config::parse_bool_default_on(
+        fed_direct_from(
             luna_core::config::env_var("FED_GPU_UPLOAD").as_deref(),
+            validated,
         )
     })
+}
+
+/// [`fed_direct_allowed`] for the variable's value, on a host where the
+/// path is `validated` (native Windows, discrete NVIDIA) or not. The
+/// off/on words are Luna's existing switch words (`parse_bool_*`), so a
+/// kill-switch written before the gate still kills it.
+fn fed_direct_from(value: Option<&str>, validated: bool) -> bool {
+    let v = value.map(str::trim).unwrap_or("");
+    if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        false
+    } else if v.eq_ignore_ascii_case("1")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else {
+        validated
+    }
+}
+
+/// Existing callers' name for [`fed_direct_allowed`] (Luna's bring-up
+/// kill-switch): `0` still kills the direct path anywhere.
+pub(super) fn fed_gpu_upload_enabled() -> bool {
+    fed_direct_allowed()
+}
+
+#[cfg(test)]
+mod fed_gate_tests {
+    use super::fed_direct_from;
+
+    #[test]
+    fn fed_direct_is_on_by_default_only_on_native_windows_nvidia() {
+        // Native Windows NVIDIA: on unless turned off.
+        assert!(fed_direct_from(None, true));
+        assert!(fed_direct_from(Some("1"), true));
+        assert!(fed_direct_from(Some(""), true));
+        assert!(!fed_direct_from(Some("0"), true));
+        assert!(!fed_direct_from(Some(" 0 "), true));
+        // AMD, Linux/Proton: off unless turned on for a validation run.
+        assert!(!fed_direct_from(None, false));
+        assert!(!fed_direct_from(Some(""), false));
+        assert!(fed_direct_from(Some("1"), false));
+        assert!(fed_direct_from(Some(" 1 "), false));
+        assert!(!fed_direct_from(Some("0"), false));
+        // Existing switch words keep both directions.
+        assert!(fed_direct_from(Some("yes"), false));
+        assert!(fed_direct_from(Some(" ON "), false));
+        assert!(!fed_direct_from(Some("off"), true));
+        assert!(!fed_direct_from(Some("false"), true));
+        // Any other word leaves the host default.
+        assert!(fed_direct_from(Some("later"), true));
+        assert!(!fed_direct_from(Some("later"), false));
+    }
 }
 
 /// The fed heap's copy for the title buffer `[start, start + len)` of the
@@ -107,7 +186,9 @@ pub(super) fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
                 size,
             };
             (on_card, Some(card))

@@ -3,6 +3,51 @@ use super::feed::*;
 use super::fill::*;
 use super::*;
 
+/// The heap's title range in stripes of `1 << STRIPE_SHIFT` bytes, each
+/// taken by the stripe lock its number modulo [`STRIPES`] names
+/// (upstream #5696 commit `93e3508f`). The direct path writes each
+/// stripe's piece holding only that stripe's lock, where it previously
+/// held the `CARDS_OWN` read lock for the whole announcement — two
+/// concurrent announcements of the same bytes could interleave their
+/// copies (the later one's earlier bytes under the earlier one's later
+/// bytes). With the stripe lock, each piece reads its bytes from title
+/// memory and writes them with the lock held, so of two announcements
+/// of the same bytes the one that writes them last read them last, as
+/// under the feed's lock; announcements of other bytes write at once.
+const STRIPE_SHIFT: u32 = 12;
+const STRIPES: usize = 256;
+
+/// The stripe locks: [`written`]'s direct path takes the lock of each
+/// 4 KiB stripe it writes; [`cards_own`] takes them all, in rising
+/// order, before it changes the card's own ranges. Lock order is
+/// stripes -> `CARDS_OWN` -> the feed's lock.
+static STRIPE_LOCKS: [std::sync::Mutex<()>; STRIPES] =
+    [const { std::sync::Mutex::new(()) }; STRIPES];
+
+/// `[from, to)` cut at the stripes' bounds, in order: each piece's stripe
+/// lock (its index in [`STRIPE_LOCKS`]) and the piece.
+fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at >= to {
+            return None;
+        }
+        let stripe = at >> STRIPE_SHIFT;
+        let till = ((stripe + 1) << STRIPE_SHIFT).min(to);
+        let span = (stripe % STRIPES, at, till);
+        at = till;
+        Some(span)
+    })
+}
+
+/// Every stripe lock, taken in rising order.
+fn lock_stripes() -> Vec<std::sync::MutexGuard<'static, ()>> {
+    STRIPE_LOCKS
+        .iter()
+        .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()))
+        .collect()
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -35,36 +80,70 @@ pub fn written(address: usize, len: usize, event: Event) {
             let (from, to) = (address.max(start), end.min(stop));
             if from < to {
                 let direct = direct as *mut u8;
-                let own = CARDS_OWN.read_or_poison();
-                let pieces: OutsidePieces = crate::regions::gaps(from, to, &own).collect();
+                // With the check (diagnostics), the model is updated under
+                // the feed's lock per piece, as before: the whole
+                // announcement under the `CARDS_OWN` read lock. Without
+                // it, stripe by stripe ([`STRIPE_LOCKS`]): each stripe's
+                // piece is cut from the card's own ranges as they are
+                // under that stripe's lock (re-read per stripe, so a
+                // concurrent `cards_own` — which takes every stripe
+                // first — cannot slip a piece past), read from title
+                // memory and written with the lock held.
+                #[cfg(feature = "diagnostics")]
+                let checked = check_on();
+                #[cfg(not(feature = "diagnostics"))]
+                let checked = false;
                 let mut kept = 0usize;
-                for (a, b) in pieces {
-                    let n = b - a;
-                    // SAFETY: `start <= a < b <= stop`, inside the permanently mapped
-                    // `GPU_UPLOAD` fed-heap buffer held for the run by `FED`.
-                    let dst = unsafe { direct.add(a - start) };
-                    take(a, dst, n);
-                    kept += n;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, n as u64);
-                    #[cfg(feature = "diagnostics")]
-                    if check_on() {
-                        let mut feed = feed();
-                        if let Some(model) = feed.model.as_mut() {
-                            // SAFETY: `a - start + n <= end - start == model.len()`.
-                            take(a, unsafe { model.as_mut_ptr().add(a - start) }, n);
-                        }
-                        if let Feed {
-                            follow,
-                            model: Some(model),
-                            ..
-                        } = &mut *feed
+                if checked {
+                    let own = CARDS_OWN.read_or_poison();
+                    let pieces: OutsidePieces = crate::regions::gaps(from, to, &own).collect();
+                    for (a, b) in pieces {
+                        let n = b - a;
+                        // SAFETY: `start <= a < b <= stop`, inside the permanently mapped
+                        // `GPU_UPLOAD` fed-heap buffer held for the run by `FED`.
+                        let dst = unsafe { direct.add(a - start) };
+                        take(a, dst, n);
+                        kept += n;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, n as u64);
+                        #[cfg(feature = "diagnostics")]
                         {
-                            follow.stated(a, b, event, model, start);
+                            let mut feed = feed();
+                            if let Some(model) = feed.model.as_mut() {
+                                // SAFETY: `a - start + n <= end - start == model.len()`.
+                                take(a, unsafe { model.as_mut_ptr().add(a - start) }, n);
+                            }
+                            if let Feed {
+                                follow,
+                                model: Some(model),
+                                ..
+                            } = &mut *feed
+                            {
+                                follow.stated(a, b, event, model, start);
+                            }
                         }
                     }
+                    drop(own);
+                } else {
+                    for (stripe, at, till) in stripe_spans(from, to) {
+                        let _lock = STRIPE_LOCKS[stripe]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let own = CARDS_OWN.read_or_poison();
+                        let pieces: OutsidePieces = crate::regions::gaps(at, till, &own).collect();
+                        for (a, b) in pieces {
+                            let n = b - a;
+                            // SAFETY: `start <= a < b <= stop`, inside the permanently
+                            // mapped `GPU_UPLOAD` fed-heap buffer held for the run.
+                            let dst = unsafe { direct.add(a - start) };
+                            take(a, dst, n);
+                            kept += n;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, n as u64);
+                        }
+                        drop(own);
+                    }
                 }
-                drop(own);
                 if kept > 0 {
                     wc_sfence();
                 }
@@ -182,6 +261,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    // Every stripe first: no direct announcement is writing while the
+    // ranges change ([`STRIPE_LOCKS`]; taken in rising order, before
+    // `CARDS_OWN` and the feed's lock, as the writers take them).
+    let stripes = lock_stripes();
     {
         let mut shared = CARDS_OWN.write_or_poison();
         shared.clear();
@@ -190,6 +273,8 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     let mut feed = feed();
     feed.cards_own = joined;
     feed.cards_own_gen = feed.cards_own_gen.wrapping_add(1);
+    drop(feed);
+    drop(stripes);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -347,3 +432,40 @@ pub(super) fn check() {
 /// the first flip) and at the next flip's ranges.
 #[cfg(feature = "diagnostics")]
 pub(super) static FLIPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod stripe_tests {
+    use super::{STRIPE_SHIFT, STRIPES, stripe_spans};
+
+    #[test]
+    fn a_range_is_cut_at_the_stripes_bounds_each_piece_under_its_own_lock() {
+        let size = 1usize << STRIPE_SHIFT;
+        let from = 5 * size - 10;
+        let to = (STRIPES + 7) * size + 3;
+        let spans: Vec<_> = stripe_spans(from, to).collect();
+        assert_eq!(spans.first().map(|s| s.1), Some(from));
+        assert_eq!(spans.last().map(|s| s.2), Some(to));
+        for w in spans.windows(2) {
+            assert_eq!(w[0].2, w[1].1, "the pieces follow on");
+        }
+        for &(lock, at, till) in &spans {
+            assert!(at < till);
+            assert_eq!(
+                at >> STRIPE_SHIFT,
+                (till - 1) >> STRIPE_SHIFT,
+                "one stripe a piece"
+            );
+            assert_eq!(lock, (at >> STRIPE_SHIFT) % STRIPES);
+        }
+        assert_eq!(stripe_spans(from, from).count(), 0);
+        assert_eq!(
+            stripe_spans(size, size + 1).collect::<Vec<_>>(),
+            vec![(1, size, size + 1)]
+        );
+        // The lock index wraps at STRIPES stripes.
+        assert_eq!(
+            stripe_spans(STRIPES * size, STRIPES * size + 1).next(),
+            Some((0, STRIPES * size, STRIPES * size + 1))
+        );
+    }
+}

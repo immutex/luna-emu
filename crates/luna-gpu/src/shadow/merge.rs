@@ -105,23 +105,27 @@ impl super::Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
+                WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            let _ = now;
             let stale: Vec<usize> = {
                 let copied = self.copied.lock_or_poison();
                 written
-                    .into_iter()
-                    .filter(|&(page, write)| {
+                    .iter()
+                    .filter(|&&(page, write)| {
                         page >= base
                             && copied
                                 .get(page - base)
                                 .is_none_or(|&at| at == 0 || write > at)
                     })
-                    .map(|(page, _)| page)
+                    .map(|&(page, _)| page)
                     .collect()
             };
+            WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {

@@ -19,14 +19,7 @@ impl super::Shadow {
         if from >= to {
             return;
         }
-        let mut dirty = card.dirty.lock_or_poison();
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => {
-                *last = (last.0.min(from), last.1.max(to))
-            }
-            _ => dirty.push((from, to)),
-        }
-        CARD_DIRTY_ANY.store(true, Ordering::Release);
+        mark_card_dirty(&card.dirty, &card.has_dirty, &CARD_DIRTY_ANY, from, to);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the

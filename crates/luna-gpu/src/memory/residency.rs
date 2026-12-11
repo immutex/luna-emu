@@ -19,7 +19,9 @@
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers,
 //!   owned-copy buffer slabs (`ownedslab`), Tier-1 alias-pool non-RT/DS heaps
-//!   (`poolheap`), and CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
+//!   (`poolheap`, only with `LARP_RESIDENCY_ALIAS_POOL=0`; by default
+//!   [`alias_pool`] tags every shared alias-pool heap Critical), and
+//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
@@ -107,6 +109,30 @@ pub(crate) fn enabled() -> bool {
         tracing::info!(
             on,
             "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
+        on
+    })
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
+/// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers they stand for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `LARP_RESIDENCY_PRIORITY` on). Upstream #4650 (in #5804): left at the
+/// default priority, that heap (about 0.5 GiB of every pass's targets)
+/// ranked under the card buffer heaps and was what the system moved to the
+/// PC's memory when a new heap needed room; on an 8 GB card a run fell
+/// 25.9 → 7.7 fps untagged (wait for the card at 98 ms a frame) and only
+/// to 18–20 fps tagged (3–15 ms).
+#[inline]
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled()
+            && flag_on(luna_core::config::env_var_os("RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(
+            on,
+            "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)"
         );
         on
     })
@@ -231,6 +257,24 @@ mod tests {
             assert!(
                 !flag_on(Some(OsStr::new(off))),
                 "{off:?} should disable residency priorities"
+            );
+        }
+    }
+
+    #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(flag_on(None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(
+                flag_on(Some(OsStr::new(on))),
+                "{on:?} should keep the alias pool's priority"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(
+                !flag_on(Some(OsStr::new(off))),
+                "{off:?} should leave the alias pool's priority alone"
             );
         }
     }

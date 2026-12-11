@@ -160,11 +160,13 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: the budget less a thirty-second
+    /// of it, at least [`MARGIN_LEAST`]. (A sixteenth left ~220 MB of an
+    /// 8 GB card's budget unusable while the stream pool refused loads
+    /// for size; upstream #5690 measured the same and halved it.)
     pub(crate) fn target(&self) -> u64 {
         self.budget
-            .saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+            .saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -200,7 +202,7 @@ impl Figures {
 }
 
 /// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -266,8 +268,24 @@ fn look() -> (Option<Figures>, u64) {
     drop(l);
     if let Some(f) = out.0 {
         maybe_update_auto_drop(f, host);
+        // The pool budget rises a step a frame while the pool refuses
+        // hand-outs and the card stays under the target (`crate::pager`).
+        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        // Spare empty card heaps go back while the use is over target.
+        crate::heaps::trim_empty_card(over);
     }
     out
+}
+
+/// Free space in the streamed textures' heaps, less one heap (the
+/// allocator keeps one spare): room under the card's target for the
+/// elastic pool budget ([`crate::pager::elastic_tick`]).
+fn texture_heap_room() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+        heaps
+            .saturating_sub(taken)
+            .saturating_sub(crate::texheap::block_size())
+    })
 }
 
 /// Whether the last frame's card-memory look was over [`Figures::target`].
@@ -282,10 +300,8 @@ static OVER_TARGET: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_VRAM: AtomicU64 = AtomicU64::new(0);
 static STREAM_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
-/// Dynamic mip dimension cap managed by [`DynamicGovernor`] (`0`, `2048`, `1024`, `512`).
+/// Dynamic mip dimension cap managed by [`DynamicGovernor`] (`0`, `2048`, `1024`, `512`, `256`).
 static AUTO_MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
-/// Active 4-stage governor level (`0..=4`).
-static DYNAMIC_STAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Adapter physical-memory threshold below which automatic low-VRAM texture
 /// detail scaling is active (10 GiB, matching `crate::pager::auto_stream_budget`).
@@ -366,14 +382,18 @@ const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
 const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
 
 /// The tex-dim cap for a governor `stage` (`0..=4`): `0` healthy, then
-/// `2048`, `1024`, `1024`, `512`. (Texture-drop levels stay with [`AutoDrop`];
-/// the governor owns only the dimension cap, so the two never fight.)
+/// `2048`, `1024`, `512`, `256` — every stage distinct, so an escalation
+/// buys relief (and a recovery buys detail back) instead of, as before,
+/// a stage change that kept the same cap and only delayed the next.
+/// (Texture-drop levels stay with [`AutoDrop`]; the governor owns only
+/// the dimension cap, so the two never fight.)
 const fn stage_max_tex_dim(stage: u32) -> u32 {
     match stage {
         0 => 0,
         1 => 2048,
-        2 | 3 => 1024,
-        _ => 512,
+        2 => 1024,
+        3 => 512,
+        _ => 256,
     }
 }
 
@@ -413,7 +433,9 @@ impl DynamicGovernor {
 
     fn step(&mut self, f: Figures, now: Instant) -> Option<(u32, u32, &'static str)> {
         if f.budget == 0 {
-            self.reset_sustained();
+            // No figures this look: hold the sustained timers rather than
+            // resetting them — a flaky zero reading must not restart
+            // every escalation hold from nothing.
             return None;
         }
         let target = f.target();
@@ -637,6 +659,27 @@ pub(crate) fn init_low_vram_texture_drop(physical: u64) {
 }
 
 fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
+    let now = Instant::now();
+    if auto_texture_drop_enabled() {
+        // The governor first, on its own cadence (every look; its holds
+        // are timed in seconds): before, it sat behind `AutoDrop`'s
+        // two-second gate and that gate's early return, stepping late
+        // and only when the drop check happened to run.
+        let gov_changed = {
+            let mut g = GOVERNOR
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.step(f, now)
+        };
+        if let Some((old, new, reason)) = gov_changed {
+            let dim = stage_max_tex_dim(new);
+            AUTO_MAX_TEX_DIM.store(dim, Relaxed);
+            tracing::info!(
+                "card memory: dynamic VRAM stage {old} -> {new} (max_tex_dim={dim}; {reason}; \
+                 LARP_AUTO_TEXTURE_DROP=0 to disable)"
+            );
+        }
+    }
     if !auto_texture_drop_enabled() {
         return;
     }
@@ -647,7 +690,6 @@ fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
             PHYSICAL_VRAM.store(physical, Relaxed);
         }
     }
-    let now = Instant::now();
     let changed = {
         let mut s = AUTO_DROP
             .lock()
@@ -666,21 +708,6 @@ fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
             "card memory: automatic texture detail adjusted to {} level(s) below the title's choice ({reason}; \
              LARP_AUTO_TEXTURE_DROP=0 to disable)",
             level
-        );
-    }
-    let gov_changed = {
-        let mut g = GOVERNOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.step(f, now)
-    };
-    if let Some((old, new, reason)) = gov_changed {
-        let dim = stage_max_tex_dim(new);
-        AUTO_MAX_TEX_DIM.store(dim, Relaxed);
-        DYNAMIC_STAGE.store(new, Relaxed);
-        tracing::info!(
-            "card memory: dynamic VRAM stage {old} -> {new} (max_tex_dim={dim}; {reason}; \
-             LARP_AUTO_TEXTURE_DROP=0 to disable)"
         );
     }
 }
@@ -723,12 +750,6 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// currently requested by the VRAM pressure governor.
 pub(crate) fn auto_max_tex_dim() -> u32 {
     AUTO_MAX_TEX_DIM.load(Relaxed)
-}
-
-/// Active stage (`0..=4`) of the dynamic VRAM pressure governor.
-#[allow(dead_code)]
-pub(crate) fn dynamic_stage() -> u32 {
-    DYNAMIC_STAGE.load(Relaxed).min(MAX_DYNAMIC_STAGE)
 }
 
 pub fn texture_drop() -> u32 {
@@ -782,14 +803,11 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LARP_ALIAS_SHARE=1` or `0` (also the switch words `true`/`on`/`yes`
+/// or `false`/`off`/`no`) says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        match luna_core::config::env_var_result("ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        }
+        parse_alias_share_override(luna_core::config::env_var_os("ALIAS_SHARE").as_deref())
     });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
@@ -798,6 +816,28 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Parses `LARP_ALIAS_SHARE` with the shared switch words
+/// (case-insensitive, surrounding whitespace ignored): blank or
+/// unrecognised values are `None`, so the automatic budget rule applies.
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let word = value?.to_str()?.trim();
+    if word.eq_ignore_ascii_case("1")
+        || word.eq_ignore_ascii_case("true")
+        || word.eq_ignore_ascii_case("on")
+        || word.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("0")
+        || word.eq_ignore_ascii_case("false")
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -945,6 +985,7 @@ mod tests {
     use super::{
         AUTO_CALM_WINDOWS, AUTO_CHECK_EVERY, AUTO_ESCALATE_COOLDOWN, AUTO_OVER_WINDOWS,
         AUTO_REFUSAL_THRESHOLD, AutoDrop, Figures, auto_drop_floor, auto_flag_on,
+        parse_alias_share_override,
     };
 
     fn figs(budget_gb: u64, used_mb: u64) -> Figures {
@@ -954,6 +995,38 @@ mod tests {
             system: budget,
             used: used_mb << 20,
         }
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(
+                parse_alias_share_override(Some(OsStr::new(on))),
+                Some(true),
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(
+                parse_alias_share_override(Some(OsStr::new(off))),
+                Some(false),
+                "{off:?}"
+            );
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(
+                parse_alias_share_override(auto.map(OsStr::new)),
+                None,
+                "{auto:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn governor_stages_have_distinct_texture_caps() {
+        use super::stage_max_tex_dim;
+        let caps: Vec<u32> = (0..=4).map(stage_max_tex_dim).collect();
+        assert_eq!(caps, vec![0, 2048, 1024, 512, 256]);
     }
 
     #[test]
@@ -1046,8 +1119,8 @@ mod tests {
     fn auto_drop_escalates_on_sustained_pressure_and_relaxes_with_hysteresis() {
         let mut s = AutoDrop::default();
         let mut t = Instant::now();
-        // 8 GB card, budget 7 GiB (7168 MiB), target = 7168 - 448 = 6720 MiB.
-        let over = figs(7, 6_900);
+        // 8 GB card, budget 7 GiB (7168 MiB), target = 7168 - 224 = 6944 MiB.
+        let over = figs(7, 7_000);
         for _ in 0..(AUTO_OVER_WINDOWS - 1) {
             assert_eq!(s.step(t, over, 8 << 30, 0), None);
             t += AUTO_CHECK_EVERY;
@@ -1057,7 +1130,7 @@ mod tests {
             Some((1, "sustained VRAM usage above target"))
         );
 
-        // Calm below target - 10% budget (6720 - 716 = 6004 MiB).
+        // Calm below target - 10% budget (6944 - 716 = 6228 MiB).
         let calm = figs(7, 5_500);
         for _ in 0..(AUTO_CALM_WINDOWS - 1) {
             t += AUTO_CHECK_EVERY;
@@ -1113,7 +1186,7 @@ mod tests {
         let low_card_budget = Figures {
             budget: 7 << 30,
             system: 14 << 30,
-            used: 6_900 << 20,
+            used: 7_000 << 20,
         };
         for _ in 0..(AUTO_OVER_WINDOWS - 1) {
             assert_eq!(s.step(t, low_card_budget, 16 << 30, 0), None);
@@ -1133,20 +1206,20 @@ mod trim_tests {
 
     const MB: u64 = 1 << 20;
 
-    /// `--card-budget 8704` (target 8160, reserve 544) with the use 1.3 GB
+    /// `--card-budget 8704` (target 8432, reserve 544) with the use 1.3 GB
     /// past the target, as in the long play run.
     fn over() -> Figures {
         Figures {
             budget: 8704 * MB,
             system: 10000 * MB,
-            used: (8160 + 1300) * MB,
+            used: (8432 + 1300) * MB,
         }
     }
 
     #[test]
     fn over_the_target_the_capped_ask_is_at_most_the_reserve() {
         let f = over();
-        assert_eq!(f.target(), 8160 * MB);
+        assert_eq!(f.target(), 8432 * MB);
         assert_eq!(f.reserve(), 544 * MB);
         assert_eq!(f.trim_asked(true), 544 * MB);
         // The switch off: the old ask, the whole overshoot and the reserve.
@@ -1163,19 +1236,19 @@ mod trim_tests {
         };
         assert_eq!(f.trim_asked(true), 0);
         assert_eq!(f.trim_asked(false), 0);
-        // Within the reserve of the target (the 1,000 s bench: 8,550 of 8,640).
+        // Within the reserve of the target (the 1,000 s bench: 8,550 of 8,928).
         let f = Figures {
             budget: 9216 * MB,
             system: 10000 * MB,
             used: 8550 * MB,
         };
-        assert_eq!(f.trim_asked(true), (8550 + 576 - 8640) * MB);
+        assert_eq!(f.trim_asked(true), (8550 + 576 - 8928) * MB);
         assert_eq!(f.trim_asked(true), f.trim_asked(false));
         // At the target exactly: the reserve, either way.
         let f = Figures {
             budget: 9216 * MB,
             system: 10000 * MB,
-            used: 8640 * MB,
+            used: 8928 * MB,
         };
         assert_eq!(f.trim_asked(true), 576 * MB);
         assert_eq!(f.trim_asked(false), 576 * MB);
@@ -1186,7 +1259,7 @@ mod trim_tests {
             used: u64::MAX,
         };
         assert_eq!(f.trim_asked(true), 576 * MB);
-        assert_eq!(f.trim_asked(false), u64::MAX - 8640 * MB);
+        assert_eq!(f.trim_asked(false), u64::MAX - 8928 * MB);
     }
 
     #[test]
@@ -1226,9 +1299,9 @@ mod governor_tests {
         assert_eq!(stage_max_tex_dim(0), 0);
         assert_eq!(stage_max_tex_dim(1), 2048);
         assert_eq!(stage_max_tex_dim(2), 1024);
-        assert_eq!(stage_max_tex_dim(3), 1024);
-        assert_eq!(stage_max_tex_dim(4), 512);
-        assert_eq!(stage_max_tex_dim(9), 512);
+        assert_eq!(stage_max_tex_dim(3), 512);
+        assert_eq!(stage_max_tex_dim(4), 256);
+        assert_eq!(stage_max_tex_dim(9), 256);
     }
 
     #[test]

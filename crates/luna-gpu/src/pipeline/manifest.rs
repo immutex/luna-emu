@@ -240,6 +240,19 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     Some(to_hex(&name))
 }
 
+/// Whether [`expected`] would name a blob for `key`, without building
+/// the name: the per-draw checks ([`super::make::budget::may_skip`]) ask
+/// thousands of times a frame during a stall and threw the string away.
+pub(crate) fn contains(key: &str) -> bool {
+    let Some(loaded) = MANIFEST.get() else {
+        return false;
+    };
+    let Some(key) = hex16(key) else {
+        return false;
+    };
+    state(loaded).entries.contains_key(&key)
+}
+
 fn contains_batch_in(mode: Mode, entries: &Entries, keys: &[&str], out: &mut [bool]) {
     debug_assert_eq!(keys.len(), out.len());
     out.fill(false);
