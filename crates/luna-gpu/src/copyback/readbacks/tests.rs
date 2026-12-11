@@ -386,7 +386,7 @@ fn readback_write_ranges_on_hardware() {
 }
 
 fn test_readback(buf: &[u8]) -> Arc<Readback> {
-    let rb = Arc::new(Readback {
+    Arc::new(Readback {
         start: buf.as_ptr() as usize,
         len: buf.len(),
         #[cfg(feature = "diagnostics")]
@@ -414,8 +414,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         checked: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
-    });
-    rb
+    })
 }
 
 #[test]

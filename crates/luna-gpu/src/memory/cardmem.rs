@@ -1279,7 +1279,7 @@ mod trim_tests {
 
 #[cfg(test)]
 mod governor_tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::{
         DynamicGovernor, Figures, HARD_OVER_BUDGET_COOLDOWN, HARD_OVER_BUDGET_HOLD, RECOVERY_HOLD,

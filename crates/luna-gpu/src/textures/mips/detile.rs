@@ -872,7 +872,6 @@ pub(super) fn loaded_ops(
 
 #[cfg(test)]
 mod loaded_detile_tests {
-    use super::super::counts::*;
     use super::super::records::insert;
     use super::*;
 

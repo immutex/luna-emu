@@ -2258,7 +2258,7 @@ mod seed_tests {
         let a = format!("{uniq} alpha").into_bytes();
         let b = format!("{uniq} beta, a little longer").into_bytes();
         let (a, b) = (a.as_slice(), b.as_slice());
-        let file = file_of(SHADERS_TAG, &[&a[..], &b[..]], None);
+        let file = file_of(SHADERS_TAG, &[a, b], None);
         std::fs::write(&path, &file).unwrap();
         for want in [a, b] {
             let short = short_hash(blake3::hash(want));

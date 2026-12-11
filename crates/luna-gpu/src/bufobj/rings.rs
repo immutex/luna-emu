@@ -11,7 +11,9 @@
 //! advanced at). Counted by (ring, thread flags at the open, at the use),
 //! the first few of each said with the title's chain and the ask.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 

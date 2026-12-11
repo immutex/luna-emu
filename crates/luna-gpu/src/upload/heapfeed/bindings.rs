@@ -1,7 +1,5 @@
 #[cfg(feature = "diagnostics")]
 use super::feed::*;
-#[cfg(feature = "diagnostics")]
-use super::*;
 
 /// A program whose bind asked for a range: its stage and the first 8 bytes
 /// of its hash, as other lines print programs.

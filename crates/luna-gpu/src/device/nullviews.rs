@@ -15,7 +15,9 @@
 //! slots as the title writes them, the title slots made for a draw, the
 //! views of a stage's lists, root views).
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Mutex;

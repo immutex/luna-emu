@@ -113,7 +113,7 @@ mod versions;
 mod view;
 
 pub use camera::{Camera, prepare, set_camera_source};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(crate) use dispatched::CARD_INPUTS;
 pub(crate) use dispatched::{discard_recording, dispatched, submitted, texture};
 pub use generator::{Generator, ask, ask_generator, offered, status};
@@ -125,8 +125,6 @@ pub(crate) use pacing::report;
 pub(crate) use pacing::{asked_count, before_resize};
 pub(crate) use present::present;
 pub use running::{generated_each, running};
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) use streamline::ForStreamline;
 pub(crate) use streamline::for_streamline;
 #[cfg(test)]
 #[path = "dlssfg/card_time_tests.rs"]

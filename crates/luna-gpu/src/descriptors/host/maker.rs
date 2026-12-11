@@ -177,11 +177,12 @@ pub(super) fn make_with(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
+            let mut desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            crate::sampler::sanitize(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

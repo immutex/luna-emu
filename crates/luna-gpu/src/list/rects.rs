@@ -50,7 +50,11 @@ pub(super) extern "system" fn clear_rtv(
         format!("colour to {color:?}, {count} rectangles")
     });
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref()).0;
+    let (rtv, real) = host.rtv(0, Some(texture), record.desc().as_ref());
+    if !real {
+        // Guarded-out view: neither clear it nor transition for it.
+        return;
+    }
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -98,21 +102,26 @@ pub(super) extern "system" fn clear_dsv(
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
-    const DEPTH_WRITE: u32 = 0x10;
-    uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(Some(texture), record.depth_desc().as_ref()).0;
+    let (dsv, real, view_format) = host.dsv(Some(texture), record.depth_desc().as_ref());
+    if !real {
+        // Guarded-out view: neither clear it nor transition for it.
+        return;
+    }
+    const DEPTH_WRITE: u32 = 0x10;
+    uses(list, record.resource, DEPTH_WRITE);
+    // A stencil clear of a stencil-less format is refused: mask it out.
+    let flags = if matches!(crate::resource::family(view_format), 44 | 53) {
+        flags & 3
+    } else {
+        flags & 1
+    };
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list.ClearDepthStencilView(
-            dsv,
-            D3D12_CLEAR_FLAGS(flags as i32 & 3),
-            depth,
-            stencil,
-            rects,
-        )
+        list.list
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32), depth, stencil, rects)
     };
 }
 

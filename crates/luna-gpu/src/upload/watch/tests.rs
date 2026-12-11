@@ -1,14 +1,7 @@
 use super::ahead::*;
-use super::ask::*;
 use super::guardops::*;
 use super::guards::*;
-use super::handler::*;
-use super::journal::*;
 use super::opening::*;
-use super::remapping::*;
-use super::spans::*;
-use super::viewshort::*;
-use super::writing::*;
 use super::*;
 
 fn empty_guards() -> Guards {

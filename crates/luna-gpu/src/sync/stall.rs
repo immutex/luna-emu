@@ -264,21 +264,6 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_stall_s;
-
-    #[test]
-    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_stall_s(None), 20);
-        assert_eq!(parse_stall_s(Some("30")), 30);
-        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
-        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
-        assert_eq!(parse_stall_s(Some("soon")), 20);
-        assert_eq!(parse_stall_s(Some("-1")), 20);
-    }
-}
-
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -438,5 +423,20 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stall_s;
+
+    #[test]
+    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
+        assert_eq!(parse_stall_s(None), 20);
+        assert_eq!(parse_stall_s(Some("30")), 30);
+        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
+        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
+        assert_eq!(parse_stall_s(Some("soon")), 20);
+        assert_eq!(parse_stall_s(Some("-1")), 20);
     }
 }

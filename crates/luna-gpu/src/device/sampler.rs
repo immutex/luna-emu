@@ -47,7 +47,7 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        D3D12_SAMPLER_DESC {
+        let mut desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
@@ -67,7 +67,48 @@ impl Fields {
             } else {
                 self.max_lod
             },
+        };
+        sanitize(&mut desc);
+        desc
+    }
+}
+
+/// Clamps a sampler description to what the host accepts: the console
+/// allows any field values, the host refuses (and removes the device
+/// for) address modes outside 1..=5, comparison functions outside
+/// 0..=8, non-finite or inverted LODs, and unnamed filter encodings.
+/// Applied to both forms (console fields above, raw host-layout words
+/// in `descriptors::host::maker`).
+pub(crate) fn sanitize(desc: &mut D3D12_SAMPLER_DESC) {
+    for mode in [&mut desc.AddressU, &mut desc.AddressV, &mut desc.AddressW] {
+        if !(1..=5).contains(&mode.0) {
+            *mode = D3D12_TEXTURE_ADDRESS_MODE(3); // CLAMP
         }
+    }
+    if !(0..=8).contains(&desc.ComparisonFunc.0) {
+        desc.ComparisonFunc = D3D12_COMPARISON_FUNC(desc.ComparisonFunc.0.clamp(0, 8));
+    }
+    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    desc.MinLOD = finite(desc.MinLOD, 0.0);
+    desc.MaxLOD = finite(desc.MaxLOD, desc.MinLOD);
+    if desc.MaxLOD < desc.MinLOD {
+        desc.MaxLOD = desc.MinLOD;
+    }
+    desc.MipLODBias = finite(desc.MipLODBias, 0.0);
+    for c in &mut desc.BorderColor {
+        *c = finite(*c, 0.0);
+    }
+    desc.MaxAnisotropy = desc.MaxAnisotropy.clamp(1, 16);
+    let f = desc.Filter.0;
+    let base = f & 0x7F;
+    if f < 0
+        || (f >> 9) != 0
+        || !matches!(
+            base,
+            0x00 | 0x01 | 0x04 | 0x05 | 0x10 | 0x11 | 0x14 | 0x15 | 0x54 | 0x55
+        )
+    {
+        desc.Filter = D3D12_FILTER(0x15); // MIN_LINEAR_MAG_LINEAR_MIP_LINEAR
     }
 }
 
@@ -91,4 +132,81 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    fn garbage() -> D3D12_SAMPLER_DESC {
+        D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x7777),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(99),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(0),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(-1),
+            MipLODBias: f32::NAN,
+            MaxAnisotropy: 0,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(42),
+            BorderColor: [f32::NAN, f32::INFINITY, 0.5, 1.0],
+            MinLOD: 3.0,
+            MaxLOD: 1.0,
+        }
+    }
+
+    #[test]
+    fn sanitize_clamps_every_field_the_host_refuses() {
+        let mut desc = garbage();
+        sanitize(&mut desc);
+        assert_eq!(desc.Filter, D3D12_FILTER(0x15));
+        assert_eq!(desc.AddressU, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.AddressV, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.AddressW, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC(8));
+        assert_eq!(desc.MinLOD, 3.0);
+        assert_eq!(desc.MaxLOD, 3.0, "inverted LODs ordered");
+        assert_eq!(desc.MipLODBias, 0.0);
+        assert_eq!(desc.BorderColor, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(desc.MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn sanitize_keeps_named_filters_and_valid_fields() {
+        for filter in [0x00, 0x15, 0x55, 0x80, 0x100, 0x180, 0x195, 0x1D5] {
+            let mut desc = garbage();
+            desc.Filter = D3D12_FILTER(filter);
+            desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE(1);
+            desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE(5);
+            desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE(3);
+            desc.ComparisonFunc = D3D12_COMPARISON_FUNC(2);
+            desc.MinLOD = 0.0;
+            desc.MaxLOD = 4.0;
+            desc.MaxAnisotropy = 16;
+            sanitize(&mut desc);
+            assert_eq!(desc.Filter, D3D12_FILTER(filter), "filter {filter:#x} kept");
+            assert_eq!(desc.MaxAnisotropy, 16);
+        }
+    }
+
+    #[test]
+    fn console_form_is_sanitized_too() {
+        let mut words = [0u32; 27];
+        words[6] = 99; // address U
+        words[7] = 0; // address V
+        words[8] = 7; // address W
+        words[9] = f32::NAN.to_bits();
+        words[10] = f32::INFINITY.to_bits();
+        words[11] = f32::NAN.to_bits();
+        words[13] = 9000; // anisotropy
+        words[16] = 1234; // compare
+        words[17] = f32::NAN.to_bits();
+        let desc = console(&words);
+        assert_eq!(desc.AddressU, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.AddressV, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.AddressW, D3D12_TEXTURE_ADDRESS_MODE(3));
+        assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC(8));
+        assert_eq!(desc.MinLOD, 0.0);
+        assert!(desc.MaxLOD >= desc.MinLOD && desc.MaxLOD.is_finite());
+        assert_eq!(desc.MipLODBias, 0.0);
+        assert_eq!(desc.BorderColor[0], 0.0);
+    }
 }

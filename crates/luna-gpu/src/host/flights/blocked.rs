@@ -248,10 +248,10 @@ mod blocked_tests {
         assert_eq!(blocked_by_steps(&[], &[], &steps), None);
         let steps = vec![Step::Run(Box::new(|| {}))];
         assert_eq!(blocked_by_steps(&[], &[], &steps), None);
-        assert_eq!(touches(W, 0x2000, 0x1000), false); // empty range
-        assert_eq!(touches(W, 0x2000, 0x3000), false); // just past
-        assert_eq!(touches(W, 0x0000, 0x1000), false); // just before
-        assert_eq!(touches(W, 0x1FFF, 0x2000), true);
+        assert!(!touches(W, 0x2000, 0x1000)); // empty range
+        assert!(!touches(W, 0x2000, 0x3000)); // just past
+        assert!(!touches(W, 0x0000, 0x1000)); // just before
+        assert!(touches(W, 0x1FFF, 0x2000));
     }
 
     #[test]

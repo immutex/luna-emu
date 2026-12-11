@@ -5,46 +5,32 @@
 //! A level here is a
 //! level count, as the title keeps them (more is finer; 0 none).
 
+#[cfg(not(feature = "diagnostics"))]
 use super::check::*;
-#[cfg(feature = "diagnostics")]
-use super::check::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::drawn::*;
-#[cfg(feature = "diagnostics")]
-use super::drawn::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::held::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::linger::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::lookup::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::objects::*;
-#[cfg(feature = "diagnostics")]
-use super::objects::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::queue::*;
-#[cfg(feature = "diagnostics")]
-use super::queue::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::registry::*;
-#[cfg(feature = "diagnostics")]
-use super::registry::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::reporting::*;
-#[cfg(feature = "diagnostics")]
-use super::reporting::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::shapes::*;
-use super::uploads::*;
-#[cfg(feature = "diagnostics")]
+#[cfg(not(feature = "diagnostics"))]
 use super::uploads::*;
 use super::*;
 
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

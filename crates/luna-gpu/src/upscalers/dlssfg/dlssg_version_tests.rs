@@ -1,20 +1,4 @@
-use super::avail::*;
-use super::camera::*;
-use super::consts::*;
-use super::dispatched::*;
-use super::feature::*;
-use super::generator::*;
-use super::giveup::*;
-use super::inputs::*;
-use super::lists::*;
-use super::pacing::*;
-use super::present::*;
-use super::presentings::*;
-use super::running::*;
-use super::streamline::*;
-use super::versions::*;
 use super::versions::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
-use super::view::*;
 
 /// A `VS_FIXEDFILEINFO` up to its file version.
 fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {

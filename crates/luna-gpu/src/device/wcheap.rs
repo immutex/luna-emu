@@ -1584,7 +1584,7 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         })
         .collect();
     if !top.is_empty() {
-        top.sort_by(|a, b| b.3.cmp(&a.3));
+        top.sort_by_key(|x| std::cmp::Reverse(x.3));
         let total = top.len();
         top.truncate(10);
         let rows: Vec<String> = top

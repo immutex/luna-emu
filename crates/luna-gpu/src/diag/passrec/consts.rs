@@ -1,15 +1,28 @@
+#[cfg(not(feature = "diagnostics"))]
 use super::after::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::alloc::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::before::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::config::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::constants::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::counts::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::frames::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::line::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::rows::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::saver::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::session::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::writer::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::*;
 
 /// Placed footprints start on 512 bytes.

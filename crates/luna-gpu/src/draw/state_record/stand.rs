@@ -623,17 +623,18 @@ mod shared_table_tests {
     const TITLE_NULL: u32 = 999;
 
     fn sample_built() -> Built {
-        let mut built = Built::default();
-        built.made = true;
-        built.count = 3;
-        built.words = vec![42, TITLE_NULL, 77];
-        built.at = vec![1, 2, 3];
-        built.entries = vec![
-            0 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
-            1 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
-            2 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
-        ];
-        built
+        Built {
+            made: true,
+            count: 3,
+            words: vec![42, TITLE_NULL, 77],
+            at: vec![1, 2, 3],
+            entries: vec![
+                (Lasts::List as u32) << LASTS_SHIFT,
+                1 | (Lasts::List as u32) << LASTS_SHIFT,
+                2 | (Lasts::List as u32) << LASTS_SHIFT,
+            ],
+            ..Default::default()
+        }
     }
 
     #[test]

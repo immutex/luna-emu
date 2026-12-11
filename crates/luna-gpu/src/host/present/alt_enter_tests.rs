@@ -1,4 +1,6 @@
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(test))]
+use luna_core::RwLockOrPoison as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};

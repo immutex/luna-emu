@@ -7,8 +7,6 @@ use super::counters::*;
 #[cfg(feature = "diagnostics")]
 use super::pool::*;
 #[cfg(feature = "diagnostics")]
-use super::record::*;
-#[cfg(feature = "diagnostics")]
 use super::registry::*;
 #[cfg(feature = "diagnostics")]
 use super::shown::*;
@@ -845,7 +843,7 @@ pub(super) fn find(bound: Option<u64>, index: u32, id: u32) -> Option<Found> {
             Some(Found {
                 top,
                 back,
-                with_id: builds.iter().filter(|b| at(*b).is_some()).count(),
+                with_id: builds.iter().filter(|b| at(b).is_some()).count(),
                 alike: builds.iter().filter_map(at).all(|other| other == d),
                 kept: builds.len(),
                 index,

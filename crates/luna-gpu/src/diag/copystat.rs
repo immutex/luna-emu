@@ -2,7 +2,9 @@
 //! ranges, how often, of what memory) and what limits their rate, logged
 //! with the frame-rate line.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

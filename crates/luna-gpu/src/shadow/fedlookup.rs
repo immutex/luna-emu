@@ -76,35 +76,6 @@ pub(super) fn fed_gpu_upload_enabled() -> bool {
     fed_direct_allowed()
 }
 
-#[cfg(test)]
-mod fed_gate_tests {
-    use super::fed_direct_from;
-
-    #[test]
-    fn fed_direct_is_on_by_default_only_on_native_windows_nvidia() {
-        // Native Windows NVIDIA: on unless turned off.
-        assert!(fed_direct_from(None, true));
-        assert!(fed_direct_from(Some("1"), true));
-        assert!(fed_direct_from(Some(""), true));
-        assert!(!fed_direct_from(Some("0"), true));
-        assert!(!fed_direct_from(Some(" 0 "), true));
-        // AMD, Linux/Proton: off unless turned on for a validation run.
-        assert!(!fed_direct_from(None, false));
-        assert!(!fed_direct_from(Some(""), false));
-        assert!(fed_direct_from(Some("1"), false));
-        assert!(fed_direct_from(Some(" 1 "), false));
-        assert!(!fed_direct_from(Some("0"), false));
-        // Existing switch words keep both directions.
-        assert!(fed_direct_from(Some("yes"), false));
-        assert!(fed_direct_from(Some(" ON "), false));
-        assert!(!fed_direct_from(Some("off"), true));
-        assert!(!fed_direct_from(Some("false"), true));
-        // Any other word leaves the host default.
-        assert!(fed_direct_from(Some("later"), true));
-        assert!(!fed_direct_from(Some("later"), false));
-    }
-}
-
 /// The fed heap's copy for the title buffer `[start, start + len)` of the
 /// graphics heap, made and filled if it is not yet (`crate::heapfeed`
 /// [`fill`](crate::heapfeed::fill)) as the copy of the heap's title buffer
@@ -265,4 +236,33 @@ pub(super) fn missed<M: std::ops::Deref<Target = Buffers>>(
         );
     }
     loose(address, end, len <= 1)
+}
+
+#[cfg(test)]
+mod fed_gate_tests {
+    use super::fed_direct_from;
+
+    #[test]
+    fn fed_direct_is_on_by_default_only_on_native_windows_nvidia() {
+        // Native Windows NVIDIA: on unless turned off.
+        assert!(fed_direct_from(None, true));
+        assert!(fed_direct_from(Some("1"), true));
+        assert!(fed_direct_from(Some(""), true));
+        assert!(!fed_direct_from(Some("0"), true));
+        assert!(!fed_direct_from(Some(" 0 "), true));
+        // AMD, Linux/Proton: off unless turned on for a validation run.
+        assert!(!fed_direct_from(None, false));
+        assert!(!fed_direct_from(Some(""), false));
+        assert!(fed_direct_from(Some("1"), false));
+        assert!(fed_direct_from(Some(" 1 "), false));
+        assert!(!fed_direct_from(Some("0"), false));
+        // Existing switch words keep both directions.
+        assert!(fed_direct_from(Some("yes"), false));
+        assert!(fed_direct_from(Some(" ON "), false));
+        assert!(!fed_direct_from(Some("off"), true));
+        assert!(!fed_direct_from(Some("false"), true));
+        // Any other word leaves the host default.
+        assert!(fed_direct_from(Some("later"), true));
+        assert!(!fed_direct_from(Some("later"), false));
+    }
 }

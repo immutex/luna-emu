@@ -1,20 +1,32 @@
+#[cfg(not(test))]
 use super::carried::*;
+#[cfg(not(test))]
 use super::carry::*;
 use super::consts::*;
 use super::counts::*;
+#[cfg(not(test))]
 use super::frameset::*;
+#[cfg(not(test))]
 use super::got::*;
+#[cfg(any(
+    all(not(test), not(feature = "diagnostics")),
+    all(not(test), feature = "diagnostics"),
+    all(test, feature = "diagnostics")
+))]
 use super::heap::*;
+#[cfg(not(test))]
 use super::kept::*;
 use super::live::*;
 use super::mine::*;
 use super::order::*;
 use super::ranged::*;
 use super::shared::*;
+#[cfg(not(test))]
 use super::staged::*;
 use super::sweep::*;
 use super::table::*;
 use super::takekept::*;
+#[cfg(not(test))]
 use super::taken::*;
 use super::*;
 

@@ -523,7 +523,11 @@ impl State {
         let (heap_key, host_heap) = if self.heaps[0] != 0 {
             let h = self.heaps[0];
             self.sync_heaps(list);
-            (h, crate::descriptor::heap(h as This).host()?)
+            let heap = crate::descriptor::heap(h as This);
+            if heap.samplers() {
+                return None;
+            }
+            (h, heap.host()?)
         } else {
             let (heap, _) = crate::descriptor::shader_slot(hint_gpu)?;
             if heap.samplers() {
@@ -581,6 +585,9 @@ impl State {
     /// (`crate::tablefill::noted`), taken at the title's call (stage 2 of
     /// deferred recording may run this after the thread's next fill).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        if slot as usize >= MAX_ROOT_SLOT {
+            return;
+        }
         let s = slot as usize;
         let same_root =
             matches!(self.roots_ref(compute).get(s), Some(Root::Table(prev)) if *prev == handle);
@@ -619,6 +626,14 @@ impl State {
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        if slot as usize >= MAX_ROOT_SLOT {
+            return;
+        }
+        let offset = offset as usize;
+        if offset >= MAX_ROOT_CONSTANTS {
+            return;
+        }
+        let values = &values[..values.len().min(MAX_ROOT_CONSTANTS - offset)];
         if matches!(
             self.roots_ref(compute).get(slot as usize),
             Some(Root::Table(_))
@@ -632,11 +647,11 @@ impl State {
             set(roots, slot, Root::Constants(Vec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
+            let end = offset + values.len();
             if c.len() < end {
                 c.resize(end, 0);
             }
-            c[offset as usize..end].copy_from_slice(values);
+            c[offset..end].copy_from_slice(values);
         }
     }
 

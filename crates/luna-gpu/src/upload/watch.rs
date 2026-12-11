@@ -17,8 +17,6 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use luna_core::LockOrPoison as _;
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 use luna_core::RwLockOrPoison as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,14 +47,14 @@ pub(crate) use ask::asked;
 pub(crate) use ask::{asked_any, writes_into, wrote};
 pub(crate) use guardops::{read_only_why, views_mapped};
 pub(crate) use guards::locks_state;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(feature = "diagnostics")]
 pub(crate) use guards::{ALIASES, LOCK_WAITS, MANY_VIEWS};
 #[cfg(feature = "diagnostics")]
 pub(crate) use handler::observe;
 pub(crate) use journal::kept;
 pub(crate) use opening::opening;
-#[cfg(any(feature = "diagnostics", test))]
-pub use remapping::{Reading, Remapping};
+#[cfg(feature = "diagnostics")]
+pub use remapping::Reading;
 pub use remapping::{
     title_memory_reading, title_memory_reading_now, title_memory_remapped, title_memory_remapping,
     title_memory_view_again,
@@ -65,8 +63,6 @@ pub(crate) use spans::{REMAPS, VIEW_CALLS};
 pub(crate) use viewshort::VIEWS_ALIVE;
 pub use viewshort::ViewShort;
 pub use viewshort::{title_memory_view_call, title_memory_view_cut, title_memory_view_short};
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) use writing::Writing;
 pub use writing::{kernel_write_begins, kernel_wrote};
 pub(crate) use writing::{our_write, writing};
 #[cfg(test)]

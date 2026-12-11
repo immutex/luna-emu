@@ -29,8 +29,6 @@
 
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 /// Who scheduled a refresh of a host copy.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -856,7 +854,7 @@ mod on {
         }
         // Per reservation, most refreshes first.
         let mut res: Vec<(usize, Res)> = res.into_iter().collect();
-        res.sort_by(|a, b| b.1.units.cmp(&a.1.units));
+        res.sort_by_key(|r| std::cmp::Reverse(r.1.units));
         let list = |words: &[&str], v: &[u64]| -> String {
             let parts: Vec<String> = words
                 .iter()

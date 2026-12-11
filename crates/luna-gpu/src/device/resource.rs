@@ -98,15 +98,23 @@ pub(crate) use committed::{create_at_address, create_committed, create_committed
 use desc::BUFFER;
 #[cfg(test)]
 use desc::KIB_64;
-#[cfg(any(test, feature = "diagnostics"))]
-pub(crate) use desc::{AllocationInfo, HeapDesc, HeapProperties, ResourceDesc};
+#[cfg(any(
+    all(test, not(feature = "diagnostics")),
+    all(not(test), feature = "diagnostics"),
+    all(test, feature = "diagnostics")
+))]
+pub(crate) use desc::ResourceDesc;
+#[cfg(test)]
+pub(crate) use desc::{AllocationInfo, HeapProperties};
 pub(crate) use desc::{element, pc_format, target_format, texture_layout};
+#[cfg(feature = "diagnostics")]
+pub(crate) use hosted::HOST_TEXTURES;
 #[cfg(test)]
 use hosted::host_bytes;
 #[cfg(feature = "diagnostics")]
 pub(crate) use hosted::host_copy_fed;
-#[cfg(any(test, feature = "diagnostics"))]
-pub(crate) use hosted::{HOST_TEXTURES, shape_of, texture_shape_with_planes};
+#[cfg(test)]
+pub(crate) use hosted::texture_shape_with_planes;
 pub(crate) use hosted::{
     buffer_bytes, host_copy, host_copy_made, host_resource, host_side, host_wrote, is_resource,
     note_host_written, placed_textures, subresource_total, texture_memory,

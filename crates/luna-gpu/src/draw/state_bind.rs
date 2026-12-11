@@ -412,9 +412,13 @@ impl State {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
-            if whole {
-                self.input_vertex = Some(vertex_key);
+            if !whole {
+                // A slot the layout reads has no host copy: drawing with
+                // a zero view faults at execution; drop like the index
+                // path below (the next draw asks again).
+                return false;
             }
+            self.input_vertex = Some(vertex_key);
         }
         if !index_stands {
             self.input_index = None;

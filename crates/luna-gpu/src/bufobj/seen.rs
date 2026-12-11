@@ -11,7 +11,9 @@
 //! creation chain), or, inside none, by its 64 KiB page and the ask's title
 //! return chain.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

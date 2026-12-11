@@ -12,7 +12,7 @@ use super::*;
 /// the model at the list's submission ([`Reads::check`]). Left out: asks
 /// that declare no size, asks of what the card writes (unordered views, a
 /// copy's destination), asks spanning a whole copy, and asks of more than
-/// [`reads::WIDEST`] bytes (a view of a pool, a frame heap or the heap
+/// [`slot::WIDEST`] bytes (a view of a pool, a frame heap or the heap
 /// itself that its stage reads a part of by an index: most of it is other
 /// lists' memory, some still being written), each counted. A range asked
 /// for twice in a list is its first asker's.
@@ -35,7 +35,7 @@ pub(crate) struct Reads {
 #[cfg(feature = "diagnostics")]
 pub(super) static READS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 #[cfg(feature = "diagnostics")]
-pub(crate) mod reads {
+pub(crate) mod slot {
     pub(crate) const RANGES: usize = 0;
     pub(crate) const BYTES: usize = 1;
     pub(crate) const DIFFER: usize = 2;
@@ -85,7 +85,7 @@ pub(super) static READS_BY: Mutex<Vec<(ReaderKey, (u64, u64))>> = Mutex::new(Vec
 
 /// The differing ranges said in full so far (their first address and
 /// bytes), and how many of each part of the heap since the last report
-/// ([`reads::SAID_MOST`]).
+/// ([`slot::SAID_MOST`]).
 #[cfg(feature = "diagnostics")]
 pub(super) type Said = (Vec<(usize, usize)>, Vec<(&'static str, u32)>);
 #[cfg(feature = "diagnostics")]
@@ -97,7 +97,7 @@ pub(super) static READS_SAID: Mutex<Said> = Mutex::new((Vec::new(), Vec::new()))
 pub(super) fn say(a: usize, b: usize, part: &'static str) -> bool {
     let mut said = READS_SAID.lock_or_poison();
     let (ranges, parts) = &mut *said;
-    if ranges.len() >= reads::SAID_IN_ALL || ranges.contains(&(a, b - a)) {
+    if ranges.len() >= slot::SAID_IN_ALL || ranges.contains(&(a, b - a)) {
         return false;
     }
     let at = match parts.iter().position(|(p, _)| *p == part) {
@@ -107,7 +107,7 @@ pub(super) fn say(a: usize, b: usize, part: &'static str) -> bool {
             parts.len() - 1
         }
     };
-    if parts[at].1 >= reads::SAID_MOST {
+    if parts[at].1 >= slot::SAID_MOST {
         return false;
     }
     parts[at].1 += 1;
@@ -126,16 +126,16 @@ impl Reads {
             ask.who(),
             Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole
         ) {
-            READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
+            READS[slot::KIND].fetch_add(1, Ordering::Relaxed);
             return;
         }
         let Some(declared) = ask.declared() else {
-            READS[reads::NO_SIZE].fetch_add(1, Ordering::Relaxed);
+            READS[slot::NO_SIZE].fetch_add(1, Ordering::Relaxed);
             return;
         };
         let len = len.min(declared);
-        if len > reads::WIDEST {
-            READS[reads::WIDE].fetch_add(1, Ordering::Relaxed);
+        if len > slot::WIDEST {
+            READS[slot::WIDE].fetch_add(1, Ordering::Relaxed);
             return;
         }
         if len != 0 && self.seen.insert((address, len)) {

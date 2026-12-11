@@ -1,20 +1,4 @@
-use super::counts::*;
-use super::detile::*;
-use super::handed::*;
-use super::handles::*;
-use super::images::*;
-use super::kept::*;
-use super::landed::*;
-use super::loaded::*;
-use super::notes::*;
-use super::objects::*;
-use super::ops::*;
-use super::pages::*;
 use super::plan::*;
-use super::records::*;
-use super::store::*;
-use super::trim::*;
-use super::types::*;
 use super::*;
 
 #[test]
@@ -30,7 +14,6 @@ fn upload_rows_keep_slice_order_and_exclude_padding() {
                 Depth: 2,
                 ..Default::default()
             },
-            ..Default::default()
         };
         let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
         for width in [31, 32, 49] {

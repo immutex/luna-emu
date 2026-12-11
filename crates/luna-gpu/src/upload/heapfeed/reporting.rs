@@ -17,7 +17,7 @@ use super::*;
 /// against the model, under the feed's lock (every announcement so far is
 /// in the model, and its copy goes ahead of the submission). A range that
 /// differs is counted by its reader ([`ReaderKey`]), followed ([`Follow`]),
-/// and the first [`super::reads::reads::SAID_MOST`] apart ones of each part since the
+/// and the first [`super::reads::slot::SAID_MOST`] apart ones of each part since the
 /// last report are said with
 /// the list's submission, the runs of differing bytes, and sixteen bytes of
 /// both from the first that differs.
@@ -54,18 +54,18 @@ pub(super) fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         }
         let pieces: OutsidePieces = crate::regions::gaps(from, to, cards_own.as_slice()).collect();
         if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
-            add(super::reads::reads::OWN, 1);
+            add(super::reads::slot::OWN, 1);
         }
         for (a, b) in pieces {
             now.resize(b - a, 0);
             if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
                 && !crate::host::read_title(a as *const u8, &mut now)
             {
-                add(super::reads::reads::UNREAD, 1);
+                add(super::reads::slot::UNREAD, 1);
                 continue;
             }
-            add(super::reads::reads::RANGES, 1);
-            add(super::reads::reads::BYTES, (b - a) as u64);
+            add(super::reads::slot::RANGES, 1);
+            add(super::reads::slot::BYTES, (b - a) as u64);
             let went = &model[a - heap.start..b - heap.start];
             if now.as_slice() == went {
                 continue;
@@ -105,10 +105,10 @@ pub(super) fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
                     .find(|r| (r.from..r.to).contains(&a))
                     .map_or("elsewhere in the heap", |r| r.name)
             };
-            add(super::reads::reads::DIFFER, 1);
-            add(super::reads::reads::DIFFER_BYTES, differing);
+            add(super::reads::slot::DIFFER, 1);
+            add(super::reads::slot::DIFFER_BYTES, differing);
             add(
-                super::reads::reads::DIFFER_TRANSIENT,
+                super::reads::slot::DIFFER_TRANSIENT,
                 u64::from(in_transient),
             );
             {
@@ -194,7 +194,7 @@ pub(crate) fn report(frames: f64) {
         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock_or_poison());
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
-    let (named, rest) = by.split_at(by.len().min(super::reads::reads::READERS_SAID));
+    let (named, rest) = by.split_at(by.len().min(super::reads::slot::READERS_SAID));
     let mut readers: Vec<String> = named
         .iter()
         .map(
@@ -227,20 +227,20 @@ pub(crate) fn report(frames: f64) {
          no size, {:.1} of what the card writes or of a whole copy, {:.1} wider than {} bytes, {:.2} ranges cut for the \
          card's own memory, {:.2} not readable; differing since the last line, by reader (ranges, not per frame): [{}]; \
          said in full since the start {} (at most {} apart ones of each part between two lines)",
-        r[super::reads::reads::RANGES],
-        r[super::reads::reads::BYTES] / 1e6,
-        r[super::reads::reads::DIFFER],
-        r[super::reads::reads::DIFFER_BYTES],
-        r[super::reads::reads::DIFFER_TRANSIENT],
-        r[super::reads::reads::NO_SIZE],
-        r[super::reads::reads::KIND],
-        r[super::reads::reads::WIDE],
-        super::reads::reads::WIDEST,
-        r[super::reads::reads::OWN],
-        r[super::reads::reads::UNREAD],
+        r[super::reads::slot::RANGES],
+        r[super::reads::slot::BYTES] / 1e6,
+        r[super::reads::slot::DIFFER],
+        r[super::reads::slot::DIFFER_BYTES],
+        r[super::reads::slot::DIFFER_TRANSIENT],
+        r[super::reads::slot::NO_SIZE],
+        r[super::reads::slot::KIND],
+        r[super::reads::slot::WIDE],
+        super::reads::slot::WIDEST,
+        r[super::reads::slot::OWN],
+        r[super::reads::slot::UNREAD],
         readers.join(", "),
         READS_SAID.lock_or_poison().0.len(),
-        super::reads::reads::SAID_MOST,
+        super::reads::slot::SAID_MOST,
     );
     READS_SAID.lock_or_poison().1.clear();
     let settled = std::mem::take(&mut *SETTLED.lock_or_poison());

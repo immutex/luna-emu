@@ -16,7 +16,7 @@
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
 #[cfg(feature = "diagnostics")]
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

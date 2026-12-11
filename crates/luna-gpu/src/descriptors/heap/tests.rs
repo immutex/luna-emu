@@ -1,20 +1,37 @@
+#[cfg(not(test))]
 use super::dropheap::*;
+#[cfg(not(test))]
 use super::ended::*;
+#[cfg(not(test))]
 use super::heapimpl::*;
+#[cfg(not(test))]
 use super::hostcell::*;
+#[cfg(not(test))]
 use super::named::*;
+#[cfg(not(test))]
 use super::placedrec::*;
+#[cfg(not(test))]
 use super::record::*;
+#[cfg(not(test))]
 use super::records::*;
+#[cfg(not(test))]
 use super::rtv::*;
+#[cfg(not(test))]
 use super::shaderheaps::*;
+#[cfg(not(test))]
 use super::stripes::*;
+#[cfg(not(test))]
 use super::tagged::*;
+#[cfg(not(test))]
 use super::viewimpl2::*;
+#[cfg(not(test))]
 use super::viewsimpl::*;
+#[cfg(not(test))]
 use super::viewsmeta::*;
+#[cfg(not(test))]
 use super::viewtypes::*;
 use super::waiting::*;
+#[cfg(not(test))]
 use super::wordsfor::*;
 use super::{
     ENDED_LOG, SHAPES, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of,
@@ -88,7 +105,7 @@ fn a_failed_make_retries_and_replays_pending_writes() {
     assert_eq!(pending, [3, 7], "queued writes survive the rest too");
     let second = super::make_or_retry(&cell, &mut pending, 1100, |pending| {
         attempts.set(attempts.get() + 1);
-        Some(pending.drain(..).collect())
+        Some(std::mem::take(pending))
     });
     assert_eq!(
         second,
@@ -223,7 +240,9 @@ fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
 
 #[test]
 fn raw_slot_matches_staged_record_and_view_helpers() {
-    use super::{RawSlot, View, record, staged_record, view};
+    #[cfg(not(test))]
+    use super::record;
+    use super::{RawSlot, View, staged_record, view};
     let mut buf = [0u32; 8];
     let handle = buf.as_mut_ptr() as u64;
     // Empty/untagged slot yields None for both staged_record and view.

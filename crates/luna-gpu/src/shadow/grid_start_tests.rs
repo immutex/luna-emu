@@ -6,7 +6,7 @@ const LINE: u64 = 1 << 16;
 /// buffer from `from`, and inside the copy.
 fn on_grid(offset: u64, element: u64, from: u64) -> bool {
     let at = LEAD + offset;
-    from != LEAD && from % LINE == 0 && from <= at && (at - from) % element == 0
+    from != LEAD && from.is_multiple_of(LINE) && from <= at && (at - from).is_multiple_of(element)
 }
 
 /// The two views two play runs left null: 12-byte elements in the

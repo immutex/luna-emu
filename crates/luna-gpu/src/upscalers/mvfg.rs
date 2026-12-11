@@ -559,8 +559,15 @@ impl Context {
         let first = shared.next.fetch_add(count as u32, Relaxed);
         let srv =
             |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+                // A typed resource is viewed in its own format; the
+                // read-through format is for typeless copies only.
+                // SAFETY: a live resource.
+                let own = unsafe { resource.GetDesc() }.Format;
+                let own_u = own.0 as u32;
+                let typeless = crate::resource::family(own_u) == own_u
+                    && crate::resource::family(own_u + 1) == own_u;
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: read_format(format),
+                    Format: if typeless { read_format(format) } else { own },
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -762,18 +769,27 @@ pub(crate) fn interface(
     };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
-    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: read_format(format),
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV {
-                MostDetailedMip: 0,
-                MipLevels: 1,
-                ..Default::default()
+    // A typed picture is viewed in its own format; the read-through
+    // format is for typeless copies only.
+    let srv_of = |own: DXGI_FORMAT| {
+        let own_u = own.0 as u32;
+        let typeless =
+            crate::resource::family(own_u) == own_u && crate::resource::family(own_u + 1) == own_u;
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: if typeless { read_format(format) } else { own },
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
             },
-        },
+        }
     };
+    let srv_picture = srv_of(a.Format);
+    let srv_hudless = srv_of(b.Format);
     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: write_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -792,8 +808,8 @@ pub(crate) fn interface(
         };
         // SAFETY: live resources and slots of our heap.
         unsafe {
-            device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
-            device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
+            device.CreateShaderResourceView(picture, Some(&srv_picture), cpu(0));
+            device.CreateShaderResourceView(hudless, Some(&srv_hudless), cpu(1));
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE {

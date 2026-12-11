@@ -37,8 +37,6 @@
 //! with the title's callers of the event that made the range final.
 
 use luna_core::LockOrPoison as _;
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 use luna_core::RwLockOrPoison as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{

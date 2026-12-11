@@ -29,7 +29,9 @@
 //! (its first kill is of the pixels of each 2 x 2 quad whose float, of the
 //! four at byte 16 of the buffer view at s1+0, is below 1).
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -169,7 +171,9 @@ pub(crate) fn say_pick(program: &str, table: u64, offset: u32, slot: u32, holds:
 /// they are all 1 or more again.
 pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
     let bits = values.map(f32::to_bits);
-    let below = values.iter().any(|v| !(*v >= 1.0));
+    let below = values
+        .iter()
+        .any(|v| matches!(v.partial_cmp(&1.0), None | Some(std::cmp::Ordering::Less)));
     let mut said = FLOATS.lock_or_poison();
     let said = said.get_or_insert_with(HashMap::new);
     let changed = match (below, said.get(&table)) {

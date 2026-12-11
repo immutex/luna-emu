@@ -523,7 +523,7 @@ mod tests {
             out.extend([0u8; 6]); // wLength, wValueLength, wType
             for text in [key, value] {
                 out.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
-                while out.len() % 4 != 0 {
+                while !out.len().is_multiple_of(4) {
                     out.push(0);
                 }
             }

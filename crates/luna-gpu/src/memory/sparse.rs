@@ -1083,6 +1083,6 @@ mod tests {
     fn idle_timeout_shortens_under_vram_pressure() {
         assert_eq!(idle_timeout_us(false), IDLE_US);
         assert_eq!(idle_timeout_us(true), IDLE_PRESSURE_US);
-        assert!(IDLE_PRESSURE_US < IDLE_US);
+        const { assert!(IDLE_PRESSURE_US < IDLE_US) };
     }
 }

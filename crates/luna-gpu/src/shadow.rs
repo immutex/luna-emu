@@ -44,8 +44,6 @@
 //! indexed heaps keep what their first use copied.
 
 use luna_core::LockOrPoison as _;
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 use luna_core::RwLockOrPoison as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -112,7 +110,7 @@ pub(crate) use idle::{let_go_idle, memory_line};
 pub(crate) use livestats::owned_copies;
 #[cfg(feature = "diagnostics")]
 pub(crate) use livestats::owned_in;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(feature = "diagnostics")]
 pub(crate) use livestats::{taken_copies, uploaded_copies};
 #[cfg(feature = "diagnostics")]
 pub(crate) use lookup1::extent;

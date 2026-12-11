@@ -27,7 +27,9 @@
 //! Addresses are raw; the log's "image mapped base=..." lines turn them into
 //! offsets in the title's image.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 

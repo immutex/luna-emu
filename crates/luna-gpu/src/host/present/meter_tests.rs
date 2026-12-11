@@ -149,7 +149,7 @@ const ALONE: &str = "LARP_METER_TEST_ALONE";
 /// fails, so that isolation is never skipped.
 fn alone(name: &str, body: impl FnOnce()) {
     match std::env::var(ALONE) {
-        Ok(of) if of == name => return body(),
+        Ok(of) if of == name => body(),
         Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
         Err(_) => start_alone(name),
     }

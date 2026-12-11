@@ -168,21 +168,21 @@ pub(crate) use carried::{carried_bytes, quick};
 pub(crate) use carry::carry;
 #[cfg(feature = "diagnostics")]
 pub(crate) use counts::line;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(all(test, feature = "diagnostics"))]
 pub(crate) use frameset::FrameSet;
 pub(crate) use got::{Got, find, find_named, take};
 pub(crate) use heap::{RegionUsage, numbered, region_in, region_usage, use_region};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(crate) use kept::Kept;
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) use live::{Answer, Resolved, met_since};
+#[cfg(feature = "diagnostics")]
+pub(crate) use live::met_since;
 pub(crate) use live::{Live, changed, changes_in, moved, seq};
 pub(crate) use mine::{forgot, of_nothing};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(all(test, feature = "diagnostics"))]
 pub(crate) use order::Framed;
 pub(crate) use order::{order_passed, order_serial};
 pub(crate) use ranged::left;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(crate) use staged::Staged;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};

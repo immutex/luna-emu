@@ -10,7 +10,7 @@
 //! the written one (`crate::texture::alias`).
 
 #[cfg(feature = "diagnostics")]
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

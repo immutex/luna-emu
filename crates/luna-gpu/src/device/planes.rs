@@ -432,6 +432,22 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    // A typed plane is viewed in its own format (the caller's is for
+    // typeless planes); a shader-resource-denying plane has no view.
+    // SAFETY: a live resource.
+    let plane_desc = unsafe { plane.GetDesc() };
+    if plane_desc.Flags.0
+        & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0
+        != 0
+    {
+        return false;
+    }
+    let viewed =
+        if crate::resource::family(plane_desc.Format.0 as u32) != plane_desc.Format.0 as u32 {
+            plane_desc.Format
+        } else {
+            viewed
+        };
     let Some(pass) = pass(&host.device) else {
         return false;
     };

@@ -16,8 +16,6 @@
 //!
 //! In a build without diagnostics the functions are empty.
 
-#[cfg(feature = "diagnostics")]
-use luna_core::LockOrPoison as _;
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
 
 #[cfg(feature = "diagnostics")]

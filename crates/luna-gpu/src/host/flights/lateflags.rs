@@ -36,31 +36,6 @@ pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: 
     write_only_by(&snap.1, owner, from, to)
 }
 
-#[cfg(test)]
-mod air_snapshot_tests {
-    use super::write_only_by;
-
-    #[test]
-    fn only_the_owners_writes_may_overlap() {
-        let by_copy = [
-            (7usize, 0x1000, 0x2000),
-            (7, 0x3000, 0x4000),
-            (9, 0x1800, 0x2800),
-        ];
-        // No overlap: vacuously only this copy's.
-        assert!(write_only_by(&by_copy, 7, 0x5000, 0x6000));
-        assert!(write_only_by(&[], 7, 0x1000, 0x2000));
-        // Overlapping only its own ranges.
-        assert!(write_only_by(&by_copy, 7, 0x3000, 0x4000));
-        assert!(write_only_by(&by_copy, 7, 0x2800, 0x3000)); // touches at edges only
-        // Another copy's range overlaps.
-        assert!(!write_only_by(&by_copy, 7, 0x1800, 0x1900));
-        assert!(!write_only_by(&by_copy, 9, 0x1000, 0x2000));
-        // A read-back (owner 0) is another's write.
-        assert!(!write_only_by(&[(0usize, 0, 0x100)], 7, 0, 0x100));
-    }
-}
-
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
 /// constant buffer view in the list's scratch memory) that reads bytes a
 /// flight's shaders write is done on the card instead of settling the
@@ -196,4 +171,29 @@ pub(crate) fn copy_late() -> bool {
 /// to the card while only copies in the card's memory were.
 pub(crate) fn refresh_late() -> bool {
     late()
+}
+
+#[cfg(test)]
+mod air_snapshot_tests {
+    use super::write_only_by;
+
+    #[test]
+    fn only_the_owners_writes_may_overlap() {
+        let by_copy = [
+            (7usize, 0x1000, 0x2000),
+            (7, 0x3000, 0x4000),
+            (9, 0x1800, 0x2800),
+        ];
+        // No overlap: vacuously only this copy's.
+        assert!(write_only_by(&by_copy, 7, 0x5000, 0x6000));
+        assert!(write_only_by(&[], 7, 0x1000, 0x2000));
+        // Overlapping only its own ranges.
+        assert!(write_only_by(&by_copy, 7, 0x3000, 0x4000));
+        assert!(write_only_by(&by_copy, 7, 0x2800, 0x3000)); // touches at edges only
+        // Another copy's range overlaps.
+        assert!(!write_only_by(&by_copy, 7, 0x1800, 0x1900));
+        assert!(!write_only_by(&by_copy, 9, 0x1000, 0x2000));
+        // A read-back (owner 0) is another's write.
+        assert!(!write_only_by(&[(0usize, 0, 0x100)], 7, 0, 0x100));
+    }
 }

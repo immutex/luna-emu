@@ -1,5 +1,21 @@
 use super::*;
 
+/// The once-per-frame whole-heap pass gate (see [`State::heap_buffers`]):
+/// claimed and completed stamps and the serializing lock, hoisted so
+/// siblings can wait on completion (`wait_heap_pass`).
+static CLAIMED: AtomicU64 = AtomicU64::new(0);
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Siblings whose bind needs this frame's pass wait here (bounded) for
+/// its completion stamp instead of recording the strides root against
+/// descriptors the winner is still mirroring.
+static HEAP_DONE: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+static HEAP_DONE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Far above any legitimate pass (ms to ~0.1 s) yet finite: on expiry the
+/// bind proceeds as before the gate existed, never a new hang.
+const HEAP_PASS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Publish the stamp after recording all descriptor updates and refresh requests.
 /// A saturating stamp: `saturating_add(1)` gives both `u64::MAX - 1` and
 /// `u64::MAX` the stamp `u64::MAX`, which is admitted once.
@@ -39,7 +55,73 @@ impl<'a> HeapPass<'a> {
     }
 
     fn finish(self) {
+        // Publish first, notify second: a waiter either is already asleep
+        // (and is woken) or rechecks under the lock and sees the stamp.
         self.completed.fetch_max(self.stamp, Ordering::Release);
+        if HEAP_DONE_WAITERS.load(Ordering::SeqCst) != 0 {
+            let _held = HEAP_DONE.0.lock_or_poison();
+            HEAP_DONE.1.notify_all();
+        }
+    }
+}
+
+/// One sibling waiting in [`wait_heap_pass`]: counted so `finish` can skip
+/// the lock entirely when nobody waits (the `DoneWaiter` pattern in
+/// `pipeline::make::done`).
+struct HeapWaiter;
+
+impl HeapWaiter {
+    fn enter() -> Self {
+        HEAP_DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for HeapWaiter {
+    fn drop(&mut self) {
+        HEAP_DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits (bounded by `budget`) until `completed` reaches `stamp`: a bind
+/// about to record the strides root while this frame's pass is in flight
+/// must not read descriptors still being mirrored. Returns at once when
+/// the device is gone (the bind path handles removal from there) and on
+/// expiry, degrading to the pre-gate behavior for that frame.
+fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration) {
+    if completed.load(Ordering::Acquire) >= stamp {
+        return;
+    }
+    let _waiter = HeapWaiter::enter();
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if completed.load(Ordering::Acquire) >= stamp {
+            return;
+        }
+        if crate::descriptor::host::device_removed().is_some() {
+            return;
+        }
+        let rest = deadline.saturating_duration_since(std::time::Instant::now());
+        if rest.is_zero() {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    claimed = CLAIMED.load(Ordering::Relaxed),
+                    done = completed.load(Ordering::Relaxed),
+                    stamp,
+                    "draw: heap pass wait timed out (recording proceeds; the race it guards reopens for this frame)"
+                );
+            }
+            return;
+        }
+        let held = HEAP_DONE.0.lock_or_poison();
+        if completed.load(Ordering::Acquire) >= stamp {
+            return;
+        }
+        let _ = HEAP_DONE
+            .1
+            .wait_timeout(held, rest.min(std::time::Duration::from_millis(16)))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -107,16 +189,19 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static CLAIMED: AtomicU64 = AtomicU64::new(0);
-        static COMPLETED: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if CLAIMED.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        let stamp = frame.saturating_add(1);
+        if CLAIMED.load(Ordering::Acquire) >= stamp {
+            // This frame's pass is claimed by a sibling and may still be
+            // mirroring: wait (bounded) for its completion stamp before
+            // recording the strides root against its live writes.
+            wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies; the stamp publishes only after.
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
+            wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -824,9 +909,9 @@ impl State {
         };
         crate::passrec::before(
             list,
-            p,
+            &p,
             what,
-            || self.record_views(p, compute),
+            || self.record_views(&p, compute),
             targets,
             depth,
         )
@@ -966,6 +1051,45 @@ mod heap_pass_tests {
         pass.finish();
         assert_eq!(completed.load(Ordering::Acquire), 1);
         assert!(HeapPass::begin(&claimed, &completed, &lock, 0).is_none());
+    }
+
+    #[test]
+    fn heap_pass_sibling_waits_for_completion() {
+        use luna_core::LockOrPoison as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let completed = Arc::new(AtomicU64::new(0));
+        let waiting = Arc::clone(&completed);
+        let handle = std::thread::spawn(move || {
+            super::wait_heap_pass(&waiting, 7, Duration::from_secs(5));
+        });
+        // Let the waiter register, then publish as `HeapPass::finish` does.
+        while super::HEAP_DONE_WAITERS.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        completed.fetch_max(7, Ordering::Release);
+        {
+            let _held = super::HEAP_DONE.0.lock_or_poison();
+            super::HEAP_DONE.1.notify_all();
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn heap_pass_wait_is_immediate_when_settled_and_bounded_when_pending() {
+        use std::time::{Duration, Instant};
+
+        let completed = AtomicU64::new(7);
+        let started = Instant::now();
+        super::wait_heap_pass(&completed, 7, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        let pending = AtomicU64::new(0);
+        let started = Instant::now();
+        super::wait_heap_pass(&pending, 7, Duration::from_millis(30));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

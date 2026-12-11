@@ -1,21 +1,5 @@
 use super::Duration;
-use super::avail::*;
-use super::camera::*;
-use super::consts::*;
-use super::dispatched::*;
-use super::feature::*;
-use super::generator::*;
-use super::giveup::*;
-use super::inputs::*;
-use super::lists::*;
-use super::pacing::*;
 use super::pacing::{anchor_wait_cap, clamp_step};
-use super::present::*;
-use super::presentings::*;
-use super::running::*;
-use super::streamline::*;
-use super::versions::*;
-use super::view::*;
 
 #[test]
 fn clamp_step_bounds_low_fps_and_spikes() {

@@ -1975,7 +1975,7 @@ mod tests {
             let c = if v.is_finite() { v } else { 0.0 };
             safe_log2(0.003105052_f32 + c)
         };
-        assert!((sanitize_lut_input(0.5_f32) - (0.503105052_f32).log2()).abs() < 1e-6);
+        assert!((sanitize_lut_input(0.5_f32) - (0.50310504_f32).log2()).abs() < 1e-6);
         assert!((sanitize_lut_input(-0.001_f32) - (0.002105052_f32).log2()).abs() < 1e-6);
         assert_eq!(sanitize_lut_input(0.0_f32), 0.003105052_f32.log2());
         assert_eq!(sanitize_lut_input(-0.0_f32), 0.003105052_f32.log2());

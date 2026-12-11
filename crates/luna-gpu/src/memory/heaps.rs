@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(heap_size_for(Kind::Card, 10 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::Card, 8 << 30), LOW_VRAM_CARD_HEAP);
         assert_eq!(heap_size_for(Kind::Card, 6 << 30), LOW_VRAM_CARD_HEAP);
-        assert!(LOW_VRAM_CARD_HEAP >= MOST * 2);
+        const { assert!(LOW_VRAM_CARD_HEAP >= MOST * 2) };
         assert_eq!(heap_size_for(Kind::Upload, 6 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), MOST);
         assert_eq!(heap_size_for(Kind::Shared, 6 << 30), MOST);

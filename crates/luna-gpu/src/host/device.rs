@@ -1266,19 +1266,19 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
         "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
          16368 MB of its own memory, budget not given by the system"
     );
+}
 
-    #[test]
-    fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
-        for is_amd in [false, true] {
-            for wine in [false, true] {
-                for missing_barycentrics in [false, true] {
-                    let expected = is_amd && !wine && missing_barycentrics;
-                    assert_eq!(
-                        ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
-                        expected,
-                        "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
-                    );
-                }
+#[test]
+fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
+    for is_amd in [false, true] {
+        for wine in [false, true] {
+            for missing_barycentrics in [false, true] {
+                let expected = is_amd && !wine && missing_barycentrics;
+                assert_eq!(
+                    ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
+                    expected,
+                    "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
+                );
             }
         }
     }

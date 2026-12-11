@@ -1,6 +1,7 @@
 //! Integration and regression tests for host execution, switches, PIX scopes, and fault diagnostics.
 
 use super::*;
+#[cfg(not(test))]
 use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 
 #[cfg(test)]

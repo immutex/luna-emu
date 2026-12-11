@@ -1818,8 +1818,13 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| {
+            p.stages
+                .iter()
+                .find(|s| std::ptr::eq(s.translated(), t))
+                .map(|s| s.shader.hash.to_string())
+        })
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -1994,8 +1999,18 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     }
 }
 
+/// Root slots at or past this are the title's error, not allocations to
+/// make: no root signature names one, and growing for it would allocate
+/// unboundedly on a recording thread.
+pub(super) const MAX_ROOT_SLOT: usize = 64;
+/// Root constants past this many dwords are dropped likewise.
+pub(super) const MAX_ROOT_CONSTANTS: usize = 1024;
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
+    if slot >= MAX_ROOT_SLOT {
+        return;
+    }
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
@@ -2236,7 +2251,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then(|| &*p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]

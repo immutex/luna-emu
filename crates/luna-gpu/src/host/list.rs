@@ -254,7 +254,7 @@ mod uses;
 
 pub(super) use batch::Batch;
 #[cfg(feature = "diagnostics")]
-pub(super) use batch::{Gathered, WIDE_REFRESH};
+pub(super) use batch::WIDE_REFRESH;
 pub(crate) use cardwork::{
     CARD_COMPARE_WIDE, CARD_FETCH, CARD_PASSES, CARD_WORK, CardInflight, CardPlan, CardRange,
     CardWork, INFLIGHT_FETCH_BYTES, INFLIGHT_NONE, INFLIGHT_SLOT, Step, StepFrom,

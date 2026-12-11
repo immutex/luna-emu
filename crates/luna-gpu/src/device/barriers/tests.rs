@@ -470,7 +470,7 @@ fn warp_debug_layer_names_fused_discard_scope() {
     unsafe {
         let mut debug: Option<ID3D12Debug> = None;
         let layer = D3D12GetDebugInterface(&mut debug);
-        let Some(layer) = (layer.is_ok()).then(|| debug).flatten() else {
+        let Some(layer) = (layer.is_ok()).then_some(debug).flatten() else {
             eprintln!("debug layer unavailable: skipped");
             return;
         };

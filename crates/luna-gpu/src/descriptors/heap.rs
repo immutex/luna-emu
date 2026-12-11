@@ -45,11 +45,11 @@ mod waiting;
 mod wordsfor;
 
 pub(crate) use dropheap::increment_size;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use ended::{ENDED_LOG, ended_from, log_ended};
 pub(crate) use ended::{ended_count, ended_in, entry_at, forget, sweep_stale_kept};
 pub(crate) use heapimpl::{Heap, heap, live_host_heap, live_kind};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use hostcell::{HostCell, make_or_retry};
 use named::view_at;
 #[cfg(feature = "diagnostics")]
@@ -62,14 +62,13 @@ pub(crate) use record::{RawSlot, Record, staged_record};
 pub(crate) use record::{create_cbv, create_placed_srv, create_srv, create_uav};
 #[cfg(feature = "diagnostics")]
 pub(crate) use records::{
-    EVENT_WRITES, EVENT_WRITES_WAITED, LINGER_REFUSED, READS_RETRIED, RECORDS, REMADE, REMADE_KEPT,
-    records_line,
+    EVENT_WRITES, EVENT_WRITES_WAITED, LINGER_REFUSED, RECORDS, REMADE, REMADE_KEPT, records_line,
 };
 pub(crate) use rtv::RtvRecord;
 pub(crate) use rtv::{create_dsv, create_rtv};
 pub use shaderheaps::view_slot_freed;
 pub use shaderheaps::view_slot_freeing;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use shaderheaps::{SAMPLERS, SHADER_VISIBLE};
 pub(crate) use shaderheaps::{
     mirror_now, release_dynamic, remake, shader_slot, structure_address, structure_view_at,
@@ -77,12 +76,10 @@ pub(crate) use shaderheaps::{
 };
 #[cfg(test)]
 pub(crate) use shaderheaps::{test_mirrored_view_heap, test_view_heap};
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) use stripes::Writing;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use stripes::{READ_SPINS, read_words};
 pub(crate) use stripes::{read_record, writing};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use tagged::FUNCTIONS;
 pub(crate) use tagged::create_heap;
 pub(crate) use tagged::{dsv_record, rtv_record};
@@ -91,13 +88,13 @@ pub(crate) use viewsmeta::fill_line;
 #[cfg(feature = "diagnostics")]
 pub(crate) use viewsmeta::shapes_line;
 use viewsmeta::{KIND_SHIFT, MIP, PLACED, VIEW_TAG, Views};
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use viewsmeta::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
 pub(crate) use viewtypes::View;
 #[cfg(feature = "diagnostics")]
 pub(crate) use waiting::makings_line;
 use waiting::wait_for;
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 use waiting::write_record;
 #[cfg(feature = "diagnostics")]
 pub(crate) use waiting::{

@@ -1,32 +1,8 @@
 use super::check::*;
-#[cfg(feature = "diagnostics")]
-use super::check::*;
 use super::drawn::*;
-#[cfg(feature = "diagnostics")]
-use super::drawn::*;
-#[cfg(feature = "diagnostics")]
-use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
-#[cfg(feature = "diagnostics")]
-use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::mips::*;
 use super::queue::*;
-#[cfg(feature = "diagnostics")]
-use super::queue::*;
-#[cfg(feature = "diagnostics")]
-use super::registry::*;
-use super::reporting::*;
-#[cfg(feature = "diagnostics")]
 use super::reporting::*;
 use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::uploads::*;
 use super::*;
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,

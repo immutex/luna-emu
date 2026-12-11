@@ -1,21 +1,6 @@
-use super::avail::*;
-use super::camera::*;
 use super::consts::FAILURES_TO_GIVE_UP;
-use super::consts::*;
-use super::dispatched::*;
-use super::feature::*;
 use super::generator::*;
-use super::giveup::*;
 use super::giveup::{failures_in_a_row, give_up_line, gives_up, to_try};
-use super::inputs::*;
-use super::lists::*;
-use super::pacing::*;
-use super::present::*;
-use super::presentings::*;
-use super::running::*;
-use super::streamline::*;
-use super::versions::*;
-use super::view::*;
 
 #[test]
 fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {

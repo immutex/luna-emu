@@ -1,54 +1,14 @@
 #[cfg(feature = "diagnostics")]
 use super::drawn::*;
 #[cfg(feature = "diagnostics")]
-use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
-#[cfg(feature = "diagnostics")]
-use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::mips::*;
-#[cfg(feature = "diagnostics")]
-use super::objects::*;
-#[cfg(feature = "diagnostics")]
-use super::queue::*;
-#[cfg(feature = "diagnostics")]
 use super::registry::*;
 #[cfg(feature = "diagnostics")]
 use super::reporting::*;
 #[cfg(feature = "diagnostics")]
 use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::uploads::*;
 #[cfg(feature = "diagnostics")]
 use super::*;
 
-#[cfg(feature = "diagnostics")]
-use super::drawn::*;
-#[cfg(feature = "diagnostics")]
-use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
-#[cfg(feature = "diagnostics")]
-use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::mips::*;
-#[cfg(feature = "diagnostics")]
-use super::objects::*;
-#[cfg(feature = "diagnostics")]
-use super::queue::*;
-#[cfg(feature = "diagnostics")]
-use super::registry::*;
-#[cfg(feature = "diagnostics")]
-use super::reporting::*;
-#[cfg(feature = "diagnostics")]
-use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::uploads::*;
 /// Diagnostics builds check: the bytes of every entry are hashed at its
 /// upload and again, round robin, at the first drain of each frame.
 pub(super) const fn check_on() -> bool {

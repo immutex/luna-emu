@@ -11,7 +11,9 @@
 //! write it through unordered access, per frame; when each began (by
 //! frame, to set beside saved frames); reads before any write.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 

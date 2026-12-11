@@ -247,7 +247,19 @@ pub(crate) fn record_plane_pass(
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
     // typeless one floats, read as R32_FLOAT (41). The depth view names
     // the depth-stencil format of the texture's family (44: 45, 19: 20).
-    let steps = twin.Format.0 == 53;
+    // The twin is viewed as R16_UINT (steps) or R32_FLOAT; any other twin
+    // format, or one denying shader resources, has no view to make.
+    let steps = match twin.Format.0 {
+        53 => true,
+        39 => false,
+        _ => return,
+    };
+    if twin.Flags.0
+        & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0
+        != 0
+    {
+        return;
+    }
     let format = DXGI_FORMAT(match of.Format.0 {
         44 => 45,
         19 => 20,
@@ -256,8 +268,10 @@ pub(crate) fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    let slices = u32::from(of.DepthOrArraySize);
-    let mips = u32::from(of.MipLevels);
+    // The loop bounds are the smaller of the depth's and the plane's own
+    // shapes (twins are made alike; never view past the plane).
+    let slices = u32::from(of.DepthOrArraySize).min(u32::from(twin.DepthOrArraySize).max(1));
+    let mips = u32::from(of.MipLevels).min(u32::from(twin.MipLevels).max(1));
     if slices == 0 || mips == 0 {
         return;
     }

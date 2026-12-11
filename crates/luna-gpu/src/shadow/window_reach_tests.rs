@@ -35,8 +35,8 @@ fn an_empty_ask_still_reads_a_byte() {
 #[test]
 fn a_view_beside_a_taken_buffer_does_not_reach_it() {
     const BASE: u64 = 0x7e00_0000_0000;
-    let (window, window_end) = (BASE + 0x15cc0_0000, BASE + 0x15cc0_0000 + 0x40_0000);
-    let taken = BASE + 0x15cc2_b980;
+    let (window, window_end) = (BASE + 0x0001_5cc0_0000, BASE + 0x0001_5cc0_0000 + 0x40_0000);
+    let taken = BASE + 0x0001_5cc2_b980;
     assert!(take(taken as usize, 0x158));
     // The window as a whole meets the taken buffer.
     assert!(touches_taken(
@@ -44,7 +44,7 @@ fn a_view_beside_a_taken_buffer_does_not_reach_it() {
         (window_end - window) as usize
     ));
     // The view does not: it reads 0x15cc2d5d0+2048.
-    let view = BASE + 0x15cc2_d5d0;
+    let view = BASE + 0x0001_5cc2_d5d0;
     assert!(!reaches_taken(view, view + 2048, window_end, false));
     // A view over the taken buffer's end does.
     assert!(reaches_taken(

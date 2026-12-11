@@ -377,8 +377,8 @@ mod tests {
         assert_eq!(default.align, 16);
         let aligned = Staging::new_aligned("textures", |_, _| {}, 512);
         assert_eq!(aligned.align, 512);
-        assert_eq!(1u64.max(1).next_multiple_of(aligned.align), 512);
-        assert_eq!(513u64.max(1).next_multiple_of(aligned.align), 1024);
+        assert_eq!(1u64.next_multiple_of(aligned.align), 512);
+        assert_eq!(513u64.next_multiple_of(aligned.align), 1024);
     }
 
     #[test]

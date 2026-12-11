@@ -1,14 +1,22 @@
+#[cfg(not(feature = "diagnostics"))]
 use super::after::*;
 use super::alloc::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::before::*;
 use super::config::*;
 use super::constants::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::consts::*;
 use super::counts::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::frames::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::rows::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::saver::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::session::*;
+#[cfg(not(feature = "diagnostics"))]
 use super::writer::*;
 use super::*;
 

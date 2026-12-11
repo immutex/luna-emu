@@ -1327,13 +1327,16 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::ReadbackSend);
             self.send_readback_owned(this_submission, readback_owned, Some(&mut prefix_lists));
         }
+        // Tile mappings of this submission's pool textures go out before
+        // the prefix copies that may copy into them (`poolheap::send`
+        // only queues `UpdateTileMappings` on the graphics queue).
+        crate::poolheap::send(self);
         self.flush_graphics_prefix(&mut prefix_lists);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::submitzones::to(crate::submitzones::Place::SparseSend);
         crate::sparse::send(self);
-        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -1538,10 +1541,10 @@ impl Host {
                             let held = if timing_on() {
                                 match group_runs.get(i).copied().flatten() {
                                     Some(run) => &runs[run..=run],
-                                    None => &runs[..],
+                                    None => runs,
                                 }
                             } else {
-                                &runs[..]
+                                runs
                             };
                             tracing::warn!(
                                 lists = held.len(),
@@ -2027,14 +2030,57 @@ impl Host {
             }
             None => None,
         };
+        // A view format outside the copy's family is refused: on a typed
+        // copy the view takes the copy's format (the `fits` shortcut in
+        // `descriptors::host::stores`); on a typeless copy no typed
+        // format names another family, so the view is null.
+        let owned_desc: D3D12_RENDER_TARGET_VIEW_DESC;
+        let mut resource = resource;
+        let desc = match (resource, desc) {
+            (Some(texture), Some(d)) => {
+                // SAFETY: a live resource.
+                let own = unsafe { texture.GetDesc() }.Format.0 as u32;
+                let view = d.Format.0 as u32;
+                let family = crate::resource::family(own);
+                if crate::resource::family(view) == family {
+                    Some(d)
+                } else if family == own && crate::resource::family(own + 1) == own {
+                    static REFUSED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            own,
+                            view,
+                            "texture view: render target format outside the typeless copy's family, view left null"
+                        );
+                    }
+                    resource = None;
+                    None
+                } else {
+                    owned_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(own as i32),
+                        ..*d
+                    };
+                    Some(&owned_desc)
+                }
+            }
+            _ => desc,
+        };
         let real = resource.is_some();
         // SAFETY: a slot of this thread's heap and a live resource, or none
-        // with a description (a typed null view).
+        // (a null view, its description dropped with it).
         unsafe {
             let mut handle = self.target_views().0;
             handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            self.device.CreateRenderTargetView(
+                resource,
+                if real {
+                    desc.map(|d| d as *const _)
+                } else {
+                    None
+                },
+                handle,
+            );
             (handle, real)
         }
     }
@@ -2060,35 +2106,20 @@ impl Host {
             let d = unsafe { texture.GetDesc() };
             let own = d.Format.0 as u32;
             view_format = desc.map_or(own, |x| x.Format.0 as u32);
-            let family = crate::resource::family(own);
-            let depth = u32::from(d.DepthOrArraySize).max(1);
-            let mips = u32::from(d.MipLevels).max(1);
-            let within = |first: u32, count: u32| {
-                first < depth
-                    && (count == 0 || count == u32::MAX || first.saturating_add(count) <= depth)
-            };
-            let slices = match desc {
-                None => true,
+            let (dimension, union) = match desc {
+                None => (0, [0; 3]),
                 Some(x) => {
                     let w = crate::descriptor::host::view_words(x);
-                    match w[1] {
-                        // Texture1D, Texture2DArray (a mip word first),
-                        // the MS arrays and cube arrays.
-                        1 => within(w[3], w[4]),
-                        3 => w[3] < mips && within(w[4], w[5]),
-                        5 | 7 => within(w[3], w[4]),
-                        // TextureCube: the face.
-                        6 => w[3] < 6,
-                        _ => true,
-                    }
+                    (w[1], [w[3], w[4], w[5]])
                 }
             };
-            let real = d.Flags.0
-                & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
-                != 0
-                && matches!(family, 19 | 39 | 44 | 53)
-                && crate::resource::family(view_format) == family
-                && slices;
+            let slices = dsv_slices_ok(
+                dimension,
+                union,
+                u32::from(d.MipLevels),
+                u32::from(d.DepthOrArraySize),
+            );
+            let real = dsv_view_ok(d.Flags.0 as u32, own, view_format, slices);
             if !real {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -2126,6 +2157,44 @@ impl Host {
     pub(crate) fn uav_slot(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         self.target_views().2
     }
+}
+
+/// Whether the slices a depth view names exist on its texture: `union`
+/// is the view description's union words. Dimensions: 1 Texture1D
+/// (first, count), 2 Texture2D (its one slice), 3 Texture2DArray (mip,
+/// first, count — the mip must also exist), 5 Texture2DMSArray and 7
+/// TextureCubeArray (first, count), 6 TextureCube (face < 6); 4 (MS,
+/// empty union) and 0 (no description) always fit. A count of 0 or
+/// `u32::MAX` is left to the driver (the synthesized-description case
+/// carries a 0 count).
+fn dsv_slices_ok(dimension: u32, union: [u32; 3], mips: u32, depth_or_array: u32) -> bool {
+    let depth = depth_or_array.max(1);
+    let within = |first: u32, count: u32| {
+        first < depth && (count == 0 || count == u32::MAX || first.saturating_add(count) <= depth)
+    };
+    match dimension {
+        1 => within(union[0], union[1]),
+        // Texture2D: its one slice.
+        2 => within(union[0], 1),
+        3 => union[0] < mips.max(1) && within(union[1], union[2]),
+        5 | 7 => within(union[0], union[1]),
+        6 => union[0] < 6,
+        _ => true,
+    }
+}
+
+/// Whether a depth view of format `view_format` may be made of a texture
+/// of format `own` with resource `flags`, its slices fitting
+/// (`slices_ok`): the `Host::dsv` guard in pure form (the host refuses —
+/// and removes the device for — views without the depth permission, of
+/// colour textures, and outside the texture's depth family).
+fn dsv_view_ok(flags: u32, own: u32, view_format: u32, slices_ok: bool) -> bool {
+    let family = crate::resource::family(own);
+    flags & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32
+        != 0
+        && matches!(family, 19 | 39 | 44 | 53)
+        && crate::resource::family(view_format) == family
+        && slices_ok
 }
 
 /// Runs `f` holding `lock` when `queue` is the graphics queue, unlocked
@@ -2277,5 +2346,55 @@ mod group_ends_tests {
         );
         assert_eq!(window_runs(&[], &[0]), [] as [Option<usize>; 0]);
         assert_eq!(window_runs(&[2], &[]), [None]);
+    }
+}
+
+#[cfg(test)]
+mod dsv_guard_tests {
+    use super::{dsv_slices_ok, dsv_view_ok};
+
+    /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+    const DS: u32 = 0x2;
+
+    #[test]
+    fn depth_view_guard_accepts_only_depth_family_views_it_can_make() {
+        // Typeless depth texture (39) with its typed view (40): made.
+        assert!(dsv_view_ok(DS, 39, 40, true));
+        assert!(dsv_view_ok(DS, 40, 40, true));
+        assert!(dsv_view_ok(DS, 44, 45, true));
+        // No depth permission: refused.
+        assert!(!dsv_view_ok(0, 39, 40, true));
+        // A colour texture or a colour view: refused.
+        assert!(!dsv_view_ok(DS, 28, 28, true));
+        assert!(!dsv_view_ok(DS, 39, 28, true));
+        assert!(!dsv_view_ok(DS, 28, 40, true));
+        // Another depth family: refused.
+        assert!(!dsv_view_ok(DS, 39, 45, true));
+        // Slices that do not fit: refused.
+        assert!(!dsv_view_ok(DS, 39, 40, false));
+    }
+
+    #[test]
+    fn depth_view_slice_bounds() {
+        // Texture2DArray: (mip, first, count) of 4 mips x 6 slices.
+        assert!(dsv_slices_ok(3, [0, 0, 6], 4, 6));
+        assert!(dsv_slices_ok(3, [3, 5, 1], 4, 6));
+        assert!(!dsv_slices_ok(3, [4, 0, 1], 4, 6), "mip past the chain");
+        assert!(!dsv_slices_ok(3, [0, 6, 1], 4, 6), "first past the array");
+        assert!(!dsv_slices_ok(3, [0, 4, 3], 4, 6), "range past the array");
+        // Texture1D / MS array / cube array: (first, count).
+        assert!(dsv_slices_ok(1, [2, 4, 0], 1, 6));
+        assert!(!dsv_slices_ok(5, [5, 2, 0], 1, 6));
+        assert!(dsv_slices_ok(7, [0, u32::MAX, 0], 1, 6));
+        // TextureCube: the face.
+        assert!(dsv_slices_ok(6, [5, 0, 0], 1, 6));
+        assert!(!dsv_slices_ok(6, [6, 0, 0], 1, 6));
+        // Texture2D: its one slice must exist. Single views with no
+        // slice word (MS) and no description always fit; a 0 count is
+        // the synthesized-description case, left to the driver.
+        assert!(dsv_slices_ok(2, [0, 9, 9], 1, 1));
+        assert!(!dsv_slices_ok(2, [1, 0, 0], 1, 1));
+        assert!(dsv_slices_ok(0, [0, 0, 0], 1, 6));
+        assert!(dsv_slices_ok(3, [0, 0, 0], 4, 6));
     }
 }

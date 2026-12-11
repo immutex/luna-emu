@@ -1,35 +1,11 @@
 use super::check::*;
-#[cfg(feature = "diagnostics")]
-use super::check::*;
-use super::drawn::*;
-#[cfg(feature = "diagnostics")]
 use super::drawn::*;
 use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::held::*;
 use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
 use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::mips::*;
-#[cfg(feature = "diagnostics")]
-use super::objects::*;
-use super::queue::*;
-#[cfg(feature = "diagnostics")]
 use super::queue::*;
 use super::reporting::*;
-#[cfg(feature = "diagnostics")]
-use super::reporting::*;
 use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::shapes::*;
-#[cfg(feature = "diagnostics")]
-use super::uploads::*;
 use super::*;
 
 /// A texture the title placed, by its start address.

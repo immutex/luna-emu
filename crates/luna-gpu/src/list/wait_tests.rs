@@ -1,4 +1,4 @@
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
 use std::mem::transmute;
 use std::ptr::null;
 use std::sync::atomic::{AtomicU64, Ordering};

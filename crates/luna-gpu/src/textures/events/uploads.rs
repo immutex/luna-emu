@@ -8,29 +8,7 @@ use super::shapes::*;
 use super::*;
 
 #[cfg(feature = "diagnostics")]
-use super::check::*;
-#[cfg(feature = "diagnostics")]
-use super::drawn::*;
-#[cfg(feature = "diagnostics")]
-use super::held::*;
-#[cfg(feature = "diagnostics")]
-use super::hosted::*;
-#[cfg(feature = "diagnostics")]
-use super::linger::*;
-#[cfg(feature = "diagnostics")]
 use super::lookup::*;
-#[cfg(feature = "diagnostics")]
-use super::mips::*;
-#[cfg(feature = "diagnostics")]
-use super::objects::*;
-#[cfg(feature = "diagnostics")]
-use super::queue::*;
-#[cfg(feature = "diagnostics")]
-use super::registry::*;
-#[cfg(feature = "diagnostics")]
-use super::reporting::*;
-#[cfg(feature = "diagnostics")]
-use super::shapes::*;
 
 /// An upload a drain records.
 pub(crate) struct Upload {

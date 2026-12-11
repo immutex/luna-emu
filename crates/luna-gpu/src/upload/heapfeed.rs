@@ -72,8 +72,6 @@ mod written;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use bindings::{Binding, Released, Submitting};
-#[cfg(test)]
-pub(crate) use events::Queued;
 pub use events::{Event, Region, hooked, on};
 pub(crate) use events::{beside, feeding, made, refused};
 #[cfg(feature = "diagnostics")]

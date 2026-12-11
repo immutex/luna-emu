@@ -80,8 +80,6 @@ mod views;
 
 pub use install::install;
 #[cfg(test)]
-pub use layout::{PlainLayout, plain_layout};
-#[cfg(test)]
 mod row_tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};

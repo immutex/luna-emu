@@ -228,7 +228,7 @@ mod tests {
         COPY, DIRECT, FREE, IDLE_CAP, IDLE_MAX_MS, Pooled, drain_preserving_capacity, free,
         trim_idle, trim_kind,
     };
-    use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+    use luna_core::LockOrPoison as _;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};

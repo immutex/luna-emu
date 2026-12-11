@@ -10,7 +10,9 @@
 //! loop the first time its entry is found, and clears what it read, so an
 //! entry two loops share shows both in turn.
 
-use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
+use luna_core::LockOrPoison as _;
+#[cfg(not(feature = "diagnostics"))]
+use luna_core::RwLockOrPoison as _;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 

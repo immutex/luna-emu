@@ -1,6 +1,6 @@
 use super::changed::changed_runs_scalar;
-use super::idle::{batch_shadow_chunks, idle_wait_ms, windows_held};
-use super::winlookup::{LOOSE_LEN, window_of};
+use super::idle::{idle_wait_ms, windows_held};
+use super::winlookup::window_of;
 use super::*;
 
 #[test]
@@ -88,7 +88,7 @@ fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
     }
 
     // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32.
-    let base = vec![0x11u8; 104];
+    let base = [0x11u8; 104];
     for start in 0..32 {
         let a = &base[start..start + 72];
         for pos in 0..72 {

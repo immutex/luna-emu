@@ -489,6 +489,12 @@ pub(crate) fn record(
     };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
+    if desc.Flags.0
+        & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+        == 0
+    {
+        return;
+    }
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else {
         return;
     };
@@ -628,7 +634,7 @@ mod tests {
     use super::{BLOCK, CONSTANTS, Config, NIS_MAIN, NIS_SCALER, Pass, config, source};
 
     const FP16_MAX: f32 = 65504.0;
-    const HDR_COMPRESSION_FACTOR: f32 = 0.282_842_712;
+    const HDR_COMPRESSION_FACTOR: f32 = 0.28284273;
 
     fn scaler_source(hdr: bool) -> String {
         let options = format!(

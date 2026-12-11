@@ -764,7 +764,7 @@ pub(crate) fn report(frames: f64) {
     let mut inside: Vec<(String, u64)> = std::mem::take(&mut *INSIDE.lock_or_poison())
         .into_iter()
         .collect();
-    inside.sort_by(|a, b| b.1.cmp(&a.1));
+    inside.sort_by_key(|x| std::cmp::Reverse(x.1));
     let shown: Vec<String> = inside
         .iter()
         .take(6)
