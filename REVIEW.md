@@ -1452,6 +1452,132 @@ null deref (rustc 1.98 debug UB checks panic on the misaligned read first);
 #5225's digest-tag assert dropped (fork digest is `rules_for`, fed inline);
 #5103's root-signature cache was already in the fork (structural BLAKE3 key).
 
+## 17. Frontier run (2026-12-11) — research → work → verify loop at `b9d89943`+
+
+One AFK run, self + 4 lane subagents on disjoint files, then a second
+research round. ~280 files. Cache: FULL in exactly two places (the shader
+lane below and the #5475 replacement-shader wave); everything else is
+Cache: NONE. Latest-log drivers: 26,509 stream-pool refusals pinning
+textures at a launch budget, GPU 74–82% busy with ~15 ms between-list
+gaps, 8,066 huge-indirect warnings, 5 shaders failing translation.
+
+**Shader (Cache: FULL).** #5478 mesh core landed (`lower/meshcone.rs`:
+uniformity proofs, `MeshConeBuilder`, `find_mesh_alloc` hoist with static
+fallback byte-identical), remaining IR passes (s1b/s2/s4/p3c3a, BDD
+bounded picker, UMin folding), #5604 wave32 ballot, #4426 rounded point
+samples, #3260 SV_Target routing, #3099 digest slice. Corpus:
+26,084/26,084 programs, emitted VP 14247 / mesh 8765 unchanged; 4 of 5
+log-failing shaders now emit (descriptor read as data at a computed
+index; 5th `dbdbf36298727135` advances to a pre-existing MASK_ELSEWHERE
+refusal, still replacement-backed). Deferred: `p4_4` wave64 emulation
+(needs exchange/ballot hunks), `raw_buffer_load_i32` migration (DXIL A/B
+needed), scoped-keys cluster #4129/#3875/#3683 (assessed; sequence
+#3099-GPU-remainder → #3683 → #3875, each with corpus DXIL A/B).
+
+**t252 packing + t247 view addresses (GPU contracts, landed).** Raw-view
+shifts pack into bits 28..29 of `t252` words (gated in the shader,
+enabled once at device startup and in `translate`); pack/strip helpers
+and every Entry/read site adapted; replacement shaders get stripped
+words and still read `t253`. `SLOT_VIEW_ADDR` (t247, Luna-native: 2
+dwords/slot of title address) allocated/bound/filled beside every
+`SLOT_SHIFTS` write site (host + stage region), so dynamic descriptor
+reads return real addresses instead of 0.
+
+**VRAM.** #5694 ui_half (~96 MB at 1080p), #5693 poolheap tiles
+(AliasPool −110 MB upstream-measured, wired: submit-side send +
+reserved-buffer plumbing), #5690 margin `/16`→`/32`, heap cluster
+(MAKE_LOCK serialization, tightest-fit, 60 s PC-empty hold, upload
+spares + prewarm, slow-make logging, trims), #4650 alias-pool
+`Priority::Critical`, fed-heap stripe locks + discrete-NVIDIA gate,
+shim `/EHsc` hardening, mimalloc purge/commit tuning. Compaction
+(#5691) stays parked: the only matched RTX 5060 A/B (#5238's close)
+measured it negative.
+
+**Elastic stream budget (the texture fix).** Raised 32 MB/frame while
+refusals persist and the card stays under target, to a ceiling of the
+title's own budget (auto) or our computed auto budget (launch-asked);
+falls back when calm. Plus park-on-refusal in the pager (≤6×1 ms,
+lock-free wait for a give-back) and lazy settle. A launch
+`--stream-budget 2500` no longer starves: it can rise to the auto
+ceiling (~3.2 GB on the 5060) while refusals say otherwise.
+
+**CPU/FPS.** Heap-picks claim-before-lock + lock-free resolution phase
+(#5664), merge-walk, #5402 shared persistent tables (opt-in
+`LARP_SHARED_TABLES`, promote/remove plan documented), targeted copy
+barriers + RT barrier predicates (#5476 remainders; LiveBuffer pool and
+prepare/send split deferred as entangled), FG completions (#5668
+safety deadline, #2577 4x anchor, #5697 made_shift, #4418 NGX give-up,
+#5617 FSR-FG version+fallback), bounded `wait_card` (#3372), `IN_AIR`
+Arc snapshot, MINES Weak prune + slot return, #3035 mip-trim skip,
+#4219 recycled-clean state, #5673 graphics-queue leaf lock (all
+GRAPHICS Execute/Signal/Wait/Present serialized vs the pacer),
+#5646 lock-free `card_dirty` hints, #2469 commit guard (page-file
+growth ceiling + 6 GiB resume hysteresis), pager settle lazy-only-on-
+failure, dynamic-slot bitset, `manifest::contains`, budget-flag fix,
+huge-indirect diagnostic sampled 1-in-16 and once per pipeline.
+
+**Registry memory.** `SHADERS` is now a Weak registry (containers/
+translations re-derivable; Drop-balanced KEPT), `SHARED` pendings evict
+completed unheld entries past 16,384, and MiniXS Moonshot shedding
+lands adapted to that design: container/DXIL bytes move to sheddable
+slots at store time, shed after warmup (`LARP_SHED_DXIL`, default on,
+opt-out; reload from the on-disk caches). Upstream 8 GB A/B: −820 MB
+shed, peak commit −1.8 GB; re-measure on the 5060.
+
+**Fidelity/misc.** Phone-camera photo copy-back (live-set, queue gate
+wired), detile off the placing thread (snapshot + lazy thread +
+fallbacks), copyback sentinel validation (#5681), oversized-swapchain
+re-eval on resize, RT unbuilt-TLAS drop, ultrawide bars (#2668), input
+lean (Tab+Q panel, camera-only lean), screenfx + HDR rows, live FOV
+sliders, weather fix (opt-in, off by default), fgtools (OptiScaler/
+MFG-unlocker detection) + slfg quiet-present diagnostic, sessionwatch
+per-minute line, #4420 Streamline camera (real clip transforms; bumper
+flicker fix; `LARP_SLFG_NO_CAMERA` A/B switch), prompts-auto stack
+(LastInput recording, live classes + probe, #5365 cached-class sync,
+#5539 mouse/right-stick icons; captures owed: door/truck-arm/QTE
+device swaps, <4-count mouse must not switch), bcpack fallible Reader
++ dict bounds, ABC U30 reject, ANSI-codepage filenames, map-drag i64.
+
+**Tier-1 audit sweep.** #5710 PE bounds, #5712 registry reserved, #3695
+media UNC (incl. upstream `//` branch so `///?/UNC/host` names the
+host), #2265 crash clamp, #2314 heap-size exactness, #5663 relocation
+overflow, #5635 analytics null, #4668 dstorage hints, #3298 Wine blobs
+skip, #3541 DXVK-not-AMD, #3284 bare-exe title dir, #2228 HID note,
+#3574 solid tab, #3655 quoted settings values, #3303 log-filter warn,
+#4380 XMem saturation, #4967 refusal throttle, #5614 F10 override
+display, #5660 wheel panels, #5653 alias-share words, #5821 test-binary
+GPU refusal, #4359 title-DLL containment, #4353 dangling-symlink policy
+(+ Windows junction tests), #4585 alias pages `0xFFFF`, policy
+compiled-path removal. #5195 (agility bounds) and #4870 (CPU in
+recommend — no such CLI here; CPU already in the startup report) were
+verified already-present/equivalent; #4414's period warn was superseded
+upstream by the elastic budget (this fork's once-only starve warn at
+the refusal site stands instead).
+
+**Deferred with reasons:** scoped-keys cluster (above); #5475 Load4/fp16
+families (fork semantic edits need true 3-way merges; SKIP wave +
+16-bit flags already landed, DXIL −11 KB); #5655 views-before-readers
+(Wine-only, inert on native Windows, unvalidatable here); #5616/#4581
+(need upstream thunk-pool module / unvalidated executable-page
+patching); F10 Storage tab + folder picker (#3141/#3143/#3146: ~1,800
+lines + 11-locale strings, UX surface with no pillar payoff in this
+run); recommend-pc bundle (no CLI here); Linux parity (no `linux/`
+tree by design); tier-3 docs/test-only upstream sweep (zero behavior).
+
+**Verification.** `tools/verify.ps1 -Full`: VERIFY OK (workspace check +
+fmt + clippy `-D warnings` + all tests: luna-gpu 912, luna-hle 464,
+luna-shader 244 passed + python suites). Corpus with t252 enabled:
+26,084/26,084 programs, IR 40,587,437, emitted VP 14247 / CS 2677 of
+2682 / mesh 8765, and `--pipelines` host-pipeline OK counts VP 14247 /
+CS 2289 / mesh 8765 — identical to the pre-change baseline (389
+pre-existing CS E_INVALIDARG class, no new failures). Hardware
+validation owed by the user on the deployed build: ultra-quality
+switch retest (fix `356ff089` + elastic), long balanced run (refusals
+now bounded by elastic+park), FG pacer A/B (bat already configured),
+prompts captures, Moonshot shedding A/B (`LARP_SHED_DXIL=0` control),
+#5402 A/B (`LARP_SHARED_TABLES=1`), #4420 flicker A/B
+(`LARP_SLFG_NO_CAMERA=1` control).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
