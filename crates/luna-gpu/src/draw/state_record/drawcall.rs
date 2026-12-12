@@ -8,14 +8,14 @@ impl super::State {
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
-    pub(crate) fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    pub(crate) fn before_shown_target(&mut self, list: &HostList, triangle: bool) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             return;
         };
         if p.compute || p.mesh {
@@ -118,31 +118,29 @@ impl super::State {
     /// occlusion queries open there note it (`crate::query::drawn`), with
     /// the host pipeline's depth, stencil and blend state and the targets
     /// it drew into (diagnostics).
-    pub(crate) fn queried(&self, list: &HostList, ran: bool) {
+    pub(crate) fn queried(&mut self, list: &HostList, ran: bool) {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || {
-            match crate::pipeline::host_pipeline(self.pipeline as This) {
-                Some(p) if ran => format!(
-                    "{}; {} colour targets, depth target {}",
-                    if p.state.is_empty() {
-                        "no state"
-                    } else {
-                        &p.state
-                    },
-                    self.targets.len(),
-                    self.depth != 0
-                ),
-                _ => "not drawn".to_owned(),
-            }
+        crate::query::drawn(list, ran, || match self.cached_host_pipeline() {
+            Some(p) if ran => format!(
+                "{}; {} colour targets, depth target {}",
+                if p.state.is_empty() {
+                    "no state"
+                } else {
+                    &p.state
+                },
+                self.targets.len(),
+                self.depth != 0
+            ),
+            _ => "not drawn".to_owned(),
         });
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    pub(crate) fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    pub(crate) fn completes_rects(&mut self) -> bool {
+        self.cached_host_pipeline().is_some_and(|p| p.rects)
     }
 
     /// Whether the first bound colour target (or, with none, the depth
@@ -211,9 +209,11 @@ impl super::State {
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
+        // Copied out: the pipeline cache below borrows the state mutably.
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
+        let viewport = *viewport;
         if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
             || (
                 viewport.TopLeftX,
@@ -224,7 +224,7 @@ impl super::State {
         {
             return None;
         }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let pipeline = self.cached_host_pipeline()?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
         if pipeline
@@ -280,7 +280,7 @@ impl super::State {
             // radar texture, until the next stencil group starts.
             self.hud_radar_group = 2;
         }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        crate::hud_layout::viewport(viewport, minimap || radar_group)
     }
 
     pub(crate) fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {

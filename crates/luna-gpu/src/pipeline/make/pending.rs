@@ -15,6 +15,10 @@ pub(crate) struct Pending {
     /// priority a thread that waits for it raises ([`boost_maker`]).
     pub(super) maker: AtomicU32,
     pub(super) made: Mutex<Option<Arc<HostPipeline>>>,
+    /// Bumped every time [`made`] changes (store or evict): a draw
+    /// state's cached host pipeline (`ready`'s caller-side cache) keys
+    /// on it.
+    pub(super) generation: AtomicU64,
     /// Its retained bytes in the driver shader heap (its shaders'
     /// containers), 0 while not retained: eviction accounting
     /// ([`evict_idle_to`]).
@@ -100,7 +104,26 @@ pub(crate) fn track(p: &Arc<Pending>) {
 /// remain idle: an idle pipeline's only holder is its `Pending`, so
 /// dropping it frees its driver shader heap; the next ask remakes it
 /// from its blob (`ready`). Returns the bytes freed.
+/// When (ms) and at what live bytes [`evict_idle_to`] last scanned:
+/// while over budget with nothing idle, every make rescans and sorts
+/// the whole registry for nothing, so scans are throttled to live
+/// growth of 16 MiB or 250 ms.
+static LAST_EVICT_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_EVICT_LIVE: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn evict_idle_to(target: u64) -> u64 {
+    let live = LIVE_BYTES.load(Ordering::Relaxed);
+    let now = crate::host::now_ms();
+    let last_at = LAST_EVICT_SCAN_MS.load(Ordering::Relaxed);
+    let last_live = LAST_EVICT_LIVE.load(Ordering::Relaxed);
+    if last_at != 0
+        && live < last_live.saturating_add(16 << 20)
+        && now.saturating_sub(last_at) < 250
+    {
+        return 0;
+    }
+    LAST_EVICT_SCAN_MS.store(now, Ordering::Relaxed);
+    LAST_EVICT_LIVE.store(live, Ordering::Relaxed);
     let mut candidates: Vec<Arc<Pending>> = {
         let mut registry = REGISTRY.lock_or_poison();
         registry.retain(|w| w.upgrade().is_some());
@@ -163,6 +186,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: Mutex::new(None),
+            generation: AtomicU64::new(0),
             resident: AtomicU64::new(0),
             made_failed: AtomicBool::new(false),
             key,
@@ -190,6 +214,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: Mutex::new(None),
+            generation: AtomicU64::new(0),
             resident: AtomicU64::new(0),
             made_failed: AtomicBool::new(false),
             key: quad_key(&base.key),
@@ -443,6 +468,12 @@ impl Pending {
         self.made.lock_or_poison().clone()
     }
 
+    /// How often [`made`](Pending::made) changed (store or evict): the
+    /// caller-side cache key (`crate::pipeline::pending_key`).
+    pub(crate) fn made_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Whether a host pipeline is retained (made and not evicted).
     pub(super) fn made_present(&self) -> bool {
         self.made.lock_or_poison().is_some()
@@ -483,6 +514,7 @@ impl Pending {
             LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
         *self.made.lock_or_poison() = arc;
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Lets go the retained host pipeline if nothing else holds it (no
@@ -492,14 +524,27 @@ impl Pending {
         if !self.done.load(Ordering::SeqCst) {
             return None;
         }
-        let mut made = self.made.lock_or_poison();
-        let arc = made.as_ref()?;
-        if Arc::strong_count(arc) != 1 {
-            return None;
-        }
-        let bytes = self.resident.swap(0, Ordering::Relaxed);
-        *made = None;
+        let bytes = {
+            let mut made = self.made.lock_or_poison();
+            match made.as_ref() {
+                Some(arc) if Arc::strong_count(arc) == 1 => {
+                    let bytes = self.resident.swap(0, Ordering::Relaxed);
+                    *made = None;
+                    bytes
+                }
+                _ => return None,
+            }
+        };
         LIVE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        // Reset for the next ask, mirroring `release_if_unasked`: without
+        // it, `done` latched with `queue_state` at MAKING strands `ready`
+        // on a permanent None (the next ask must requeue and remake).
+        {
+            let _queue = QUEUE.lock_or_poison();
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        }
+        self.done.store(false, Ordering::SeqCst);
         Some(bytes)
     }
 

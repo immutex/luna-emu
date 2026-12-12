@@ -14,7 +14,7 @@ impl super::State {
         let Some(wanted) = crate::capture::bytes_wanted() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             return;
         };
         let mut arguments = arguments;

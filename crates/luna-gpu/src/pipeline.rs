@@ -1087,6 +1087,28 @@ pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     make::ready(&pipeline(this).host)
 }
 
+/// `(pending pointer, made generation)` of a title pipeline's host
+/// pipeline: a draw state's cache key for [`host_pipeline`] (the pointer
+/// is stable while the cache holds its `Arc<Pending>`, the generation
+/// bumps on every store/evict).
+pub(crate) fn pending_key(this: This) -> Option<(usize, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    Some((Arc::as_ptr(&p.host) as usize, p.host.made_generation()))
+}
+
+/// The pending a title pipeline's host pipeline is made from (cloned
+/// once when a draw state fills its pipeline cache).
+pub(crate) fn pending_arc(this: This) -> Option<Arc<make::Pending>> {
+    if this.is_null() {
+        None
+    } else {
+        Some(pipeline(this).host.clone())
+    }
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -1497,6 +1519,7 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+pub(crate) use make::Pending;
 pub use make::configure_graphics_pipeline_residency;
 pub use make::configure_preload_threads;
 

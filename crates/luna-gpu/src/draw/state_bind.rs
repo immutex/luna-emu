@@ -265,12 +265,38 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// The bound pipeline's host pipeline, from this state's cache when
+    /// the pending and its made generation still match
+    /// (`crate::pipeline::pending_key`): one pointer compare and one
+    /// generation load per draw instead of `ready`'s lock + Arc pair.
+    /// A miss runs the usual `ready` path and refills the cache (holding
+    /// the pending, so its pointer cannot be reused under a stale key,
+    /// and deferring its eviction until this state clears).
+    pub(super) fn cached_host_pipeline(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::pipeline::host::HostPipeline>> {
+        let this = self.pipeline as This;
+        let (ptr, generation) = crate::pipeline::pending_key(this)?;
+        let cache = &self.pipeline_cache;
+        if let (Some(pending), Some(host)) = (&cache.pending, &cache.host)
+            && std::sync::Arc::as_ptr(pending) as usize == ptr
+            && cache.generation == generation
+        {
+            return Some(host.clone());
+        }
+        let host = crate::pipeline::host_pipeline(this)?;
+        self.pipeline_cache.pending = crate::pipeline::pending_arc(this);
+        self.pipeline_cache.generation = generation;
+        self.pipeline_cache.host = Some(host.clone());
+        Some(host)
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     pub(super) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             return false;
         };
         if p.compute || p.mesh != mesh {

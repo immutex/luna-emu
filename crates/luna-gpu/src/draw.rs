@@ -378,6 +378,16 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// A draw state's cached host pipeline ([`State::cached_host_pipeline`]):
+/// the pending it came from (held, so its pointer cannot be reused while
+/// cached), its made generation, and the host pipeline.
+#[derive(Default)]
+pub(super) struct PipelineCache {
+    pending: Option<std::sync::Arc<crate::pipeline::Pending>>,
+    generation: u64,
+    host: Option<std::sync::Arc<HostPipeline>>,
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -472,6 +482,10 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The bound pipeline's host pipeline, cached across draws of this
+    /// state ([`State::cached_host_pipeline`]): dropped by `clear`, so a
+    /// recycled state never pins an evictable pipeline.
+    pipeline_cache: PipelineCache,
     /// `(pso_raw, root_raw)` pairs already kept on `kept_list_id`, avoiding
     /// repeated `HostList::keep_pair` mutex locks & COM AddRefs when a list
     /// alternates between the same pipelines across draws.
@@ -2064,7 +2078,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

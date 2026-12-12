@@ -62,6 +62,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            pipeline_cache,
             kept_list_id,
             kept_psos,
             host_roots,
@@ -160,6 +161,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *pipeline_cache = PipelineCache::default();
         *kept_list_id = 0;
         kept_psos.reuse();
         *host_roots = [0; 2];
@@ -344,7 +346,7 @@ impl State {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             return false;
         };
         let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))

@@ -985,13 +985,13 @@ fn shared_evicts_only_completed_unheld_pipelines() {
     map.insert("held".into(), held);
     map.insert("making".into(), making);
 
-    assert_eq!(evict_completed(&mut map), 1);
+    assert_eq!(evict_completed(&mut map).len(), 1);
     assert!(!map.contains_key("done"), "completed and unheld goes");
     assert!(map.contains_key("held"), "held elsewhere stays");
     assert!(map.contains_key("making"), "not made yet stays");
 
     drop(held_clone);
-    assert_eq!(evict_completed(&mut map), 1);
+    assert_eq!(evict_completed(&mut map).len(), 1);
     assert!(!map.contains_key("held"));
     assert!(map.contains_key("making"));
 }

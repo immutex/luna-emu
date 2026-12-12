@@ -183,7 +183,7 @@ impl super::State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.cached_host_pipeline() else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();

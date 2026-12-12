@@ -3,8 +3,8 @@ use super::*;
 impl super::State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    pub(crate) fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+    pub(crate) fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
+        let Some(p) = self.cached_host_pipeline() else {
             return false;
         };
         let rects = u64::from(count / 3);

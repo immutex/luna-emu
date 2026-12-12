@@ -25,17 +25,26 @@ pub(super) static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::
 pub(super) const SHARED_CAP: usize = 16_384;
 /// Completed pipelines let go by [`evict_completed`], in all.
 pub(super) static SHARED_EVICTED: AtomicU64 = AtomicU64::new(0);
+/// New-key insertions into [`SHARED`] since the last eviction scan:
+/// scans are throttled (a scan walks every entry; the map can sit far
+/// past [`SHARED_CAP`] because the listed batch bypasses the cap).
+pub(super) static SHARED_SINCE_SCAN: AtomicU64 = AtomicU64::new(0);
 
-/// Lets go the map's entries that are made and held by nobody else;
-/// how many went.
-pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> usize {
-    let before = map.len();
-    map.retain(|_, p| !(Arc::strong_count(p) == 1 && p.is_done()));
-    let evicted = before - map.len();
-    if evicted > 0 {
-        SHARED_EVICTED.fetch_add(evicted as u64, Ordering::Relaxed);
+/// Lets go the map's entries that are made (or warmed: made from its
+/// blob and released, equally remakable) and held by nobody else,
+/// returning the evicted so the caller drops them after releasing
+/// [`SHARED`] (their drops take other locks).
+pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> Vec<Arc<Pending>> {
+    let evicted: Vec<Arc<Pending>> = map
+        .extract_if(|_, p| {
+            Arc::strong_count(p) == 1 && (p.is_done() || p.warmed.load(Ordering::Relaxed))
+        })
+        .map(|(_, p)| p)
+        .collect();
+    if !evicted.is_empty() {
+        SHARED_EVICTED.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         tracing::debug!(
-            evicted,
+            evicted = evicted.len(),
             kept = map.len(),
             "pipelines: let go completed pipelines nobody holds past the shared cap"
         );
@@ -45,17 +54,27 @@ pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> usize 
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    let mut shared = SHARED.lock_or_poison();
-    let map = shared.get_or_insert_with(HashMap::new);
-    if let Some(existing) = map.get(&p.key) {
-        return existing.clone();
-    }
-    if map.len() >= SHARED_CAP {
-        evict_completed(map);
-    }
-    let pending = Arc::new(p);
-    track(&pending);
-    map.insert(pending.key.clone(), pending.clone());
+    let mut evicted = Vec::new();
+    let pending = {
+        let mut shared = SHARED.lock_or_poison();
+        let map = shared.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&p.key) {
+            return existing.clone();
+        }
+        if map.len() >= SHARED_CAP {
+            let since = SHARED_SINCE_SCAN.load(Ordering::Relaxed);
+            if since >= 4096 || map.len() >= 2 * SHARED_CAP {
+                SHARED_SINCE_SCAN.store(0, Ordering::Relaxed);
+                evicted = evict_completed(map);
+            }
+        }
+        let pending = Arc::new(p);
+        track(&pending);
+        map.insert(pending.key.clone(), pending.clone());
+        SHARED_SINCE_SCAN.fetch_add(1, Ordering::Relaxed);
+        pending
+    };
+    drop(evicted);
     pending
 }
 
@@ -267,19 +286,29 @@ pub(super) fn batch_shared_with_quads(
     let mut bases = Vec::with_capacity(batch.len());
     let mut quads = Vec::new();
     for p in batch {
-        let base = map
-            .entry(p.key.clone())
-            .or_insert_with(|| Arc::new(p))
-            .clone();
+        let base = match map.entry(p.key.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let a = Arc::new(p);
+                track(&a);
+                SHARED_SINCE_SCAN.fetch_add(1, Ordering::Relaxed);
+                e.insert(a).clone()
+            }
+        };
         let needs_quad = base.graphics.as_deref().is_some_and(|g| {
             with_variant.contains(base.key()) || (prewarm_quads && g.takes_quad_mask())
         });
         if needs_quad {
             let q = Pending::quad_of(&base);
-            let quad = map
-                .entry(q.key.clone())
-                .or_insert_with(|| Arc::new(q))
-                .clone();
+            let quad = match map.entry(q.key.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let a = Arc::new(q);
+                    track(&a);
+                    SHARED_SINCE_SCAN.fetch_add(1, Ordering::Relaxed);
+                    e.insert(a).clone()
+                }
+            };
             quads.push(quad);
         }
         bases.push(base);
