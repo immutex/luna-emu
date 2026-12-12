@@ -34,8 +34,6 @@ pub mod cpureport;
 pub mod firstperson;
 pub mod fov;
 mod host;
-#[path = "input/inputnames.rs"]
-pub mod inputnames;
 #[path = "input/mapmouse.rs"]
 pub mod mapmouse;
 pub mod modules;
@@ -138,6 +136,15 @@ pub(crate) fn hook_return_lost(hook: &str) -> ! {
     tracing::error!("{text}");
     luna_loader::log_crash(&text);
     std::process::abort();
+}
+
+/// Length in `u16` elements of the NUL-terminated wide string at `ptr`:
+/// the one scan every wide-string reader here shared by copy.
+///
+/// # Safety
+/// `ptr` must point to a NUL-terminated wide string valid for reading.
+pub(crate) unsafe fn wide_len(ptr: *const u16) -> usize {
+    (0..).take_while(|&i| unsafe { *ptr.add(i) } != 0).count()
 }
 
 fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {

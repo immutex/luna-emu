@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
+use luna_core::LockOrPoison as _;
+
 use luna_game::hooks::{Function, HeapEvents, ViewItems};
 use luna_hle::heapfeed::{self, Event};
 
@@ -146,14 +148,13 @@ static MARKS: Marks = Marks {
 impl Marks {
     /// The write-back job wrote heap `i` back from its base to `end`.
     fn job_wrote(&self, i: usize, base: usize, end: usize) {
-        self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end);
+        self.heaps.lock_or_poison()[i] = (base, end);
     }
 
     /// Where the job's range of heap `i` ended, if it was of the buffer at
     /// `base`; forgotten either way (the flip moves the heap on).
     fn job_end(&self, i: usize, base: usize) -> Option<usize> {
-        let (of, end) =
-            std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
+        let (of, end) = std::mem::take(&mut self.heaps.lock_or_poison()[i]);
         (of == base && base != 0).then_some(end)
     }
 
@@ -483,6 +484,13 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+thread_local! {
+    /// Reused across enqueues on this thread (the borrow is taken out
+    /// for the walk and put back after: `heapfeed::written` may re-enter
+    /// this thread without needing the buffer).
+    static FREED_PAGES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -509,7 +517,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
+    let mut freed = FREED_PAGES.with(|f| std::mem::take(&mut *f.borrow_mut()));
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
@@ -529,6 +537,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             },
         );
     }
+    FREED_PAGES.with(|f| *f.borrow_mut() = freed);
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -701,7 +710,7 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = LAST_KEPT.lock_or_poison();
     let Some(now) = now else {
         last.remove(&keeping.cmdbuf);
         return Held::default();
@@ -992,10 +1001,7 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS
-            .materials
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut materials = SETTERS.materials.lock_or_poison();
         materials.push(material);
         SETTING.fetch_add(1, Ordering::SeqCst);
         Setting(material)
@@ -1005,10 +1011,7 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS
-            .materials
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut materials = SETTERS.materials.lock_or_poison();
         if let Some(i) = materials.iter().position(|&m| m == self.0) {
             materials.swap_remove(i);
         }
@@ -1022,10 +1025,7 @@ impl Drop for Setting {
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS
-        .materials
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut materials = SETTERS.materials.lock_or_poison();
     if !materials.contains(&material) {
         return;
     }

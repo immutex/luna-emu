@@ -1071,120 +1071,102 @@ pub fn menu_choices(
     };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| luna_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
-        ("controls", "LARP_CONTROLS", |v| match v {
-            "mnk" => Some("mnk"),
-            "pad" => Some("pad"),
-            _ => None,
-        }),
-        ("prompts", "LARP_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "playstation" => Some("playstation"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
+    // Which menu values each variable takes: identity whitelists, plus
+    // the two that rename (`perf_overlay`'s `1`, `advisor`'s `0`).
+    enum Choice {
+        Allowed(&'static [&'static str]),
+        Mapped(&'static [(&'static str, &'static str)]),
+    }
+    impl Choice {
+        fn apply(&self, v: &str) -> Option<&'static str> {
+            match self {
+                Choice::Allowed(list) => list.iter().copied().find(|&a| a == v),
+                Choice::Mapped(pairs) => pairs
+                    .iter()
+                    .find(|&&(from, _)| from == v)
+                    .map(|&(_, to)| to),
+            }
+        }
+    }
+    use Choice::{Allowed, Mapped};
+    let vars: [(&str, &'static str, Choice); 18] = [
+        ("controls", "LARP_CONTROLS", Allowed(&["mnk", "pad"])),
+        (
+            "prompts",
+            "LARP_PROMPTS",
+            Allowed(&["xbox", "playstation", "keys"]),
+        ),
+        ("ds_triggers", "LARP_DS_TRIGGERS", Allowed(&["0", "1"])),
         (
             "ds_trigger_strength",
             "LARP_DS_TRIGGER_STRENGTH",
-            |v| match v {
-                "medium" => Some("medium"),
-                "weak" => Some("weak"),
-                "off" => Some("off"),
-                _ => None,
-            },
+            Allowed(&["medium", "weak", "off"]),
         ),
-        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
-            "off" => Some("off"),
-            "blue" => Some("blue"),
-            "red" => Some("red"),
-            "amber" => Some("amber"),
-            "magenta" => Some("magenta"),
-            "white" => Some("white"),
-            _ => None,
-        }),
-        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
-            "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
-            _ => None,
-        }),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| {
-            (v == "1").then_some("1")
-        }),
-        ("fg_backend", "LARP_FG_BACKEND", |v| {
-            (v == "streamline").then_some("streamline")
-        }),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
-            _ => None,
-        }),
-        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| {
-            (v == "borderless").then_some("borderless")
-        }),
-        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-            "top-right" => Some("top-right"),
-            "bottom-left" => Some("bottom-left"),
-            "bottom-right" => Some("bottom-right"),
-            _ => None,
-        }),
-        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "75" => Some("75"),
-            "100" => Some("100"),
-            _ => None,
-        }),
-        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| {
-            (v == "0").then_some("0")
-        }),
-        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-            "50" => Some("50"),
-            "60" => Some("60"),
-            "70" => Some("70"),
-            "80" => Some("80"),
-            "90" => Some("90"),
-            "110" => Some("110"),
-            "120" => Some("120"),
-            "130" => Some("130"),
-            "140" => Some("140"),
-            "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
-            _ => None,
-        }),
+        (
+            "ds_lightbar",
+            "LARP_DS_LIGHTBAR",
+            Allowed(&["off", "blue", "red", "amber", "magenta", "white"]),
+        ),
+        ("ds_haptics", "LARP_DS_HAPTICS", Allowed(&["0", "1"])),
+        (
+            "haptics_gain",
+            "LARP_HAPTICS_GAIN_DB",
+            Allowed(&["0", "4", "6", "8", "10", "12", "14"]),
+        ),
+        ("mfg_unlocker", "LARP_MFG_UNLOCKER", Mapped(&[("1", "1")])),
+        (
+            "fg_backend",
+            "LARP_FG_BACKEND",
+            Mapped(&[("streamline", "streamline")]),
+        ),
+        (
+            "perf_overlay",
+            "LARP_PERF_OVERLAY",
+            Mapped(&[("mini", "mini"), ("1", "medium"), ("medium", "medium")]),
+        ),
+        ("advisor", "LARP_NO_ADVISOR", Mapped(&[("0", "1")])),
+        ("stretch", "LARP_STRETCH", Mapped(&[("1", "1")])),
+        (
+            "display_mode",
+            "LARP_DISPLAY_MODE",
+            Mapped(&[("borderless", "borderless")]),
+        ),
+        (
+            "panel_corner",
+            "LARP_PANEL_CORNER",
+            Allowed(&["top-right", "bottom-left", "bottom-right"]),
+        ),
+        (
+            "panel_opacity",
+            "LARP_PANEL_OPACITY",
+            Allowed(&["0", "25", "75", "100"]),
+        ),
+        (
+            "panel_small_detail",
+            "LARP_PANEL_SMALL_DETAIL",
+            Mapped(&[("0", "0")]),
+        ),
+        (
+            "panel_scale",
+            "LARP_PANEL_SCALE",
+            Allowed(&[
+                "50", "60", "70", "80", "90", "110", "120", "130", "140", "150",
+            ]),
+        ),
+        (
+            "panel_color",
+            "LARP_PANEL_COLOR",
+            Allowed(&[
+                "plum", "graphite", "navy", "petrol", "forest", "wine", "violet", "brown",
+                "midnight",
+            ]),
+        ),
     ];
-    for (key, var, to) in vars {
+    for (key, var, choice) in vars {
         if luna_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
-        if let Some(to) = value(key).as_deref().and_then(to) {
+        if let Some(to) = value(key).as_deref().and_then(|v| choice.apply(v)) {
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };
             luna_hle::settings::set_by_menu(var);

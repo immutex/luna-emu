@@ -43,7 +43,7 @@ fn narrow(text: *const u8) -> String {
 fn wide(text: *const u16) -> String {
     // SAFETY: the title passes a NUL-terminated string.
     unsafe {
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let len = crate::wide_len(text);
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     }
 }

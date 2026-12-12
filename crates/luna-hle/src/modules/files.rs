@@ -227,7 +227,7 @@ fn wide(path: *const u16) -> Wide {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = crate::wide_len(path);
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);

@@ -69,7 +69,7 @@ pub unsafe fn install(
 
 /// Summary of an active render endpoint used by the pure candidate selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateInfo {
+pub(crate) struct CandidateInfo {
     /// Enumeration index in the `IMMDeviceCollection`.
     pub index: usize,
     /// Endpoint ID (`IMMDevice::GetId`), if readable.
@@ -93,7 +93,7 @@ pub struct CandidateInfo {
 ///   `UnknownDigitalPassthrough` 7, `SPDIF` 8, `DigitalAudioDisplayDevice` 9)
 /// - `3`: `RemoteNetworkDevice` (0), `UnknownFormFactor` (10), unreadable, or
 ///   virtual endpoints
-pub fn form_factor_rank(form_factor: Option<u32>) -> u8 {
+pub(crate) fn form_factor_rank(form_factor: Option<u32>) -> u8 {
     match form_factor {
         Some(3 | 5) => 0,
         Some(1) => 1,
@@ -104,7 +104,10 @@ pub fn form_factor_rank(form_factor: Option<u32>) -> u8 {
 
 /// Maps `EndpointFormFactor` to the title's `headphones` argument (`r8d`),
 /// preserving `original_headphones` when the form factor is unknown/unreadable.
-pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones: u32) -> u32 {
+pub(crate) fn headphones_flag_for_form_factor(
+    form_factor: Option<u32>,
+    original_headphones: u32,
+) -> u32 {
     match form_factor {
         Some(3 | 5) => 1,
         Some(1 | 2 | 7 | 8 | 9) => 0,
@@ -124,7 +127,7 @@ pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headph
 ///    other physical outputs -> `UnknownFormFactor`/virtual)
 /// 2. Higher supported spatial format count first
 /// 3. Original enumeration index as a deterministic tie-breaker
-pub fn rank_fallback_candidates(
+pub(crate) fn rank_fallback_candidates(
     candidates: &[CandidateInfo],
     failed_id: Option<&str>,
 ) -> Vec<usize> {

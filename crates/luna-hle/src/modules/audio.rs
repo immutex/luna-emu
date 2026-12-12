@@ -16,6 +16,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
@@ -51,7 +52,7 @@ const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock_or_poison()
 }
 
 // The APU heap.
@@ -179,7 +180,7 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.lock_or_poison();
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
@@ -222,7 +223,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 
 fn heap_free(ptr: *mut u8) {
     let block = {
-        let mut heap = lock(&HEAP);
+        let mut heap = HEAP.lock_or_poison();
         let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
             return;
         };
@@ -235,36 +236,6 @@ fn heap_free(ptr: *mut u8) {
     drop(block);
 }
 
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// Whether a `LARP_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
-}
-
 /// Whether APU heap blocks stay in the process's working set
 /// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
 /// heap; when a long session has paged most of larp's committed memory out,
@@ -273,7 +244,7 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+    *ON.get_or_init(|| luna_core::switch::on("AUDIO_LOCK"))
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
@@ -355,7 +326,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.lock_or_poison();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -372,7 +343,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = HEAP.lock_or_poison();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -383,7 +354,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.lock_or_poison();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -428,7 +399,7 @@ impl HeapSlice {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all, keeping the backing allocation alive until the returned handle drops.
 fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.lock_or_poison();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     let offset = (apu - start) as usize;
@@ -495,7 +466,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = HEAP.lock_or_poison();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -550,7 +521,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     if contexts.is_null() {
         return E_INVALIDARG;
     }
-    let mut allocated = lock(&CONTEXTS);
+    let mut allocated = CONTEXTS.lock_or_poison();
     if allocated.is_some() {
         return E_FAIL;
     }
@@ -579,18 +550,18 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
     *allocated = Some(arrays.map(|p| p as usize));
-    let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
+    let mut xma = XMA.write_or_poison();
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
     S_OK
 }
 
 pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
-    match lock(&CONTEXTS).take() {
+    match CONTEXTS.lock_or_poison().take() {
         Some(arrays) => {
-            *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
-            lock(&CARRIES).kept.clear();
-            lock(&SEEN_FLOWGRAPHS).clear();
+            *XMA.write_or_poison() = Xma::EMPTY;
+            CARRIES.lock_or_poison().kept.clear();
+            SEEN_FLOWGRAPHS.lock_or_poison().clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -687,7 +658,7 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     };
     let mut buf = [0u8; CARRY_MARK_BYTES];
     out.copy_into(&mut buf);
-    let mut carries = lock(&CARRIES);
+    let mut carries = CARRIES.lock_or_poison();
     // A marker already there names a carry nobody went on from: replaced.
     if let Some(old) = carry_mark(&buf, channels) {
         carries.kept.remove(&old);
@@ -719,7 +690,7 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     bytes.copy_into(&mut buf);
     let key = carry_mark(&buf, channels)?;
     bytes.write_at(0, &[0u8; 4]);
-    let carry = lock(&CARRIES).kept.remove(&key)?;
+    let carry = CARRIES.lock_or_poison().kept.remove(&key)?;
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
@@ -797,7 +768,7 @@ impl Xma {
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
 fn xma() -> RwLockReadGuard<'static, Xma> {
-    XMA.read().unwrap_or_else(|e| e.into_inner())
+    XMA.read_or_poison()
 }
 
 /// A context's words in title memory.
@@ -914,9 +885,9 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
-        let mut voice = lock(&slot.voice);
+        let mut voice = slot.voice.lock_or_poison();
         let words = {
-            let mut ring = lock(&slot.ring);
+            let mut ring = slot.ring.lock_or_poison();
             context.set_field(2, 26, 6, 0);
             *ring = Taken::default();
             context.snapshot(&ring)
@@ -961,8 +932,8 @@ impl Xma {
         };
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
-            let mut voice = lock(&slot.voice);
-            let ring = lock(&slot.ring);
+            let mut voice = slot.voice.lock_or_poison();
+            let ring = slot.ring.lock_or_poison();
             slot.state.store(SLOT_INACTIVE, Ordering::Release);
             (voice.take(), *ring, context.snapshot(&ring))
         };
@@ -1034,13 +1005,13 @@ impl Xma {
                     return false;
                 }
                 if state == SLOT_DRAINED {
-                    let ring = lock(&slot.ring);
+                    let ring = slot.ring.lock_or_poison();
                     if context.field(0, 20, 2) == 0 {
                         return false;
                     }
                     drop(ring);
                 }
-                let mut voice = lock(&slot.voice);
+                let mut voice = slot.voice.lock_or_poison();
                 let Some(voice) = &mut *voice else {
                     return false;
                 };
@@ -1290,7 +1261,7 @@ fn voice_log(xma: &Xma) {
     let Some(ms) = voice_log_ms() else {
         return;
     };
-    let mut last = lock(&LAST);
+    let mut last = LAST.lock_or_poison();
     if last.is_some_and(|t| t.elapsed().as_millis() < ms) {
         return;
     }
@@ -1303,12 +1274,12 @@ fn voice_log(xma: &Xma) {
         let Some(context) = xma.context(index as u32) else {
             continue;
         };
-        let voice = lock(&slot.voice);
+        let voice = slot.voice.lock_or_poison();
         let Some(voice) = voice.as_ref() else {
             continue;
         };
         let (taken, words) = {
-            let ring = lock(&slot.ring);
+            let ring = slot.ring.lock_or_poison();
             (*ring, context.snapshot(&ring))
         };
         let taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels();
@@ -1617,7 +1588,7 @@ extern "system" fn submit(
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
-            if should_report_flowgraph(&mut lock(&SEEN_FLOWGRAPHS), flowgraph) {
+            if should_report_flowgraph(&mut SEEN_FLOWGRAPHS.lock_or_poison(), flowgraph) {
                 tracing::warn!(
                     flowgraph,
                     "audio flowgraph acknowledged without processing (SHAPE graph execution is not emulated)"

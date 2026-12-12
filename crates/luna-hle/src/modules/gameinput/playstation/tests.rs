@@ -508,11 +508,11 @@ fn env_parsers_trim_cmd_trailing_spaces() {
     assert_eq!(parse_dualsense_mode(Some(" off ")), Mode::Off);
     assert_eq!(parse_dualsense_mode(Some("1 ")), Mode::Both);
 
-    assert!(parse_flag(Some("1")));
-    assert!(parse_flag(Some("1 ")));
-    assert!(parse_flag(Some(" true ")));
-    assert!(!parse_flag(Some("0 ")));
-    assert!(!parse_flag(None));
+    assert!(luna_core::config::parse_bool_default_off(Some("1")));
+    assert!(luna_core::config::parse_bool_default_off(Some("1 ")));
+    assert!(luna_core::config::parse_bool_default_off(Some(" true ")));
+    assert!(!luna_core::config::parse_bool_default_off(Some("0 ")));
+    assert!(!luna_core::config::parse_bool_default_off(None));
 
     assert!(parse_wall_mode(Some("wall")));
     assert!(parse_wall_mode(Some("wall ")));

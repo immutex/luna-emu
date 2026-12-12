@@ -46,11 +46,12 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
-/// Parse the opt-in spin window, keeping malformed values and unset values off.
-fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+/// Parse the opt-in spin window, keeping malformed values and unset values
+/// off: `(clamped, requested)` — the requested value before clamping, for
+/// the clamp warning.
+fn parse_wait_spin_us(raw: Option<&str>) -> (u32, Option<u32>) {
+    let requested = raw.and_then(|value| value.trim().parse::<u32>().ok());
+    (requested.unwrap_or(0).min(MAX_WAIT_SPIN_US), requested)
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
@@ -58,10 +59,7 @@ fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
         let raw = luna_core::config::env_var_result("WAIT_SPIN_US").ok();
-        let requested = raw
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u32>().ok());
-        let spin_us = parse_wait_spin_us(raw.as_deref());
+        let (spin_us, requested) = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
             if requested > MAX_WAIT_SPIN_US {
@@ -194,12 +192,12 @@ mod tests {
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {
-        assert_eq!(parse_wait_spin_us(None), 0);
-        assert_eq!(parse_wait_spin_us(Some("0")), 0);
-        assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
-        assert_eq!(parse_wait_spin_us(Some("200")), 200);
-        assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
-        assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+        assert_eq!(parse_wait_spin_us(None).0, 0);
+        assert_eq!(parse_wait_spin_us(Some("0")).0, 0);
+        assert_eq!(parse_wait_spin_us(Some(" 50 ")).0, 50);
+        assert_eq!(parse_wait_spin_us(Some("200")).0, 200);
+        assert_eq!(parse_wait_spin_us(Some("201")).0, MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("not-a-number")).0, 0);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //!
 //! Costs one snapshot and two calls per thread each 5 s (~0.1 ms).
 
+use luna_core::LockOrPoison as _;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -157,8 +158,8 @@ pub fn install(base: usize, size: usize) {
         );
         return;
     };
-    *IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = (base, size);
-    *TOTAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Totals::default());
+    *IMAGE.lock_or_poison() = (base, size);
+    *TOTAL.lock_or_poison() = Some(Totals::default());
     ON.store(true, Relaxed);
     static EXIT_ONCE: std::sync::Once = std::sync::Once::new();
     EXIT_ONCE.call_once(|| {
@@ -219,7 +220,7 @@ fn start_of(api: &Api, h: Handle) -> String {
     if status < 0 || addr == 0 {
         return "?".into();
     }
-    let (base, size) = *IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, size) = *IMAGE.lock_or_poison();
     if addr >= base && addr < base + size {
         return format!("title+{:#x}", addr - base);
     }
@@ -417,7 +418,7 @@ fn run(api: Api) {
         list.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms));
         tracing::info!("cpu: groups (ms of CPU per s): {}", text(&list, 14, 1.0));
         if luna_gpu::HEAVY_SCENE_SEEN.load(Relaxed) {
-            let mut t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = TOTAL.lock_or_poison();
             if let Some(t) = t.as_mut() {
                 t.seconds += secs;
                 t.process_ms += process_ms * secs;
@@ -459,7 +460,7 @@ pub fn at_exit() {
     if !ON.load(Relaxed) {
         return;
     }
-    let t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = TOTAL.lock_or_poison();
     let Some(t) = t.as_ref() else { return };
     if t.seconds <= 0.0 {
         eprintln!("cpu at exit (LARP_CPU_REPORT=1): the heavy scene was not reached");

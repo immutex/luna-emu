@@ -65,19 +65,7 @@ pub fn wcheap_hooked(creates: bool) {
     WCHEAP_CREATES.store(creates, Ordering::Relaxed);
 }
 
-/// A value of `T` at `at` (title memory, any alignment).
-///
-/// # Safety
-/// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
-    unsafe { (at as *const T).read_unaligned() }
-}
-
-/// # Safety
-/// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
-    unsafe { (at as *mut T).write_unaligned(value) }
-}
+use crate::{get, put};
 
 impl At {
     fn f(&self, rva: usize) -> usize {

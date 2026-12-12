@@ -58,8 +58,6 @@ pub(super) use sony::{Sony, Trigger, Triggers};
 use state::{CONNECTED_NOW, RELEASING, clear_effects, sync_active_hooks};
 pub(super) use state::{enabled, hooks_enabled};
 pub(super) use triggerset::env_flag;
-#[cfg(test)]
-pub(super) use triggerset::parse_flag;
 pub(super) use trigstate::{
     resolve_trigger_transition, set_levels, set_live_trigger_intensity, triggers,
 };

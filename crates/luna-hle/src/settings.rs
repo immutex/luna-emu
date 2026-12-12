@@ -461,10 +461,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
 /// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
 fn switch_value(text: &str) -> Option<f64> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "0" | "off" | "false" | "no" => Some(0.0),
-        "1" | "on" | "true" | "yes" => Some(1.0),
-        _ => None,
+    let text = text.trim();
+    if text == "0"
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("no")
+    {
+        Some(0.0)
+    } else if text == "1"
+        || text.eq_ignore_ascii_case("on")
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("yes")
+    {
+        Some(1.0)
+    } else {
+        None
     }
 }
 

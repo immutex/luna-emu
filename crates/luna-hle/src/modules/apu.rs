@@ -207,8 +207,7 @@ unsafe impl Send for Job {}
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !cfg!(test)
-            && luna_core::config::env_var_result("AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
+        let on = !cfg!(test) && luna_core::switch::on_unless_zero("AUDIO_ASYNC");
         tracing::info!(
             on,
             threads = threads(),
@@ -223,8 +222,8 @@ fn threads() -> usize {
     4
 }
 
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Sender<Job>] {
+    static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
@@ -238,7 +237,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         }
                     })
                     .expect("audio decoder thread");
-                Mutex::new(tx)
+                tx
             })
             .collect()
     })
@@ -525,7 +524,7 @@ pub extern "system" fn XApuEnqueueCommand(
     drop(state);
     if connection.asynchronous {
         let workers = workers();
-        let sent = workers[stream % workers.len()].lock_or_poison().send(job);
+        let sent = workers[stream % workers.len()].send(job);
         if let Err(std::sync::mpsc::SendError(job)) = sent {
             run(job);
         }

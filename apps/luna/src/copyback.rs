@@ -56,19 +56,7 @@ fn at() -> &'static At {
     AT.get().expect("set before the replacements are placed")
 }
 
-/// A value of `T` at `at` (title memory, any alignment).
-///
-/// # Safety
-/// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
-    unsafe { (at as *const T).read_unaligned() }
-}
-
-/// # Safety
-/// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
-    unsafe { (at as *mut T).write_unaligned(value) }
-}
+use crate::{get, put};
 
 /// The layer could not give a texture or an item what the title reads:
 /// said in the log and the crash log (`abort` runs no handler that writes

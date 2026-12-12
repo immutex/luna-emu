@@ -15,10 +15,11 @@
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use luna_core::LockOrPoison as _;
 use luna_core::title::FovView;
 use luna_loader::callhook::{self, Regs};
 
@@ -140,7 +141,7 @@ fn current_view(held: Option<FovView>) -> Option<FovView> {
 }
 
 fn adjusted(fov: f32) -> f32 {
-    let mut eased = EASED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut eased = EASED.lock_or_poison();
     let view = current_view(eased.view);
     let wanted = view.map_or(1.0, |v| {
         factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire)))

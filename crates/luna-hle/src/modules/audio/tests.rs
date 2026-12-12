@@ -10,14 +10,14 @@ fn heap_range_check_rejects_overflow_and_out_of_bounds() {
 
 #[test]
 fn audio_lock_is_off_until_asked() {
-    assert!(!env_switch_on_value(None));
-    assert!(!env_switch_on_value(Some("")));
-    assert!(!env_switch_on_value(Some("0")));
-    assert!(!env_switch_on_value(Some(" off ")));
-    assert!(!env_switch_on_value(Some("False")));
-    assert!(env_switch_on_value(Some("1")));
-    assert!(env_switch_on_value(Some("on")));
-    assert!(env_switch_on_value(Some("TRUE")));
+    assert!(!luna_core::config::parse_bool_default_off(None));
+    assert!(!luna_core::config::parse_bool_default_off(Some("")));
+    assert!(!luna_core::config::parse_bool_default_off(Some("0")));
+    assert!(!luna_core::config::parse_bool_default_off(Some(" off ")));
+    assert!(!luna_core::config::parse_bool_default_off(Some("False")));
+    assert!(luna_core::config::parse_bool_default_off(Some("1")));
+    assert!(luna_core::config::parse_bool_default_off(Some("on")));
+    assert!(luna_core::config::parse_bool_default_off(Some("TRUE")));
 }
 
 #[test]

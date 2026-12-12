@@ -180,16 +180,6 @@ pub fn mark_hooked(crowd: bool, traffic: bool) {
     STATE.mark_hooked(crowd, traffic);
 }
 
-/// Whether all crowd population hooks are installed and active.
-pub fn is_crowd_hooked() -> bool {
-    STATE.is_crowd_hooked()
-}
-
-/// Whether all traffic population hooks are installed and active.
-pub fn is_traffic_hooked() -> bool {
-    STATE.is_traffic_hooked()
-}
-
 /// Sets the live ambient pedestrian & scenario crowd density multiplier (`0.0..=1.5`, `None` -> `1.0`).
 /// Desired active-pool cap scale is clamped to `<= 1.0` so pool capacity is never exceeded.
 pub fn set_crowd(scale: Option<f32>) {

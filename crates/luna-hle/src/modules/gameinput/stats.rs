@@ -13,9 +13,10 @@
 //! finished (`since poll`) is how old the host state behind any current
 //! reading is.
 
+use luna_core::LockOrPoison as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -191,7 +192,7 @@ static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
 static POLLED: AtomicU64 = AtomicU64::new(0);
 
 fn stats() -> MutexGuard<'static, Stats> {
-    STATS.lock().unwrap_or_else(PoisonError::into_inner)
+    STATS.lock_or_poison()
 }
 
 fn frame() -> u64 {
@@ -626,10 +627,7 @@ mod tests {
             }
             let mut text = Text(String::new());
             event.record(&mut text);
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(text.0);
+            self.0.lock_or_poison().push(text.0);
         }
 
         fn enter(&self, _: &Id) {}
@@ -639,7 +637,7 @@ mod tests {
 
     fn serial() -> MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
-        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+        SERIAL.lock_or_poison()
     }
 
     #[derive(Debug, PartialEq)]
@@ -755,12 +753,7 @@ mod tests {
             report();
         });
 
-        assert!(
-            lines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
+        assert!(lines.lock_or_poison().is_empty());
         assert_eq!(Snapshot::capture(), before);
     }
 
@@ -804,7 +797,7 @@ mod tests {
             report();
         });
 
-        let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines = lines.lock_or_poison();
         assert_eq!(lines.len(), 2, "{lines:#?}");
         assert!(
             lines[0].starts_with("host pads since the last line: "),

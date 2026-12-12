@@ -30,19 +30,17 @@ pub(super) fn pager_windows() -> luna_hle::streamed::Windows {
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn for_each_physical_chunk(map: *const u8, mut f: impl FnMut(usize, usize)) {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (
-                    chunk.add(1).read_unaligned() as usize,
-                    chunk.add(2).read_unaligned() as usize,
-                )
-            })
-            .collect()
+        for i in virtuals..virtuals + physicals {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            f(
+                chunk.add(1).read_unaligned() as usize,
+                chunk.add(2).read_unaligned() as usize,
+            );
+        }
     }
 }
 
@@ -55,8 +53,11 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    luna_hle::streamed::placed(pager_windows(), &chunks);
+    let mut chunks = Vec::new();
+    unsafe {
+        for_each_physical_chunk(map, |address, size| chunks.push((address, size)));
+    }
+    luna_hle::streamed::placed(pager_windows(), chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -88,22 +89,20 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe {
-        (
-            map.add(2).cast::<u16>().read_unaligned() != 0,
-            physical_chunks(map),
-        )
-    };
+    let whole = unsafe { map.add(2).cast::<u16>().read_unaligned() != 0 };
     let windows = pager_windows();
-    for (address, size) in chunks {
-        if address != 0 && (whole || size < 0x801) {
-            luna_hle::streamed::released(
-                windows,
-                address,
-                size,
-                luna_hle::streamed::Release::InMap,
-            );
-        }
+    // SAFETY: as above.
+    unsafe {
+        for_each_physical_chunk(map, |address, size| {
+            if address != 0 && (whole || size < 0x801) {
+                luna_hle::streamed::released(
+                    windows,
+                    address,
+                    size,
+                    luna_hle::streamed::Release::InMap,
+                );
+            }
+        });
     }
     original(manager, map)
 }

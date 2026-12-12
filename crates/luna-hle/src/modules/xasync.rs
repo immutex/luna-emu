@@ -423,8 +423,18 @@ impl Pool {
         loop {
             while state.0.is_empty() {
                 state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                // Retire after a minute idle: the recheck under the lock
+                // makes it race-free against `submit`'s spawn test (same
+                // lock), so a task arriving after the check spawns anew.
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(state, Duration::from_secs(60))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
                 state.1 -= 1;
+                if timeout.timed_out() && state.0.is_empty() {
+                    return;
+                }
             }
             let task = state.0.pop_front();
             drop(state);

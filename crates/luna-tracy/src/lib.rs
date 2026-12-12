@@ -19,7 +19,6 @@
 //! - [`frame_mark`], [`frame_mark_named!`]: the end of a frame (the
 //!   present) and of other periodic work.
 //! - [`plot!`]: a value over time.
-//! - [`message!`]: a line on the timeline.
 //! - [`CardRow`]: zones timed by the graphics card's clock, a row per queue.
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
@@ -159,29 +158,6 @@ impl Zone {
         Zone::off()
     }
 
-    /// [`Zone::at`] if the fine zones are on ([`fine`]).
-    #[inline(always)]
-    pub fn fine_at(location: &'static Location) -> Zone {
-        if fine() {
-            Zone::at(location)
-        } else {
-            Zone::off()
-        }
-    }
-
-    /// Whether the zone is being recorded (a text for it is worth making).
-    #[inline(always)]
-    pub fn on(&self) -> bool {
-        #[cfg(feature = "tracy")]
-        {
-            self.span.is_some()
-        }
-        #[cfg(not(feature = "tracy"))]
-        {
-            false
-        }
-    }
-
     /// Adds `text` to the zone (formatted only if it is recorded; at most
     /// 255 bytes are kept).
     #[inline(always)]
@@ -194,17 +170,6 @@ impl Zone {
         }
         #[cfg(not(feature = "tracy"))]
         let _ = text;
-    }
-
-    /// Adds a number to the zone.
-    #[inline(always)]
-    pub fn value(&self, value: u64) {
-        #[cfg(feature = "tracy")]
-        if let Some(span) = &self.span {
-            span.emit_value(value);
-        }
-        #[cfg(not(feature = "tracy"))]
-        let _ = value;
     }
 }
 
@@ -370,37 +335,6 @@ macro_rules! plot {
             let _ = $value;
         }
     };
-}
-
-/// A line on the profiler's timeline, in `format!` form; formatted only
-/// while a profiler is connected.
-#[cfg(feature = "tracy")]
-#[macro_export]
-macro_rules! message {
-    ($($text:tt)+) => {
-        if $crate::connected() {
-            $crate::__message(&format!($($text)+));
-        }
-    };
-}
-/// A line on the profiler's timeline, in `format!` form; formatted only
-/// while a profiler is connected.
-#[cfg(not(feature = "tracy"))]
-#[macro_export]
-macro_rules! message {
-    ($($text:tt)+) => {
-        if false {
-            $crate::__unused(format_args!($($text)+));
-        }
-    };
-}
-
-#[cfg(feature = "tracy")]
-#[doc(hidden)]
-pub fn __message(text: &str) {
-    if let Some(client) = tracy_client::Client::running() {
-        client.message(text, 0);
-    }
 }
 
 /// Names this thread in the profiler (and, as Tracy does on Windows, in its

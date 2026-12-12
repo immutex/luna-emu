@@ -186,7 +186,7 @@ mod device_type {
         }
         // SAFETY: the title passes a NUL-terminated string.
         let text = unsafe {
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let len = crate::wide_len(text);
             String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
         };
         text.eq_ignore_ascii_case(expected)

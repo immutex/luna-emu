@@ -1,3 +1,4 @@
+use luna_core::LockOrPoison as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
 static RELEASED: Condvar = Condvar::new();
 
 fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
-    PADS.lock().unwrap_or_else(PoisonError::into_inner)
+    PADS.lock_or_poison()
 }
 
 /// Paths found to be a pad already open over its other transport, with
@@ -394,12 +395,9 @@ fn scan() {
         let pads = lock();
         // A twin whose pad went away is opened again: over USB, say,
         // after the Bluetooth link dropped with the cable still in.
-        TWINS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(path, mac)| {
-                paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
-            });
+        TWINS.lock_or_poison().retain(|(path, mac)| {
+            paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
+        });
     }
     for path in paths {
         if RELEASING.load(Ordering::Acquire) {
@@ -412,11 +410,7 @@ fn scan() {
             continue;
         }
         if lock().iter().any(|pad| pad.path == path)
-            || TWINS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|(twin, _)| *twin == path)
+            || TWINS.lock_or_poison().iter().any(|(twin, _)| *twin == path)
         {
             continue;
         }
@@ -470,10 +464,7 @@ fn scan() {
             if !RELEASING.load(Ordering::Acquire) {
                 tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
                 if let Some(mac) = mac {
-                    TWINS
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((path, mac));
+                    TWINS.lock_or_poison().push((path, mac));
                 }
             }
             // SAFETY: just opened, nothing else has it.

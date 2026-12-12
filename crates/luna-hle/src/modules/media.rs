@@ -163,9 +163,7 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
         return Err(E_POINTER);
     }
     // SAFETY: a NUL-terminated wide string from the title.
-    let len = (0..)
-        .take_while(|&i| unsafe { url.add(i).read() } != 0)
-        .count();
+    let len = unsafe { crate::wide_len(url) };
     // SAFETY: as above, `len` characters before the NUL.
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
     local(wide).map_err(|(scheme, host)| {

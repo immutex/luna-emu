@@ -111,7 +111,7 @@ pub(super) extern "system" fn open_file(
     );
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = crate::wide_len(path);
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
     if handle as isize == -1 {

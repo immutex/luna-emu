@@ -26,7 +26,6 @@ mod mips;
 #[path = "run/mods.rs"]
 mod mods;
 #[cfg(windows)]
-#[cfg(windows)]
 #[path = "nvidia/nvheap_auto.rs"]
 mod nvheap_auto;
 #[path = "nvidia/nvprofile.rs"]
@@ -230,6 +229,20 @@ enum Console {
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
+
+/// A value of `T` at `at` (title memory, any alignment).
+///
+/// # Safety
+/// `at` is readable for `T`.
+pub(crate) unsafe fn get<T: Copy>(at: usize) -> T {
+    unsafe { (at as *const T).read_unaligned() }
+}
+
+/// # Safety
+/// `at` is writable for `T`.
+pub(crate) unsafe fn put<T>(at: usize, value: T) {
+    unsafe { (at as *mut T).write_unaligned(value) }
+}
 
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value

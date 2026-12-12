@@ -47,12 +47,6 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-/// Whether an external MFG Unlocker DLL was loaded.
-#[allow(dead_code)]
-pub fn mfg_loaded() -> bool {
-    luna_hle::mfg::external_loaded()
-}
-
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
 /// environment's, or the settings menu's start option),
 /// `LARP_MFG_UNLOCKER_DLL`, or the unlocker itself in larp's folder
@@ -560,26 +554,35 @@ pub fn load_all(host: crate::host_name::Guard) {
     drop(host);
 }
 
+#[cfg(windows)]
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(windows)]
+fn module_path(module: windows_sys::Win32::Foundation::HMODULE) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut path = [0u16; 520];
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    String::from_utf16_lossy(&path[..n as usize])
+}
+
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleW, LoadLibraryW,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if luna_hle::mfg::external_loaded() {
-        let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+        let name = wide("winmm.dll".as_ref());
         // SAFETY: NUL-terminated name.
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
-            let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_path(module);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!(
@@ -591,9 +594,6 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
 
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
@@ -614,10 +614,7 @@ fn load_winmm(host_name: Option<&str>) {
         eprintln!("mods: winmm.dll did not load.");
         return;
     }
-    let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_path(module);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };

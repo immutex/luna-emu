@@ -20,6 +20,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use luna_core::LockOrPoison as _;
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -1049,7 +1051,7 @@ pub struct Hub {
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock_or_poison()
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -1404,7 +1406,8 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let dev_index = hub.index(device);
+    stats::call(stats::Call::Current, dev_index);
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1418,7 +1421,7 @@ extern "system" fn current_reading(
             .filter_map(newest)
             .max_by_key(|r| r.timestamp)
     } else {
-        match hub.index(device) {
+        match dev_index {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
             Some(i) => newest(i),
@@ -1426,11 +1429,11 @@ extern "system" fn current_reading(
     };
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
+        device = ?dev_index,
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
+    counted(&state, dev_index, found, true);
     let seen = found.and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,

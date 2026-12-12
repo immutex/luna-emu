@@ -47,16 +47,6 @@ pub(super) fn trigger_setting() -> TriggerSetting {
     *SETTING
 }
 
-/// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
-pub(crate) fn parse_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
 pub(crate) fn env_flag(name: &str) -> bool {
-    parse_flag(std::env::var(name).ok().as_deref())
+    luna_core::config::parse_bool_default_off(std::env::var(name).ok().as_deref())
 }

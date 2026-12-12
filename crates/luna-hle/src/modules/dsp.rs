@@ -47,19 +47,10 @@ const BLOCK_SIZE: usize = 1024;
 
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
-fn reverb_enabled_value(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(
+        let enabled = luna_core::config::parse_bool_default_on(
             luna_core::config::env_var_result("DSP_REVERB")
                 .ok()
                 .as_deref(),
@@ -129,8 +120,7 @@ static LATE: AtomicU64 = AtomicU64::new(0);
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !cfg!(test)
-            && luna_core::config::env_var_result("AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
+        let on = !cfg!(test) && luna_core::switch::on_unless_zero("AUDIO_ASYNC");
         tracing::info!(
             on,
             threads = threads(),
@@ -159,8 +149,8 @@ struct Job {
 // is the title's buffer for this block.
 unsafe impl Send for Job {}
 
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Sender<Job>] {
+    static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
@@ -178,7 +168,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         }
                     })
                     .expect("audio DSP thread");
-                Mutex::new(tx)
+                tx
             })
             .collect()
     })
@@ -387,9 +377,7 @@ pub extern "system" fn XDspSubmitCommand(
             }
         }
         let workers = workers();
-        let sent = workers[s.id as usize % workers.len()]
-            .lock_or_poison()
-            .send(job);
+        let sent = workers[s.id as usize % workers.len()].send(job);
         if let Err(back) = sent {
             run(back.0);
         }
@@ -492,12 +480,12 @@ mod tests {
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
-        assert!(reverb_enabled_value(None));
-        assert!(reverb_enabled_value(Some("1")));
-        assert!(reverb_enabled_value(Some("true")));
-        assert!(!reverb_enabled_value(Some("0")));
-        assert!(!reverb_enabled_value(Some("off")));
-        assert!(!reverb_enabled_value(Some(" false ")));
+        assert!(luna_core::config::parse_bool_default_on(None));
+        assert!(luna_core::config::parse_bool_default_on(Some("1")));
+        assert!(luna_core::config::parse_bool_default_on(Some("true")));
+        assert!(!luna_core::config::parse_bool_default_on(Some("0")));
+        assert!(!luna_core::config::parse_bool_default_on(Some("off")));
+        assert!(!luna_core::config::parse_bool_default_on(Some(" false ")));
     }
 
     #[test]

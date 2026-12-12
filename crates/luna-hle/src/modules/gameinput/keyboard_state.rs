@@ -1,3 +1,4 @@
+use luna_core::LockOrPoison as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -52,21 +53,6 @@ pub(super) fn held_vks(words: [u64; WORD_COUNT]) -> impl Iterator<Item = u8> {
         .filter(move |vk| key_bit(*vk).is_some_and(|(index, mask)| words[index] & mask != 0))
 }
 
-fn process_is_foreground() -> bool {
-    let hwnd = unsafe { wm::GetForegroundWindow() };
-
-    if hwnd.is_null() {
-        return false;
-    }
-
-    let mut process = 0u32;
-
-    unsafe {
-        wm::GetWindowThreadProcessId(hwnd, &mut process);
-        process == GetCurrentProcessId()
-    }
-}
-
 fn window_belongs_to_process(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
@@ -93,13 +79,7 @@ pub(super) fn focus_lost_if_active() {
         return;
     }
 
-    let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    clear_locked();
-}
-
-fn focus_lost() {
-    let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = KEYBOARD_LOCK.lock_or_poison();
 
     clear_locked();
 }
@@ -109,13 +89,13 @@ fn ensure_synced() {
         return;
     }
 
-    let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = KEYBOARD_LOCK.lock_or_poison();
 
     if ACTIVE.load(Ordering::Acquire) {
         return;
     }
 
-    if !process_is_foreground() {
+    if !window_belongs_to_process(unsafe { wm::GetForegroundWindow() }) {
         clear_locked();
         return;
     }
@@ -218,7 +198,7 @@ fn update_key(wparam: usize, lparam: isize, down: bool) {
         return;
     };
 
-    let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = KEYBOARD_LOCK.lock_or_poison();
 
     if !ACTIVE.load(Ordering::Acquire) {
         return;
@@ -249,13 +229,13 @@ pub(super) fn handle_window_message(message: u32, wparam: usize, lparam: isize) 
         }
         wm::WM_KILLFOCUS => {
             if !window_belongs_to_process(wparam as HWND) {
-                focus_lost();
+                focus_lost_if_active();
             }
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if !window_belongs_to_process(lparam as HWND) {
-                    focus_lost();
+                    focus_lost_if_active();
                 }
             } else {
                 ensure_synced();
@@ -263,7 +243,7 @@ pub(super) fn handle_window_message(message: u32, wparam: usize, lparam: isize) 
         }
         wm::WM_ACTIVATEAPP => {
             if wparam == 0 {
-                focus_lost();
+                focus_lost_if_active();
             } else {
                 ensure_synced();
             }

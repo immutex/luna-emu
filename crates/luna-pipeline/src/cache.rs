@@ -56,7 +56,7 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
+        let hex = key.0.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 

@@ -47,6 +47,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use luna_core::LockOrPoison as _;
 use luna_loader::callhook::{self, Regs};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, RtlUnwindEx};
 use windows_sys::Win32::System::Memory::{
@@ -1039,7 +1040,7 @@ fn tick() {
         Ok(_) => return,
         Err(e) => return stop(&e),
     };
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock_or_poison();
     let Some(driver) = state.as_mut() else {
         return;
     };
@@ -1150,7 +1151,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     }
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Driver::new());
+    *STATE.lock_or_poison() = Some(Driver::new());
     // SAFETY: the handler's head, compared by hook_entry (whole
     // instructions, position independent); no title thread runs yet.
     match unsafe {

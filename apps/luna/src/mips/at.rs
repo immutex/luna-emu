@@ -16,19 +16,7 @@ pub(super) fn at() -> &'static At {
 /// The job entry's texinfo bits.
 pub(super) const TEXINFO: u64 = 0x1FFF_FFFF_FFFF_FFF8;
 
-/// A value of `T` at `at` (title memory, any alignment).
-///
-/// # Safety
-/// `at` is readable for `T`.
-pub(super) unsafe fn get<T: Copy>(at: usize) -> T {
-    unsafe { (at as *const T).read_unaligned() }
-}
-
-/// # Safety
-/// `at` is writable for `T`.
-pub(super) unsafe fn put<T>(at: usize, value: T) {
-    unsafe { (at as *mut T).write_unaligned(value) }
-}
+pub(super) use crate::{get, put};
 
 /// A block handed to title code by address, as the title's own stack
 /// blocks: 16-byte aligned, zeroed.
