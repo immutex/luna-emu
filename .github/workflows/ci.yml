@@ -118,6 +118,7 @@ jobs:
         run: |
           cargo check --workspace --features diagnostics
           cargo test -p luna-shader --features diagnostics
+          cargo test -p luna-gpu --lib --features diagnostics
 
       - name: Release build
         if: steps.filter.outputs.code_changed == 'true'

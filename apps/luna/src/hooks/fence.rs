@@ -14,6 +14,7 @@ pub(super) static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
 /// wakeups on every 16-35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+const _: () = assert!(FENCE_WAIT_TIMEOUT_MS >= 16 && FENCE_WAIT_TIMEOUT_MS <= 100);
 
 /// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
@@ -62,8 +63,7 @@ extern "system" fn fence_wait_detour(
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
         // SAFETY: the installed detour saved the original with this ABI.
-        let original: Original =
-            unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        let original: Original = unsafe { luna_loader::original(&FENCE_WAIT_ORIG) };
         original(obj, expected, desc, mode);
     };
     if obj.is_null() || desc.is_null() {
@@ -184,17 +184,4 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
         hooks.constant_alignments.len()
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FENCE_WAIT_TIMEOUT_MS;
-
-    #[test]
-    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
-        const {
-            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
-            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
-        }
-    }
 }

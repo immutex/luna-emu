@@ -1054,10 +1054,8 @@ mod fg_choice_tests {
             return;
         }
         let cands = mfg_candidates();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(bin_dir) = exe.parent()
-        {
-            assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
-        }
+        let exe = std::env::current_exe().expect("current exe");
+        let bin_dir = exe.parent().expect("exe has a parent");
+        assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
     }
 }
