@@ -1956,6 +1956,72 @@ re-measurement owed on this build (same CardTimes route/settings as
 ms stays high, isolate the wave64/`3152c42a` newly-emitting
 trace-shadow dispatches next.
 
+Eighth update (round 8: user re-measure `022041` median 22.7 fps —
+queue time healed to baseline 30.0 ms but GPU still idle 26%:
+between-lists gaps 14.1 ms vs 11.9 baseline, submitter `execute`
+stage 2.21 vs 0.98 ms/frame; 12-agent swarm diffing each area vs
+`b9d89943`; net +406 lines — caches/indexes added, poll/wrapper
+deletions offset part): (1) Execute+Signal now share one
+graphics-queue hold in `send_lists`/`send_groups` (separate
+acquisitions let a ~1 ms pacer Present land between them, delaying
+the title submit's return; counted in the execute stage).
+(2) Heap-pass gate moved from recording threads to once per
+submission batch at `Host::submit` entry (lists stamp themselves via
+`Deferred::heap_stamp`; same 2 ms budget, spin deleted) — in
+long-pass frames the old gate charged each sibling ~2.05 ms then
+timed out into the race it guards (the log shows the timeout firing
+at claimed=9752); phase 2 (raise the submit-side budget once the
+wait measures ~0) is owed after hardware data. (3) `State` caches
+the host pipeline keyed by (pending ptr, made generation): baseline
+was a lock-free `OnceLock` read, HEAD had regressed to Mutex + Arc
+pair per draw across ~17 call sites. (4) `Pending` made-generation;
+`evict_if_idle` now resets queue_state/done (it stranded `ready()`
+on a permanent None — latent since eviction existed); SHARED
+eviction throttled + warmed-eviction + drops outside the lock;
+listed-batch inserts tracked; `evict_idle_to` scans throttled.
+(5) Creation slots indexed by handle (native `mips_send` did a
+full-map retain per handle per submission); `make_soon` queued
+after dropping the MIPS lock; `before_of` fallback lazy. (6) Dead
+per-entry/mid-bind `device_removed` polls deleted (the round-6
+throttle makes intra-frame polls after the first return unqueried;
+bind-entry/heaps-make/targets-set kept). (7) `half_target` verdict
+cached per (targets_key, depth) — ui_half is active on this 8 GiB
+card, so two locks per draw were being taken constantly. (8)
+Heapfeed stripe 4 KiB → 64 KiB; stage sweep rotates 16/64 SHARED
+shards; `card_dirty` prune-only sweeps watermarked on
+`RELAY_FETCHED`; phone-photo prefilter + lock-free live counter +
+alloc-free `wrote_contains`; `join_ranges` merge-join and
+per-owner binary search in `touches_other`; whole-range fast path
+in `read_title_piecewise`; structured (unformatted) trail entries
+for submissions; `give_back` folds the `too_long` recheck into its
+lock hold; per-entry `bound()`/range-alloc load-first swaps;
+`releasing()` try-lock fast path; midframe observing poll gated to
+`each == 1`; `#[inline(always)]` on detour/TLS helpers; one flaky
+global-counter test made retry-measuring. Deferred with reasons:
+discard-split precision (device-removal correctness, needs
+debug-layer fused-scope test first); `take_placed` shard claim
+pattern (frequency unmeasured — read the counts-diagnostics made
+line first); duplicate `shadow::found` threading (`make` finds by
+whole-buffer extent, `resolved` by view subrange — the past-end
+edge differs, needs a dedicated test); sweep-to-reaper (rotation
+landed instead); mirror/detile worker scaling (measure maker
+backlog first); `complete()` footprints from cached parts
+(per-subresource bytes are not exact from parts; counter only);
+`live_kind` snapshot-first (caller holds no heap ref during
+validation — drop race); `SHADER_AT` lock scope (0 in steady
+state); shader emission (scene-matched A/B for `a53a7977`/
+`915ed81e` first; trace-shadow suspect refuted — `3152c42a` was a
+commit, wave64 diff is barrier-reducing); evict-reset unit test
+(null COM interface fabrication is UB — verified by inspection and
+the surrounding suites). Expectation set honestly: these cuts
+target the measured deltas (execute +1.23, gaps +2.2 over an
+already-gapped baseline); a 30 fps median needs the ~30 ms heavy
+queue plus near-zero gaps — if the re-measure lands ~24–26 with
+gaps back at baseline, the remaining lever is structural
+submission pipelining, not more micro-cuts. `tools/verify.ps1
+-Full` VERIFY OK; diagnostics suite 922 passed. Hardware
+re-measurement owed on this build (same CardTimes route).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
