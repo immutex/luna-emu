@@ -137,10 +137,9 @@ pub(super) fn open_change(
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    // The caller queues `fresh` with the maker thread after dropping the
+    // MIPS lock (`hand_out`, `set_levels`): queuing held two locks.
     let fresh = (!found).then(|| hosted.clone()).flatten();
-    if let Some(h) = &fresh {
-        super::workers::make_soon(h.clone());
-    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -180,10 +179,14 @@ pub(super) fn levels_of(r: &Record) -> u32 {
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
-    with_mips(|m| hand_out_in(m, range, max_tex_dim()))
+    let (handle, fresh) = with_mips(|m| hand_out_in(m, range, max_tex_dim()));
+    if let Some(hosted) = fresh {
+        super::workers::make_soon(hosted);
+    }
+    handle
 }
 
-fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
+fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> (u64, Option<Arc<Hosted>>) {
     add(
         if range.kind == Kind::Whole {
             HANDED_WHOLE
@@ -214,7 +217,7 @@ fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
     let mips = levels_of(&record);
     let first = effective_first_with_cap(&record, range.first, max_dim);
     let capped = first > range.first;
-    open_change(
+    let fresh = open_change(
         &mut m.store,
         &mut record,
         first,
@@ -225,7 +228,7 @@ fn hand_out_in(m: &mut Mips, range: &Range, max_dim: u32) -> u64 {
     if handle != HANDLE {
         crate::texevents::handle_created(handle);
     }
-    handle
+    (handle, fresh)
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -291,9 +294,12 @@ pub(super) fn free(m: &mut Mips, handle: u64) {
 /// resolve in the order they were opened. Returns the exclusive end of the
 /// mip interval to read, or `None` if the handle is invalid.
 pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
-    let (end, precreate) = with_mips(|m| set_levels_in(m, handle, first, max_tex_dim()));
-    if let Some(hosted) = precreate {
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    let (end, fresh, precreate) = with_mips(|m| set_levels_in(m, handle, first, max_tex_dim()));
+    if let Some(hosted) = fresh {
+        super::workers::make_soon(hosted.clone());
+        if precreate {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
     }
     end
 }
@@ -302,12 +308,12 @@ pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
 /// first level (only if it succeeds can it supply the next change's
 /// inherited levels), else the level set actually shown, else every
 /// level there is.
-fn before_of(r: &Record, all: u32) -> u32 {
+fn before_of(r: &Record, all: impl FnOnce() -> u32) -> u32 {
     r.changes
         .back()
         .map(|c| c.first)
         .or_else(|| r.shown.as_ref().map(|(first, ..)| *first))
-        .unwrap_or(all)
+        .unwrap_or_else(all)
 }
 
 fn set_levels_in(
@@ -315,16 +321,16 @@ fn set_levels_in(
     handle: u64,
     requested: u32,
     max_dim: u32,
-) -> (Option<u32>, Option<Arc<Hosted>>) {
+) -> (Option<u32>, Option<Arc<Hosted>>, bool) {
     if let Err(kind) = mip_record(m, handle).map(|_| ()) {
         premise(kind, || format!("set_levels({handle:#x}, {requested})"));
-        return (None, None);
+        return (None, None, false);
     }
     let Some(r) = record_in(&mut m.slots, handle).ok() else {
-        return (None, None);
+        return (None, None, false);
     };
     let prev_requested = r.requested_target;
-    let before = before_of(r, levels_of(r));
+    let before = before_of(r, || levels_of(r));
     let mut first = effective_first_with_cap(r, requested, max_dim);
     // Keep any unread gap `[prev_requested, before)` closed if the cap later
     // relaxes: the title assumes `[prev_requested, mips)` is already resident
@@ -338,8 +344,9 @@ fn set_levels_in(
     let end = before.max(first);
     let fresh = open_change(&mut m.store, r, first, (first, end), capped);
     // Shrinks issue no storage reads (`read_done` never runs), so pre-create
-    // the host texture here outside `with_mips` instead of stalling `mips_send`.
-    (Some(end), (requested >= before).then_some(fresh).flatten())
+    // the host texture outside `with_mips` instead of stalling `mips_send`;
+    // the caller also queues every fresh texture with the maker thread.
+    (Some(end), fresh, requested >= before)
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -597,7 +604,7 @@ mod max_tex_dim_tests {
     /// The level set in play (the `target` these tests asserted before it
     /// was removed): [`before_of`] with no levels known.
     fn target_of(r: &Record) -> u32 {
-        before_of(r, 0)
+        before_of(r, || 0)
     }
 
     fn test_range_4k_bc7_inplace(
@@ -668,7 +675,7 @@ mod max_tex_dim_tests {
     fn inplace_growth_stays_clamped_across_cap_recovery_until_unread_gap_closes() {
         for (i, recovered_cap) in [2048u32, 0u32].into_iter().enumerate() {
             let (range, layout) = test_range_4k_bc7_inplace(1, 0xdead_1000 + i as u32, 1);
-            let handle = with_mips(|m| hand_out_in(m, &range, 1024));
+            let (handle, _) = with_mips(|m| hand_out_in(m, &range, 1024));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 assert_eq!(target_of(r), 2);
@@ -754,7 +761,7 @@ mod max_tex_dim_tests {
     fn inplace_drop_after_cap_recovery_never_expands_into_unread_mips() {
         for (i, recovered_cap) in [2048u32, 0u32].into_iter().enumerate() {
             let (range, layout) = test_range_4k_bc7_inplace(0, 0xdead_2000 + i as u32, 1);
-            let handle = with_mips(|m| hand_out_in(m, &range, 1024));
+            let (handle, _) = with_mips(|m| hand_out_in(m, &range, 1024));
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
                 assert_eq!(target_of(r), 2);
@@ -850,7 +857,7 @@ mod max_tex_dim_tests {
     #[test]
     fn inplace_tightened_drop_creates_gap_that_recovers_only_after_gap_closes() {
         let (range, layout) = test_range_4k_bc7_inplace(0, 0xdead_3000, 1);
-        let handle = with_mips(|m| hand_out_in(m, &range, 0));
+        let (handle, _) = with_mips(|m| hand_out_in(m, &range, 0));
         simulate_title_read(handle, &layout, 0..13);
         issued(handle);
 

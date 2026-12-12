@@ -50,6 +50,9 @@ pub(super) struct Registry {
     /// a creating handle, by slot to its handle. A slot waited under a new
     /// handle overwrites its entry here and is that handle's from then on.
     pub(super) creation_slots: BTreeMap<u64, u64>,
+    /// [`creation_slots`] by handle, so taking one handle's slots is
+    /// `remove(handle)` instead of a full-map retain scan per handle.
+    pub(super) creation_by_handle: BTreeMap<u64, BTreeSet<u64>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
@@ -107,27 +110,42 @@ impl Registry {
         }
     }
 
+    /// Drops `slot` from its handle's set in [`creation_by_handle`].
+    fn unindex_creation_slot(&mut self, handle: u64, slot: u64) {
+        if let Some(slots) = self.creation_by_handle.get_mut(&handle) {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.creation_by_handle.remove(&handle);
+            }
+        }
+    }
+
     pub(super) fn forget_creation_slot(&mut self, slot: u64) {
-        self.creation_slots.remove(&slot);
+        if let Some(handle) = self.creation_slots.remove(&slot) {
+            self.unindex_creation_slot(handle, slot);
+        }
     }
 
     pub(super) fn wait_for_mip(&mut self, handle: u64, slot: u64) {
         if self.mip_creations.contains(&handle) {
-            self.creation_slots.insert(slot, handle);
+            if let Some(old) = self.creation_slots.insert(slot, handle)
+                && old != handle
+            {
+                self.unindex_creation_slot(old, slot);
+            }
+            self.creation_by_handle
+                .entry(handle)
+                .or_default()
+                .insert(slot);
         }
     }
 
     pub(super) fn take_creation_slots(&mut self, handle: u64) -> BTreeSet<u64> {
         self.mip_creations.remove(&handle);
-        let mut slots = BTreeSet::new();
-        self.creation_slots.retain(|slot, h| {
-            if *h == handle {
-                slots.insert(*slot);
-                false
-            } else {
-                true
-            }
-        });
+        let slots = self.creation_by_handle.remove(&handle).unwrap_or_default();
+        for slot in &slots {
+            self.creation_slots.remove(slot);
+        }
         slots
     }
 
