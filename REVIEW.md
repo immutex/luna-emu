@@ -2022,6 +2022,54 @@ submission pipelining, not more micro-cuts. `tools/verify.ps1
 -Full` VERIFY OK; diagnostics suite 922 passed. Hardware
 re-measurement owed on this build (same CardTimes route).
 
+Ninth update (round 9: re-measure `134534` — median 25.9 fps,
+gaps 5.3 ms (better than baseline), card 93% busy: now GPU-bound
+in heavier scenes, per-draw GPU work −5.2% vs baseline; 10-agent
+swarm; net +246 lines): execute-stage decomposition refuted
+command-count growth (barrier diffs are count-neutral; the delta
+is call-count: groups from discard splits + per-list prefix
+executes + lock acquisitions). Landed: prefix lists re-batched
+into one `ExecuteCommandLists` (the `around()` COMMON back-barrier
+made it safe again); copyback-behind split conditional on an
+earlier discard; always-on split-reason counters (discard/behind/
+ends-at-write) + CARD_TIMES-gated graphics-lock-wait timing in the
+submitzones report — these gate two deferred designs next round:
+precise per-subresource discard splits (full design written:
+per-run discard/access facts, forward pending-union, 18-case
+doubt table with conservative fallbacks, WARP fused-scope test;
+implement only if discard splits ≥ ~5/frame) and one lock hold
+for the whole execute window (only if lock waits measure real).
+Heap pass split-publish: `DESCRIPTORS_DONE` stamp before the
+refresh tail; `Host::submit` waits on it (stale copies, never torn
+descriptors, on tail overlap; `COMPLETED` unchanged for claim
+skip). Heap stamp is now an atomic on `HostList` (round 8's move
+had left 25 deferred-lock reads per submission). `ask_once`
+two-phase (one guards snapshot, sorted grouped asks, per-range
+fallback; test updated to grouped counts). Fill waits grouped
+once per submission; prelude scratch reused with pointer-set
+dedup; `IN_AIR` snapshot Arc read by `late_blocked`/
+`plan_card_order` instead of cloning both range vecs;
+`in_air_changed` skips unchanged publishes. `rtv` returns its
+format (kills up to 3 `GetDesc`/undescribed target); root setters
+single-indexed; sparse-flag load-first checks; snapshot job
+quantum 1 MiB → 256 KiB; `StripCopies` counter added (stripped
+table-list cache next round if the count warrants); midframe
+drain gated on observing; `tried_many` batching; writing-parts
+buffers swap-reused; submitzones single-timestamp transitions +
+Join episodes now timed. Deferred with reasons: discard-split
+precision + one-hold execute window (awaiting the counters above);
+heap budget phase-2 raise (awaiting wait measurements; the one
+timeout in `134534` was by a single stamp); stripped-list cache
+(counter first); half-UI persistent viewport state (medium-high
+risk); incremental `texevents::take` (tail-unproven, needs
+window-max timing first); `PLANNED` borrow hoist (panic window
+around step closures outweighs ~0.02 ms); `live_kind` snapshot
+(drop race); shader emission (per-draw flat-to-down again on the
+new log pair; scene-matched replay or nothing). `tools/
+verify.ps1 -Full` VERIFY OK; diagnostics 922 passed. Hardware
+re-measurement owed (same route); read the new split/lock-wait
+line and the StripCopies count off the tablefill line.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
