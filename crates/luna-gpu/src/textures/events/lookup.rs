@@ -130,7 +130,18 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// of another description, no memory (address 0, not counted here), a mip
 /// handle with no texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
-    with_registry(|r| find(r, view)).take()
+    let View::Placed(false, resource, desc) = view else {
+        return Err(Miss::Other);
+    };
+    with_registry(|r| {
+        find(
+            r,
+            view,
+            address(desc),
+            crate::resource::placed_desc_key(resource),
+        )
+    })
+    .take()
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
@@ -165,16 +176,16 @@ impl Found {
     }
 }
 
-/// [`lookup`], in the registry as it stands under its lock.
-pub(super) fn find(r: &Registry, view: &View) -> Found {
-    let View::Placed(false, resource, desc) = view else {
+/// [`lookup`], in the registry as it stands under its lock. `address`
+/// and `key` are the view's, computed by the caller (which needs them
+/// itself as well: one computation per make, not two).
+pub(super) fn find(r: &Registry, view: &View, address: u64, key: [u32; 14]) -> Found {
+    let View::Placed(false, _resource, desc) = view else {
         return Found::none(Miss::Other, None);
     };
-    let address = address(desc);
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
-    let key = crate::resource::placed_desc_key(resource);
     let e = match r.entries.get(&address) {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
