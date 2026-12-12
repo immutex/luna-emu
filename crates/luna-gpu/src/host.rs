@@ -43,7 +43,9 @@ use clock::{
     card_clock_line, card_clock_watch, card_memory_line, clock_both, present_ahead,
     presents_ahead_line, presents_landed, stood, submitting, worked, working,
 };
-pub(crate) use clock::{log_removal_context, now_us, submitting_now, thread_id, trail};
+pub(crate) use clock::{
+    log_removal_context, now_us, submitting_now, thread_id, trail, trail_group, trail_sent,
+};
 use copies::{
     COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, COPY_LISTS, COPY_SIGNAL_COUNT,
     COPY_WAITS, SMALL_LISTS, copy_runs, held_shadow_bytes, keep_copy, take_finished_small,

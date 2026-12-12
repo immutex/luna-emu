@@ -10,8 +10,54 @@ use super::*;
 /// notice first names only the view it was at: the three such losses, in
 /// three runs, each came within 5 ms of a pipeline creation that no line
 /// of the log tied to them.
-pub(super) static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> =
+pub(super) static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, TrailText)>> =
     Mutex::new(std::collections::VecDeque::new());
+
+/// A [`TRAIL`] entry's text: submissions (the hottest trail callers) store
+/// their fields and format only when a removal report reads them, so the
+/// submitting thread pays no allocation per send.
+pub(super) enum TrailText {
+    Text(String),
+    Sent {
+        queue: usize,
+        lists: usize,
+        fence: u64,
+    },
+    GroupSent {
+        queue: usize,
+        start: usize,
+        end: usize,
+        fence: u64,
+    },
+}
+
+impl std::fmt::Display for TrailText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrailText::Text(text) => f.write_str(text),
+            TrailText::Sent {
+                queue,
+                lists,
+                fence,
+            } => write!(
+                f,
+                "submission sent queue={} lists={} fence={fence}",
+                crate::queues::name(*queue),
+                lists
+            ),
+            TrailText::GroupSent {
+                queue,
+                start,
+                end,
+                fence,
+            } => write!(
+                f,
+                "submission group sent queue={} lists={start}..{end} fence={fence}",
+                crate::queues::name(*queue)
+            ),
+        }
+    }
+}
 /// The entries kept.
 pub(super) const TRAIL_MOST: usize = 512;
 
@@ -32,7 +78,31 @@ pub(crate) fn thread_id() -> u32 {
 
 /// Notes something done to the host's objects ([`TRAIL`]).
 pub(crate) fn trail(what: impl FnOnce() -> String) {
-    let entry = (now_us(), thread_id(), what());
+    push_trail(TrailText::Text(what()));
+}
+
+/// Notes a whole submission sent ([`TrailText::Sent`]), unformatted.
+pub(crate) fn trail_sent(queue: usize, lists: usize, fence: u64) {
+    push_trail(TrailText::Sent {
+        queue,
+        lists,
+        fence,
+    });
+}
+
+/// Notes one group of a split submission sent ([`TrailText::GroupSent`]),
+/// unformatted.
+pub(crate) fn trail_group(queue: usize, start: usize, end: usize, fence: u64) {
+    push_trail(TrailText::GroupSent {
+        queue,
+        start,
+        end,
+        fence,
+    });
+}
+
+fn push_trail(text: TrailText) {
+    let entry = (now_us(), thread_id(), text);
     let mut trail = TRAIL.lock_or_poison();
     if trail.len() >= TRAIL_MOST {
         trail.pop_front();

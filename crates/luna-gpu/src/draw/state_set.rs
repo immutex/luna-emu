@@ -406,7 +406,17 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         let previous = std::mem::take(&mut self.heaps);
-        self.heap_tables = Default::default();
+        // The title re-sets the same heap pair constantly: with the heaps
+        // unchanged the cached tables stay valid (their key is the heaps
+        // themselves), so only a change resets them.
+        let unchanged = heaps.len() == previous.len()
+            && heaps
+                .iter()
+                .zip(previous.iter())
+                .all(|(&h, &p)| h as usize == p);
+        if !unchanged {
+            self.heap_tables = Default::default();
+        }
         for &h in heaps {
             if !h.is_null() {
                 // Already held at a slot (validated and AddRef'd when

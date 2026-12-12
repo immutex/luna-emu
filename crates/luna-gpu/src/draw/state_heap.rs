@@ -95,19 +95,8 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
     if completed.load(Ordering::Acquire) >= stamp {
         return;
     }
-    // Brief spin first: most waits are the tail of a short pass, and a
-    // sleeping waiter wakes late and contends on the condvar lock.
-    let started = std::time::Instant::now();
-    while completed.load(Ordering::Acquire) < stamp
-        && started.elapsed() < std::time::Duration::from_micros(50)
-    {
-        std::hint::spin_loop();
-    }
-    if completed.load(Ordering::Acquire) >= stamp {
-        return;
-    }
     let _waiter = HeapWaiter::enter();
-    let deadline = started + budget;
+    let deadline = std::time::Instant::now() + budget;
     loop {
         if completed.load(Ordering::Acquire) >= stamp {
             return;
@@ -136,6 +125,16 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
             .1
             .wait_timeout(held, rest.min(std::time::Duration::from_millis(16)))
             .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits (bounded, [`HEAP_PASS_WAIT_MAX`]) until this frame's heap pass
+/// has published `stamp`: called once per submission batch from
+/// `Host::submit` for the highest stamp stamped on its lists (0 waits
+/// for nothing).
+pub(crate) fn wait_heap_stamp(stamp: u64) {
+    if stamp != 0 {
+        wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
     }
 }
 
@@ -207,15 +206,17 @@ impl State {
         let stamp = frame.saturating_add(1);
         if CLAIMED.load(Ordering::Acquire) >= stamp {
             // This frame's pass is claimed by a sibling and may still be
-            // mirroring: wait (bounded) for its completion stamp before
-            // recording the strides root against its live writes.
-            wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
+            // mirroring: stamp the list and let `Host::submit` wait for
+            // the completion stamp once per submission batch (still
+            // strictly before execution) instead of stalling this
+            // recording thread here.
+            list.mark_heap_stamp(stamp);
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies; the stamp publishes only after.
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
-            wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
+            list.mark_heap_stamp(stamp);
             return Some(gpu);
         };
         let started = std::time::Instant::now();

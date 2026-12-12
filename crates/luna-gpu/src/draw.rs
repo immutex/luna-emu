@@ -777,7 +777,7 @@ use roots::{
     Arg, DirectMemo, Sent, constants_in_place, direct_bytes, refresh_root_srv, root_at,
     root_srv_at, root_view, view_bias,
 };
-pub(crate) use state_heap::order_compute_output;
+pub(crate) use state_heap::{order_compute_output, wait_heap_stamp};
 #[cfg(feature = "diagnostics")]
 use tail::split_report;
 use tail::{

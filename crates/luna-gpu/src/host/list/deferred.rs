@@ -74,6 +74,11 @@ pub(crate) struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     pub(crate) ends_at_write: bool,
+    /// The frame stamp of this frame's heap pass this list recorded a
+    /// strides root against while the pass was still mirroring
+    /// (`crate::draw::State::heap_buffers`): `Host::submit` waits for it
+    /// once per submission batch before the list executes.
+    pub(crate) heap_stamp: u64,
 }
 
 impl Deferred {
@@ -117,6 +122,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            heap_stamp,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -144,6 +150,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *heap_stamp = 0;
     }
 }
 

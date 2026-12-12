@@ -188,6 +188,21 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// The heap-pass frame stamp this list recorded against while the pass
+    /// was mirroring (0 when it never did, or the winner ran it here).
+    pub(crate) fn heap_stamp(&self) -> u64 {
+        self.deferred().heap_stamp
+    }
+
+    /// Notes `stamp` for [`Host::submit`]'s heap-pass wait (the highest
+    /// stamp a list recorded against wins).
+    pub(crate) fn mark_heap_stamp(&self, stamp: u64) {
+        let mut deferred = self.deferred();
+        if stamp > deferred.heap_stamp {
+            deferred.heap_stamp = stamp;
+        }
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {

@@ -81,13 +81,26 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// `RELAY_FETCHED` at the last prune-only sweep's run: pruning `sent`
+/// against an unchanged fetched stamp changes nothing, so a prune-only
+/// sweep (nothing newly dirty) at the same stamp is skipped outright.
+static LAST_PRUNED_FETCHED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let dirty = CARD_DIRTY_ANY.load(Ordering::Acquire);
+    if !dirty && CARD_ACTIVE_SENT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    if !dirty && fetched == LAST_PRUNED_FETCHED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     if !card_sweep_due(&CARD_DIRTY_ANY, &CARD_ACTIVE_SENT) {
         return Vec::new();
     }
+    LAST_PRUNED_FETCHED.store(fetched, Ordering::Relaxed);
     let mut out = Vec::new();
     let mut carded = CARDED.lock_or_poison();
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;

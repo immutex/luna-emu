@@ -230,12 +230,23 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
-        // the signal is sent.)
+        // the signal is sent.) Execute and its Signal go out under one
+        // graphics-queue hold (the lock's purpose, #5673: no pacer Present
+        // between them), as `run_own` already does.
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
         }
+        let value = submitted[queue] + 1;
+        // SAFETY: closed lists and our queue.
+        let sent = self.with_queue(queue, |q| unsafe {
+            if !lists.is_empty() {
+                q.ExecuteCommandLists(lists);
+            }
+            q.Signal(&self.fences[queue], value)
+        });
+        submitted[queue] = value;
+        sent?;
+        self.signalled[queue].store(value, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -249,14 +260,7 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        let value = self.signal(submitted, queue)?;
-        crate::host::trail(|| {
-            format!(
-                "submission sent queue={} lists={} fence={value}",
-                crate::queues::name(queue),
-                lists.len()
-            )
-        });
+        crate::host::trail_sent(queue, lists.len(), value);
         Ok(value)
     }
 
@@ -280,21 +284,22 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue. An empty group (two
-            // boundaries at one place) signals without executing.
-            if end > start {
-                self.with_queue(queue, |q| unsafe {
-                    q.ExecuteCommandLists(&lists[start..end])
-                });
-            }
-            let mark = self.signal(submitted, queue)?;
+            // boundaries at one place) signals without executing. Execute
+            // and its Signal under one graphics-queue hold, as in
+            // `send_lists`.
+            let mark = submitted[queue] + 1;
+            let sent = self.with_queue(queue, |q| unsafe {
+                if end > start {
+                    q.ExecuteCommandLists(&lists[start..end]);
+                }
+                q.Signal(&self.fences[queue], mark)
+            });
+            submitted[queue] = mark;
+            sent?;
+            self.signalled[queue].store(mark, Ordering::Release);
             marks.push(mark);
             if end > start {
-                crate::host::trail(|| {
-                    format!(
-                        "submission group sent queue={} lists={start}..{end} fence={mark}",
-                        crate::queues::name(queue)
-                    )
-                });
+                crate::host::trail_group(queue, start, end, mark);
             }
             crate::queues::marked(queue);
             start = end;
@@ -911,6 +916,12 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        // Heap-pass gate, once per batch and before every submit lock: a
+        // list that recorded the strides root while this frame's pass was
+        // still mirroring stamped itself; the pass must finish before
+        // any of them executes, and execution is still ahead of us.
+        let heap_stamp = runs.iter().map(|list| list.heap_stamp()).max().unwrap_or(0);
+        crate::draw::wait_heap_stamp(heap_stamp);
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
