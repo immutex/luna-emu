@@ -534,7 +534,11 @@ pub(crate) fn present(
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
         if p.sent > before {
-            p.mid.push_observe(p.sent, true, false);
+            // Observing only feeds the pacer's 500 µs poll, which can
+            // never arm at `each != 1` (midframe `arm_for_next_frame`).
+            if each == 1 {
+                p.mid.push_observe(p.sent, true, false);
+            }
             MIDFRAME_TARGET.store(target, Release);
         } else {
             MIDFRAME_TARGET.store(0, Release);

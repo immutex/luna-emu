@@ -219,7 +219,7 @@ pub(super) fn pacer() {
                         p.show(host, shown, ShowFrom::Pacer);
                         if midframe_on() {
                             MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
+                            if p.sent > before && generated_each() == 1 {
                                 p.mid.push_observe(p.sent, false, false);
                             }
                         }

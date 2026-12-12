@@ -1187,7 +1187,9 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
                 next.lock().unwrap().1[0] |= 1;
                 barrier.wait();
                 let mut count = 0;
-                retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |_, given| {
+                    count = given
+                }));
                 assert_eq!(count, 1);
                 barrier.wait();
                 // The taker looks at the slot before the next round.
@@ -1235,7 +1237,7 @@ fn give_back_counts_and_empties_only_taken_slots() {
     let next = Mutex::new((0u32, vec![0b1101u64]));
     let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
     let mut count = 0;
-    let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+    let old = give_back(&next, &kept, 2, 4, 0, 3, |_, given| count = given);
     assert_eq!((count, old), (2, vec![2, 4]));
     assert_eq!(
         *kept[3].lock().unwrap(),
@@ -1243,9 +1245,11 @@ fn give_back_counts_and_empties_only_taken_slots() {
         "a free slot keeps what it had"
     );
     assert_eq!(next.lock().unwrap().1, [0b1000u64]);
-    let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+    let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |_, given| count = given);
     assert_eq!((count, old), (1, vec![5]));
-    let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+    let old = give_back(&next, &kept, 2, 4, 9, 1, |_, _| {
+        panic!("nothing to give back")
+    });
     assert!(old.is_empty());
 }
 

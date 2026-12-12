@@ -286,6 +286,14 @@ fn note_unreadable_zeroed(bytes: u64) {
 /// where the whole-range read failed on one page, the old `fill(0)`
 /// erased every readable byte with it. False where any chunk failed.
 pub(super) fn read_title_piecewise(src: u64, dst: &mut [u8]) -> bool {
+    // The common case whole-range, one copy setup instead of per-chunk;
+    // the piecewise loop below overwrites every chunk either way, so a
+    // partial whole-range attempt leaves identical bytes behind it.
+    if crate::safecopy::copy_known(src as *const u8, dst.as_mut_ptr(), dst.len())
+        || crate::host::read_title(src as *const u8, dst)
+    {
+        return true;
+    }
     const CHUNK: usize = 1 << 16;
     let mut all = true;
     for (i, chunk) in dst.chunks_mut(CHUNK).enumerate() {

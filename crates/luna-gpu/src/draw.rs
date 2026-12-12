@@ -486,6 +486,10 @@ pub(crate) struct State {
     /// state ([`State::cached_host_pipeline`]): dropped by `clear`, so a
     /// recycled state never pins an evictable pipeline.
     pipeline_cache: PipelineCache,
+    /// `half_target`'s verdict for the bound `(targets_key, depth)`:
+    /// the host-copy lookups it saves take two locks per draw while
+    /// ui_half is active (`State::half_target`).
+    half_cache: Option<((u64, usize), bool)>,
     /// `(pso_raw, root_raw)` pairs already kept on `kept_list_id`, avoiding
     /// repeated `HostList::keep_pair` mutex locks & COM AddRefs when a list
     /// alternates between the same pipelines across draws.

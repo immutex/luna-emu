@@ -16,7 +16,6 @@ impl super::HostHeap {
         } else {
             &[]
         };
-        let given_count = std::cell::Cell::new(0u32);
         let old = give_back(
             &self.next,
             kept,
@@ -24,27 +23,25 @@ impl super::HostHeap {
             self.dynamic,
             at,
             n,
-            |given| {
-                given_count.set(given);
+            |bitset, given| {
                 self.free
                     .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            },
-        );
-        if given_count.get() > 0 {
-            // `too_long` (the shortest run that found no free slots) is
-            // reset only where a run of that length is free again:
-            // resetting it on every give-back made alternating
-            // release/failing-search patterns rescan the whole ring
-            // under the lock each time.
-            let tl = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-            if tl != u32::MAX {
-                let guard = self.next.lock_or_poison();
-                if super::freerun::has_free_run(&guard.1, self.dynamic as usize, tl as usize) {
+                // `too_long` (the shortest run that found no free slots)
+                // is reset only where a run of that length is free again,
+                // checked here under the lock `give_back` already holds:
+                // resetting it on every give-back made alternating
+                // release/failing-search patterns rescan the whole ring
+                // under the lock each time.
+                let tl = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+                if given > 0
+                    && tl != u32::MAX
+                    && super::freerun::has_free_run(bitset, self.dynamic as usize, tl as usize)
+                {
                     self.too_long
                         .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
                 }
-            }
-        }
+            },
+        );
         for old in old {
             crate::host::retire(old);
         }

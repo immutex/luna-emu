@@ -104,6 +104,7 @@ impl Drop for Ended {
         let SetInner {
             slots,
             resources,
+            resource_ptrs: _,
             framed,
         } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);

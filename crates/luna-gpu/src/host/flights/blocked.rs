@@ -22,10 +22,25 @@ pub(crate) fn touches_other(
     from: usize,
     to: usize,
 ) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+    if !touches(written, from, to) {
+        return false;
+    }
+    // `by_copy` is joined per owner (sorted by owner, then from): walk
+    // owner groups and binary-search within each instead of scanning
+    // every range.
+    let mut at = 0;
+    while at < by_copy.len() {
+        let owner = by_copy[at].0;
+        let end = by_copy.partition_point(|e| e.0 <= owner);
+        if owner != copy {
+            let lo = at + by_copy[at..end].partition_point(|e| e.2 <= from);
+            if lo < end && by_copy[lo].1 < to {
+                return true;
+            }
+        }
+        at = end;
+    }
+    false
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -33,13 +48,33 @@ pub(crate) fn join_ranges(
     ranges: &mut Vec<(usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize)>,
 ) {
+    // `ranges` is already joined (sorted, disjoint); only the appended
+    // tail needs sorting, then the two streams merge in order.
+    let joined_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
+    ranges[joined_len..].sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
+    let (head, tail) = ranges.split_at(joined_len);
+    let (mut hi, mut ti) = (0, 0);
+    while hi < head.len() || ti < tail.len() {
+        let next = match (head.get(hi), tail.get(ti)) {
+            (Some(h), Some(t)) if t.0 < h.0 => {
+                ti += 1;
+                *t
+            }
+            (Some(h), _) => {
+                hi += 1;
+                *h
+            }
+            (None, Some(t)) => {
+                ti += 1;
+                *t
+            }
+            (None, None) => break,
+        };
         match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
         }
     }
     *ranges = out;
@@ -50,13 +85,32 @@ pub(crate) fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    // As `join_ranges`: the joined prefix merges with the sorted tail.
+    let joined_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
+    ranges[joined_len..].sort_unstable();
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
+    let (head, tail) = ranges.split_at(joined_len);
+    let (mut hi, mut ti) = (0, 0);
+    while hi < head.len() || ti < tail.len() {
+        let next = match (head.get(hi), tail.get(ti)) {
+            (Some(h), Some(t)) if t.0 < h.0 || (t.0 == h.0 && t.1 < h.1) => {
+                ti += 1;
+                *t
+            }
+            (Some(h), _) => {
+                hi += 1;
+                *h
+            }
+            (None, Some(t)) => {
+                ti += 1;
+                *t
+            }
+            (None, None) => break,
+        };
         match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+            Some(last) if last.0 == next.0 && next.1 <= last.2 => last.2 = last.2.max(next.2),
+            _ => out.push(next),
         }
     }
     *ranges = out;
@@ -306,10 +360,11 @@ mod blocked_tests {
 
     #[test]
     fn touches_other_needs_another_owners_overlap_under_written() {
+        // `by_copy` as `join_copy_ranges` leaves it: by owner, then from.
         let by_copy = [
-            (7usize, 0x1000, 0x2000),
+            (0usize, 0x8000, 0x9000),
+            (7, 0x1000, 0x2000),
             (9, 0x4000, 0x5000),
-            (0, 0x8000, 0x9000),
         ];
         // Own writes only: a refresh of copy 7 over them is not blocked.
         assert!(!touches_other(W, &by_copy, 7, 0x1000, 0x2000));

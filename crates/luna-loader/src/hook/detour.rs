@@ -56,6 +56,7 @@ const REACH: usize = 0x6000_0000;
 /// # Safety
 /// `slot` holds the function as it was, of type `F` (stored by the detour
 /// placement before the hook could be reached).
+#[inline(always)]
 pub unsafe fn original<F: Copy>(slot: &AtomicUsize) -> F {
     let at = slot.load(Ordering::Acquire);
     debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());

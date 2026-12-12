@@ -63,6 +63,7 @@ impl State {
             views,
             host_pipeline,
             pipeline_cache,
+            half_cache,
             kept_list_id,
             kept_psos,
             host_roots,
@@ -162,6 +163,7 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *pipeline_cache = PipelineCache::default();
+        *half_cache = None;
         *kept_list_id = 0;
         kept_psos.reuse();
         *host_roots = [0; 2];

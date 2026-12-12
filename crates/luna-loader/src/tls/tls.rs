@@ -31,6 +31,7 @@ static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
 /// reads once its loads are redirected. `None` before the image is mapped,
 /// or if it has no static TLS.
+#[inline(always)]
 pub fn title_tls_index() -> Option<u32> {
     let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
     (index != u32::MAX).then_some(index)
@@ -42,6 +43,7 @@ pub fn title_tls_index() -> Option<u32> {
 /// # Safety
 /// None beyond being on a Windows thread with TLS set up (every thread
 /// the loader runs on).
+#[inline(always)]
 pub unsafe fn tls_array() -> usize {
     let array: usize;
     // SAFETY: a plain load of the TEB field.
@@ -55,6 +57,7 @@ pub unsafe fn tls_array() -> usize {
 /// the image is mapped, another module's block: title code reads slot 0
 /// only because it was built as the process's executable, and the loader
 /// redirects those loads to the title's own index): `[array + index * 8]`.
+#[inline(always)]
 pub fn title_tls_block() -> usize {
     // SAFETY: the array has a slot for every TLS index of the process.
     let array = unsafe { tls_array() };

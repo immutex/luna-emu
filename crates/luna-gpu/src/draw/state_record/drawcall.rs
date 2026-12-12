@@ -145,26 +145,34 @@ impl super::State {
 
     /// Whether the first bound colour target (or, with none, the depth
     /// target) is a half-size interface/depth copy
-    /// (`crate::output_mode::ui_half`, upstream #5694). Luna keeps no
-    /// `half_target` field on `State` (that struct is `draw.rs`'s, outside
-    /// this lane's state_record scope), so it is asked per draw — but only
-    /// past the cheap gates: a copy was halved at all, and this draw's
-    /// viewports reach past the half copy.
-    pub(crate) fn half_target(&self) -> bool {
+    /// (`crate::output_mode::ui_half`, upstream #5694): asked per draw
+    /// past the cheap gates (a copy was halved at all, and this draw's
+    /// viewports reach past the half copy), with the verdict cached per
+    /// bound targets (`State::half_cache`).
+    pub(crate) fn half_target(&mut self) -> bool {
         if !crate::output_mode::ui_half::any()
             || !crate::output_mode::ui_half::exceeds(&self.viewports)
         {
             return false;
+        }
+        let key = (self.targets_key, self.depth);
+        if let Some((k, hit)) = self.half_cache
+            && k == key
+        {
+            return hit;
         }
         let this = if !self.targets.is_empty() {
             self.targets[0]
         } else if self.depth != 0 {
             self.depth
         } else {
+            self.half_cache = Some((key, false));
             return false;
         };
-        crate::resource::host_copy_made(this as This)
-            .is_some_and(|copy| crate::output_mode::ui_half::is_halved(&copy.texture))
+        let hit = crate::resource::host_copy_made(this as This)
+            .is_some_and(|copy| crate::output_mode::ui_half::is_halved(&copy.texture));
+        self.half_cache = Some((key, hit));
+        hit
     }
 
     /// A draw into a half-size interface copy with the title's 4K

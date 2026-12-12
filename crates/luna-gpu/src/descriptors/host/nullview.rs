@@ -466,7 +466,7 @@ pub(super) fn give_back<T>(
     dynamic: u32,
     at: u32,
     n: u32,
-    given: impl FnOnce(u32),
+    given: impl FnOnce(&[u64], u32),
 ) -> Vec<T> {
     let mut old = Vec::new();
     let mut guard = next.lock_or_poison();
@@ -492,7 +492,7 @@ pub(super) fn give_back<T>(
             }
             guard.1[wi] &= !mask;
         }
-        given(count);
+        given(&guard.1, count);
     }
     drop(guard);
     old

@@ -113,7 +113,15 @@ pub(crate) fn sweep() {
     ] {
         sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
     }
-    for shared in &SHARED {
+    // 16 of the 64 SHARED shards per sweep (full cycle 4 sweeps ≈ 16
+    // frames): scanning every shard here made the submitter lock and
+    // walk all shared views every SWEEP_FRAMES.
+    static SHARED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    let shards = 16.min(SHARED.len());
+    let start = SHARED_CURSOR.load(Relaxed) % SHARED.len();
+    SHARED_CURSOR.store((start + shards) % SHARED.len(), Relaxed);
+    for i in 0..shards {
+        let shared = &SHARED[(start + i) % SHARED.len()];
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();

@@ -24,6 +24,9 @@ unsafe impl Sync for FrameSet {}
 pub(super) struct SetInner {
     pub(super) slots: Vec<u32>,
     pub(super) resources: Vec<ID3D12Resource>,
+    /// `resources`' pointers, for the dedup in `add` (a set-membership
+    /// test instead of a scan of every resource already kept).
+    pub(super) resource_ptrs: crate::host::FastSet<usize>,
     /// Its views, by their place in the set (what a record carries).
     pub(super) framed: Vec<Arc<Framed>>,
 }
@@ -83,10 +86,7 @@ impl FrameSet {
         let mut inner = self.inner.lock_or_poison();
         inner.slots.push(slot);
         if let Some(resource) = resource
-            && !inner
-                .resources
-                .iter()
-                .any(|r| r.as_raw() == resource.as_raw())
+            && inner.resource_ptrs.insert(resource.as_raw() as usize)
         {
             inner.resources.push(resource);
         }
