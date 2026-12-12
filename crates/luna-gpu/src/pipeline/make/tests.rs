@@ -305,9 +305,16 @@ fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
 }
 
 fn drained(queue: &mut Queue) -> Vec<String> {
-    std::iter::from_fn(|| queue.pop(0))
-        .map(|p| p.shaders[0].hash.clone())
-        .collect()
+    std::iter::from_fn(|| {
+        queue
+            .pop_with_cap(
+                0,
+                heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+            )
+            .map(|j| j.pending)
+    })
+    .map(|p| p.shaders[0].hash.clone())
+    .collect()
 }
 
 #[test]
@@ -320,11 +327,20 @@ fn queue_makes_asked_first_then_compute_then_graphics() {
         pending("compute", "c2"),
     ];
     for p in [&v1, &c1, &v2, &c2] {
-        assert_eq!(queue.push(p, QUEUED), Some(true));
+        assert_eq!(
+            queue.push_classified(p, QUEUED, p.is_resident_candidate()),
+            Some(true)
+        );
     }
     // Queued again changes nothing; asked for, it goes ahead of all.
-    assert_eq!(queue.push(&v1, QUEUED), None);
-    assert_eq!(queue.push(&v2, REQUESTED), Some(false));
+    assert_eq!(
+        queue.push_classified(&v1, QUEUED, v1.is_resident_candidate()),
+        None
+    );
+    assert_eq!(
+        queue.push_classified(&v2, REQUESTED, v2.is_resident_candidate()),
+        Some(false)
+    );
     assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
     assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
 }
@@ -347,7 +363,13 @@ fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
 
 /// What worker `worker` pops, by its shaders' names.
 fn took(queue: &mut Queue, worker: usize) -> String {
-    let p = queue.pop(worker).expect("a pipeline queued");
+    let p = queue
+        .pop_with_cap(
+            worker,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .expect("a pipeline queued");
     p.shaders
         .iter()
         .map(|s| s.hash.as_str())
@@ -365,25 +387,33 @@ fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
     let mut queue = Queue::new();
     let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
     for p in [&a1, &a2, &b1, &c1] {
-        queue.push(p, QUEUED);
+        queue.push_classified(p, QUEUED, p.is_resident_candidate());
     }
     assert_eq!(took(&mut queue, 0), "m1+pa");
     // m1 is being compiled by worker 0: a2 waits, not compiled twice.
     assert_eq!(took(&mut queue, 1), "m2+pc");
     // One asked for by a draw goes first all the same.
     let asked = of(&m1, &pe);
-    queue.push(&asked, REQUESTED);
+    queue.push_classified(&asked, REQUESTED, asked.is_resident_candidate());
     assert_eq!(took(&mut queue, 2), "m1+pe");
     // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
     assert_eq!(took(&mut queue, 0), "m1+pb");
     assert_eq!(took(&mut queue, 1), "m3+pd");
     // With none to pass to, the front one is made anyway.
     let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
-    queue.push(&e1, QUEUED);
-    queue.push(&e2, QUEUED);
+    queue.push_classified(&e1, QUEUED, e1.is_resident_candidate());
+    queue.push_classified(&e2, QUEUED, e2.is_resident_candidate());
     assert_eq!(took(&mut queue, 0), "m4+pf");
     assert_eq!(took(&mut queue, 1), "m4+pg");
-    assert!(queue.pop(2).is_none());
+    assert!(
+        queue
+            .pop_with_cap(
+                2,
+                heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize)
+            )
+            .map(|j| j.pending)
+            .is_none()
+    );
     // A quad mask variant shares its base's mesh program, not its pixel one.
     let quad = Pending::quad_of(&a1);
     let [base, variant] = [
@@ -398,8 +428,8 @@ fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
 fn queue_passes_over_one_a_title_thread_claimed() {
     let mut queue = Queue::new();
     let [a, b] = [pending("compute", "a"), pending("compute", "b")];
-    queue.push(&a, QUEUED);
-    queue.push(&b, QUEUED);
+    queue.push_classified(&a, QUEUED, a.is_resident_candidate());
+    queue.push_classified(&b, QUEUED, b.is_resident_candidate());
     a.queue_state.store(MAKING, Ordering::Relaxed);
     assert_eq!(drained(&mut queue), ["b"]);
 }
@@ -1494,15 +1524,27 @@ fn a_worker_raises_itself_for_a_pipeline_asked_for_before_it_took_it() {
     let [asked, unasked] = [pending("pixel", "asked"), pending("vertex", "unasked")];
     // As `ready` does: the ask is marked, then the pipeline queued.
     asked.asked.store(7, Ordering::Relaxed);
-    assert_eq!(queue.push(&unasked, QUEUED), Some(true));
-    assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+    assert_eq!(
+        queue.push_classified(&unasked, QUEUED, unasked.is_resident_candidate()),
+        Some(true)
+    );
+    assert_eq!(
+        queue.push_classified(&asked, REQUESTED, asked.is_resident_candidate()),
+        Some(true)
+    );
     // A waiter now finds no maker.
     assert_eq!(
         boost_target(asked.maker.load(Ordering::Acquire), false),
         None
     );
 
-    let first = queue.pop(2).unwrap();
+    let first = queue
+        .pop_with_cap(
+            2,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .unwrap();
     assert!(Arc::ptr_eq(&first, &asked));
     let mut raises = 0;
     assert!(
@@ -1527,7 +1569,13 @@ fn a_worker_raises_itself_for_a_pipeline_asked_for_before_it_took_it() {
     assert_eq!(boosted[2].load(Ordering::SeqCst), BOOST_NONE);
 
     // One nothing asked for keeps the worker where it is.
-    let second = queue.pop(1).unwrap();
+    let second = queue
+        .pop_with_cap(
+            1,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .unwrap();
     assert!(Arc::ptr_eq(&second, &unasked));
     assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!(
         "not asked for"
@@ -1669,10 +1717,19 @@ fn a_popped_pipeline_names_its_worker_until_it_is_done() {
     let mut queue = Queue::new();
     let [v, c] = [pending("vertex", "v"), pending("compute", "c")];
     for p in [&v, &c] {
-        assert_eq!(queue.push(p, QUEUED), Some(true));
+        assert_eq!(
+            queue.push_classified(p, QUEUED, p.is_resident_candidate()),
+            Some(true)
+        );
     }
     assert_eq!(v.maker.load(Ordering::Acquire), 0);
-    let first = queue.pop(3).unwrap();
+    let first = queue
+        .pop_with_cap(
+            3,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .unwrap();
     assert!(Arc::ptr_eq(&first, &c));
     assert_eq!(c.maker.load(Ordering::Acquire), 4);
     assert_eq!(
@@ -1684,7 +1741,13 @@ fn a_popped_pipeline_names_its_worker_until_it_is_done() {
     }
     assert_eq!(c.maker.load(Ordering::Acquire), 0);
     // Cleared on a panic out of `make` too.
-    let second = queue.pop(0).unwrap();
+    let second = queue
+        .pop_with_cap(
+            0,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .unwrap();
     assert_eq!(second.maker.load(Ordering::Acquire), worker_id(0));
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _making = Making::new(&second.maker, worker_id(0));
@@ -1702,14 +1765,32 @@ fn a_popped_pipeline_names_its_worker_until_it_is_done() {
 fn a_departing_worker_clears_only_its_own_maker() {
     let mut queue = Queue::new();
     let p = pending("pixel", "released and taken again");
-    assert_eq!(queue.push(&p, QUEUED), Some(true));
-    let taken = queue.pop(2).unwrap();
+    assert_eq!(
+        queue.push_classified(&p, QUEUED, p.is_resident_candidate()),
+        Some(true)
+    );
+    let taken = queue
+        .pop_with_cap(
+            2,
+            heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+        )
+        .map(|j| j.pending)
+        .unwrap();
     {
         let _making = Making::new(&taken.maker, worker_id(2));
         assert!(taken.release_if_unasked(false));
         taken.asked.store(5, Ordering::Relaxed);
-        assert_eq!(queue.push(&taken, REQUESTED), Some(true));
-        let again = queue.pop(5).unwrap();
+        assert_eq!(
+            queue.push_classified(&taken, REQUESTED, taken.is_resident_candidate()),
+            Some(true)
+        );
+        let again = queue
+            .pop_with_cap(
+                5,
+                heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize),
+            )
+            .map(|j| j.pending)
+            .unwrap();
         assert!(Arc::ptr_eq(&again, &taken));
     }
     assert_eq!(

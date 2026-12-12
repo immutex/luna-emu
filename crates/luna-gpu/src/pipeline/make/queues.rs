@@ -1,7 +1,6 @@
 use super::boost::*;
 use super::pending::*;
 use super::progress::*;
-use super::watchdog::*;
 use super::*;
 
 /// Where a pipeline stands with the makers.
@@ -114,11 +113,6 @@ impl Queue {
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_classified(p, priority, p.is_resident_candidate())
-    }
-
     pub(super) fn push_classified(
         &mut self,
         p: &Arc<Pending>,
@@ -191,12 +185,6 @@ impl Queue {
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        let cap = heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize);
-        self.pop_with_cap(worker, cap).map(|j| j.pending)
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn pop_with_cap(&mut self, worker: usize, heavy_cap: usize) -> Option<Popped> {
         self.pop_with_cap_mode(worker, heavy_cap, true)
