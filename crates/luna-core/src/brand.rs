@@ -4,14 +4,8 @@
 //! Renaming or rebranding the workspace touches this module and `Cargo.toml`
 //! package names instead of thousands of scattered literals.
 
-/// Display name used in logs, window titles, and diagnostics.
-pub const APP_NAME: &str = "Luna";
-
 /// Lowercase identifier used for default cache/data directories and binary name.
 pub const APP_ID: &str = "luna";
-
-/// Executable file stem (`luna.exe` on Windows, `luna` on Unix).
-pub const BIN_NAME: &str = "luna";
 
 /// Primary environment-variable prefix (`LUNA_*`).
 pub const ENV_PREFIX: &str = "LUNA_";
@@ -26,9 +20,6 @@ pub const ROOT_MARKER: &str = ".luna-root";
 /// Legacy source-tree marker also rejected by [`crate::policy::ensure_outside_repo`]
 /// so outputs never land in an older clone either.
 pub const LEGACY_ROOT_MARKER: &str = ".larp-root";
-
-/// Default window class / title prefix.
-pub const WINDOW_TITLE: &str = "Luna";
 
 /// Formats a canonical environment variable name (`LUNA_<SUFFIX>`).
 pub fn env_key(suffix: &str) -> String {

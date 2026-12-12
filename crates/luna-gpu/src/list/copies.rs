@@ -39,16 +39,28 @@ pub(super) fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u
 /// to the global wait when a target may lie in the aliased pool heap
 /// ([`crate::barriers::shadow_in_poolheap`]: a barrier on its buffer alone
 /// would not order aliasing neighbours sharing the heap memory).
-fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u32)], after: bool) {
+/// Whether `targets` may take targeted barriers: none of them may lie
+/// in the aliased pool heap (a barrier on its buffer alone would not
+/// order aliasing neighbours sharing the heap memory). Asked once per
+/// copy by the caller and passed to both waits.
+fn copy_targeted(targets: &[(&crate::shadow::Shadow, u32)]) -> bool {
+    !targets.is_empty()
+        && !targets
+            .iter()
+            .any(|&(s, _)| crate::barriers::shadow_in_poolheap(s))
+}
+
+fn copy_wait(
+    list: &crate::host::HostList,
+    targets: &[(&crate::shadow::Shadow, u32)],
+    after: bool,
+    targeted: bool,
+) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
         D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
     };
-    if targets.is_empty()
-        || targets
-            .iter()
-            .any(|&(s, _)| crate::barriers::shadow_in_poolheap(s))
-    {
+    if !targeted {
         crate::barriers::wait(
             list,
             if after {
@@ -59,7 +71,21 @@ fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u
         );
         return;
     }
-    let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(targets.len());
+    // No copy names more targets than the stack array holds; more
+    // takes the global wait.
+    if targets.len() > 4 {
+        crate::barriers::wait(
+            list,
+            if after {
+                crate::barriers::Wait::CopyAfter
+            } else {
+                crate::barriers::Wait::CopyBefore
+            },
+        );
+        return;
+    }
+    let mut barriers: [D3D12_BUFFER_BARRIER; 4] = Default::default();
+    let mut n = 0usize;
     for &(shadow, access) in targets {
         let (sync, before_access, after_access) = if after {
             (
@@ -74,7 +100,7 @@ fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u
                 access,
             )
         };
-        barriers.push(D3D12_BUFFER_BARRIER {
+        barriers[n] = D3D12_BUFFER_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync.0 as i32),
             SyncAfter: D3D12_BARRIER_SYNC(sync.1 as i32),
             AccessBefore: D3D12_BARRIER_ACCESS(before_access as i32),
@@ -84,7 +110,8 @@ fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u
             pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
             Offset: 0,
             Size: u64::MAX,
-        });
+        };
+        n += 1;
     }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -93,7 +120,7 @@ fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u
             format!(
                 "wait (ours, {} a copy on the card): targeted buffer barriers on {} buffer(s)",
                 if after { "after" } else { "before" },
-                barriers.len()
+                n
             )
         });
         crate::barriers::recorded(
@@ -112,7 +139,7 @@ fn copy_wait(list: &crate::host::HostList, targets: &[(&crate::shadow::Shadow, u
     }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: barriers.len() as u32,
+        NumBarriers: n as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 {
             pBufferBarriers: barriers.as_ptr(),
         },
@@ -209,17 +236,15 @@ pub(super) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: 
     // through buffer's heap is not a shadow's to judge); two buffers take
     // the targeted ones.
     let same = std::sync::Arc::ptr_eq(&from, &to);
+    let targets: [(&crate::shadow::Shadow, u32); 2] = [
+        (&from, crate::barriers::ACCESS_COPY_SOURCE),
+        (&to, crate::barriers::ACCESS_COPY_DEST),
+    ];
+    let targeted = !same && copy_targeted(&targets);
     if same {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     } else {
-        copy_wait(
-            list,
-            &[
-                (&from, crate::barriers::ACCESS_COPY_SOURCE),
-                (&to, crate::barriers::ACCESS_COPY_DEST),
-            ],
-            false,
-        );
+        copy_wait(list, &targets, false, targeted);
     }
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -252,14 +277,7 @@ pub(super) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: 
     if same {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     } else {
-        copy_wait(
-            list,
-            &[
-                (&from, crate::barriers::ACCESS_COPY_SOURCE),
-                (&to, crate::barriers::ACCESS_COPY_DEST),
-            ],
-            true,
-        );
+        copy_wait(list, &targets, true, targeted);
     }
     true
 }
@@ -556,11 +574,9 @@ pub(super) fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    copy_wait(
-        list,
-        &[(&shadow, crate::barriers::ACCESS_COPY_SOURCE)],
-        false,
-    );
+    let targets: [(&crate::shadow::Shadow, u32); 1] =
+        [(&shadow, crate::barriers::ACCESS_COPY_SOURCE)];
+    copy_wait(list, &targets, false, copy_targeted(&targets));
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -662,7 +678,10 @@ pub(super) fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        copy_wait(list, &[(&copy, crate::barriers::ACCESS_COPY_DEST)], false);
+        let targets: [(&crate::shadow::Shadow, u32); 1] =
+            [(&copy, crate::barriers::ACCESS_COPY_DEST)];
+        let targeted = copy_targeted(&targets);
+        copy_wait(list, &targets, false, targeted);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -677,7 +696,7 @@ pub(super) fn read_back(
                 host_box,
             )
         };
-        copy_wait(list, &[(&copy, crate::barriers::ACCESS_COPY_DEST)], true);
+        copy_wait(list, &targets, true, targeted);
         return Ok(());
     }
     let buffer = host

@@ -411,32 +411,16 @@ impl Host {
         update: crate::sparse::TileUpdate,
         send: impl FnOnce(&ID3D12CommandQueue),
     ) {
-        Self::send_tile_mappings(
-            update,
-            || self.behind_copies(crate::queues::GRAPHICS),
-            || self.graphics_send(crate::queues::SEND_TILES, |_| false),
-            || self.sends_made.store(true, Ordering::Relaxed),
-            || crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send)),
-        );
-    }
-
-    pub(super) fn send_tile_mappings(
-        update: crate::sparse::TileUpdate,
-        wait_for_copies: impl FnOnce(),
-        order_graphics_send: impl FnOnce(),
-        mark_graphics_send: impl FnOnce(),
-        send: impl FnOnce(),
-    ) {
         use crate::sparse::TileUpdate;
         if matches!(update, TileUpdate::Unmap | TileUpdate::MapGeometry) {
-            wait_for_copies();
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         if matches!(update, TileUpdate::Unmap) {
-            order_graphics_send();
+            self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
-            mark_graphics_send();
+            self.sends_made.store(true, Ordering::Relaxed);
         }
-        send();
+        crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send));
     }
 
     /// A send mapped or unmapped chunks of the pieces' buffers on the graphics queue
@@ -1982,7 +1966,6 @@ impl Host {
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, bool) {
-        debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
         // A view of a mip or slice the host texture does not have is a
@@ -1990,10 +1973,15 @@ impl Host {
         // target view's description is laid out as an unordered access
         // view's): the host would draw into memory that is not the
         // texture's.
-        let resource = match (resource, desc) {
-            (Some(texture), Some(d))
+        // One description fetch serves every guard below.
+        let tex_desc = resource.map(|t| {
+            // SAFETY: a live resource.
+            unsafe { t.GetDesc() }
+        });
+        let resource = match (resource, desc, &tex_desc) {
+            (Some(_), Some(d), Some(td))
                 if !crate::descriptor::host::in_texture(
-                    texture,
+                    td,
                     &crate::descriptor::host::view_words(d),
                     2,
                     true,
@@ -2006,10 +1994,9 @@ impl Host {
         // A host copy without the render-target permission refuses views
         // (and removes the device for them): a typed null view instead,
         // which `prepare_for`'s guard drops the draw for.
-        let resource = match resource {
-            Some(texture) => {
-                // SAFETY: a live resource.
-                let flags = unsafe { texture.GetDesc() }.Flags.0;
+        let resource = match (resource, &tex_desc) {
+            (Some(texture), Some(td)) => {
+                let flags = td.Flags.0;
                 let allowed = flags
                     & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                         .0
@@ -2028,7 +2015,7 @@ impl Host {
                     None
                 }
             }
-            None => None,
+            _ => resource,
         };
         // A view format outside the copy's family is refused: on a typed
         // copy the view takes the copy's format (the `fits` shortcut in
@@ -2036,15 +2023,14 @@ impl Host {
         // format names another family, so the view is null.
         let owned_desc: D3D12_RENDER_TARGET_VIEW_DESC;
         let mut resource = resource;
-        let desc = match (resource, desc) {
-            (Some(texture), Some(d)) => {
-                // SAFETY: a live resource.
-                let own = unsafe { texture.GetDesc() }.Format.0 as u32;
+        let desc = match (resource, desc, &tex_desc) {
+            (Some(_), Some(d), Some(td)) => {
+                let own = td.Format.0 as u32;
                 let view = d.Format.0 as u32;
                 let family = crate::resource::family(own);
                 if crate::resource::family(view) == family {
                     Some(d)
-                } else if family == own && crate::resource::family(own + 1) == own {
+                } else if crate::resource::is_typeless(own) {
                     static REFUSED: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
                     if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {

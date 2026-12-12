@@ -10,13 +10,11 @@ use super::*;
 /// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
 /// seven unordered access views of two 128x512 textures).
 pub(crate) fn in_texture(
-    texture: &ID3D12Resource,
+    d: &D3D12_RESOURCE_DESC,
     words: &[u32; 10],
     at: usize,
     unordered: bool,
 ) -> bool {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| {
@@ -90,14 +88,12 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
 pub(super) fn fits(
-    texture: &ID3D12Resource,
+    d: &D3D12_RESOURCE_DESC,
     mut format: Option<&mut DXGI_FORMAT>,
     unordered: bool,
     casts: &[u32],
 ) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -117,7 +113,7 @@ pub(super) fn fits(
         return false;
     }
     // Every family has more than one format, its typeless one first.
-    let typeless = family(own) == own && family(own + 1) == own;
+    let typeless = crate::resource::is_typeless(own);
     if let Some(format) = format.as_deref_mut()
         && unordered
         && let Some(&(_, linear)) = crate::resource::SRGB
@@ -163,31 +159,32 @@ pub(super) fn fits(
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
+/// Whether the host supports typed unordered access views in `format`
+/// (asked once per format; a device constant).
 pub(super) fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock_or_poison();
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
+    fn query(format: u32) -> bool {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        host().is_some_and(|h| {
+            // SAFETY: a plain query into a struct of its size.
+            unsafe {
+                h.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            }
+            .is_ok()
+                && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        })
     }
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
-        }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
-    known.push((format, ok));
-    ok
+    static KNOWN: [std::sync::OnceLock<bool>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    match usize::try_from(format) {
+        Ok(idx) if idx < 256 => *KNOWN[idx].get_or_init(|| query(format)),
+        _ => query(format),
+    }
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -217,11 +214,9 @@ pub(super) fn stores(format: u32, unordered: bool) -> bool {
 /// in the format of the depth plane of a depth-stencil format (21, 46)
 /// takes the twin's colour format too.
 pub(super) fn twin_uav(
-    twin: &ID3D12Resource,
+    d: &D3D12_RESOURCE_DESC,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    // SAFETY: a live resource.
-    let d = unsafe { twin.GetDesc() };
     let mut desc = desc.cloned().unwrap_or_else(|| {
         let mut all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,

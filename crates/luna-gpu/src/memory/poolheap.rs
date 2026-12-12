@@ -57,8 +57,7 @@
 //! stencil, and 3D textures under the third tier) is placed whole in
 //! the same heap, over the pages of its own. The mappings go to the
 //! graphics queue ahead of the next submission's lists ([`send`],
-//! called from `Host::submit` next to `crate::sparse::send` — that
-//! call site is outside this lane and must be added by its owner).
+//! called from `Host::submit` next to `crate::sparse::send`).
 //! Upstream measured, RTX 3060 Laptop 6 GB as a Series S: AliasPool
 //! 499 -> 389 MB.
 //!
@@ -396,11 +395,6 @@ struct Mapping {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Mapping {}
 
-/// Whether [`send`] is called from `Host::submit` (right after
-/// `crate::sparse::send(self);` there). While false, no layout is
-/// tiled, so no reserved copy is ever made unmapped.
-const TILE_SEND_WIRED: bool = true;
-
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
@@ -557,45 +551,32 @@ fn lay_out(
         alignment: u64,
         heap: usize,
     }
-    static ONE_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let one_heap = *ONE_HEAP.get_or_init(|| {
+    // One query for both facts (heap tier and tiled-resources tier are
+    // device constants; asking per layout was pure overhead).
+    static OPTIONS: std::sync::OnceLock<(bool, i32)> = std::sync::OnceLock::new();
+    let (one_heap, tier) = *OPTIONS.get_or_init(|| {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain query into a structure of the size given.
-        unsafe {
+        let ok = unsafe {
             host.device.CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS,
                 (&raw mut options).cast(),
                 size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
             )
         }
-        .is_ok()
-            && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0
+        .is_ok();
+        (
+            ok && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0,
+            if ok { options.TiledResourcesTier.0 } else { 0 },
+        )
     });
     let device12: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device12> =
         windows::core::Interface::cast(&host.device).ok();
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
-    // of a reserved texture mapped (3D textures need the third tier) —
-    // and only once `send` is wired into the submission (see
-    // `TILE_SEND_WIRED`). Measured on Windows NVIDIA only: AMD and Wine
-    // keep the placed layout until they are tried (CONTRIBUTING Rule 2).
-    let tier = {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        // SAFETY: a plain query into a structure of the size given.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS,
-                (&raw mut options).cast(),
-                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-            )
-        };
-        if asked.is_ok() {
-            options.TiledResourcesTier.0
-        } else {
-            0
-        }
-    };
-    let tiled = TILE_SEND_WIRED
-        && one_heap
+    // of a reserved texture mapped (3D textures need the third tier).
+    // Measured on Windows NVIDIA only: AMD and Wine keep the placed
+    // layout until they are tried (CONTRIBUTING Rule 2).
+    let tiled = one_heap
         && tier >= D3D12_TILED_RESOURCES_TIER_2.0
         && !host.is_amd()
         && !crate::host::on_wine();

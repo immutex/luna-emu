@@ -9,7 +9,7 @@ use super::shared::*;
 use super::table::*;
 use super::*;
 
-/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+/// Sweeps up to `ceil(allocated / 16)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
 /// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
@@ -25,7 +25,10 @@ pub(super) fn sweep_table_incremental(
     if alloc_count == 0 {
         return 0;
     }
-    let budget = alloc_count.div_ceil(4);
+    // A quarter of the pages per sweep touched ~36 MB of entries at
+    // ~125 pages; a sixteenth still recycles every page within ~64
+    // frames (sweeps run every SWEEP_FRAMES) at a quarter of the cost.
+    let budget = alloc_count.div_ceil(16);
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;

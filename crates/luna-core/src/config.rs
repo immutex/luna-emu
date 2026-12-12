@@ -1,6 +1,7 @@
 //! Where the user's files live: each from its environment variable, else
 //! the default.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -12,17 +13,14 @@ use crate::policy::ensure_outside_repo;
 
 /// Environment-variable lookup seam with two adapters:
 /// [`OsEnv`] for production and [`MapEnv`] for deterministic tests.
-pub trait EnvSource {
+/// Crate-private: the seam exists for `Config`'s own tests.
+pub(crate) trait EnvSource {
     fn var_os(&self, key: &str) -> Option<OsString>;
-
-    fn var(&self, key: &str) -> Option<String> {
-        self.var_os(key).and_then(|v| v.into_string().ok())
-    }
 }
 
 /// Production adapter reading the process environment.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct OsEnv;
+pub(crate) struct OsEnv;
 
 impl EnvSource for OsEnv {
     fn var_os(&self, key: &str) -> Option<OsString> {
@@ -31,24 +29,23 @@ impl EnvSource for OsEnv {
 }
 
 /// In-memory adapter for pure unit tests without mutating process environment.
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
-pub struct MapEnv(HashMap<String, OsString>);
+pub(crate) struct MapEnv(HashMap<String, OsString>);
 
+#[cfg(test)]
 impl MapEnv {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn with(mut self, key: impl Into<String>, value: impl Into<OsString>) -> Self {
+    pub(crate) fn with(mut self, key: impl Into<String>, value: impl Into<OsString>) -> Self {
         self.0.insert(key.into(), value.into());
         self
     }
-
-    pub fn set(&mut self, key: impl Into<String>, value: impl Into<OsString>) {
-        self.0.insert(key.into(), value.into());
-    }
 }
 
+#[cfg(test)]
 impl EnvSource for MapEnv {
     fn var_os(&self, key: &str) -> Option<OsString> {
         self.0.get(key).cloned()
@@ -57,7 +54,7 @@ impl EnvSource for MapEnv {
 
 /// Looks up `LUNA_<suffix>` first, falling back transparently to `LARP_<suffix>`.
 /// Accepts plain suffixes (`"HOST_FLOAT"`) as well as prefixed names (`"LUNA_HOST_FLOAT"` / `"LARP_HOST_FLOAT"`).
-pub fn env_var_os_with(env: &impl EnvSource, name: &str) -> Option<OsString> {
+pub(crate) fn env_var_os_with(env: &impl EnvSource, name: &str) -> Option<OsString> {
     let primary = brand::env_key(name);
     if let Some(v) = env.var_os(&primary) {
         return Some(v);
@@ -67,7 +64,7 @@ pub fn env_var_os_with(env: &impl EnvSource, name: &str) -> Option<OsString> {
 }
 
 /// String version of [`env_var_os_with`] against an explicit [`EnvSource`].
-pub fn env_var_with(env: &impl EnvSource, name: &str) -> Option<String> {
+pub(crate) fn env_var_with(env: &impl EnvSource, name: &str) -> Option<String> {
     env_var_os_with(env, name).and_then(|v| v.into_string().ok())
 }
 
@@ -134,7 +131,7 @@ impl Config {
     }
 
     /// Loads configuration from an explicit [`EnvSource`].
-    pub fn load_with(env: &impl EnvSource) -> Result<Self> {
+    pub(crate) fn load_with(env: &impl EnvSource) -> Result<Self> {
         let env_path = |k: &str| env_var_os_with(env, k).and_then(|v| env_path_value(&v));
         let cache_dir = env_path("CACHE_DIR").map_or_else(|| default_dir_with(env, "cache"), Ok)?;
         let data_dir = env_path("DATA_DIR").map_or_else(|| default_dir_with(env, "data"), Ok)?;

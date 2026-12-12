@@ -643,10 +643,22 @@ pub(super) fn available_commit_headroom() -> Option<u64> {
 /// [`STAGED_BUDGET_MAX`]. Where neither probe answered, the budget is
 /// zero — the detile stays on the placing thread, as before.
 pub(super) fn staged_cap() -> usize {
-    staged_cap_for(
+    // The two memory probes are syscalls and their answers move slowly
+    // next to a per-texture hand-out cadence: cache for a second.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, usize)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock_or_poison();
+    if let Some((at, cap)) = *cache
+        && at.elapsed() < std::time::Duration::from_secs(1)
+    {
+        return cap;
+    }
+    let cap = staged_cap_for(
         crate::host::available_physical_ram(),
         available_commit_headroom(),
-    )
+    );
+    *cache = Some((std::time::Instant::now(), cap));
+    cap
 }
 
 /// [`staged_cap`]'s arithmetic, pure, so the bounds hold in a test: an

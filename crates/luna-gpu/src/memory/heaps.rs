@@ -292,7 +292,6 @@ fn expired_extra_empty(
 /// Empty-heap indices a trim releases at once (no hold): the oldest
 /// beyond `keep` spares (`None` timestamps, never stamped, first).
 /// Pure; used by [`trim_empty_card`].
-#[allow(dead_code)] // until `trim_empty_card` is wired (its doc says where)
 fn trim_candidates(empty: &[(usize, Option<std::time::Instant>)], keep: usize) -> Vec<usize> {
     if empty.len() <= keep {
         return Vec::new();
@@ -610,12 +609,9 @@ fn release_heaps(released: Vec<Heap>, is_card: bool) {
 }
 
 /// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`]
-/// grace has expired (upstream `929487d8`'s `trim_idle`, wired there into
-/// `host::sweep`). Skips immediately if `POOLS` is contended. The sweep
-/// call site is outside this lane (`host/submit.rs`/`host/make.rs`'s
-/// owner): add `crate::heaps::trim_idle();` there — until then expiry is
-/// driven by [`put_back`] alone. Returns heaps released.
-#[allow(dead_code)] // until the sweep call site lands (see doc)
+/// grace has expired (upstream `929487d8`'s `trim_idle`, wired into
+/// `host::sweep` via `host::retirement::sweep`). Skips immediately if
+/// `POOLS` is contended. Returns heaps released.
 pub(crate) fn trim_idle() -> usize {
     let released = {
         let Ok(mut pools) = POOLS.try_lock() else {
@@ -649,11 +645,8 @@ pub(crate) fn trim_idle() -> usize {
 /// Over-target trim of spare empty `Card` heaps (task 4d): while the card
 /// is over its target (`over_target`, the caller's `cardmem` word), empty
 /// card heaps beyond the spare are released at once — VRAM held by an
-/// empty heap is budget the streamer cannot use. The over-target call
-/// site is outside this lane (`memory/cardmem.rs`'s owner, e.g. beside
-/// its pressure look): call `crate::heaps::trim_empty_card(bool)` there.
-/// Returns heaps released.
-#[allow(dead_code)] // until the over-target call site lands (see doc)
+/// empty heap is budget the streamer cannot use. Called from
+/// `memory::cardmem` beside its pressure look. Returns heaps released.
 pub(crate) fn trim_empty_card(over_target: bool) -> usize {
     if !over_target {
         return 0;

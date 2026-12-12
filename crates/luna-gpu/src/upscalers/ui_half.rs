@@ -32,6 +32,7 @@
 //! 4K target itself) and a native ultrawide output
 //! (`luna_core::NATIVE_OUTPUT` set). No new env vars, per upstream.
 
+use luna_core::LockOrPoison as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -156,7 +157,7 @@ pub(crate) fn depth_wanted_now(
 /// `texture` was made half size.
 pub(crate) fn halved(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
     use windows::core::Interface;
-    let mut halved = HALVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut halved = HALVED.lock_or_poison();
     let at = texture.as_raw() as usize;
     if !halved.contains(&at) {
         halved.push(at);
@@ -173,8 +174,7 @@ pub(crate) fn is_halved(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Re
     use windows::core::Interface;
     ANY.load(Ordering::Acquire)
         && HALVED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_poison()
             .contains(&(texture.as_raw() as usize))
 }
 

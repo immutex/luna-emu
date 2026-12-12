@@ -214,16 +214,13 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] =
 /// a copy); a piece's system copy (`crate::pieces`) is a buffer's, and the
 /// page holds no buffer's byte. A later hand-out of the range writes it as
 /// ever.
-pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
+pub fn placed(windows: Windows, chunks: Vec<(usize, usize)>) {
     let _zone = luna_tracy::zone_fine!("streamed: chunks placed");
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks
-        .iter()
-        .copied()
-        .filter(|&(title, size)| title != 0 && size != 0)
-        .collect();
+    let mut chunks = chunks;
+    chunks.retain(|&(title, size)| title != 0 && size != 0);
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);

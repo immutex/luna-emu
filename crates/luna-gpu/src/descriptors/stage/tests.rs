@@ -310,7 +310,7 @@ fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
 }
 
 #[test]
-fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
+fn sweep_incremental_cursor_sweeps_a_sixteenth_and_wraps_cleanly() {
     let table = Table([const { OnceLock::new() }; PAGES]);
     let ranged = Mutex::new(None);
     let cursor = AtomicUsize::new(0);
@@ -324,7 +324,7 @@ fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
     assert!(retired.is_empty());
 
     // Sparse non-contiguous pages including the last page (`PAGES - 1`):
-    // 8 allocated pages -> 8.div_ceil(4) = 2 pages swept per call.
+    // 8 allocated pages -> 8.div_ceil(16) = 1 page swept per call.
     let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
     for &p in &pages {
         init_page(&table, p);
@@ -339,13 +339,13 @@ fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
         );
     }
 
-    // 4 calls sweep 2 pages each = all 8 pages, wrapping cursor back to 0 after `PAGES - 1`.
-    let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
+    // 8 calls sweep 1 page each = all 8 pages, wrapping cursor back to 0 after `PAGES - 1`.
+    let expected_batches = [[0], [3], [7], [15], [31], [64], [512], [PAGES - 1]];
     for (step, expected) in expected_batches.iter().enumerate() {
         retired.clear();
         let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
-        assert_eq!(swept, 2, "step {step} swept wrong page count");
-        assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
+        assert_eq!(swept, 1, "step {step} swept wrong page count");
+        assert_eq!(retired.len(), 1, "step {step} retired wrong entries");
         for &p in expected {
             let idx = (p * PAGE) as u32;
             assert!(
@@ -367,10 +367,10 @@ fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
     retired.clear();
     assert_eq!(
         sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired),
-        2
+        1
     );
-    assert_eq!(retired.len(), 2);
-    assert_eq!(cursor.load(Relaxed), 4);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(cursor.load(Relaxed), 1);
 }
 
 #[test]

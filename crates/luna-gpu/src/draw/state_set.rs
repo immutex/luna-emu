@@ -11,43 +11,13 @@ impl State {
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
-        if !std::mem::take(&mut self.recycled_clean) {
-            self.clear();
-        } else if self.host_pipeline != 0
-            || self.heaps != [0, 0]
-            || self.targets_set
-            || self.bound_rtvs != 0
-            || !self.target_views.is_empty()
-            || self.bound_heaps != [0, 0]
-            || self.bound_real.iter().any(|real| *real)
-            || self.bound_formats.iter().any(|format| *format != 0)
-            || self.bound_dsv_real
-            || self.bound_dsv_format != 0
-            || self.depth_view.is_some()
-            || !self.dynamic.is_empty()
-        {
-            // The skip is only sound on a genuinely cleared state: every
-            // mutation path marks used (`mark_used`), so a clean spare
-            // holds none of these. Anything else here is an unmarked
-            // mutation path: clear in full instead of shipping stale
-            // bind state into the recycled list (release builds too).
-            self.clear();
-        }
+        self.clear();
         self.pipeline = pipeline as usize;
     }
 
-    /// Marks this draw state dirty so the next [`Self::reset`] runs a full
-    /// [`Self::clear`] instead of skipping it.
-    #[inline]
-    pub(crate) fn mark_used(&mut self) {
-        self.recycled_clean = false;
-    }
-
-    /// Clears this state for spare-state reuse and marks it clean so an
-    /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
+    /// Clears this state for spare-state reuse.
     pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();
-        self.recycled_clean = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -120,14 +90,26 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
-            recycled_clean,
             bound_rtvs,
             bound_real,
             bound_formats,
             bound_heaps,
             bound_dsv_real,
             bound_dsv_format,
+            drawn_here,
+            dispatched_here,
+            dropped_here,
         } = self;
+        // Flush the per-state draw counters to the process-wide ones.
+        if *drawn_here != 0 {
+            DRAWN.fetch_add(std::mem::take(drawn_here), Ordering::Relaxed);
+        }
+        if *dispatched_here != 0 {
+            DISPATCHED.fetch_add(std::mem::take(dispatched_here), Ordering::Relaxed);
+        }
+        if *dropped_here != 0 {
+            DROPPED.fetch_add(std::mem::take(dropped_here), Ordering::Relaxed);
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -215,7 +197,6 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
-        *recycled_clean = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -490,10 +471,9 @@ impl State {
                 match crate::descriptor::heap::live_host_heap(h) {
                     Some(host_heap) => {
                         list.keep(&host_heap);
-                        if n < heaps.len()
-                            && !heaps[..n].iter().any(|o| {
-                                o.as_ref().is_some_and(|o| o.as_raw() == host_heap.as_raw())
-                            })
+                        if !heaps[..n]
+                            .iter()
+                            .any(|o| o.as_ref().is_some_and(|o| o.as_raw() == host_heap.as_raw()))
                         {
                             bound[n] = host_heap.as_raw() as usize;
                             heaps[n] = Some(host_heap);
@@ -728,17 +708,16 @@ impl State {
             self.bound_rtvs = 0;
             self.bound_real = [false; 8];
             self.bound_formats = [0; 8];
+            self.bound_dsv_real = false;
+            self.bound_dsv_format = 0;
             return;
         };
-        if let Some(why) = crate::descriptor::host::device_removed() {
-            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                tracing::error!(why, "draw: device already removed at the targets bind");
-                crate::host::log_removal_context();
-            }
+        if self.removed_at("targets-set", list) {
             self.bound_rtvs = 0;
             self.bound_real = [false; 8];
             self.bound_formats = [0; 8];
+            self.bound_dsv_real = false;
+            self.bound_dsv_format = 0;
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -767,9 +746,7 @@ impl State {
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
                     let (handle, _real) = host.rtv(rtvs.len() as u32, None, Some(&desc));
-                    if rtvs.len() < 8 {
-                        bound_formats[rtvs.len()] = desc.Format.0 as u32;
-                    }
+                    bound_formats[rtvs.len()] = desc.Format.0 as u32;
                     rtvs.push(handle);
                 }
                 continue;
@@ -779,13 +756,11 @@ impl State {
             crate::capture::note_target(record.resource);
             let desc = record.desc();
             let (handle, real) = host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref());
-            if rtvs.len() < 8 {
-                bound_real[rtvs.len()] = real;
-                bound_formats[rtvs.len()] = desc.map_or_else(
-                    || unsafe { texture.GetDesc() }.Format.0 as u32,
-                    |d| d.Format.0 as u32,
-                );
-            }
+            bound_real[rtvs.len()] = real;
+            bound_formats[rtvs.len()] = desc.map_or_else(
+                || unsafe { texture.GetDesc() }.Format.0 as u32,
+                |d| d.Format.0 as u32,
+            );
             rtvs.push(handle);
         }
         self.depth = 0;

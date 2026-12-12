@@ -17,7 +17,7 @@ pub mod retry;
 pub mod switch;
 pub mod title;
 
-pub use config::{Config, EnvSource, MapEnv, OsEnv};
+pub use config::Config;
 pub use hash::{FastHash, FastHasher, FastMap, FastSet};
 pub use locks::{LockOrPoison, RwLockOrPoison};
 pub use policy::{PolicyError, ensure_outside_repo};

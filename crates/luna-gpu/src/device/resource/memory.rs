@@ -216,6 +216,9 @@ pub(crate) struct HostTexture {
     pub(super) layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     pub(super) shape: [u32; 3],
+    /// Its width and height in texels, as made (a description never
+    /// changes): cheap shape pre-filters in place of asking the texture.
+    pub(super) dims: [u32; 2],
     /// The bytes the host gives it.
     pub(super) bytes: u64,
     /// The host texture's resource flags, as made (a description never
@@ -269,6 +272,11 @@ impl Layouts {
             all,
             each: Vec::new(),
         }
+    }
+
+    /// The first subresource's layout, without building the ranges.
+    pub(crate) fn first_layout(&self) -> u32 {
+        self.each.first().copied().unwrap_or(self.all)
     }
 
     /// The layouts as barrier ranges: the whole texture, or each

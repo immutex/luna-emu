@@ -43,7 +43,6 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -61,7 +60,6 @@ impl State {
     }
 
     pub(super) fn set_again(&mut self, list: &HostList) {
-        self.mark_used();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -1015,8 +1013,11 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        // The hit path re-looks-up its cached shadow for `ready` below
+        // (scoped borrow) instead of cloning its Arc per bind.
+        let hit = self.root_uav_slots.get(&key).map(|(index, _)| *index);
+        let (index, shadow) = match hit {
+            Some(index) => (index, None),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
@@ -1055,8 +1056,12 @@ impl State {
                 (index, shadow)
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
+        if let Some((a, s)) = shadow.as_ref().map(|(a, s)| (*a, s)) {
+            ready(a, s);
+        } else if let Some(a) = address
+            && let Some((_, Some(s))) = self.root_uav_slots.get(&key)
+        {
+            ready(a, s);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.

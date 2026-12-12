@@ -39,6 +39,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
+            dims: [desc.Width.min(u32::MAX as u64) as u32, desc.Height],
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -91,6 +92,11 @@ impl HostTexture {
         self.layouts.lock_or_poison().ranges()
     }
 
+    /// The first subresource's submitted layout, without building ranges.
+    pub(crate) fn first_layout(&self) -> Option<u32> {
+        Some(self.layouts.lock_or_poison().first_layout())
+    }
+
     /// Snapshot of the current submitted subresource layouts.
     pub(crate) fn snapshot_layouts(&self) -> Layouts {
         self.layouts.lock_or_poison().clone()
@@ -105,6 +111,11 @@ impl HostTexture {
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
+    }
+
+    /// Its width and height in texels, as made.
+    pub(crate) fn dims(&self) -> [u32; 2] {
+        self.dims
     }
 
     /// The formats outside its family it was made castable to
@@ -211,31 +222,51 @@ pub(crate) fn shape_of(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
+    texture_shape_with_planes(desc, plane_count(texture, desc.Format))
+}
+
+/// How many planes `format` has on this device, asked once per format
+/// (a device constant; the per-texture query was hundreds of redundant
+/// `CheckFeatureSupport` calls per run).
+fn plane_count(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> u8 {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO {
-        Format: desc.Format,
-        PlaneCount: 1,
-    };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked = device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_INFO,
-                (&raw mut info).cast(),
-                size_of_val(&info) as u32,
-            );
-            if asked.is_err() {
-                info.PlaneCount = 1;
+    fn query(
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ) -> u8 {
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO {
+            Format: format,
+            PlaneCount: 1,
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain queries: the texture's device, and a format's planes
+        // into a structure of the given size.
+        unsafe {
+            if texture.GetDevice(&mut device).is_ok()
+                && let Some(device) = &device
+            {
+                let asked = device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_INFO,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                );
+                if asked.is_err() {
+                    info.PlaneCount = 1;
+                }
             }
         }
+        info.PlaneCount
     }
-    texture_shape_with_planes(desc, info.PlaneCount)
+    static PLANES: [std::sync::OnceLock<u8>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    match usize::try_from(format.0) {
+        Ok(idx) if idx < 256 => *PLANES[idx].get_or_init(|| query(texture, format)),
+        _ => query(texture, format),
+    }
 }
 
 /// How many textures placed in title memory have a resource of ours

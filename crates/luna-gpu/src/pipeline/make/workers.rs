@@ -23,9 +23,10 @@ pub(super) fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 pub(super) fn start_classified(p: &Arc<Pending>, priority: u8, resident: bool) -> bool {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    // Already queued at this priority or higher (or being made): a
+    // worker may be about to release it under the lock
+    // ([`Pending::make`]); if that wins the race the next ask re-queues.
+    if p.queue_state.load(Ordering::Relaxed) >= priority {
         return false;
     }
     if !workers() {

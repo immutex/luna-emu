@@ -7,14 +7,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// Marker file at the root of the source tree.
-pub const ROOT_MARKER: &str = crate::brand::ROOT_MARKER;
-
 /// Legacy marker file also guarded against writes.
 const LEGACY_ROOT_MARKER: &str = crate::brand::LEGACY_ROOT_MARKER;
 
 fn has_root_marker(dir: &Path) -> bool {
-    dir.join(ROOT_MARKER).is_file() || dir.join(LEGACY_ROOT_MARKER).is_file()
+    dir.join(crate::brand::ROOT_MARKER).is_file() || dir.join(LEGACY_ROOT_MARKER).is_file()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -34,7 +31,7 @@ pub enum PolicyError {
 /// Returns `Ok` only if `path` is outside every larp source tree.
 ///
 /// `path` does not have to exist yet. It is refused when one of its
-/// ancestors contains the [`ROOT_MARKER`] file: the tree this binary was
+/// ancestors contains the [`crate::brand::ROOT_MARKER`] file: the tree this binary was
 /// built from, or any other clone or copy of the repository.
 ///
 /// The tree is found by its marker at run time and not by the manifest
@@ -227,7 +224,7 @@ mod tests {
     fn rejects_the_tree_it_is_built_from() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
         assert!(
-            root.join(ROOT_MARKER).is_file(),
+            root.join(crate::brand::ROOT_MARKER).is_file(),
             "the source tree has its marker"
         );
         for inside in [
@@ -336,7 +333,7 @@ mod tests {
         fn marked_repo(base: &Path) -> PathBuf {
             let repo = base.join("repo");
             std::fs::create_dir_all(&repo).expect("create repo dir");
-            std::fs::write(repo.join(ROOT_MARKER), "").expect("write marker");
+            std::fs::write(repo.join(crate::brand::ROOT_MARKER), "").expect("write marker");
             repo
         }
 

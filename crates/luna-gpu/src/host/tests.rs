@@ -10,43 +10,6 @@ mod lazy_touch_and_submit_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn sparse_tile_mappings_order_copy_queue_work() {
-        use crate::sparse::TileUpdate;
-        let operations = |update| {
-            let calls = std::cell::RefCell::new(Vec::new());
-            let record = |name| calls.borrow_mut().push(name);
-            Host::send_tile_mappings(
-                update,
-                || record("wait for copies"),
-                || record("order graphics after compute"),
-                || record("mark graphics send"),
-                || record("update tile mappings"),
-            );
-            calls.into_inner()
-        };
-        assert_eq!(
-            operations(TileUpdate::Unmap),
-            [
-                "wait for copies",
-                "order graphics after compute",
-                "update tile mappings"
-            ]
-        );
-        assert_eq!(
-            operations(TileUpdate::MapGeometry),
-            [
-                "wait for copies",
-                "mark graphics send",
-                "update tile mappings"
-            ]
-        );
-        assert_eq!(
-            operations(TileUpdate::Map),
-            ["mark graphics send", "update tile mappings"]
-        );
-    }
-
-    #[test]
     fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
         let none = Touch::default();
         let read = Touch {

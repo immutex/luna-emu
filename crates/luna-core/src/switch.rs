@@ -16,6 +16,13 @@ pub fn on(name: &str) -> bool {
     value_on(name, crate::config::env_var_os(name).as_deref())
 }
 
+/// Read a default-on switch: on unless the value is exactly `"0"`
+/// (surrounding whitespace ignored), unset included. For features that
+/// are on unless explicitly disabled with `0`.
+pub fn on_unless_zero(name: &str) -> bool {
+    crate::config::env_var_os(name).is_none_or(|v| v.to_string_lossy().trim() != "0")
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {

@@ -62,10 +62,11 @@ pub(super) fn make_with(
                 // once. They say how its shaders read the stencil plane
                 // (the lighting takes each pixel's material class and its
                 // "inside a room" bit from it).
+                // SAFETY: a live resource.
+                let tex_desc = unsafe { texture.GetDesc() };
                 #[cfg(feature = "diagnostics")]
                 {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
+                    let own = tex_desc.Format.0;
                     if matches!(own, 19..=22 | 44..=47) {
                         static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
                         let mut seen = SEEN.lock_or_poison();
@@ -82,7 +83,7 @@ pub(super) fn make_with(
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(
-                    texture,
+                    &tex_desc,
                     desc.as_mut().map(|d| &mut d.Format),
                     false,
                     copy.casts(),
@@ -90,7 +91,7 @@ pub(super) fn make_with(
                     return None;
                 }
                 if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                    && !in_texture(&tex_desc, &view_words(d), 4, false)
                 {
                     return None;
                 }
@@ -139,12 +140,18 @@ pub(super) fn make_with(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| {
+                    // SAFETY: a live resource.
+                    let td = unsafe { twin.GetDesc() };
+                    Some((twin, twin_uav(&td, desc.as_ref())?))
+                })
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    // SAFETY: a live resource.
+                    let td = unsafe { twin.GetDesc() };
+                    Some((twin, twin_uav(&td, desc.as_ref())?))
                 });
             let texture = match twin {
                 Some((twin, view)) => {
@@ -153,11 +160,13 @@ pub(super) fn make_with(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            // SAFETY: a live resource.
+            let tex_desc = unsafe { texture.GetDesc() };
+            if !fits(&tex_desc, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
             if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+                && !in_texture(&tex_desc, &view_words(d), 2, true)
             {
                 return None;
             }
@@ -278,8 +287,10 @@ pub(super) fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[])
-        || !in_texture(texture, &view_words(&desc), 4, false)
+    // SAFETY: a live resource.
+    let tex_desc = unsafe { texture.GetDesc() };
+    if !fits(&tex_desc, Some(&mut desc.Format), false, &[])
+        || !in_texture(&tex_desc, &view_words(&desc), 4, false)
     {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);

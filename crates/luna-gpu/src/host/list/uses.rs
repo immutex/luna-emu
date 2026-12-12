@@ -34,7 +34,9 @@ impl HostList {
         const RENDER_TARGET: u32 = 0x4;
         let target = wanted & RENDER_TARGET != 0;
         let written = crate::copyback::writes(legal);
-        let photo = (target || written) && crate::copyback::render_target_wanted(resource);
+        let photo = (target || written)
+            && copy.photo_shaped()
+            && crate::copyback::render_target_wanted(resource);
         let phone_photo = target && photo;
         if phone_photo {
             crate::copyback::buffers::note_phone_photo(resource, copy);
@@ -176,6 +178,43 @@ impl HostList {
             .push((copy.clone(), sub, layout));
     }
 
+    /// [`stated`] for a whole barrier's entries at once: one named-lock
+    /// pass and one entries-lock pass for all of them (title barriers
+    /// carry hundreds of entries a frame).
+    pub(crate) fn stated_many(
+        &self,
+        items: impl Iterator<
+            Item = (
+                std::sync::Arc<crate::resource::HostTexture>,
+                [u32; 6],
+                u32,
+                bool,
+            ),
+        >,
+    ) {
+        let items: Vec<_> = items.collect();
+        if items
+            .iter()
+            .any(|&(_, _, layout, _)| layout == crate::barriers::LAYOUT_UNDEFINED)
+        {
+            self.mark_discarded();
+        }
+        {
+            let mut named = self.named.lock_or_poison();
+            for (copy, _, _, written) in &items {
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= *written;
+            }
+        }
+        self.entries.lock_or_poison().extend(
+            items
+                .into_iter()
+                .map(|(copy, sub, layout, _)| (copy, sub, layout)),
+        );
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
@@ -197,7 +236,7 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
+        let mut layout = copy.first_layout()?;
         for (held, _sub, stated) in self.entries.lock_or_poison().iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;

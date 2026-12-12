@@ -389,6 +389,7 @@ fn exec_read_and_graphics_heap_snapshots_match_slow_path() {
         kind: 0,
         flags,
         protect,
+        #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; COUNTS],
     };
 

@@ -107,6 +107,7 @@ pub(crate) use flights::{gaps_stats, snap_stats, wide_stats};
 #[cfg(feature = "diagnostics")]
 pub(crate) use idle::memory;
 pub(crate) use idle::{let_go_idle, memory_line};
+#[cfg(feature = "diagnostics")]
 pub(crate) use livestats::owned_copies;
 #[cfg(feature = "diagnostics")]
 pub(crate) use livestats::owned_in;

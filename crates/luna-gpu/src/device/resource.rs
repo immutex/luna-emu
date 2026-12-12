@@ -150,7 +150,7 @@ use placed2::{
 use twins::twin_format;
 pub(crate) use twins::{
     DEPTH_FORMATS, DEPTH_UNORDERED, PLANES, SRGB, TWINS, Twin, depth_and_unordered, family,
-    stands_in, twin_plane_resource, twin_resource, view_format,
+    is_typeless, stands_in, twin_plane_resource, twin_resource, view_format,
 };
 
 /// IUnknown 3, object 4, device child 1, heap 1.

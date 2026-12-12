@@ -147,11 +147,14 @@ struct HeapScratch {
     merged: Vec<u32>,
     flags: Vec<(bool, bool)>,
     change: Vec<u32>,
+    befores: Vec<Option<Picked>>,
+    results: Vec<(u32, Option<Picked>, Option<Picked>)>,
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 }
 
 thread_local! {
     static HEAP_SCRATCH: std::cell::RefCell<HeapScratch> =
-        const { std::cell::RefCell::new(HeapScratch { slots: Vec::new(), merged: Vec::new(), flags: Vec::new(), change: Vec::new() }) };
+        const { std::cell::RefCell::new(HeapScratch { slots: Vec::new(), merged: Vec::new(), flags: Vec::new(), change: Vec::new(), befores: Vec::new(), results: Vec::new(), spans: Vec::new() }) };
 }
 
 impl State {
@@ -184,9 +187,6 @@ impl State {
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
-        if self.heap_tables[0] == asked {
-            return Some(gpu);
-        }
         self.heap_tables[0] = asked;
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
@@ -242,11 +242,17 @@ impl State {
             mut merged,
             mut flags,
             change: mut change_slots,
+            mut befores,
+            mut results,
+            mut spans,
         } = HEAP_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         slots.clear();
         merged.clear();
         flags.clear();
         change_slots.clear();
+        befores.clear();
+        results.clear();
+        spans.clear();
         let host_ptr = std::ptr::from_ref(host) as usize;
         let mut kept = HEAP_PICKS.lock_or_poison();
         let picks = kept
@@ -363,7 +369,7 @@ impl State {
         // under the lock; the resolution below needs neither the lock nor
         // the map, and the answers go back in one lock at its end.
         let mut stale_taken_skipped = std::mem::take(&mut picks.stale_taken_skipped);
-        let befores: Vec<Option<Picked>> = slots.iter().map(|&index| picks.take(index)).collect();
+        befores.extend(slots.iter().map(|&index| picks.take(index)));
         drop(kept);
         // Whether the device was there before this pass: a view that
         // removes it is named below. Latched per pass, not globally: a
@@ -371,9 +377,7 @@ impl State {
         // poll in the same crash window.
         let mut alive = crate::descriptor::host::device_removed().is_none();
         // (slot, its new pick, its previous pick to keep when skipped).
-        let mut results: Vec<(u32, Option<Picked>, Option<Picked>)> =
-            Vec::with_capacity(slots.len());
-        for (n, (&index, _before)) in slots.iter().zip(befores).enumerate() {
+        for (n, (&index, _before)) in slots.iter().zip(befores.iter()).enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -508,7 +512,11 @@ impl State {
             // pass can resurrect it. Dropping it froze the slot's
             // descriptor on the stale buffer forever. Put back below,
             // under the lock, with the new picks.
-            let restore = skip_stale_taken.then_some(_before).flatten();
+            let restore = if skip_stale_taken {
+                _before.clone()
+            } else {
+                None
+            };
             results.push((index, now, restore));
         }
         // Put the answers back under the lock. A heap forgotten while the
@@ -516,10 +524,9 @@ impl State {
         // removal after the pass dropped the picks it had just put.
         let mut kept = HEAP_PICKS.lock_or_poison();
         let mut views = 0;
-        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
         if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr)) {
             picks.stale_taken_skipped = stale_taken_skipped;
-            for (index, now, restore) in results {
+            for (index, now, restore) in results.drain(..) {
                 if let Some(now) = now {
                     picks.put(index, now);
                 } else if let Some(prev) = restore {
@@ -528,17 +535,13 @@ impl State {
             }
             // Per host copy, the span its picked views cover ([`Picks`]' own).
             views = picks.views;
-            spans = picks
-                .spans
-                .values()
-                .filter_map(|span| {
-                    Some((
-                        span.shadow.clone(),
-                        *span.from.keys().next()?,
-                        *span.to.keys().next_back()?,
-                    ))
-                })
-                .collect();
+            spans.extend(picks.spans.values().filter_map(|span| {
+                Some((
+                    span.shadow.clone(),
+                    *span.from.keys().next()?,
+                    *span.to.keys().next_back()?,
+                ))
+            }));
         }
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
@@ -596,12 +599,18 @@ impl State {
         merged.clear();
         flags.clear();
         change_slots.clear();
+        befores.clear();
+        results.clear();
+        spans.clear();
         HEAP_SCRATCH.with(|s| {
             *s.borrow_mut() = HeapScratch {
                 slots,
                 merged,
                 flags,
                 change: change_slots,
+                befores,
+                results,
+                spans,
             }
         });
         Some(gpu)
@@ -789,7 +798,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -797,7 +806,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             once!(
                 "ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run"
             );
@@ -814,7 +823,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -827,7 +836,7 @@ impl State {
             return;
         }
         if !self.bind(list, &p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             return;
         }
         let asked = [x, y, z];
@@ -895,7 +904,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.dispatched_here += 1;
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of

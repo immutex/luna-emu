@@ -387,6 +387,12 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether `format` is the typeless format of its family (a view of a
+/// copy in it may name any format of the family).
+pub(crate) fn is_typeless(format: u32) -> bool {
+    family(format) == format && family(format + 1) == format
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 

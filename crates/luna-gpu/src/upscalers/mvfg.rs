@@ -564,8 +564,7 @@ impl Context {
                 // SAFETY: a live resource.
                 let own = unsafe { resource.GetDesc() }.Format;
                 let own_u = own.0 as u32;
-                let typeless = crate::resource::family(own_u) == own_u
-                    && crate::resource::family(own_u + 1) == own_u;
+                let typeless = crate::resource::is_typeless(own_u);
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: if typeless { read_format(format) } else { own },
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -773,8 +772,7 @@ pub(crate) fn interface(
     // format is for typeless copies only.
     let srv_of = |own: DXGI_FORMAT| {
         let own_u = own.0 as u32;
-        let typeless =
-            crate::resource::family(own_u) == own_u && crate::resource::family(own_u + 1) == own_u;
+        let typeless = crate::resource::is_typeless(own_u);
         D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: if typeless { read_format(format) } else { own },
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,

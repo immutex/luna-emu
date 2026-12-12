@@ -118,7 +118,6 @@ pub(super) fn buffer_view_ok_with_limit(
     byteviews_supported: bool,
     on_wine: bool,
 ) -> bool {
-    use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
         // raw: R32 typeless, counted in dwords, starting on 16 bytes
@@ -134,7 +133,7 @@ pub(super) fn buffer_view_ok_with_limit(
         u64::from(stride)
     } else {
         // typed: a format with a size that is not typeless
-        let typeless = family(f) == f && family(f + 1) == f;
+        let typeless = crate::resource::is_typeless(f);
         match crate::resource::element(f) {
             Some((bytes, 1)) if f != 0 && !typeless && bytes > 0 => bytes,
             _ => return false,
@@ -305,7 +304,7 @@ pub(super) fn refusal(
         w::PAST_END
     } else if raw {
         w::RAW_REFUSED
-    } else if f != 0 && crate::resource::family(f) == f && crate::resource::family(f + 1) == f {
+    } else if f != 0 && crate::resource::is_typeless(f) {
         w::TYPELESS
     } else {
         w::REFUSED

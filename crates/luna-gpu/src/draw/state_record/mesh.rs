@@ -45,14 +45,14 @@ impl super::State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.drawn_here += 1;
                     true
                 }
                 Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -68,15 +68,16 @@ impl super::State {
 
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
-    /// readable for the draw.
-    pub(crate) fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
+    /// readable for the draw. Callers resolve the heap once (for the
+    /// past-the-end check) and pass it in.
+    pub(crate) fn table_entry_in(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        _compute: bool,
+        heap: &crate::descriptor::Heap,
+        handle: u64,
+    ) {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
@@ -98,16 +99,9 @@ impl super::State {
         }
     }
 
-    /// Whether the table entry `u` names lies at or past the host heap's
-    /// count: the title's slot there has no host slot of its own.
-    pub(crate) fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return false;
-        };
-        let end = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(table) else {
-            return false;
-        };
+    /// Whether `end` lies at or past the host heap's count: the title's
+    /// slot there has no host slot of its own.
+    pub(crate) fn past_host_in(&self, heap: &crate::descriptor::Heap, end: u64) -> bool {
         let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
             return false;
         };
@@ -130,8 +124,13 @@ impl super::State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+            if let Some(heap) = self.heap_of(table)
+                && heap.samplers()
+            {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if !self.past_host_in(heap, handle) {
+                    self.table_entry_in(list, u, compute, heap, handle);
+                }
             }
         }
     }

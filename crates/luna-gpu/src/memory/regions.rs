@@ -14,9 +14,6 @@
 //! compared after submissions. That is the title's own classification of memory set against
 //! our copying, logged with the copy statistics.
 
-// Only diagnostics builds count and log.
-#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-
 use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -28,6 +25,7 @@ use std::sync::atomic::{
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
+#[cfg(feature = "diagnostics")]
 enum Count {
     /// Refreshes of a host copy whose range starts here.
     Refreshes,
@@ -72,16 +70,20 @@ enum Count {
     Into,
 }
 
+#[cfg(feature = "diagnostics")]
 const COUNTS: usize = 23;
 
 /// Why a buffer's host copy read title memory.
 #[derive(Clone, Copy)]
 pub(crate) enum Why {
     /// The page was never copied before.
+    #[cfg(feature = "diagnostics")]
     First,
     /// The write watch or the guards said the page was written since.
+    #[cfg(feature = "diagnostics")]
     Written,
     /// The memory is not watched: copied whole at every refresh.
+    #[cfg(feature = "diagnostics")]
     Unwatched,
     /// A root view read by the engine's size: copied whole, nothing asked.
     BySize,
@@ -89,7 +91,9 @@ pub(crate) enum Why {
     Final,
 }
 
+#[cfg(feature = "diagnostics")]
 const WHYS: usize = 5;
+#[cfg(feature = "diagnostics")]
 const WHY_WORDS: [&str; WHYS] = [
     "never copied before",
     "said written",
@@ -106,11 +110,13 @@ struct Region {
     kind: u32,
     flags: u64,
     protect: u32,
+    #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; COUNTS],
 }
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// The same counts for memory in no reservation.
+#[cfg(feature = "diagnostics")]
 static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// The title's alias pool is owned by the GPU: its host copies are the
@@ -1042,6 +1048,7 @@ pub(crate) fn untake(start: usize) -> bool {
 }
 
 /// Taken buffers now and their bytes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
 }
@@ -1462,6 +1469,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
             kind,
             flags,
             protect,
+            #[cfg(feature = "diagnostics")]
             counts: [const { AtomicU64::new(0) }; COUNTS],
         });
     }
@@ -1477,7 +1485,8 @@ fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
 }
 
 /// The counters of the reservation `at` lies in, and where the next border
-/// of any reservation above `at` is.
+/// of any reservation above `at` is. Diagnostics only (see [`count`]).
+#[cfg(feature = "diagnostics")]
 fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
     let border = regions
         .iter()
@@ -1492,19 +1501,27 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
 }
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
-/// reservations.
+/// reservations. Diagnostics only: in release builds this is a no-op (the
+/// readers in `log` are diagnostics-only, and the scan+read-lock per
+/// title-memory read was pure overhead there).
+#[cfg(feature = "diagnostics")]
 fn count(from: usize, to: usize, event: Count, bytes: Count) {
-    let regions = REGIONS.read_or_poison();
-    let mut at = from;
-    while at < to {
-        let (c, border) = counters(&regions, at);
-        if at == from {
-            c[event as usize].fetch_add(1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let regions = REGIONS.read_or_poison();
+        let mut at = from;
+        while at < to {
+            let (c, border) = counters(&regions, at);
+            if at == from {
+                c[event as usize].fetch_add(1, Relaxed);
+            }
+            let upto = border.min(to);
+            c[bytes as usize].fetch_add((upto - at) as u64, Relaxed);
+            at = upto;
         }
-        let upto = border.min(to);
-        c[bytes as usize].fetch_add((upto - at) as u64, Relaxed);
-        at = upto;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (from, to, event, bytes);
 }
 
 /// The console's "GPU execute-read" label in a reservation's protection:
@@ -1577,13 +1594,20 @@ pub(crate) fn describe(base: usize) -> String {
 
 /// A refresh of a host copy was asked about title memory `[from, from + len)`
 /// and took `us`. The time goes to the reservation the range starts in.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
-    count(from, from + len, Count::Refreshes, Count::Asked);
-    let regions = REGIONS.read_or_poison();
-    counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        count(from, from + len, Count::Refreshes, Count::Asked);
+        let regions = REGIONS.read_or_poison();
+        counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (from, len, us);
 }
 
 /// Title memory `[from, to)` was read into a buffer's host copy.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read(from: usize, to: usize) {
     count(from, to, Count::Reads, Count::Read);
 }
@@ -1673,9 +1697,15 @@ impl Iterator for Gaps<'_> {
 
 /// A refresh that starts at `from` spent `us` asking which pages were
 /// written.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn asked(from: usize, us: u64) {
-    let regions = REGIONS.read_or_poison();
-    counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let regions = REGIONS.read_or_poison();
+        counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (from, us);
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
@@ -1745,6 +1775,7 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 
 /// `len` bytes at `from` were read by one of the two functions every read
 /// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read_any(from: usize, len: usize) {
     count(from, from + len, Count::AllReads, Count::AllRead);
     #[cfg(feature = "diagnostics")]
@@ -1753,14 +1784,21 @@ pub(crate) fn read_any(from: usize, len: usize) {
 
 /// Title memory `[from, from + len)` was compared with what shaders left in
 /// its host copy after a submission, and `written` bytes of it put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
-    count(from, from + len, Count::Compares, Count::Compared);
-    let regions = REGIONS.read_or_poison();
-    counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        count(from, from + len, Count::Compares, Count::Compared);
+        let regions = REGIONS.read_or_poison();
+        counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (from, len, written);
 }
 
 /// A refresh of a host copy of memory the GPU owns was
 /// asked for `[from, from + len)` and not made.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn kept(from: usize, len: usize) {
     count(from, from + len, Count::Kept, Count::KeptBytes);
 }
@@ -1768,6 +1806,7 @@ pub(crate) fn kept(from: usize, len: usize) {
 /// Shaders of a list may write `[from, from + len)` of
 /// a host copy of memory the GPU owns; nothing is snapshotted, compared or
 /// put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn unbacked(from: usize, len: usize) {
     count(from, from + len, Count::Unbacked, Count::UnbackedBytes);
 }
@@ -1775,27 +1814,39 @@ pub(crate) fn unbacked(from: usize, len: usize) {
 /// A GPU copy of the title's of `len` bytes from `src`
 /// to `dst` was done on the card between host copies; counted where the
 /// side the GPU owns is (the destination if both are).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
-    let at = if owned(dst, len) { dst } else { src };
-    count(at, at + len, Count::OnCard, Count::OnCardBytes);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if owned(dst, len) { dst } else { src };
+        count(at, at + len, Count::OnCard, Count::OnCardBytes);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (dst, src, len);
 }
 
 /// A copy done in title memory writes `[to, to + len)`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn into(to: usize, len: usize) {
-    if !touches_owned(to, len) {
-        return;
-    }
-    let regions = REGIONS.read_or_poison();
-    let mut at = to;
-    while at < to + len {
-        let (c, border) = counters(&regions, at);
-        let upto = border.min(to + len);
-        // (Only where the GPU owns the memory: the line is the pool's.)
-        if owned(at, 1) {
-            c[Count::Into as usize].fetch_add((upto - at) as u64, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        if !touches_owned(to, len) {
+            return;
         }
-        at = upto;
+        let regions = REGIONS.read_or_poison();
+        let mut at = to;
+        while at < to + len {
+            let (c, border) = counters(&regions, at);
+            let upto = border.min(to + len);
+            // (Only where the GPU owns the memory: the line is the pool's.)
+            if owned(at, 1) {
+                c[Count::Into as usize].fetch_add((upto - at) as u64, Relaxed);
+            }
+            at = upto;
+        }
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (to, len);
 }
 
 /// What still went through title memory where the GPU
@@ -1959,6 +2010,7 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
 }
 
 /// The stale reads by reader since the start, most bytes first.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
     let by = STALE_AT.lock_or_poison();
     let mut out: Vec<(String, u64, u64)> = by.iter().map(|e| (e.0.to_string(), e.1, e.2)).collect();
@@ -1967,6 +2019,7 @@ pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
 }
 
 /// The console's protection bits in words.
+#[cfg(feature = "diagnostics")]
 fn words(flags: u64, protect: u32) -> String {
     let mut w = Vec::new();
     w.push(match flags & 3 {
@@ -2001,6 +2054,7 @@ fn words(flags: u64, protect: u32) -> String {
 
 /// Logs the counts per frame, the reservations with most bytes read first,
 /// and once the whole table.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn log(frames: f64) {
     let regions = REGIONS.read_or_poison();
     static TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

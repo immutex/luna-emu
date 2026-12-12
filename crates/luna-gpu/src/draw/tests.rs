@@ -158,35 +158,24 @@ fn forgetting_a_heap_drops_only_that_heaps_picks() {
 }
 
 #[test]
-fn recycled_clean_skips_redundant_clear_only_when_untouched() {
+fn reset_always_clears_the_state() {
     let mut state = Box::<State>::default();
     state.set_pipeline(0x1234 as crate::object::This);
     state.upload_block(0x1000, 64);
     state.clear_for_recycle();
-    assert!(state.recycled_clean);
     assert!(state.upload_blocks.is_empty());
 
-    // Inject a probe without calling `mark_used` to prove an untouched
-    // `reset()` genuinely skips the duplicate `clear()`.
+    // Anything recorded after the recycle is cleared by the next reset,
+    // bind/depth tracking included.
     state.upload_block(0x2000, 128);
+    state.bound_dsv_real = true;
+    state.bound_dsv_format = 40;
     state.reset(0x5678 as crate::object::This);
-    assert!(!state.recycled_clean);
     assert_eq!(state.pipeline, 0x5678);
-    assert_eq!(state.upload_blocks.len(), 1);
-
-    // `mark_used()` must force a full `clear()` on the following `reset()`.
-    state.clear_for_recycle();
-    state.upload_block(0x3000, 64);
-    state.mark_used();
-    assert!(!state.recycled_clean);
-    state.reset(std::ptr::null());
-    assert!(!state.recycled_clean);
     assert!(state.upload_blocks.is_empty());
+    assert!(!state.bound_dsv_real && state.bound_dsv_format == 0);
 
-    // `tables_done()` must also clear `recycled_clean` so `tables_gone` is reset.
-    state.clear_for_recycle();
     state.tables_done();
-    assert!(!state.recycled_clean);
     assert!(state.tables_gone);
     state.reset(std::ptr::null());
     assert!(!state.tables_gone);
@@ -332,14 +321,4 @@ fn declared_dsv_without_real_view_is_unbound() {
     assert!(!dsv_unbound(40, true, 40));
     assert!(dsv_unbound(40, true, 45), "wrong format");
     assert!(!dsv_unbound(0, false, 0), "depthless pipeline");
-}
-
-#[test]
-fn recycled_clean_with_stale_depth_state_clears_in_full() {
-    let mut state = Box::<State>::default();
-    state.clear_for_recycle();
-    state.bound_dsv_real = true;
-    state.bound_dsv_format = 40;
-    state.reset(std::ptr::null());
-    assert!(!state.bound_dsv_real && state.bound_dsv_format == 0);
 }

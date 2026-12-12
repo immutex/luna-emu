@@ -4,8 +4,6 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const LANGUAGE: &str = "LUNA_LANGUAGE";
-
 struct Catalog {
     tag: &'static str,
     name: &'static str,
@@ -48,10 +46,6 @@ fn find_index(tag: &str) -> Option<usize> {
         }
         (candidate, _) = candidate.rsplit_once('-')?;
     }
-}
-
-pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
-    CATALOGS.iter().map(|locale| (locale.tag, locale.name))
 }
 
 pub fn language_tag(tag: &str) -> Option<&'static str> {

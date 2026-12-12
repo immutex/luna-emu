@@ -1,5 +1,6 @@
 //! GPU detiling of addressable, non-XOR streamed block-compressed mips.
 
+use luna_core::LockOrPoison as _;
 use luna_formats::texture::{Dimension, Layout, Swizzle};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,7 +69,7 @@ fn output_buffer_in<T: Clone>(
     if len > SCRATCH_BYTES {
         return Some((make(bytes)?, 0, None));
     }
-    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = scratch.lock_or_poison();
     // Pack in-flight work into the free part of an existing arena.
     for arena in pool.iter().filter(|a| Arc::strong_count(a) > 1) {
         let at = arena.used.load(Ordering::Relaxed);

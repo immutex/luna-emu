@@ -231,11 +231,11 @@ pub(super) fn forgot_in(
     }
     moved_now();
     count(N::Cleared);
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = e.kept.lock_or_poison();
     e.view.store(std::ptr::null_mut(), Release);
     let kept = held.take()?;
     if kept.range.is_some()
-        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && let Some(ranged) = ranged.lock_or_poison().as_mut()
     {
         ranged.remove(i);
     }

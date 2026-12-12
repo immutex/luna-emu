@@ -1713,9 +1713,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-        }
+        list.stated_many(
+            read.textures
+                .iter()
+                .zip(&read.says)
+                .map(|(texture, &(at, says))| {
+                    (
+                        read.copies[at].clone(),
+                        texture.sub,
+                        texture.layout[1],
+                        says,
+                    )
+                }),
+        );
         for twin in &read.twin_holds {
             list.holds_twin(twin);
         }

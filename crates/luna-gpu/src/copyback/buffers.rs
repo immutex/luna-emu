@@ -134,6 +134,16 @@ pub(super) fn phone_photo_enabled() -> bool {
 /// `ResourceDesc`'s fields are private to `device::resource`; 960x536
 /// linear 4-byte is the photo target's shape to any texture the title
 /// makes.)
+impl crate::resource::HostTexture {
+    /// Whether the shape alone could be the phone camera's photo target
+    /// (the cheap pre-filter [`super::render_target_wanted`] applies
+    /// before reading the title's description; the full layout check
+    /// still decides).
+    pub(crate) fn photo_shaped(&self) -> bool {
+        self.shape() == [1, 1, 1] && self.dims() == [PHONE_PHOTO_WIDTH, PHONE_PHOTO_HEIGHT]
+    }
+}
+
 fn is_phone_photo_layout(layout: &luna_formats::texture::Layout) -> bool {
     use luna_formats::texture::{Dimension, Swizzle};
     let d = &layout.desc;
@@ -173,14 +183,14 @@ impl TitleLand {
         if !self.alive.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(block) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(block) = self.pool.lock_or_poison().pop() {
             return Some(block);
         }
         Block::make(size)
     }
 
     fn return_slot(&self, block: Block) {
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.pool.lock_or_poison();
         if self.alive.load(Ordering::Acquire) && pool.len() < MAX_PHOTO_POOL {
             pool.push(block);
         } else {
@@ -190,7 +200,7 @@ impl TitleLand {
     }
 
     fn drain_pool(&self) {
-        let drained = std::mem::take(&mut *self.pool.lock().unwrap_or_else(|e| e.into_inner()));
+        let drained = std::mem::take(&mut *self.pool.lock_or_poison());
         for block in drained {
             release(block);
         }
@@ -916,7 +926,7 @@ pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
             .map(|b| b.data)
             .or((k.data != 0).then_some(k.data))
         {
-            let _guard = land.writing.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = land.writing.lock_or_poison();
             if land.alive.load(Ordering::Acquire) {
                 crate::watch::our_write(land.memory, land.len, || {
                     if land.host_pitch == land.console_pitch {
@@ -936,7 +946,7 @@ pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
                 let rows = land.host_pitch.saturating_mul(land.rows);
                 // SAFETY: the read-back block holds `host_pitch * rows` bytes.
                 let bytes = unsafe { std::slice::from_raw_parts(src_data as *const u8, rows) };
-                *land.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+                *land.last.lock_or_poison() = Some(bytes.to_vec());
                 landed = true;
                 fill_item_blocks(
                     k.resource,
@@ -1178,7 +1188,7 @@ pub fn item_copy(list: usize, block: usize) -> bool {
             .by_resource
             .get(&resource)
             .and_then(|kept| kept.land.as_ref())
-            .and_then(|land| land.last.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            .and_then(|land| land.last.lock_or_poison().clone());
         if let Some(cache) = cache {
             let kepts = kept();
             if let Some(kept) = kepts.by_resource.get(&resource)

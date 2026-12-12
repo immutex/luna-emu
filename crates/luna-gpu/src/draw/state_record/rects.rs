@@ -191,11 +191,11 @@ impl super::State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.drawn_here += 1;
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.dropped_here += 1;
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

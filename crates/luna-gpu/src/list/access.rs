@@ -177,7 +177,6 @@ fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
     let started = std::time::Instant::now();
     // SAFETY: disjoint from `host`; single-threaded per list while recording.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
-    state.mark_used();
     f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -251,7 +250,6 @@ pub(super) fn drain(this: This) {
         // recording (a lazy drain at submission is after its close, as
         // `replay` already runs the state there).
         let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
-        state.mark_used();
         for op in ops {
             op(list, state);
         }
@@ -366,6 +364,5 @@ pub(crate) fn with_recording<R>(
     let host = unsafe { (*ptr).host.as_ref() }?;
     // SAFETY: disjoint field from `host`.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
-    state.mark_used();
     Some(f(host, state))
 }

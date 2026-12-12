@@ -118,9 +118,12 @@ impl super::State {
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
                 cacheable = false;
-                for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
+                if let Some(sheap) = self.heap_of(table) {
+                    for u in &table_plan.used {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if !self.past_host_in(sheap, handle) {
+                            self.table_entry_in(list, u, compute, sheap, handle);
+                        }
                     }
                 }
                 continue;

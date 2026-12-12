@@ -435,6 +435,13 @@ pub(crate) struct State {
     /// device), the depth analogue of the render-target guard.
     bound_dsv_real: bool,
     bound_dsv_format: u32,
+    /// Draws, dispatches and drops this state recorded since the last
+    /// flush to the process-wide counters (`DRAWN` &c.): plain fields so
+    /// recording threads don't RMW one shared cacheline per draw;
+    /// flushed by `clear` and `Drop`.
+    drawn_here: u64,
+    dispatched_here: u64,
+    dropped_here: u64,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
@@ -555,9 +562,6 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
-    /// on an untouched spare state can skip a redundant [`State::clear`].
-    recycled_clean: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -905,6 +909,15 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        if self.drawn_here != 0 {
+            DRAWN.fetch_add(self.drawn_here, Ordering::Relaxed);
+        }
+        if self.dispatched_here != 0 {
+            DISPATCHED.fetch_add(self.dispatched_here, Ordering::Relaxed);
+        }
+        if self.dropped_here != 0 {
+            DROPPED.fetch_add(self.dropped_here, Ordering::Relaxed);
+        }
     }
 }
 
@@ -920,7 +933,6 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        self.mark_used();
         self.memo.clear();
         self.stage_list_memo
             .iter_mut()

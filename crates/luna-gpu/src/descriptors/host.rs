@@ -318,7 +318,7 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 =
 
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
-/// it. Throttled to one driver query per millisecond process-wide (and
+/// it. Throttled to one driver query per title frame process-wide (and
 /// sticky once gone): bind-time polls ask per draw on every recording
 /// thread, and an unthrottled `GetDeviceRemovedReason` per ask serializes
 /// on the DXGI runtime and starves submissions.
@@ -327,17 +327,25 @@ pub(crate) fn device_removed() -> Option<String> {
     if let Some(why) = REMOVED.get() {
         return Some(why.clone());
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_micros() as u64;
-    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 1000 {
+    static CLAIMED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current().saturating_add(1);
+    let last = CLAIMED_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    if last == frame {
         return None;
     }
-    LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+    // One querier per frame: losers of the claim return unqueried
+    // instead of bursting the driver query in an 8-thread race.
+    if CLAIMED_FRAME
+        .compare_exchange(
+            last,
+            frame,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return None;
+    }
     let host = host()?;
     // SAFETY: a plain query.
     let reason = unsafe { host.device.GetDeviceRemovedReason() };

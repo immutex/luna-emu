@@ -5,23 +5,23 @@
 //! the policy now lives here, auditable in one place.
 
 /// `lock_or_poison` on a [`std::sync::Mutex`].
-pub trait LockOrPoison<T> {
+pub trait LockOrPoison<T: ?Sized> {
     fn lock_or_poison(&self) -> std::sync::MutexGuard<'_, T>;
 }
 
 /// `read_or_poison` / `write_or_poison` on a [`std::sync::RwLock`].
-pub trait RwLockOrPoison<T> {
+pub trait RwLockOrPoison<T: ?Sized> {
     fn read_or_poison(&self) -> std::sync::RwLockReadGuard<'_, T>;
     fn write_or_poison(&self) -> std::sync::RwLockWriteGuard<'_, T>;
 }
 
-impl<T> LockOrPoison<T> for std::sync::Mutex<T> {
+impl<T: ?Sized> LockOrPoison<T> for std::sync::Mutex<T> {
     fn lock_or_poison(&self) -> std::sync::MutexGuard<'_, T> {
         self.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-impl<T> RwLockOrPoison<T> for std::sync::RwLock<T> {
+impl<T: ?Sized> RwLockOrPoison<T> for std::sync::RwLock<T> {
     fn read_or_poison(&self) -> std::sync::RwLockReadGuard<'_, T> {
         self.read().unwrap_or_else(|e| e.into_inner())
     }
