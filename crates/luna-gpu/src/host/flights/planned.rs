@@ -142,7 +142,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
         }
         owners
     };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
+    let any_written = |from: usize, to: usize| touches(written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
@@ -277,7 +277,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
                     continue;
                 }
                 let why: Result<Planned, &str> = (|| {
-                    if touches(&written, dst, dst + len) {
+                    if touches(written, dst, dst + len) {
                         return Err("flights write its destination");
                     }
                     let source = crate::shadow::find(src as u64, len as u64)
@@ -395,7 +395,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
                     dst,
                     src,
                     len,
-                    &by_copy,
+                    by_copy,
                     why.as_ref().err().copied(),
                 );
                 match why {
@@ -413,7 +413,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !touches_other(written, by_copy, mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -459,7 +459,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Refresh(pieces))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_refresh(&copy, from, to, &by_copy, why.as_ref().err().copied());
+                say_blocked_refresh(&copy, from, to, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);

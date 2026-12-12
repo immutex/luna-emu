@@ -558,7 +558,7 @@ impl Host {
         if prefix.is_empty() {
             return;
         }
-        let lists: Vec<Option<ID3D12CommandList>> = prefix.drain(..).collect();
+        let lists = std::mem::take(prefix);
         crate::submitzones::host(|| {
             // SAFETY: every element is a closed direct command list on GRAPHICS.
             self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
