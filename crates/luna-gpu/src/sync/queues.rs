@@ -366,7 +366,8 @@ pub(crate) fn note_lock_wait(us: u64) {
     LOCK_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The split/lock-wait counters' report fragment, per frame (resetting).
+/// The split/lock-wait counters' report fragment, per frame (resetting;
+/// empty when every counter was zero, so idle windows print nothing).
 pub(crate) fn splits_line(frames: f64) -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let [discard, behind, write] = SPLIT_ENDS
@@ -374,8 +375,11 @@ pub(crate) fn splits_line(frames: f64) -> String {
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
     let wait_us = LOCK_WAIT_US.swap(0, Relaxed) as f64 / frames;
     let waits = LOCK_WAITS.swap(0, Relaxed) as f64 / frames;
+    if discard == 0.0 && behind == 0.0 && write == 0.0 && waits == 0.0 {
+        return String::new();
+    }
     format!(
-        "; submission groups split per frame: discard {discard:.2}, copyback-behind {behind:.2}, ends-at-write {write:.2}; \
+        "submission groups split per frame: discard {discard:.2}, copyback-behind {behind:.2}, ends-at-write {write:.2}; \
          graphics-lock wait {wait_us:.1} µs/frame over {waits:.1} timed acquisitions/frame"
     )
 }

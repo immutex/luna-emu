@@ -202,10 +202,12 @@ pub(crate) fn report(frames: f64) {
     if rows.is_empty() {
         if fg_calls > 0.0 {
             tracing::info!(
-                "frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before (LARP_CARD_TIMES){splits}",
+                "frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before (LARP_CARD_TIMES); {splits}",
                 fg_calls / frames,
                 100.0 * fg_close / fg_calls
             );
+        } else if !splits.is_empty() {
+            tracing::info!("{splits}");
         }
         return;
     }
@@ -215,7 +217,7 @@ pub(crate) fn report(frames: f64) {
         .map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})"))
         .collect();
     tracing::info!(
-        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}{}{splits}",
+        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}{}{}",
         parts.join("; "),
         if fg_calls > 0.0 {
             format!(
@@ -225,6 +227,11 @@ pub(crate) fn report(frames: f64) {
             )
         } else {
             String::new()
+        },
+        if splits.is_empty() {
+            String::new()
+        } else {
+            format!("; {splits}")
         }
     );
 }
