@@ -16,16 +16,23 @@ fn group_ends(
 ) -> (Vec<usize>, Vec<usize>) {
     let mut ends: Vec<usize> = Vec::new();
     let mut groups_of = Vec::with_capacity(after.len());
+    let mut any_discarded = false;
     for &(len, discarded, ends_at_write) in after {
         groups_of.push(ends.len());
+        any_discarded |= discarded;
         if ((late && ends_at_write) || discarded) && len > 0 && ends.last() != Some(&len) {
+            crate::queues::note_split(if discarded { 0 } else { 2 });
             ends.push(len);
         }
     }
+    // The copyback-behind list brackets the textures it copies back into:
+    // it needs its own scope only after a discard it could follow.
     if let Some(at) = behind_at
+        && any_discarded
         && at > 0
         && ends.last() != Some(&at)
     {
+        crate::queues::note_split(1);
         ends.push(at);
     }
     ends.retain(|&end| end < final_len);
@@ -2199,6 +2206,12 @@ fn dsv_view_ok(flags: u32, own: u32, view_format: u32, slices_ok: bool) -> bool 
 #[inline]
 fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
     if queue == crate::queues::GRAPHICS {
+        if crate::cardzones::times() {
+            let waiting = std::time::Instant::now();
+            let _guard = lock.lock_or_poison();
+            crate::queues::note_lock_wait(waiting.elapsed().as_micros() as u64);
+            return f();
+        }
         let _guard = lock.lock_or_poison();
         f()
     } else {

@@ -344,6 +344,42 @@ pub(crate) fn write(what: usize) {
     let _ = what;
 }
 
+/// Submission-group ends by reason since the last report (always on,
+/// unlike `WRITES`: the execute-stage split cost needs measuring in
+/// release logs): 0 discarded, 1 copyback-behind, 2 ends-at-write.
+pub(crate) static SPLIT_ENDS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Graphics-queue lock waits since the last report (timed only while
+/// `LARP_CARD_TIMES` runs, `host::submit`'s `with_graphics_lock_for`):
+/// microseconds waited and acquisitions timed.
+pub(crate) static LOCK_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LOCK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One submission-group end of reason `kind` (a `SPLIT_ENDS` index).
+pub(crate) fn note_split(kind: usize) {
+    SPLIT_ENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One timed graphics-lock acquisition waited `us` microseconds.
+pub(crate) fn note_lock_wait(us: u64) {
+    LOCK_WAIT_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    LOCK_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The split/lock-wait counters' report fragment, per frame (resetting).
+pub(crate) fn splits_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [discard, behind, write] = SPLIT_ENDS
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let wait_us = LOCK_WAIT_US.swap(0, Relaxed) as f64 / frames;
+    let waits = LOCK_WAITS.swap(0, Relaxed) as f64 / frames;
+    format!(
+        "; submission groups split per frame: discard {discard:.2}, copyback-behind {behind:.2}, ends-at-write {write:.2}; \
+         graphics-lock wait {wait_us:.1} µs/frame over {waits:.1} timed acquisitions/frame"
+    )
+}
+
 /// A submission to host queue `queue` was sent in one more group
 /// (diagnostics).
 pub(crate) fn marked(queue: usize) {

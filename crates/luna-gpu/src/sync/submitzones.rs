@@ -171,9 +171,12 @@ thread_local! {
     static TIMED: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }
 
-fn finish_timed(slot: Option<(usize, Instant)>) {
+fn finish_timed(slot: Option<(usize, Instant)>, now: Instant) {
     if let Some((idx, started)) = slot {
-        STAGE_US[idx].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        STAGE_US[idx].fetch_add(
+            now.duration_since(started).as_micros() as u64,
+            Ordering::Relaxed,
+        );
         STAGE_CALLS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -195,10 +198,11 @@ pub(crate) fn report(frames: f64) {
     let [fg_calls, fg_close] = PRESENT_CALLS
         .each_ref()
         .map(|c| c.swap(0, Ordering::Relaxed) as f64);
+    let splits = crate::queues::splits_line(frames);
     if rows.is_empty() {
         if fg_calls > 0.0 {
             tracing::info!(
-                "frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before (LARP_CARD_TIMES)",
+                "frame generation's Presents {:.2} a frame, {:.1} % of them under 4 ms after the one before (LARP_CARD_TIMES){splits}",
                 fg_calls / frames,
                 100.0 * fg_close / fg_calls
             );
@@ -211,7 +215,7 @@ pub(crate) fn report(frames: f64) {
         .map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})"))
         .collect();
     tracing::info!(
-        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}{}",
+        "the submitting thread by stage (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms (calls): {}{}{splits}",
         parts.join("; "),
         if fg_calls > 0.0 {
             format!(
@@ -270,6 +274,10 @@ pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
     outer_timed: Option<(usize, Instant)>,
+    /// This guard started timing its own place (no outer stage was
+    /// timing): its Drop finishes whatever `to()` last set, restoring
+    /// nothing. Without it Join/Land episodes were never measured.
+    started: bool,
     track_timing: bool,
 }
 
@@ -281,12 +289,21 @@ pub(crate) fn enter(place: Place) -> Opened {
         (None, None)
     };
     let track_timing = crate::cardzones::times();
+    let mut started = false;
     let outer_timed = if track_timing {
         // Pause outer stage's wall time while inside a nested place (we only
         // count active stages cleanly, not double-counting outer).
+        let now = Instant::now();
         let prev = TIMED.with(|t| t.replace(None));
-        finish_timed(prev);
-        prev.map(|(i, _)| (i, Instant::now()))
+        finish_timed(prev, now);
+        match prev {
+            Some((i, _)) => Some((i, now)),
+            None => {
+                TIMED.with(|t| t.set(Some((place as usize, now))));
+                started = true;
+                None
+            }
+        }
     } else {
         None
     };
@@ -294,6 +311,7 @@ pub(crate) fn enter(place: Place) -> Opened {
         zone,
         outer,
         outer_timed,
+        started,
         track_timing,
     }
 }
@@ -310,9 +328,10 @@ pub(crate) fn submission() -> Opened {
     };
     let track_timing = crate::cardzones::times();
     let outer_timed = if track_timing {
-        let prev = TIMED.with(|t| t.replace(Some((Place::Lock as usize, Instant::now()))));
-        finish_timed(prev);
-        prev.map(|(i, _)| (i, Instant::now()))
+        let now = Instant::now();
+        let prev = TIMED.with(|t| t.replace(Some((Place::Lock as usize, now))));
+        finish_timed(prev, now);
+        prev.map(|(i, _)| (i, now))
     } else {
         None
     };
@@ -320,6 +339,7 @@ pub(crate) fn submission() -> Opened {
         zone,
         outer,
         outer_timed,
+        started: false,
         track_timing,
     }
 }
@@ -327,8 +347,13 @@ pub(crate) fn submission() -> Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         if self.track_timing {
-            let restore = self.outer_timed.take().map(|(i, _)| (i, Instant::now()));
-            finish_timed(TIMED.with(|t| t.replace(restore)));
+            let now = Instant::now();
+            if self.started {
+                finish_timed(TIMED.with(|t| t.take()), now);
+            } else {
+                let restore = self.outer_timed.take().map(|(i, _)| (i, now));
+                finish_timed(TIMED.with(|t| t.replace(restore)), now);
+            }
         }
         if !luna_tracy::ON {
             return;
@@ -345,8 +370,9 @@ impl Drop for Opened {
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
     if crate::cardzones::times() {
-        let prev = TIMED.with(|t| t.replace(Some((place as usize, Instant::now()))));
-        finish_timed(prev);
+        let now = Instant::now();
+        let prev = TIMED.with(|t| t.replace(Some((place as usize, now))));
+        finish_timed(prev, now);
     }
     if !luna_tracy::ON {
         return;
@@ -391,6 +417,7 @@ mod tests {
                 zone: None,
                 outer: None,
                 outer_timed: None,
+                started: true,
                 track_timing: true,
             };
             TIMED.with(|t| t.set(Some((Place::Most as usize, Instant::now()))));

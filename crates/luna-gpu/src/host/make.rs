@@ -545,23 +545,23 @@ impl Host {
         Ok(())
     }
 
-    /// Executes any buffered internal graphics-queue prefix lists, each in
-    /// its own `ExecuteCommandLists` call, ahead of `sparse::send`,
-    /// `card_before`, and `sends_signal`, preserving async compute overlap
-    /// (`sends_at`): one scope per list, so a bracket back to `UNDEFINED`
-    /// in one (the texture objects' uploads) is not followed by an access
-    /// in the next within the same scope.
+    /// Executes any buffered internal graphics-queue prefix lists ahead
+    /// of `sparse::send`, `card_before`, and `sends_signal`, preserving
+    /// async compute overlap (`sends_at`): one batched call under one
+    /// lock hold. (Per-list calls were for a bracket back to `UNDEFINED`
+    /// in one prefix list being followed by an access in the next within
+    /// one scope; `around()` no longer brackets back to `UNDEFINED` —
+    /// back to `COMMON` — and no prefix source targets `UNDEFINED`, so
+    /// the batch is safe again, as it was before fe1e13dd.)
     pub(super) fn flush_graphics_prefix(&self, prefix: &mut Vec<Option<ID3D12CommandList>>) {
         if prefix.is_empty() {
             return;
         }
+        let lists: Vec<Option<ID3D12CommandList>> = prefix.drain(..).collect();
         crate::submitzones::host(|| {
-            // SAFETY: every element is a closed direct command list on
-            // GRAPHICS, each in its own scope under one lock hold.
-            self.with_queue(crate::queues::GRAPHICS, |q| {
-                for one in prefix.drain(..) {
-                    unsafe { q.ExecuteCommandLists(&[one]) };
-                }
+            // SAFETY: every element is a closed direct command list on GRAPHICS.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                q.ExecuteCommandLists(&lists)
             });
         });
         self.card_sent(crate::queues::GRAPHICS);
