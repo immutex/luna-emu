@@ -88,7 +88,6 @@ impl super::State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.removed_at("after-draw", list);
             if half {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);

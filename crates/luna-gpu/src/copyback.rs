@@ -96,11 +96,9 @@ pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
 pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
     let photos = buffers::phone_photos();
     !photos.is_empty()
-        && runs.iter().any(|run| {
-            run.wrote()
-                .iter()
-                .any(|(resource, _)| photos.contains(resource))
-        })
+        && runs
+            .iter()
+            .any(|run| run.wrote_contains(|r| photos.contains(r)))
 }
 
 /// Whether a phone-camera photo target may be written: false until one is,

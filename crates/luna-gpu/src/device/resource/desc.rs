@@ -67,6 +67,18 @@ impl ResourceDesc {
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
     }
+
+    /// Whether the description could be the phone camera's photo target
+    /// (960x536, one mip, single-sample — `copyback::buffers::PHONE_PHOTO_*`):
+    /// a necessary-condition pre-filter so callers need not build the full
+    /// console layout for every texture; the layout check still decides.
+    pub(crate) fn photo_shaped(&self) -> bool {
+        self.dimension == 3 // TEXTURE_2D, as in `texture_layout`
+            && self.width == 960
+            && self.height == 536
+            && self.mip_levels == 1
+            && self.sample_count <= 1
+    }
 }
 
 #[repr(C)]

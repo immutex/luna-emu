@@ -277,8 +277,14 @@ impl Hosted {
     /// sent before it has finished (the host's one queue runs them in
     /// order).
     pub(super) fn copied_before_any_reader(&self) -> bool {
+        self.copied_before(crate::host::finished())
+    }
+
+    /// [`copied_before_any_reader`] with the finished count already loaded
+    /// (a scan over many held slots loads it once).
+    pub(super) fn copied_before(&self, finished: u64) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent
+        sent != 0 && finished + 1 >= sent
     }
 }
 

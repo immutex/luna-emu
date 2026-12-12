@@ -360,6 +360,10 @@ struct Kepts {
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
 
+/// Live photo targets (`Kepts::photos`' length), kept lock-free so a
+/// submission's pending check takes no lock on the common no-photo path.
+static PHOTOS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read_or_poison()
 }
@@ -450,7 +454,9 @@ pub(crate) fn note_photo_write(resource: usize) {
     if kept().photos.contains(&resource) {
         return;
     }
-    kept_mut().photos.insert(resource);
+    if kept_mut().photos.insert(resource) {
+        PHOTOS_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The phone-camera photo targets written (`note_photo_write`) and not
@@ -465,7 +471,7 @@ pub(super) fn phone_photos() -> Vec<usize> {
 /// Whether any phone-camera photo target is noted: a submission's lists
 /// need be looked at for [`super::photo_written`] only then.
 pub(super) fn any_phone_photo() -> bool {
-    phone_photo_enabled() && !kept().photos.is_empty()
+    phone_photo_enabled() && PHOTOS_LIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// Title memory and console layout of live title resource `this` if it is
@@ -480,7 +486,7 @@ pub(super) fn phone_photo_desc(
         return None;
     }
     let (ptr, desc) = crate::resource::texture_memory(this)?;
-    if ptr.is_null() {
+    if ptr.is_null() || !desc.photo_shaped() {
         return None;
     }
     let layout = crate::resource::texture_layout(&desc)
@@ -738,7 +744,9 @@ pub(crate) fn forget(resource: usize) {
     }
     let k = {
         let mut kepts = kept_mut();
-        kepts.photos.remove(&resource);
+        if kepts.photos.remove(&resource) {
+            PHOTOS_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };

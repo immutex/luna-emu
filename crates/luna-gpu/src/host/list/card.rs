@@ -288,6 +288,12 @@ impl HostList {
             .collect()
     }
 
+    /// Whether any texture this list wrote matches `matches`, without
+    /// allocating or cloning the wrote entries (`copyback::photo_written`).
+    pub(crate) fn wrote_contains(&self, matches: impl Fn(&usize) -> bool) -> bool {
+        self.deferred().wrote.keys().any(matches)
+    }
+
     /// For `crate::copyback`: records the list that runs behind the
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is

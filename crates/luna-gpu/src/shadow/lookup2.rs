@@ -206,9 +206,7 @@ pub(super) fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // Registered before the copy is published (#5561): a sweep
             // that finds the entry must already find it in CARDED.
             if copy.card.is_some() {
-                let mut carded = CARDED.lock_or_poison();
-                carded.retain(|w| w.strong_count() > 0);
-                carded.push(Arc::downgrade(&copy));
+                CARDED.lock_or_poison().push(Arc::downgrade(&copy));
             }
             entry.shadow = Some(copy.clone());
             drop(map);

@@ -898,7 +898,6 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        self.removed_at("after-dispatch", list);
         order_compute_output(list, &p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

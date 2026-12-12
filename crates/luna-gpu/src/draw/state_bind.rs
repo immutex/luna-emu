@@ -600,7 +600,7 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if !self.sync_heaps(list) || self.removed_at("heaps", list) {
+        if !self.sync_heaps(list) {
             return false;
         }
         let root = p.root.as_raw() as usize;
@@ -628,9 +628,6 @@ impl State {
             if self.kept_psos.insert((pso_raw, root)) {
                 list.keep_pair(&p.pso, &p.root);
             }
-        }
-        if self.removed_at("pipeline", list) {
-            return false;
         }
         for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
@@ -958,9 +955,6 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
-        }
-        if self.removed_at("tables", list) {
-            return false;
         }
         true
     }

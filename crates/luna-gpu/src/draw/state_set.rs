@@ -796,7 +796,6 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
-        self.removed_at("targets-set", list);
         self.scratch.rtvs = rtvs;
     }
 

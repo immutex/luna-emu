@@ -25,7 +25,7 @@ pub(super) type LockFn = unsafe extern "system" fn(usize);
 /// free-node patch's `jbe` exactly the out-of-range half rather than a
 /// guess (issue #395, S2 §2.2).
 pub(super) fn range_geometry_once() {
-    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+    if RANGE_LOGGED.load(Ordering::Relaxed) || RANGE_LOGGED.swap(true, Ordering::Relaxed) {
         return;
     }
     // SAFETY: the title's four globals in its mapped image, read as the title

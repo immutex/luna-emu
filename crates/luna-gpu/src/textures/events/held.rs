@@ -575,9 +575,10 @@ pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
+        let finished = crate::host::finished();
         due.extend(
             held.iter_mut()
-                .filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader())
+                .filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before(finished))
                 .map(|(&handle, h)| {
                     h.due = true;
                     handle

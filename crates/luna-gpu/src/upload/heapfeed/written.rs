@@ -14,11 +14,11 @@ use super::*;
 /// memory and writes them with the lock held, so of two announcements
 /// of the same bytes the one that writes them last read them last, as
 /// under the feed's lock; announcements of other bytes write at once.
-const STRIPE_SHIFT: u32 = 12;
+const STRIPE_SHIFT: u32 = 16;
 const STRIPES: usize = 256;
 
 /// The stripe locks: [`written`]'s direct path takes the lock of each
-/// 4 KiB stripe it writes; [`cards_own`] takes them all, in rising
+/// 64 KiB stripe it writes; [`cards_own`] takes them all, in rising
 /// order, before it changes the card's own ranges. Lock order is
 /// stripes -> `CARDS_OWN` -> the feed's lock.
 static STRIPE_LOCKS: [std::sync::Mutex<()>; STRIPES] =
