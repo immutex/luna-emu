@@ -2337,12 +2337,19 @@ mod group_ends_tests {
 
     #[test]
     fn copyback_behind_is_always_its_own_scope() {
+        // Nothing discarded before it: the behind list needs no scope
+        // boundary of its own.
         let after = [(1, false, false), (2, false, false)];
         let (ends, groups_of) = group_ends(&after, false, Some(2), 3);
-        assert_eq!(ends, [2]);
+        assert_eq!(ends, [] as [usize; 0]);
         assert_eq!(groups_of, [0, 0]);
+        // A discard before it: its own scope, as before.
+        let after = [(1, true, false), (2, false, false)];
+        let (ends, groups_of) = group_ends(&after, false, Some(2), 3);
+        assert_eq!(ends, [1, 2]);
+        assert_eq!(groups_of, [0, 1]);
         // No behind list: no boundary.
-        assert_eq!(group_ends(&after, false, None, 3).0, [] as [usize; 0]);
+        assert_eq!(group_ends(&after, false, None, 3).0, [1]);
     }
 
     #[test]
