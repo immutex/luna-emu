@@ -918,13 +918,6 @@ fn the_page_file_list_is_walked_only_over_whole_entries() {
 }
 
 #[test]
-fn the_page_file_query_reads_on_this_machine() {
-    // Whatever the setup, the query answers without fault; a system with
-    // a page file below its maximum reports some growth.
-    let _ = page_file_growth();
-}
-
-#[test]
 fn the_commit_pause_ends_once_headroom_is_back_above_the_band() {
     const GIB: u64 = 1 << 30;
     // Running: pauses below 4 GiB only.

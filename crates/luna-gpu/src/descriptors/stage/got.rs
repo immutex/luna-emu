@@ -78,20 +78,6 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     }
 }
 
-/// [`find`] for a list that names the view it finds without taking it (a
-/// shared persistent table's word, `crate::draw`): the use is noted as a
-/// take's is, so the sweep does not let a view go as idle while lists
-/// keep naming it. Views of the placed table are noted by the find itself.
-pub(crate) fn find_named(r: &Record, live: &Live) -> Option<Taken> {
-    let found = find(r, live)?;
-    if r.generation >> KIND_SHIFT == 0
-        && let Some(e) = entry_made(r.i)
-    {
-        touch(&e.used, now());
-    }
-    Some(found)
-}
-
 /// The view of per-frame memory in carried slot `c` of a record, whose
 /// set had it at [`carried`]'s look. That look was a live list's: the slot
 /// and the view there stay until the list ends ([`Live`]), so the view

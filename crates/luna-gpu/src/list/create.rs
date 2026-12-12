@@ -56,8 +56,6 @@ pub(super) fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        queued: Default::default(),
-        draining: std::sync::atomic::AtomicBool::new(false),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
@@ -112,7 +110,6 @@ pub(super) extern "system" fn list_type(this: This) -> u32 {
 pub(super) extern "system" fn close(this: This) -> HRESULT {
     let _zone = luna_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -125,8 +122,6 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     recording_priority();
     let _zone = luna_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
-    // What the last recording queued, run before the list is cleared.
-    drain(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists, and neither records
     // into it nor submits it during its reset.
@@ -146,7 +141,6 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     if let Some(host) = list.host.as_ref() {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         list.state.reset(pipeline);

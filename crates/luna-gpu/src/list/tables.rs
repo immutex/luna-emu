@@ -113,8 +113,7 @@ pub(super) static ALLOCATOR_FUNCTIONS: Table<24> = {
 pub(super) extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = luna_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    let pipeline = super::access::Carried(pipeline);
-    with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
+    with_state(this, move |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache

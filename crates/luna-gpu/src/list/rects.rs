@@ -261,38 +261,18 @@ pub(super) fn clear_uav_with<T: Copy + Send + 'static>(
     let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
         return;
     };
-    // Direct calls borrow the title's values and rects; the queued form
-    // below owns copies of them.
-    if defer() == Defer::Off {
-        let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
-            // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        } else {
-            &[]
-        };
-        with_state_now(this, |list, state| {
-            let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
-                return;
-            };
-            note_uav_clear_use(list, &view, track, &host_res);
-            record_clear(list, host_gpu, host_cpu, &host_res, values, rects);
-        });
-        return;
-    }
-    let rects = if count > 0 && !rects.is_null() {
+    let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
         // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     } else {
-        Vec::new()
+        &[]
     };
-    let values = *values;
-    let track = super::access::Carried(track);
-    with_state(this, move |list, state| {
+    with_state_now(this, |list, state| {
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };
-        note_uav_clear_use(list, &view, track.take(), &host_res);
-        record_clear(list, host_gpu, host_cpu, &host_res, &values, &rects);
+        note_uav_clear_use(list, &view, track, &host_res);
+        record_clear(list, host_gpu, host_cpu, &host_res, values, rects);
     });
 }
 

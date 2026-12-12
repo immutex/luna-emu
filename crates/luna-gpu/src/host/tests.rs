@@ -808,6 +808,7 @@ mod fault_address_tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device"]
     fn gpu_upload_uav_heap_supports_lead_and_aliased_grid_placement() {
         let Some(host) = super::host() else {
             return;
@@ -891,6 +892,7 @@ mod fault_address_tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device"]
     fn ownedslab_gpu_upload_placement_maps_and_is_gpu_visible() {
         let Some(host) = super::host() else {
             return;

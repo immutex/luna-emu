@@ -170,7 +170,7 @@ pub(crate) use carry::carry;
 pub(crate) use counts::line;
 #[cfg(all(test, feature = "diagnostics"))]
 pub(crate) use frameset::FrameSet;
-pub(crate) use got::{Got, find, find_named, take};
+pub(crate) use got::{Got, find, take};
 pub(crate) use heap::{RegionUsage, numbered, region_in, region_usage, use_region};
 #[cfg(test)]
 pub(crate) use kept::Kept;

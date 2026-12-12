@@ -34,14 +34,6 @@ pub(super) struct List {
     /// `earlier`, `gate`, `cut`, `detach`, and `reset`), so these avoid
     /// per-call OS mutex overhead.
     pub(super) uploads: Vec<Vec<u8>>,
-    /// Commands recorded and not yet run on the host list ([`with_state`]),
-    /// in order; empty unless `LARP_DEFER_RECORD` queues them. Its own
-    /// mutex guards only this vec: `state` stays bare, as above.
-    pub(super) queued: std::sync::Mutex<Vec<Op>>,
-    /// A [`drain`] of this list is running (on the recording thread, or the
-    /// submission thread after its close): a nested drain is skipped and
-    /// the running one takes the nested batch next, in order.
-    pub(super) draining: std::sync::atomic::AtomicBool,
     pub(super) host: Option<crate::host::HostList>,
     pub(super) state: crate::draw::State,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -93,73 +85,6 @@ pub(super) struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// A command of the title's for its host list, run later in order
-/// ([`with_state`]).
-type Op = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
-
-/// A title object handle a queued command carries as it is, unread until
-/// the command runs: its lifetime is the command's run's to answer for.
-pub(super) struct Carried(pub(super) This);
-// SAFETY: a handle of the layer's objects (a raw pointer), used under the
-// list's order.
-unsafe impl Send for Carried {}
-impl Carried {
-    pub(super) fn take(self) -> This {
-        self.0
-    }
-}
-
-/// [`Carried`]s: the descriptor heaps a queued `set_heaps` carries.
-pub(super) struct CarriedVec(pub(super) Vec<This>);
-// SAFETY: as [`Carried`].
-unsafe impl Send for CarriedVec {}
-impl CarriedVec {
-    pub(super) fn take(self) -> Vec<This> {
-        self.0
-    }
-}
-
-/// The `LARP_DEFER_RECORD` mode (see [`defer`]): off (the title's direct
-/// calls, as without the switch), at-once (queued, run at once) or lazy
-/// (run only when the host list is read).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Defer {
-    /// The title's direct calls, as without the switch.
-    Off,
-    /// Queued, and run at once.
-    AtOnce,
-    /// Run only when the host list is read.
-    Lazy,
-}
-
-/// The deferred-recording mode: `worker`/`3` (a future worker-pool stage)
-/// fall back to lazy for now, said once here.
-pub(super) fn defer() -> Defer {
-    static MODE: std::sync::OnceLock<Defer> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let value = luna_core::config::env_var("DEFER_RECORD")
-            .map(|v| v.trim().to_ascii_lowercase());
-        let mode = match value.as_deref() {
-            Some("1" | "on") => Defer::AtOnce,
-            Some("lazy" | "2") => Defer::Lazy,
-            Some("worker" | "3") => {
-                tracing::info!(
-                    "perf: LARP_DEFER_RECORD=worker: no worker pool yet; the queue runs lazily on the title thread"
-                );
-                Defer::Lazy
-            }
-            _ => Defer::Off,
-        };
-        if mode != Defer::Off {
-            tracing::info!(
-                mode = ?mode,
-                "perf: title commands through a queue on their list (LARP_DEFER_RECORD; 1 at once, 2 lazy)"
-            );
-        }
-        mode
-    })
-}
-
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state used (a reset that may skip a
 /// redundant clear on a recycled spare must not skip a mutated one).
@@ -183,87 +108,21 @@ fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU. With `LARP_DEFER_RECORD` the command is queued on the
-/// list ([`List::queued`]) and run by [`drain`] — at once in mode 1, only
-/// when the host list is read in mode 2; `f` owns all it reads of the
-/// title's call.
-// The `Send + 'static` bound is the queue's ownership requirement. With
-// the switch off this is the direct call it was (`with_state_now`), and
-// callers holding borrowed slices branch on [`defer`] to stay borrowed
-// there (`list::state`), so the off path copies nothing for them.
+/// is a host GPU: the direct call, as recording has always run it (the
+/// deferred-queue experiment was removed: default off, unmeasured).
 pub(crate) fn with_state(
     this: This,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    if defer() == Defer::Off {
-        return with_state_now(this, f);
-    }
-    if host_list_raw(this).is_none() {
-        return;
-    }
-    // SAFETY: the title passes one of our lists.
-    let queued = unsafe { &(*this.cast::<List>()).queued };
-    queued.lock_or_poison().push(Box::new(f));
-    if defer() == Defer::AtOnce {
-        drain(this);
-    }
+    with_state_now(this, f);
 }
 
-/// Runs the commands queued on a title list ([`with_state`]), in order:
-/// before anything reads or records its host list but through the queue.
-/// Off, there is nothing queued and this does nothing.
-pub(super) fn drain(this: This) {
-    if this.is_null() || defer() == Defer::Off {
-        return;
-    }
-    let ptr = this.cast_mut().cast::<List>();
-    // SAFETY: the title passes one of our lists; a command list is recorded
-    // by one thread at a time and `host` / `state` are disjoint fields.
-    let Some(list) = (unsafe { (*ptr).host.as_ref() }) else {
-        return;
-    };
-    // An op that reaches a drain point again (a nested `host_list`) must
-    // not run a second batch inside this one: the batch out is already
-    // taken, and a nested `&mut State` would alias this one. The nested
-    // drain returns; this loop takes what it queued next, in order.
-    struct Guard(*const std::sync::atomic::AtomicBool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            // SAFETY: the flag this drain set, cleared as it leaves.
-            unsafe { (*self.0).store(false, std::sync::atomic::Ordering::Release) };
-        }
-    }
-    let draining = unsafe { &(*ptr).draining };
-    if draining.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    let _guard = Guard(draining);
-    loop {
-        // SAFETY: as above; the vec is taken whole (double-buffered), so
-        // commands queued while these run go in the next batch, in order.
-        let queued = unsafe { &(*ptr).queued };
-        let ops = std::mem::take(&mut *queued.lock_or_poison());
-        if ops.is_empty() {
-            return;
-        }
-        // SAFETY: disjoint from `host`; single-threaded per list while
-        // recording (a lazy drain at submission is after its close, as
-        // `replay` already runs the state there).
-        let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
-        for op in ops {
-            op(list, state);
-        }
-    }
-}
-
-/// [`with_state`] at once, after what is queued: for a call whose answer
-/// the title waits for, or that reads the title's memory as it runs,
-/// and for the work itself when the switch is off.
+/// Runs `f` at once with the host list and draw state: for a call whose
+/// answer the title waits for, or that reads the title's memory as it runs.
 pub(crate) fn with_state_now(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    drain(this);
     with_state_raw(this, f);
 }
 
@@ -272,7 +131,6 @@ pub(crate) fn with_state_now(
 /// keeps them: its state goes with its last part.
 pub(crate) fn tables_done(lists: &[This]) {
     for &this in lists {
-        drain(this);
         if this.is_null() {
             continue;
         }
@@ -306,10 +164,8 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU: what is
-/// queued on it run first ([`drain`]).
+/// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    drain(this);
     host_list_raw(this)
 }
 
@@ -327,7 +183,6 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    drain(this);
     if this.is_null() {
         return Vec::new();
     }
@@ -358,7 +213,6 @@ pub(crate) fn with_recording<R>(
     {
         return None;
     }
-    drain(this);
     let ptr = this.cast_mut().cast::<List>();
     // SAFETY: one of our lists, by its table; single-threaded while recording.
     let host = unsafe { (*ptr).host.as_ref() }?;

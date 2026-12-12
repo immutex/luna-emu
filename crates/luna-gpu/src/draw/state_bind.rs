@@ -567,10 +567,6 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = luna_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
-        // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
-        // to this list while binding this draw/dispatch (zero TLS traffic when off).
-        let _memo = crate::descriptor::host::copy_memo()
-            .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // Discriminator poll at entry: removal already visible here names
         // the previous draw/dispatch (or another thread), not this bind.
         if self.removed_at("bind-entry", list) {

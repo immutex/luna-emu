@@ -29,7 +29,7 @@ mod shifts;
 #[path = "host/validate.rs"]
 mod validate;
 
-pub(crate) use memo::{clear_list_memo, copy_memo, find_in_list, memo_scope};
+pub(crate) use memo::find_in_list;
 #[cfg(test)]
 use nullview::{
     Channels, NULL_SIG_TEX_UAV, NULL_UAV_DIMENSIONS, NullDesc, channels, null_buffer_view_desc,

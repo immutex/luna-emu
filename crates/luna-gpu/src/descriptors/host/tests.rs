@@ -1339,6 +1339,7 @@ fn is_buffer_slot_set_tracks_bitset_and_bounds() {
 }
 
 #[test]
+#[ignore = "requires a D3D12 device"]
 fn formats_without_buffer_support_fail_the_host_check() {
     let Some(host) = host() else {
         eprintln!("no host GPU; skipped");
@@ -1376,6 +1377,7 @@ fn formats_without_buffer_support_fail_the_host_check() {
 }
 
 #[test]
+#[ignore = "requires a D3D12 device"]
 fn a_srv_buffer_format_is_not_necessarily_a_uav_format() {
     let Some(host) = host() else {
         eprintln!("no host GPU; skipped");
@@ -1406,6 +1408,7 @@ fn a_srv_buffer_format_is_not_necessarily_a_uav_format() {
 }
 
 #[test]
+#[ignore = "requires a D3D12 device"]
 fn supported_typed_buffer_views_stay_available() {
     let Some(_) = host() else {
         eprintln!("no host GPU; skipped");

@@ -253,6 +253,7 @@ mod tests {
     /// The panel over a grey picture, at several screens' sizes, written where
     /// `LARP_PANEL_PICTURES` says (nothing is written without it).
     #[test]
+    #[ignore = "writes panel pictures to LARP_PANEL_PICTURES; manual visual check"]
     fn pictures() {
         let Some(dir) = luna_core::config::env_var_os("PANEL_PICTURES") else {
             return;
