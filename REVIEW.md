@@ -1906,7 +1906,55 @@ OK; clippy clean. GPU work per frame at matched draw counts is
 shader changes are confounds; settings/DLSS identical) — if the
 re-measurement still shows it after the CPU starvation is gone, the
 next isolate is the §18 wave64 production path. Hardware
-re-measurement owed on this build.
+re-measurement owed on this build. (The menu→loading crash itself is
+confirmed fixed in gameplay on the round-5 build `fa25c9d8`.)
+
+Seventh update (round 7: project-wide swarm review — deslop +
+thermo-nuclear rounds per crate, integrator implements with
+verification; net −1,772 lines since round 6, 135 files): the
+round-6 CPU-starvation cuts are built on, not reverted. Luna-gpu/core
+perf batch: `ready()` single-lock, single-`GetDesc` view guards,
+region counters diag-gated, capability caches, per-state draw
+counters, heap-pass scratch reuse, `stated_many`, photo-shape
+prefilter, targeted-once `copy_wait`, sampler resolve-once,
+`first_layout`, Arc-hit clone removal, sweep budget /16. HLE/apps/
+small-crate cleanup: dead-code deletions (inputnames, pad AZERTY
+bundle, printed-letters, Tracy dead API, core dead consts), canonical
+env parsers, APU/DSP `Sender` pools, lock canonicalization,
+`wide_len`, single-copy `get`/`put`, `menu_choices` table,
+streamed-chunk callbacks, heap-events TLS scratch, XAsync 60 s idle
+retirement, HostPolicy static patterns. Shader dedups: fold2 helpers,
+`implied_bin` method parameterization, stale allows/docs fixed. Test
+honesty: manual/hardware tests `#[ignore]`d with reasons, one
+cannot-fail page-file test deleted, fence const test is now a const
+assert, GPU harness fails loud in CI when no backend ran, CI now runs
+the `luna-gpu` diagnostics suite. Canonical helpers: `luna_loader::
+original/get` detour accessor replaces 43 transmute-of-load sites;
+`tls_array()`/`title_tls_block()` replace 7 `gs:[0x58]` asm copies.
+Three default-off, unmeasured experiments deleted outright per
+promote-or-remove: CopyMemo (~680 LOC), DEFER_RECORD deferred
+recording (~450 LOC; direct calls as without the switch,
+`Send + 'static` tax gone), SHARED_TABLES (~370 LOC, incl. the
+test-only `find_named` it alone justified). Registry keys computed
+once per make (P4); test-only `Queue::push`/`pop` wrappers deleted,
+tests call the classified forms (S4). Deferred with reasons, recorded
+so they are not re-litigated: `take_kept`/`take_entry` dedup (S1 —
+lock-ordering race semantics differ in the make window; −70 LOC is
+not worth that risk), wave64/raw-load/table-shift env A/B switches
+(shader audit found those paths barrier-neutral-or-better by
+construction; add switches only if re-measurement still shows
+GPU-side cost), VIEWS/dynamic-slot sharding, stage double-make
+restructure, eviction ordered registry, submit Vec pools, trail
+packed entries, giant-fn splits (submit/bind/heap_buffers/meshcone),
+XAsync delayed-callback timer thread (measure first), settings STATE
+snapshot. `tools/verify.ps1 -Full` VERIFY OK; workspace clippy
+`--all-targets` zero warnings; diagnostics feature clean under
+`-D warnings` (luna-gpu 922 passed / 39 ignored). Test census:
+2,205 `#[test]`, 64 `#[ignore]` workspace-wide. Hardware
+re-measurement owed on this build (same CardTimes route/settings as
+`003356`/`013540`): if between-lists gaps close but graphics-queue
+ms stays high, isolate the wave64/`3152c42a` newly-emitting
+trace-shadow dispatches next.
 
 ## Appendix B — verification (re-run me)
 
