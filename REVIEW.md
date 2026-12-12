@@ -1881,6 +1881,33 @@ proven benign-by-construction per the round-5 audit; what remains
 theoretical is driver-internal/NGX behavior and the recorded
 refresh-ordering residual.
 
+Sixth update (round 6: the round-5 build is stable in gameplay but
+frametimes regressed — 14.2 median presented fps vs 24.6 on the
+pre-frontier baseline at identical settings/DLSS): log forensics
+(`003356` vs `013540`) show GPU idle gaps ballooning (between-lists
+24–28 ms vs 9–18 ms; submitting-thread stages ~2× across the board),
+i.e. CPU starvation, not GPU saturation. Causes, all from the crash
+rounds' instrumentation/gates, now removed without giving up their
+diagnostics: (1) `device_removed()` is throttled to one
+`GetDeviceRemovedReason` per millisecond process-wide and sticky
+once gone — the per-bind/per-draw polls added in rounds 3–4 were
+issuing thousands of DXGI calls per frame across 8 recording threads,
+serializing on the runtime against the submitting thread's own calls
+(diagnostic latency +≤1 ms, only matters after a removal);
+(2) `set_heaps` keeps already-held heaps without re-validating under
+the `SHADER_HEAPS` registry lock (the lock is now only for heaps new
+to the state), and `sync_heaps` resolution reads the lock-free
+published registry snapshot first (safe: callers hold the heap);
+(3) the `heap_buffers` gate wait is spin-first and capped at 2 ms
+(was: full pass remainder per list per frame) — longer passes degrade
+to pre-gate behavior, logged once. `tools/verify.ps1 -Full` VERIFY
+OK; clippy clean. GPU work per frame at matched draw counts is
+~10–15% above the old baseline in the same logs (scene mix and §18
+shader changes are confounds; settings/DLSS identical) — if the
+re-measurement still shows it after the CPU starvation is gone, the
+next isolate is the §18 wave64 production path. Hardware
+re-measurement owed on this build.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh

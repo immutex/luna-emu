@@ -428,6 +428,17 @@ impl State {
         self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
+                // Already held at a slot (validated and AddRef'd when
+                // first stored): keep it there without re-validating
+                // under the registry lock — still ours, so still live.
+                // The title re-sets the same heap pair constantly; the
+                // lock is only for heaps new to this state.
+                if let Some(slot) = previous.iter().position(|&p| p == h as usize) {
+                    if self.heaps[slot] == 0 {
+                        self.heaps[slot] = h as usize;
+                    }
+                    continue;
+                }
                 // Only a live registered heap is stored, and held: the
                 // title may release a heap it bound, and an unheld stale
                 // pointer would be cast at sync time. A heap not live

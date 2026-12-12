@@ -318,12 +318,36 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 =
 
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
-/// it.
+/// it. Throttled to one driver query per millisecond process-wide (and
+/// sticky once gone): bind-time polls ask per draw on every recording
+/// thread, and an unthrottled `GetDeviceRemovedReason` per ask serializes
+/// on the DXGI runtime and starves submissions.
 pub(crate) fn device_removed() -> Option<String> {
+    static REMOVED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(why) = REMOVED.get() {
+        return Some(why.clone());
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64;
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if last != 0 && now.wrapping_sub(last) < 1000 {
+        return None;
+    }
+    LAST.store(now, std::sync::atomic::Ordering::Relaxed);
     let host = host()?;
     // SAFETY: a plain query.
     let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
+    match reason.err() {
+        Some(e) => {
+            let _ = REMOVED.set(e.to_string());
+            REMOVED.get().cloned()
+        }
+        None => None,
+    }
 }
 
 /// Writes of title view-heap slots with a placed texture view and with a

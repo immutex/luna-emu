@@ -111,11 +111,27 @@ pub(crate) fn live_kind(ptr: usize) -> Option<bool> {
         .then(|| unsafe { &*(ptr as *const Heap) }.samplers())
 }
 
-/// The host heap behind live registered title heap `ptr`, cloned under
-/// the registry read lock (safe to keep after it drops).
+/// The host heap behind live registered title heap `ptr`, cloned (safe
+/// to keep after it drops). The caller must hold the title heap
+/// (`State::set_heaps` AddRefs it): then the lock-free published
+/// registry snapshot is enough, and the locked registry is only the
+/// fallback for a heap whose publication is still in flight.
 pub(crate) fn live_host_heap(
     ptr: usize,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap> {
+    // SAFETY: null, or a list published for the run.
+    let snapshot = unsafe {
+        SHADER_HEAPS_READ
+            .load(std::sync::atomic::Ordering::Acquire)
+            .as_ref()
+    };
+    if snapshot.is_some_and(|heaps| heaps.iter().any(|&(_, _, h)| h == ptr)) {
+        // SAFETY: registered in the snapshot and held by the caller, so
+        // it cannot be dropped under us.
+        return unsafe { &*(ptr as *const Heap) }
+            .host()
+            .map(|h| h.heap.clone());
+    }
     let heaps = SHADER_HEAPS.read_or_poison();
     if !heaps.iter().any(|&(_, _, h)| h == ptr) {
         return None;

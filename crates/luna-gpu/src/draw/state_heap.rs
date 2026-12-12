@@ -12,9 +12,12 @@ static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static HEAP_DONE: (std::sync::Mutex<()>, std::sync::Condvar) =
     (std::sync::Mutex::new(()), std::sync::Condvar::new());
 static HEAP_DONE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Far above any legitimate pass (ms to ~0.1 s) yet finite: on expiry the
-/// bind proceeds as before the gate existed, never a new hang.
-const HEAP_PASS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+/// The wait is capped at 2 ms: an unbounded wait serialized every
+/// recording thread behind the pass for its full remainder each frame
+/// (measured: GPU starved, frame time doubled). Passes longer than the
+/// cap degrade to the pre-gate behavior for that frame (logged once);
+/// the short incremental passes of steady state finish inside it.
+const HEAP_PASS_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Publish the stamp after recording all descriptor updates and refresh requests.
 /// A saturating stamp: `saturating_add(1)` gives both `u64::MAX - 1` and
@@ -92,8 +95,19 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
     if completed.load(Ordering::Acquire) >= stamp {
         return;
     }
+    // Brief spin first: most waits are the tail of a short pass, and a
+    // sleeping waiter wakes late and contends on the condvar lock.
+    let started = std::time::Instant::now();
+    while completed.load(Ordering::Acquire) < stamp
+        && started.elapsed() < std::time::Duration::from_micros(50)
+    {
+        std::hint::spin_loop();
+    }
+    if completed.load(Ordering::Acquire) >= stamp {
+        return;
+    }
     let _waiter = HeapWaiter::enter();
-    let deadline = std::time::Instant::now() + budget;
+    let deadline = started + budget;
     loop {
         if completed.load(Ordering::Acquire) >= stamp {
             return;
