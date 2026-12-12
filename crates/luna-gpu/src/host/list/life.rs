@@ -246,6 +246,7 @@ impl HostList {
         }
         self.has_barrier.store(false, Ordering::Relaxed);
         self.discarded.store(false, Ordering::Relaxed);
+        self.heap_stamp.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         let sparse = self.sparse_flags.swap(0, Ordering::Relaxed);
         if sparse & LIST_SPARSE_TWINS != 0 {

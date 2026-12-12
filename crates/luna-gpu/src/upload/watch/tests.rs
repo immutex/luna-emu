@@ -143,8 +143,9 @@ fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
         },
     );
     assert_eq!(ahead, vec![(10, 30)]);
-    assert_eq!(asks, 2);
-    assert_eq!(added, vec![(10, 20), (20, 30)]);
+    // Grouped: the three ranges take one merged ask.
+    assert_eq!(asks, 1);
+    assert_eq!(added, vec![(10, 30)]);
 
     // 2. Partially overlapping asks merge immediately so a third range covered by their union issues 0 asks.
     let mut ahead = Vec::new();
@@ -159,8 +160,8 @@ fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
         },
     );
     assert_eq!(ahead, vec![(10, 30)]);
-    assert_eq!(asks, 2);
-    assert_eq!(added, vec![(10, 22), (18, 30)]);
+    assert_eq!(asks, 1);
+    assert_eq!(added, vec![(10, 30)]);
 
     // 3. Nested, disjoint, empty, reversed, out-of-order, pre-existing ahead, and known-view ranges.
     let mut ahead = vec![(100, 110)];
@@ -188,15 +189,21 @@ fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
                 false
             }
         },
-        |first, _last| {
+        |first, last| {
             asks += 1;
-            first != 200
+            // As the kernel: an ask covering the known-view page (70)
+            // or the failing page (200) fails whole.
+            !(first <= 70 && 70 < last) && !(first <= 200 && 200 < last)
         },
     );
     assert_eq!(ahead, vec![(10, 20), (40, 50), (100, 120)]);
     assert_eq!(views, 1);
-    assert_eq!(asks, 4); // (40,50), (10,20), (110,120), failed (200,210)
-    assert_eq!(added, vec![(40, 50), (10, 20), (110, 120)]);
+    // The grouped ask (10, 210) fails on the view/failed pages, then
+    // per-range asks in sorted order: (10,20), (40,50), (105,115),
+    // (110,120), failed (200,210) — sorted order asks the straddling
+    // (105,115) before (110,120) covers it.
+    assert_eq!(asks, 6);
+    assert_eq!(added, vec![(10, 20), (40, 50), (105, 115), (110, 120)]);
 
     // 4. Address arithmetic near usize::MAX (div_ceil(PAGE) must not overflow).
     let mut ahead = Vec::new();

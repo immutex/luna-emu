@@ -36,10 +36,10 @@ pub(crate) fn texture_send(
     let due = crate::texevents::due();
     if !due.is_empty() {
         let began = std::time::Instant::now();
-        for handle in due {
+        for &handle in &due {
             crate::descriptor::mirror_now(handle);
-            crate::texevents::tried(handle);
         }
+        crate::texevents::tried_many(&due);
         crate::texevents::flips_took(began.elapsed().as_micros() as u64);
     }
     // Last, so that a slot held on a released texture is flipped

@@ -48,6 +48,12 @@ pub(crate) struct HostList {
     /// `ExecuteCommandLists` scope, so submissions split after this list
     /// (`HostList::mark_discarded`, `host::submit`).
     pub(super) discarded: std::sync::atomic::AtomicBool,
+    /// The frame stamp of this frame's heap pass this list recorded a
+    /// strides root against while the pass was still mirroring
+    /// (`crate::draw::State::heap_buffers`): `Host::submit` waits for
+    /// it once per submission batch. Atomic so the submit-side read
+    /// takes no `deferred` lock per list.
+    pub(super) heap_stamp: std::sync::atomic::AtomicU64,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.

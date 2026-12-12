@@ -137,7 +137,7 @@ pub(super) fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
-            if midframe_on() {
+            if midframe_on() && p.mid.observing() {
                 p.mid.drain_completed(&p.fence);
             }
         }

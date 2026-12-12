@@ -138,16 +138,61 @@ pub(super) fn ask_once_uncovered(
     mut is_known_view: impl FnMut(usize) -> bool,
     mut ask: impl FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, usize)> {
-    let mut added = Vec::new();
+    // Phase A: the uncovered page ranges. Phase B: sort and group them
+    // (`ask_ahead`'s grouping) so close ranges take one kernel ask and
+    // one insert instead of an ask and a memmove each; a run whose ask
+    // fails (or whose first page is known view memory) falls back to
+    // the per-range asks below, preserving the old granularity.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if ahead_covers(ahead, first, last) {
-            continue;
+        if !ahead_covers(ahead, first, last) {
+            candidates.push((first, last));
         }
+    }
+    candidates.sort_unstable();
+    let mut added = Vec::new();
+    let mut i = 0;
+    while i < candidates.len() {
+        let first = candidates[i].0;
+        let mut last = candidates[i].1;
+        let mut k = i + 1;
+        while k < candidates.len()
+            && candidates[k].0 <= last + AHEAD_GAP
+            && last.max(candidates[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(candidates[k].1);
+            k += 1;
+        }
+        let run = &candidates[i..k];
         if is_known_view(first) {
+            ask_ranges(ahead, run, &mut is_known_view, &mut ask, &mut added);
+        } else if ask(first, last) {
+            added.push((first, last));
+            insert_ahead_run(ahead, first, last);
+        } else {
+            ask_ranges(ahead, run, &mut is_known_view, &mut ask, &mut added);
+        }
+        i = k;
+    }
+    added
+}
+
+/// Per-range asks of `ask_once_uncovered`'s fallback (and its original
+/// form): covered and known-view ranges are skipped, the rest asked
+/// and merged into `ahead` at once.
+fn ask_ranges(
+    ahead: &mut Vec<(usize, usize)>,
+    run: &[(usize, usize)],
+    is_known_view: &mut impl FnMut(usize) -> bool,
+    ask: &mut impl FnMut(usize, usize) -> bool,
+    added: &mut Vec<(usize, usize)>,
+) {
+    for &(first, last) in run {
+        if ahead_covers(ahead, first, last) || is_known_view(first) {
             continue;
         }
         if ask(first, last) {
@@ -155,7 +200,6 @@ pub(super) fn ask_once_uncovered(
             insert_ahead_run(ahead, first, last);
         }
     }
-    added
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -229,11 +273,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut ahead = std::mem::take(&mut j.ahead);
+    // One guards lock for the whole uncovered pass (snapshot semantics:
+    // a page becoming view memory mid-pass fails its ask harmlessly, a
+    // remapped-to-watched page is re-checked by `writes` itself).
+    let guards = guards();
     let added = ask_once_uncovered(
         &mut ahead,
         ranges,
         |first| {
-            if known_view(&guards(), first) {
+            if known_view(&guards, first) {
                 crate::vmcalls::spared();
                 true
             } else {

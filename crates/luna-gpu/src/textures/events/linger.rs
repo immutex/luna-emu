@@ -116,16 +116,27 @@ pub(crate) fn record_as_made(handle: u64) {
     }
 }
 
-/// After the drain made the due slot at `handle` again: one still due was
-/// not made (no shader-visible heap has the handle: every other making
-/// ends the hold), and the hold is given up.
-pub(crate) fn tried(handle: u64) {
-    let mut held = held();
-    if held.get(&handle).is_some_and(|h| h.due)
-        && let Some(h) = held.remove(&handle)
+/// After the drain made the due slots at `handles` again: ones still
+/// due were not made (no shader-visible heap has the handle: every
+/// other making ends the hold), and their holds are given up, under one
+/// `HELD` lock for the batch.
+pub(crate) fn tried_many(handles: &[u64]) {
+    let mut removed = Vec::new();
     {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_NOT_MADE);
+        let mut held = held();
+        for &handle in handles {
+            if held.get(&handle).is_some_and(|h| h.due)
+                && let Some(h) = held.remove(&handle)
+            {
+                removed.push(h);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        HOLDING.fetch_sub(removed.len() as u64, Relaxed);
+        for h in removed {
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
     }
 }
 

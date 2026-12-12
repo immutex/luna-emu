@@ -418,9 +418,13 @@ pub(crate) enum N {
     Dropped,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
+    /// Binds whose replaced-stage table list was rebuilt stripped of
+    /// packed shifts (`crate::draw`'s `strip_shifts`): sizes the
+    /// stripped-list cache that would amortize them.
+    StripCopies,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+const COUNTS: usize = N::StripCopies as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -494,7 +498,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         {:.0} binds rebuilt a replaced stage's table list stripped of its packed shifts{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -521,6 +526,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::StripCopies),
         carry_check_text(v),
     )
 }

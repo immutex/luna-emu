@@ -31,9 +31,9 @@ pub(super) use inflight::{flagged_pieces, inflight_tickets_landed};
 pub(crate) use lateflags::FILL_LATE;
 #[cfg(feature = "diagnostics")]
 pub(crate) use lateflags::{CARD_CONSTANTS, CONSTANTS_IN_PLACE};
+pub(crate) use lateflags::{air_snapshot, flights_write, flights_write_only};
 #[cfg(feature = "diagnostics")]
 pub(crate) use lateflags::{copy_late, fill_late, refresh_late};
-pub(crate) use lateflags::{flights_write, flights_write_only};
 pub(super) use lateline::late_line;
 pub(crate) use latesignal::{late_met, late_signal};
 pub(super) use line::{

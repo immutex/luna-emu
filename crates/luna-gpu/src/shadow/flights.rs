@@ -600,7 +600,7 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 }
 
 /// About this many bytes to a piece of work for [`wide`].
-pub(super) const WIDE_JOB: usize = 1 << 20;
+pub(super) const WIDE_JOB: usize = 1 << 18;
 
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].

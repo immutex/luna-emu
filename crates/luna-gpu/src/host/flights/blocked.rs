@@ -133,14 +133,11 @@ pub(crate) fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 pub(crate) fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = luna_tracy::zone!("late_blocked");
-    let (written, by_copy) = {
-        let line = line();
-        if line.written.is_empty() {
-            return None;
-        }
-        (line.written.clone(), line.by_copy.clone())
-    };
-    blocked_by(&written, &by_copy, runs, true)
+    let snap = air_snapshot();
+    if snap.0.is_empty() {
+        return None;
+    }
+    blocked_by(&snap.0, &snap.1, runs, true)
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and

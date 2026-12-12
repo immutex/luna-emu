@@ -153,8 +153,13 @@ pub(crate) static IN_AIR: std::sync::LazyLock<
     std::sync::RwLock::new(std::sync::Arc::new((Vec::new(), Vec::new())))
 });
 
-/// The line's `written` and `by_copy` are these now.
+/// The line's `written` and `by_copy` are these now. Unchanged ranges
+/// (a landing whose joins were already covered) publish nothing, so
+/// readers keep the same snapshot Arc instead of a fresh clone pair.
 pub(crate) fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    let snap = std::sync::Arc::new((written.to_vec(), by_copy.to_vec()));
-    *IN_AIR.write_or_poison() = snap;
+    let mut cur = IN_AIR.write_or_poison();
+    if cur.0.as_slice() == written && cur.1.as_slice() == by_copy {
+        return;
+    }
+    *cur = std::sync::Arc::new((written.to_vec(), by_copy.to_vec()));
 }

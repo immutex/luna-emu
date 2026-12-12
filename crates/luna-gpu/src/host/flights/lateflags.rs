@@ -6,7 +6,7 @@ use super::*;
 /// The flights-in-the-air snapshot now ([`IN_AIR`]): cloned under a brief
 /// read, scanned unlocked by the caller.
 #[allow(clippy::type_complexity)]
-fn air_snapshot() -> std::sync::Arc<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> {
+pub(crate) fn air_snapshot() -> std::sync::Arc<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> {
     IN_AIR.read_or_poison().clone()
 }
 

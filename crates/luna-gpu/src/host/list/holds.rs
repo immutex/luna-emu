@@ -37,6 +37,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_OPEN_USES == 0 {
+            return Vec::new();
+        }
         if self
             .sparse_flags
             .fetch_and(!LIST_SPARSE_OPEN_USES, Ordering::Acquire)
@@ -191,16 +194,13 @@ impl HostList {
     /// The heap-pass frame stamp this list recorded against while the pass
     /// was mirroring (0 when it never did, or the winner ran it here).
     pub(crate) fn heap_stamp(&self) -> u64 {
-        self.deferred().heap_stamp
+        self.heap_stamp.load(Ordering::Relaxed)
     }
 
     /// Notes `stamp` for [`Host::submit`]'s heap-pass wait (the highest
     /// stamp a list recorded against wins).
     pub(crate) fn mark_heap_stamp(&self, stamp: u64) {
-        let mut deferred = self.deferred();
-        if stamp > deferred.heap_stamp {
-            deferred.heap_stamp = stamp;
-        }
+        self.heap_stamp.fetch_max(stamp, Ordering::Relaxed);
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.

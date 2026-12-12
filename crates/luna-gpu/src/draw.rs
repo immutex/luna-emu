@@ -2047,6 +2047,22 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// `set` with the table-generation bump when the slot held a table,
+/// indexing `roots` once.
+fn set_counted(roots: &mut Vec<Root>, slot: u32, root: Root, generation: &mut u64) {
+    let slot = slot as usize;
+    if slot >= MAX_ROOT_SLOT {
+        return;
+    }
+    if roots.len() <= slot {
+        roots.resize(slot + 1, Root::None);
+    }
+    if matches!(roots[slot], Root::Table(_)) {
+        *generation = generation.wrapping_add(1);
+    }
+    roots[slot] = root;
+}
+
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with

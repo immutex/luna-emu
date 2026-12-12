@@ -116,11 +116,13 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock_or_poison().is_some();
-    let (written, by_copy, owners) = {
+    let snap = air_snapshot();
+    if snap.0.is_empty() {
+        return;
+    }
+    let (written, by_copy) = (&snap.0, &snap.1);
+    let owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = {
         let line = line();
-        if line.written.is_empty() {
-            return;
-        }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
         for item in &line.line {
             if let Late::Run(flight) = item {
@@ -138,7 +140,7 @@ pub(crate) fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        owners
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,

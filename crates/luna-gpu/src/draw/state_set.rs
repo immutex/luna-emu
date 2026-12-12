@@ -620,14 +620,12 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        if matches!(
-            self.roots_ref(compute).get(slot as usize),
-            Some(Root::Table(_))
-        ) {
-            let g = &mut self.table_gen[usize::from(compute)];
-            *g = g.wrapping_add(1);
-        }
-        set(self.roots(compute), slot, Root::View(address, size));
+        let (roots, generation) = if compute {
+            (&mut self.compute, &mut self.table_gen[1])
+        } else {
+            (&mut self.graphics, &mut self.table_gen[0])
+        };
+        set_counted(roots, slot, Root::View(address, size), generation);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -639,17 +637,20 @@ impl State {
             return;
         }
         let values = &values[..values.len().min(MAX_ROOT_CONSTANTS - offset)];
-        if matches!(
-            self.roots_ref(compute).get(slot as usize),
-            Some(Root::Table(_))
-        ) {
-            let g = &mut self.table_gen[usize::from(compute)];
-            *g = g.wrapping_add(1);
-        }
-        let roots = self.roots(compute);
+        let (roots, generation) = if compute {
+            (&mut self.compute, &mut self.table_gen[1])
+        } else {
+            (&mut self.graphics, &mut self.table_gen[0])
+        };
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+        if roots.len() <= s {
+            roots.resize(s + 1, Root::None);
+        }
+        if matches!(roots[s], Root::Table(_)) {
+            *generation = generation.wrapping_add(1);
+            roots[s] = Root::Constants(Vec::new());
+        } else if !matches!(roots[s], Root::Constants(_)) {
+            roots[s] = Root::Constants(Vec::new());
         }
         if let Root::Constants(c) = &mut roots[s] {
             let end = offset + values.len();
@@ -759,7 +760,7 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    let (handle, _real) = host.rtv(rtvs.len() as u32, None, Some(&desc));
+                    let (handle, _real, _) = host.rtv(rtvs.len() as u32, None, Some(&desc));
                     bound_formats[rtvs.len()] = desc.Format.0 as u32;
                     rtvs.push(handle);
                 }
@@ -769,12 +770,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             let desc = record.desc();
-            let (handle, real) = host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref());
+            let (handle, real, format) = host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref());
             bound_real[rtvs.len()] = real;
-            bound_formats[rtvs.len()] = desc.map_or_else(
-                || unsafe { texture.GetDesc() }.Format.0 as u32,
-                |d| d.Format.0 as u32,
-            );
+            bound_formats[rtvs.len()] = format;
             rtvs.push(handle);
         }
         self.depth = 0;

@@ -84,6 +84,9 @@ impl super::Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
+        // Two buffers swapped per pending range instead of a fresh
+        // allocation per subtraction.
+        let mut rest: Vec<(usize, usize)> = Vec::new();
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -91,8 +94,8 @@ impl super::Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -104,7 +107,7 @@ impl super::Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
         }
         pending.push(range);
         let taken: usize = parts

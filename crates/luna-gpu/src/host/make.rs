@@ -193,6 +193,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 discarded: std::sync::atomic::AtomicBool::new(false),
+                heap_stamp: std::sync::atomic::AtomicU64::new(0),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),

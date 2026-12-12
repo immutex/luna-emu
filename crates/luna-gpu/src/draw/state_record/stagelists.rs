@@ -255,6 +255,9 @@ impl super::State {
                 }
             }
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if strip_shifts {
+                crate::tablefill::add(crate::tablefill::N::StripCopies, 1);
+            }
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed {
                     slot,

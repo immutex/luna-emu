@@ -50,7 +50,7 @@ pub(super) extern "system" fn clear_rtv(
         format!("colour to {color:?}, {count} rectangles")
     });
     const RENDER_TARGET: u32 = 0x4;
-    let (rtv, real) = host.rtv(0, Some(texture), record.desc().as_ref());
+    let (rtv, real, _) = host.rtv(0, Some(texture), record.desc().as_ref());
     if !real {
         // Guarded-out view: neither clear it nor transition for it.
         return;

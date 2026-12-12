@@ -133,7 +133,7 @@ pub(crate) use linger::fail_next_upload_for_test;
 pub(crate) use linger::{
     flips_took, freed_held, handle_created, handle_released, handle_sent, handle_shows, linger,
     linger_over, lingered, mip_slots_to_remake, ours, record_as_made, released, slot_freed,
-    slot_returning, tried, unmapped, upload_memory,
+    slot_returning, tried_many, unmapped, upload_memory,
 };
 pub(crate) use lookup::{Miss, lookup, not_held, not_shown, unshown};
 #[cfg(feature = "diagnostics")]

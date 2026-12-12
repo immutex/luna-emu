@@ -5,6 +5,13 @@ use super::*;
 /// siblings can wait on completion (`wait_heap_pass`).
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Descriptors-done stamp: published when the pass's mirroring loop has
+/// written every descriptor (before the refresh-deferral tail, whose
+/// byte copies run later at the winner's submit). `Host::submit` waits
+/// on this, not `COMPLETED`: executing during the tail draws last
+/// frame's copy bytes (the documented one-frame-late shortcut), never
+/// torn descriptors.
+static DESCRIPTORS_DONE: AtomicU64 = AtomicU64::new(0);
 static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Siblings whose bind needs this frame's pass wait here (bounded) for
 /// its completion stamp instead of recording the strides root against
@@ -57,14 +64,25 @@ impl<'a> HeapPass<'a> {
         })
     }
 
-    fn finish(self) {
-        // Publish first, notify second: a waiter either is already asleep
-        // (and is woken) or rechecks under the lock and sees the stamp.
-        self.completed.fetch_max(self.stamp, Ordering::Release);
+    /// Publish-then-notify: a waiter either is already asleep (and is
+    /// woken) or rechecks under the lock and sees the stamp.
+    fn notify_done() {
         if HEAP_DONE_WAITERS.load(Ordering::SeqCst) != 0 {
             let _held = HEAP_DONE.0.lock_or_poison();
             HEAP_DONE.1.notify_all();
         }
+    }
+
+    /// Descriptors mirrored: releases `Host::submit`'s wait while this
+    /// pass's refresh tail (deferrals only) still runs under the lock.
+    fn publish_descriptors(&self) {
+        DESCRIPTORS_DONE.fetch_max(self.stamp, Ordering::Release);
+        Self::notify_done();
+    }
+
+    fn finish(self) {
+        self.completed.fetch_max(self.stamp, Ordering::Release);
+        Self::notify_done();
     }
 }
 
@@ -111,6 +129,7 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
                 tracing::warn!(
                     claimed = CLAIMED.load(Ordering::Relaxed),
                     done = completed.load(Ordering::Relaxed),
+                    described = DESCRIPTORS_DONE.load(Ordering::Relaxed),
                     stamp,
                     "draw: heap pass wait timed out (recording proceeds; the race it guards reopens for this frame)"
                 );
@@ -129,12 +148,12 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
 }
 
 /// Waits (bounded, [`HEAP_PASS_WAIT_MAX`]) until this frame's heap pass
-/// has published `stamp`: called once per submission batch from
-/// `Host::submit` for the highest stamp stamped on its lists (0 waits
-/// for nothing).
+/// has mirrored its descriptors ([`DESCRIPTORS_DONE`]): called once per
+/// submission batch from `Host::submit` for the highest stamp stamped
+/// on its lists (0 waits for nothing).
 pub(crate) fn wait_heap_stamp(stamp: u64) {
     if stamp != 0 {
-        wait_heap_pass(&COMPLETED, stamp, HEAP_PASS_WAIT_MAX);
+        wait_heap_pass(&DESCRIPTORS_DONE, stamp, HEAP_PASS_WAIT_MAX);
     }
 }
 
@@ -545,6 +564,10 @@ impl State {
             }));
         }
         drop(kept);
+        // Descriptors are mirrored; the refresh tail below only defers
+        // copies (their bytes move at this list's submit), so a sibling
+        // submission may execute against them now.
+        pass.publish_descriptors();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -1070,6 +1093,12 @@ mod heap_pass_tests {
         // Another recorder can read the claim while the first is still
         // refreshing, but `completed` publishes only after.
         assert_eq!(claimed.load(Ordering::Acquire), 1);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        // Descriptors-done publishes mid-pass (before the refresh tail):
+        // submissions may execute against mirrored descriptors while
+        // the tail still defers its copies.
+        pass.publish_descriptors();
+        assert!(super::DESCRIPTORS_DONE.load(Ordering::Acquire) >= 1);
         assert_eq!(completed.load(Ordering::Acquire), 0);
         pass.finish();
         assert_eq!(completed.load(Ordering::Acquire), 1);

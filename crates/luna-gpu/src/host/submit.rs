@@ -1146,21 +1146,27 @@ impl Host {
         let mut behind_at: Option<usize> = None;
         let any_waits =
             PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The planned waits grouped by list, once (was a full PLANNED
+        // scan and allocation per list).
+        let mut waits_by_list: Vec<Vec<(usize, usize)>> = vec![Vec::new(); runs.len()];
+        if any_waits {
+            PLANNED.with(|p| {
+                for v in p.borrow().values() {
+                    if let &Planned::Wait(l, a, b) = v
+                        && l < waits_by_list.len()
+                    {
+                        waits_by_list[l].push((a, b));
+                    }
+                }
+            });
+        }
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow()
-                        .values()
-                        .filter_map(|v| match v {
-                            &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                            _ => None,
-                        })
-                        .collect()
-                });
+                let waits = &waits_by_list[i];
                 if !waits.is_empty() {
                     let met =
                         |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
@@ -1976,14 +1982,16 @@ impl Host {
     /// A host render target view of `resource` in this thread's render
     /// target slot `slot` (below [`TARGET_SLOTS`]), valid until it is
     /// recorded or this thread makes another view at that slot
-    /// ([`TargetViews`]). The second result: whether the view is real
-    /// (not a typed null view, `in_texture` below).
+    /// ([`TargetViews`]). The other results: whether the view is real
+    /// (not a typed null view, `in_texture` below), and its format (the
+    /// description's after any rewrite above, else the resource's own),
+    /// so callers need no second `GetDesc`.
     pub(crate) fn rtv(
         &self,
         slot: u32,
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
-    ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, bool) {
+    ) -> (D3D12_CPU_DESCRIPTOR_HANDLE, bool, u32) {
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
         // A view of a mip or slice the host texture does not have is a
@@ -2071,6 +2079,10 @@ impl Host {
             _ => desc,
         };
         let real = resource.is_some();
+        let format = desc.map_or_else(
+            || tex_desc.map_or(0, |td| td.Format.0 as u32),
+            |d| d.Format.0 as u32,
+        );
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // (a null view, its description dropped with it).
         unsafe {
@@ -2085,7 +2097,7 @@ impl Host {
                 },
                 handle,
             );
-            (handle, real)
+            (handle, real, format)
         }
     }
 

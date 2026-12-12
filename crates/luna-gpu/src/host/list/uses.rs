@@ -1,6 +1,22 @@
 use super::plane::*;
 use super::*;
 
+/// `HostList::prelude`'s reused barrier/chunk scratch, cleared per
+/// call. Thread-local: preludes are recorded on the submitting thread.
+#[derive(Default)]
+struct PreludeScratch {
+    uav_sources: Vec<D3D12_RESOURCE_BARRIER>,
+    seen_src: crate::host::FastSet<usize>,
+    chunks: Vec<ID3D12Resource>,
+    seen_chunks: crate::host::FastSet<usize>,
+    read: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+thread_local! {
+    static PRELUDE_SCRATCH: std::cell::RefCell<PreludeScratch> =
+        std::cell::RefCell::new(PreludeScratch::default());
+}
+
 impl HostList {
     /// A command of the title's about to be recorded uses title texture
     /// `resource`, host copy `copy`, in a way that needs legacy state
@@ -508,6 +524,9 @@ impl HostList {
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
     pub(crate) fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_CARD_FILLS == 0 {
+            return None;
+        }
         if self
             .sparse_flags
             .fetch_and(!LIST_SPARSE_CARD_FILLS, Ordering::Acquire)
@@ -544,41 +563,46 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                let mut uav_sources: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-                let mut seen_src: Vec<*mut core::ffi::c_void> = Vec::new();
-                for (_, _, shadow, _, _) in &fills {
-                    let raw = shadow.buffer.as_raw();
-                    if shadow
-                        .host_shape()
-                        .1
-                        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                        && !seen_src.contains(&raw)
-                    {
-                        seen_src.push(raw);
-                        uav_sources.push(uav_barrier_for(&shadow.buffer));
+                // Reused scratch (this thread records every prelude):
+                // four collections used to be allocated and linearly
+                // deduped per list with fills.
+                PRELUDE_SCRATCH.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.uav_sources.clear();
+                    s.seen_src.clear();
+                    s.chunks.clear();
+                    s.seen_chunks.clear();
+                    s.read.clear();
+                    for (_, _, shadow, _, _) in &fills {
+                        let raw = shadow.buffer.as_raw() as usize;
+                        if shadow
+                            .host_shape()
+                            .1
+                            .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                            && s.seen_src.insert(raw)
+                        {
+                            s.uav_sources.push(uav_barrier_for(&shadow.buffer));
+                        }
                     }
-                }
-                if !uav_sources.is_empty() {
-                    list.ResourceBarrier(&uav_sources);
-                }
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
+                    if !s.uav_sources.is_empty() {
+                        list.ResourceBarrier(&s.uav_sources);
                     }
-                }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| {
-                        transition(
-                            c,
+                    for (chunk, at, shadow, from, len) in &fills {
+                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                        if s.seen_chunks.insert(chunk.as_raw() as usize) {
+                            s.chunks.push(chunk.clone());
+                        }
+                    }
+                    for i in 0..s.chunks.len() {
+                        let barrier = transition(
+                            &s.chunks[i],
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_GENERIC_READ,
-                        )
-                    })
-                    .collect();
-                list.ResourceBarrier(&read);
+                        );
+                        s.read.push(barrier);
+                    }
+                    list.ResourceBarrier(&s.read);
+                });
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
