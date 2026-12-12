@@ -746,11 +746,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if code as u32 == 0x8000_0003
         && let Some(index) = crate::tls::title_tls_index()
     {
-        let array: usize;
         // SAFETY: the thread's TLS array pointer, a plain load.
-        unsafe {
-            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-        };
+        let array = unsafe { crate::tls::tls_array() };
         if let Some((block, words)) = read_tls_block_words(array, index) {
             let formatted: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
             line(format!(

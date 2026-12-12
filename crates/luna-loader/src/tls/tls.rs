@@ -36,6 +36,33 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// The calling thread's TLS array pointer (`TEB+0x58`), a plain load:
+/// the one asm every TLS-array reader here shared by copy.
+///
+/// # Safety
+/// None beyond being on a Windows thread with TLS set up (every thread
+/// the loader runs on).
+pub unsafe fn tls_array() -> usize {
+    let array: usize;
+    // SAFETY: a plain load of the TEB field.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    }
+    array
+}
+
+/// The calling thread's block of the title's static TLS (slot 0 before
+/// the image is mapped, another module's block: title code reads slot 0
+/// only because it was built as the process's executable, and the loader
+/// redirects those loads to the title's own index): `[array + index * 8]`.
+pub fn title_tls_block() -> usize {
+    // SAFETY: the array has a slot for every TLS index of the process.
+    let array = unsafe { tls_array() };
+    let index = title_tls_index().unwrap_or(0) as usize;
+    // SAFETY: as above.
+    unsafe { ((array + index * 8) as *const usize).read() }
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///

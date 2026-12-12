@@ -477,7 +477,7 @@ extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 
     luna_hle::copyback::check::read_views(query as usize);
     // SAFETY: the function as it was; the fourth register is passed as found.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(REGION_SAMPLE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&REGION_SAMPLE) };
     original(query, out, xy, d)
 }
 
@@ -505,7 +505,7 @@ extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) ->
     }
     // SAFETY: the function as it was, which takes the four arguments.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(SET_B_SAMPLE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&SET_B_SAMPLE) };
     original(kind, cells, count, out)
 }
 
@@ -528,7 +528,7 @@ extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
     }
     // SAFETY: as above.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(SET_A_SAMPLE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&SET_A_SAMPLE) };
     original(entry, xy, a, b)
 }
 

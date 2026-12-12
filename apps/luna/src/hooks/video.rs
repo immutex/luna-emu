@@ -17,7 +17,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
     use luna_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&WRITEBACK) };
     let result = original(player, b, c, d);
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [

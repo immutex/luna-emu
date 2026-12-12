@@ -84,11 +84,8 @@ struct Entry {
 
 /// The calling thread's block of the title's static TLS.
 fn block() -> usize {
-    let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
+    let array = unsafe { crate::tls::tls_array() };
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }

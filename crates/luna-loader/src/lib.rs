@@ -54,8 +54,8 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use detour::{
-    Detour, DetourError, Placed, call_site, call_stub, detour, detour_all, near_data, patch,
-    replace,
+    Detour, DetourError, Placed, call_site, call_stub, detour, detour_all, near_data, original,
+    patch, replace,
 };
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -67,7 +67,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index, tls_array};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

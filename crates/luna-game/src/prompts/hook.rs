@@ -773,8 +773,7 @@ unsafe extern "system" fn class_lookup(
     len: u32,
 ) {
     // SAFETY: the function as it was, same signature.
-    let original: ClassLookup =
-        unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
+    let original: ClassLookup = unsafe { luna_loader::original(&CLASS_LOOKUP) };
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });

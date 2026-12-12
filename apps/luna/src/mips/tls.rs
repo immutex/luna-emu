@@ -10,11 +10,8 @@ pub(super) static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 /// The calling thread's static TLS block exists: as the title tests it
 /// (byte +8 of the block) before it uses a readback item, and makes it.
 pub(super) fn tls_ready(t: &At) {
-    let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
+    let array = unsafe { luna_loader::tls_array() };
     // SAFETY: the thread's TLS array and the title's slot in it; the title's
     // `TlsIndex`.
     unsafe {

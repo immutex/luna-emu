@@ -12,9 +12,8 @@ pub(super) static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) };
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
 #[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
-    let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
-    unsafe { std::mem::transmute_copy(&at) }
+    unsafe { luna_loader::original(&MIP_COUNTS[i]) }
 }
 
 /// In place of `tex_mip_job_add_entry_q(job, texinfo, target, prio)`:

@@ -14,7 +14,7 @@ pub(super) static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static s
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 =
-        unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&PHASE_INVOKE) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES
@@ -90,8 +90,7 @@ pub(super) static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 /// (`luna_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
-    let original: extern "system" fn() -> u64 =
-        unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    let original: extern "system" fn() -> u64 = unsafe { luna_loader::original(&PHASES_CREATE) };
     let result = original();
     luna_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -141,7 +140,7 @@ pub(super) static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize =
-        unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&INGAME_TICK) };
     luna_hle::reflex::tick_begin();
     let result = original(state);
     luna_hle::reflex::tick_end();
@@ -159,7 +158,7 @@ pub(super) static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&POST_FRAME_TOKEN) };
     luna_hle::reflex::frame_posted(token);
     luna_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();

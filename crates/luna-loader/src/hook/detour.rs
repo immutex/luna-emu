@@ -53,6 +53,16 @@ const PAGE: usize = 0x1000;
 /// instructions address, elsewhere in the function's image.
 const REACH: usize = 0x6000_0000;
 
+/// # Safety
+/// `slot` holds the function as it was, of type `F` (stored by the detour
+/// placement before the hook could be reached).
+pub unsafe fn original<F: Copy>(slot: &AtomicUsize) -> F {
+    let at = slot.load(Ordering::Acquire);
+    debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());
+    // SAFETY: by the contract, a function pointer of type `F`.
+    unsafe { std::mem::transmute_copy(&at) }
+}
+
 /// Our pages and how much of each is used.
 static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 

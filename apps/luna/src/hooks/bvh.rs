@@ -10,8 +10,7 @@ pub(super) static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn bvh_alloc(size: u64) -> u64 {
     luna_hle::bvh::structure_block(size, |size| {
         // SAFETY: the function as it was, which takes the size and returns the address.
-        let original: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute(BVH_ALLOC.load(Ordering::Acquire)) };
+        let original: extern "system" fn(u64) -> u64 = unsafe { luna_loader::original(&BVH_ALLOC) };
         original(size)
     })
 }
@@ -26,8 +25,7 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
         return 0;
     }
     // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
-    let original: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute(BVH_FREE.load(Ordering::Acquire)) };
+    let original: extern "system" fn(u64) -> u64 = unsafe { luna_loader::original(&BVH_FREE) };
     original(memory)
 }
 

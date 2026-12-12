@@ -65,7 +65,7 @@ pub(crate) unsafe fn lock_at(lock: *const u8) -> luna_hle::wcheap::Lock {
 extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *mut u8) -> u64 =
-        unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RING_LOCK) };
     let result = original(ring, lock);
     if result & 0xff != 0 {
         watched_ring_locked(ring, lock);
@@ -130,7 +130,7 @@ pub(super) fn watched_ring_locked(ring: usize, lock: *const u8) {
 extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
     // SAFETY: as above, one argument; `rax` is passed back as it comes.
     let original: extern "system" fn(*mut u8) -> u64 =
-        unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&TEX_UNLOCK) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
     luna_hle::wcheap::unlocking(l);
@@ -149,7 +149,7 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
 extern "system" fn buffer_released(buffer: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
-        unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&BUFFER_RELEASE) };
     // SAFETY: the buffer the title passed, alive for this call.
     let resource = unsafe { resource_at(buffer) };
     luna_hle::pieces::ended(buffer as usize, resource.memory);
@@ -162,7 +162,7 @@ extern "system" fn buffer_released(buffer: *const u8) -> u64 {
 extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
     // SAFETY: as above, three arguments; `rax` passed back.
     let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
-        unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RING_FILL) };
     luna_hle::wcheap::ring_filling(true);
     let result = original(ring, flags, factory);
     luna_hle::wcheap::ring_filling(false);
@@ -176,7 +176,7 @@ extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) ->
 extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&TAKEN_RINGS[N]) };
     luna_hle::wcheap::taken_rings_making(true);
     let result = original(a, b, c, d);
     luna_hle::wcheap::taken_rings_making(false);
@@ -190,7 +190,7 @@ extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u
 extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&OBJECT_RINGS[N]) };
     luna_hle::wcheap::object_rings_making(true);
     let result = original(a, b, c, d);
     luna_hle::wcheap::object_rings_making(false);
@@ -202,7 +202,7 @@ extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: 
 extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
-        unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RELEASE_PARTS) };
     // SAFETY: the parts record the title passed, alive for this call.
     let (memory, cpu_kind) = unsafe {
         (

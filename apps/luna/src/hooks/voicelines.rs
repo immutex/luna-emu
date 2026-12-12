@@ -31,7 +31,7 @@ pub(super) fn title_str(at: usize) -> String {
 extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 =
-        unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&LINE_PLAY) };
     // SAFETY: the title's line and its sound parameters, which the function reads.
     let ((context, other, kind), route, player) = unsafe {
         let desc = ((line + 48) as *const usize).read();
@@ -102,7 +102,7 @@ pub(super) fn speech_prepared(which: &'static str, owner: usize, slot: usize, re
 extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&PREPARE_SOUND) };
     let result = original(owner, slot, a3);
     speech_prepared("prepare", owner, slot, result as u32);
     result
@@ -112,7 +112,7 @@ extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) ->
 extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&PREPARE_WITH_DSP) };
     let result = original(owner, slot, a3);
     speech_prepared("prepare with DSP presets", owner, slot, result as u32);
     result

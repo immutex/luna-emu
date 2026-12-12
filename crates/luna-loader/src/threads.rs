@@ -590,12 +590,11 @@ unsafe extern "C" {
 
 impl OwnTls {
     fn save() -> OwnTls {
-        let array: *const *mut u8;
         // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
         // image's, and Windows set up its block on this thread before
         // calling TLS callbacks.
         let (block, len) = unsafe {
-            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
+            let array = crate::tls::tls_array() as *const *mut u8;
             let dir = &raw const _tls_used;
             let block = *array.add((*dir).index.read() as usize);
             (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)

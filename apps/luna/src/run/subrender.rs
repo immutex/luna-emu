@@ -496,7 +496,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RUN_PHASES) };
     original(list, b, c, d)
 }
 
@@ -508,7 +508,7 @@ static RESET: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RESET) };
     let result = original(a, b, c, d);
     if let Some(live) = LIVE.get() {
         let i = live.table.reset.1;
@@ -602,7 +602,7 @@ fn slot_viewports() {
 extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&VIEWPORTS_CREATE) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
@@ -611,7 +611,7 @@ extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u
 extern "system" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&VIEWPORTS_REFRESH) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
@@ -637,7 +637,7 @@ static PARTICLES: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> usize =
-        unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&PARTICLES) };
     let result = original(this, b, c, d);
     if let Some(live) = LIVE.get() {
         for (at, bytes, fill) in particle_arrays(live.table).0 {

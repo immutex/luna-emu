@@ -66,7 +66,7 @@ extern "system" fn chunks_placed(map: *const u8) {
 extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
     // SAFETY: as above, three arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RELEASE) };
     // A byte, in the low byte of its register.
     if is_physical & 0xff != 0 {
         luna_hle::streamed::released(
@@ -87,7 +87,7 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
 extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
-        unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RELEASE_MAP) };
     // SAFETY: the map the title passed, alive for this call.
     let whole = unsafe { map.add(2).cast::<u16>().read_unaligned() != 0 };
     let windows = pager_windows();
@@ -117,7 +117,7 @@ pub(super) fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: 
     // SAFETY: the function as it was; it takes at most four integer
     // arguments and its `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(VERTEX_FILLS[N].load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&VERTEX_FILLS[N]) };
     let result = original(owner, b, c, d);
     // SAFETY: the owner the title passed, alive for this call: its current
     // copy at +32 (null if none was made), the copy's vertex buffer object

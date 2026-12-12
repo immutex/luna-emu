@@ -130,7 +130,7 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     unsafe { luna_hle::settings::applying(settings as *mut u8) };
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
-        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&SETTINGS_APPLY) };
     original(manager, settings, flag)
 }
 
@@ -143,7 +143,7 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
     unsafe { luna_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 =
-        unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&SETTINGS_UPDATE) };
     original(manager)
 }
 
@@ -158,7 +158,7 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     unsafe { luna_hle::settings::asking(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 =
-        unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&SETTINGS_ASK) };
     original(manager)
 }
 
@@ -171,7 +171,7 @@ pub(super) static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
     // SAFETY: the function as it was, with its own argument.
     let original: extern "system" fn(usize) -> u64 =
-        unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&RAIN_PREPARE) };
     let result = original(phase);
     // SAFETY: the rain collision phase object, whose prepare this is.
     unsafe { luna_hle::rainrange::prepared(phase) };

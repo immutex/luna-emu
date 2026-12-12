@@ -33,8 +33,7 @@ pub(super) fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
-    let original: extern "system" fn() -> u32 =
-        unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
+    let original: extern "system" fn() -> u32 = unsafe { luna_loader::original(&PICK_MODE) };
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
@@ -46,25 +45,6 @@ extern "system" fn upscaler_mode_picked() -> u32 {
 /// The title's viewport records, as addresses ([`camera_source`]).
 pub(super) static VIEWPORTS: std::sync::OnceLock<(luna_game::hooks::Viewports, usize, u32)> =
     std::sync::OnceLock::new();
-
-/// The calling thread's block of the title's static thread-local data.
-/// The title's code reads it as slot 0 of the thread's TLS array (it was
-/// built as the process's executable); the loader maps the title as a
-/// library with a TLS index of its own and redirects those loads
-/// (`luna_loader::title_tls_index`), so code of ours that does what a
-/// title function does takes the block from that index. Slot 0 is another
-/// module's block: a write at a title offset there lands past its end, in
-/// whatever the heap put behind it.
-pub(crate) fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
-    let index = luna_loader::title_tls_index().unwrap_or(0) as usize;
-    // SAFETY: the array has a slot for every TLS index of the process.
-    unsafe { ((array + index * 8) as *const usize).read() }
-}
 
 /// The camera of the frame the calling thread draws, from the title's
 /// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
@@ -171,8 +151,7 @@ extern "system" fn reset_sizes() {
     crate::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
-    let original: extern "system" fn() =
-        unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
+    let original: extern "system" fn() = unsafe { luna_loader::original(&RESET_SIZES) };
     original()
 }
 
@@ -195,8 +174,7 @@ extern "system" fn fsr_render_size(
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
-    let original: Original =
-        unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
+    let original: Original = unsafe { luna_loader::original(&FSR_RENDER_SIZE) };
     original(fsr, width, height, out_width, out_height);
     let (w, h) = luna_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
@@ -234,7 +212,7 @@ extern "system" fn own_render_size(
 ) -> i32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
-    let original: OwnSize = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
+    let original: OwnSize = unsafe { luna_loader::original(&OWN_RENDER_SIZE) };
     let result = original(this, width, height, out_width, out_height);
     if width.is_null() || height.is_null() {
         return result;
@@ -279,8 +257,7 @@ extern "system" fn own_resolve_size(
 ) -> i32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
-    let original: OwnSize =
-        unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
+    let original: OwnSize = unsafe { luna_loader::original(&OWN_RESOLVE_SIZE) };
     let result = original(this, width, height, out_width, out_height);
     if width.is_null() || height.is_null() {
         return result;

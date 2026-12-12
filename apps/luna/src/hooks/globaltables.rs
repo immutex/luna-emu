@@ -35,7 +35,7 @@ thread_local! {
 pub(super) fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&GLOBAL_TABLE_BINDS[N]) };
     let index = block as u32 as usize;
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
@@ -126,7 +126,7 @@ pub(super) fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) 
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&TABLE_FILLS[N]) };
     let result = original(block, layout, table);
     luna_hle::tablefill::filled(table, layout);
     result

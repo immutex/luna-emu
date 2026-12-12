@@ -32,6 +32,7 @@ pub use crowd::population;
 pub use fence::{constant_uploads, fence_wait};
 pub use firstperson::{first_person, turn_limit};
 pub use globaltables::{descriptor_tables, global_tables};
+pub(crate) use luna_loader::title_tls_block;
 #[cfg(feature = "diagnostics")]
 pub use mips::mip_counts;
 pub use pager::stream_pager;
@@ -43,7 +44,6 @@ pub use titlesettings::{
 };
 pub(crate) use uipool::ui_pool_bytes_for_layout;
 pub use uipool::{ui_pool_for_resolution, ultrawide_output};
-pub(crate) use upscaler::title_tls_block;
 pub use upscaler::{
     camera_source, frame_reset_for_hud, own_upscaler_sizes, upscaler_mode, upscaler_mode_pick_only,
 };

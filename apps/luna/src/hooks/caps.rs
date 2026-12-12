@@ -24,7 +24,7 @@ pub(super) static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&WC_HEAP_ALLOC) };
     let at = original(allocator, size, align);
     luna_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
     at
@@ -36,7 +36,7 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     luna_hle::wcdemand::freeing(allocator as usize, at as usize);
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
+        unsafe { luna_loader::original(&WC_HEAP_FREE) };
     original(allocator, at)
 }
 
