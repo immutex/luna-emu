@@ -743,7 +743,7 @@ impl State {
     /// may store.
     #[cfg(feature = "diagnostics")]
     pub(super) fn view_keys(&self, compute: bool, keys: &mut Vec<ViewKey>) -> bool {
-        let Some(p) = self.cached_host_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
         let roots = self.roots_ref(compute);
@@ -921,7 +921,7 @@ impl State {
         if !crate::passrec::on() {
             return None;
         }
-        let p = self.cached_host_pipeline()?;
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) = if compute {
             (&[], None)
         } else {

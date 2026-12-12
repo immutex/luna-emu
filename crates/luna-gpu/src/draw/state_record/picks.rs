@@ -98,7 +98,7 @@ impl super::State {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn where_text(&self, kind: &str, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = self.cached_host_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return format!("{kind}: no host pipeline");
         };
         let copy = |s: &crate::shadow::Shadow| {
@@ -276,7 +276,7 @@ impl super::State {
                 out.push(what);
             }
         };
-        let Some(p) = self.cached_host_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return Vec::new();
         };
         for stage in &p.stages {
