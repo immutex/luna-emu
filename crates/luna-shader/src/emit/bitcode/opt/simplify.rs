@@ -1,6 +1,20 @@
 use super::*;
 
 impl Module {
+    /// Whether `v` is `c` or a `bin` of `c` with a defined other operand
+    /// (select absorption's implied-true/false scans).
+    fn implied_bin(&self, v: V, c: V, bin: Bin) -> bool {
+        v == c
+            || matches!(
+                v,
+                V::Inst(x) if matches!(
+                    self.insts[x as usize].op,
+                    Op::Bin(kind, a, b) if kind == bin
+                        && ((a == c && !self.is_undef(b)) || (b == c && !self.is_undef(a)))
+                )
+            )
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -234,33 +248,13 @@ impl Module {
                             _ => break,
                         }
                     }
-                    // Under `c == true`: `c` and `or(c, x)` evaluate to `true`.
-                    let t_implied_true = t == c
-                        || matches!(
-                            t,
-                            V::Inst(x) if matches!(
-                                self.insts[x as usize].op,
-                                Op::Bin(Bin::Or, a, b)
-                                    if (a == c && !self.is_undef(b))
-                                        || (b == c && !self.is_undef(a))
-                            )
-                        );
-                    if t_implied_true {
+                    // Under `c == true`: `c` and `or(c, x)` evaluate to `true`;
+                    // under `c == false`: `c` and `and(c, x)` to `false`.
+                    if self.implied_bin(t, c, Bin::Or) {
                         t = self.bool(true);
                         inner = true;
                     }
-                    // Under `c == false`: `c` and `and(c, x)` evaluate to `false`.
-                    let f_implied_false = f == c
-                        || matches!(
-                            f,
-                            V::Inst(x) if matches!(
-                                self.insts[x as usize].op,
-                                Op::Bin(Bin::And, a, b)
-                                    if (a == c && !self.is_undef(b))
-                                        || (b == c && !self.is_undef(a))
-                            )
-                        );
-                    if f_implied_false {
+                    if self.implied_bin(f, c, Bin::And) {
                         f = self.bool(false);
                         inner = true;
                     }

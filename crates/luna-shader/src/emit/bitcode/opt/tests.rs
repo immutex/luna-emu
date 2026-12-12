@@ -4495,11 +4495,11 @@ mod fold_tests {
     }
 
     #[test]
-    fn optimise_single_pass_flags_do_not_panic() {
+    fn optimise_single_pass_flags_produce_output() {
         for flag in [DEAD, FOLD, FIRST, 0] {
             let mut m = tests::build_random_module(7);
             m.optimise(flag);
-            m.write();
+            assert!(!m.write().is_empty(), "flag {flag} wrote nothing");
         }
     }
 

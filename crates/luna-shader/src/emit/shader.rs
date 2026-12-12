@@ -104,11 +104,11 @@ pub const SLOT_TABLES: u8 = 252;
 /// title address of the buffer view at host view heap slot `i` (0: none or
 /// not a buffer). A fixed table dword's address travels as a user-data
 /// word instead ([`USER_VIEW_ADDRESS`]); only an index the program
-/// computes needs the table. GPU contract (not yet filled by `luna-gpu`):
-/// bind this slot to the buffer where a shader lists it in `root_srvs`, and
-/// write both dwords whenever a buffer view is made in a heap slot, as
-/// [`SLOT_SHIFTS`] is written (`descriptors/host/shifts.rs`); until then
-/// the dwords read 0. (Slot 247: clear of the structure views at
+/// computes needs the table. `luna-gpu` binds this slot where a shader
+/// lists it in `root_srvs` and writes both dwords whenever a buffer view
+/// is made in a heap slot (`descriptors/host/heapview.rs`
+/// `set_view_address`), as [`SLOT_SHIFTS`] is written. (Slot 247: clear
+/// of the structure views at
 /// `t248..251` (`sites::SLOT_RTAS`) and of every other root SRV above.)
 pub const SLOT_VIEW_ADDR: u8 = 247;
 /// Dwords of the [`SLOT_VIEW_ADDR`] buffer: two per heap slot of

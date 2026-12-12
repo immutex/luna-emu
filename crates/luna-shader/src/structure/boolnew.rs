@@ -183,19 +183,16 @@ impl super::Bools {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn test_new() -> Self {
         Bools::new()
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn test_atom(&mut self, atom: Atom, born: usize) -> Bool {
         self.atom(atom, born)
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn test_ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         self.ite(f, g, h)
     }

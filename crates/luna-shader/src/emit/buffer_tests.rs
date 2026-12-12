@@ -1076,6 +1076,12 @@ mod gpu {
             ran += 1;
         }
         if ran == 0 {
+            // Skipping silently on a machine without a device is fine
+            // locally; in CI it must fail loud instead of passing empty.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no SM 6.6 device ran any case in CI"
+            );
             eprintln!("no SM 6.6 device; skipped");
         }
     }

@@ -1,6 +1,44 @@
 use super::*;
 
 impl Module {
+    /// Whether `v` is a `bin` of `needle` with anything (absorption scans).
+    fn bin_op_is(&self, v: V, bin: Bin, needle: V) -> bool {
+        matches!(
+            v,
+            V::Inst(j) if matches!(
+                self.insts[j as usize].op,
+                Op::Bin(b, x, y) if b == bin && (x == needle || y == needle)
+            )
+        )
+    }
+
+    /// [`bin_op_is`](Self::bin_op_is) with definedness: the needle is
+    /// defined and so is the other operand (absorption's cross arms).
+    fn bin_op_is_guarded(&self, v: V, bin: Bin, needle: V) -> bool {
+        !self.is_undef(needle)
+            && matches!(
+                v,
+                V::Inst(j) if matches!(
+                    self.insts[j as usize].op,
+                    Op::Bin(b, x, y) if b == bin
+                        && ((x == needle && !self.is_undef(y)) || (y == needle && !self.is_undef(x)))
+                )
+            )
+    }
+
+    /// Whether `v` is `target ^ all` (either operand order).
+    fn is_not_of(&self, v: V, target: V, all: u64) -> bool {
+        if self.is_undef(target) {
+            return false;
+        }
+        let V::Inst(j) = v else { return false };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[j as usize].op else {
+            return false;
+        };
+        (x == target && self.int_k(y).is_some_and(|(_, k)| k == all))
+            || (y == target && self.int_k(x).is_some_and(|(_, k)| k == all))
+    }
+
     /// [`FOLD`] of an integer operation `i` (`op` of `a` and `b`, of `bits`
     /// bits, not both constants) beyond [`Module::simplify`]'s identities.
     pub(super) fn fold_int_bin(
@@ -79,51 +117,19 @@ impl Module {
             // Absorption: `a & (a & b) == a & b`, `a & (a | b) == a`, `a & !a == 0`.
             (Bin::And, _, _) => {
                 let all = mask(bits);
-                let is_and_with = |m: &Self, inner: V, needle: V| -> bool {
-                    matches!(
-                        inner,
-                        V::Inst(j) if matches!(
-                            m.insts[j as usize].op,
-                            Op::Bin(Bin::And, x, y) if x == needle || y == needle
-                        )
-                    )
-                };
-                if is_and_with(self, b, a) {
+                if self.bin_op_is(b, Bin::And, a) {
                     return Some(b);
                 }
-                if is_and_with(self, a, b) {
+                if self.bin_op_is(a, Bin::And, b) {
                     return Some(a);
                 }
-                let is_or_with = |m: &Self, inner: V, needle: V| -> bool {
-                    !m.is_undef(needle)
-                        && matches!(
-                            inner,
-                            V::Inst(j) if matches!(
-                                m.insts[j as usize].op,
-                                Op::Bin(Bin::Or, x, y)
-                                    if (x == needle && !m.is_undef(y))
-                                        || (y == needle && !m.is_undef(x))
-                            )
-                        )
-                };
-                if is_or_with(self, b, a) {
+                if self.bin_op_is_guarded(b, Bin::Or, a) {
                     return Some(a);
                 }
-                if is_or_with(self, a, b) {
+                if self.bin_op_is_guarded(a, Bin::Or, b) {
                     return Some(b);
                 }
-                let is_not_of = |m: &Self, v: V, target: V| -> bool {
-                    if m.is_undef(target) {
-                        return false;
-                    }
-                    let V::Inst(j) = v else { return false };
-                    let Op::Bin(Bin::Xor, x, y) = m.insts[j as usize].op else {
-                        return false;
-                    };
-                    (x == target && m.int_k(y).is_some_and(|(_, k)| k == all))
-                        || (y == target && m.int_k(x).is_some_and(|(_, k)| k == all))
-                };
-                if is_not_of(self, b, a) || is_not_of(self, a, b) {
+                if self.is_not_of(b, a, all) || self.is_not_of(a, b, all) {
                     return Some(self.k(ty, bits, 0));
                 }
                 None
@@ -131,51 +137,19 @@ impl Module {
             // Absorption: `a | (a | b) == a | b`, `a | (a & b) == a`, `a | !a == all`.
             (Bin::Or, _, _) => {
                 let all = mask(bits);
-                let is_or_with = |m: &Self, inner: V, needle: V| -> bool {
-                    matches!(
-                        inner,
-                        V::Inst(j) if matches!(
-                            m.insts[j as usize].op,
-                            Op::Bin(Bin::Or, x, y) if x == needle || y == needle
-                        )
-                    )
-                };
-                if is_or_with(self, b, a) {
+                if self.bin_op_is(b, Bin::Or, a) {
                     return Some(b);
                 }
-                if is_or_with(self, a, b) {
+                if self.bin_op_is(a, Bin::Or, b) {
                     return Some(a);
                 }
-                let is_and_with = |m: &Self, inner: V, needle: V| -> bool {
-                    !m.is_undef(needle)
-                        && matches!(
-                            inner,
-                            V::Inst(j) if matches!(
-                                m.insts[j as usize].op,
-                                Op::Bin(Bin::And, x, y)
-                                    if (x == needle && !m.is_undef(y))
-                                        || (y == needle && !m.is_undef(x))
-                            )
-                        )
-                };
-                if is_and_with(self, b, a) {
+                if self.bin_op_is_guarded(b, Bin::And, a) {
                     return Some(a);
                 }
-                if is_and_with(self, a, b) {
+                if self.bin_op_is_guarded(a, Bin::And, b) {
                     return Some(b);
                 }
-                let is_not_of = |m: &Self, v: V, target: V| -> bool {
-                    if m.is_undef(target) {
-                        return false;
-                    }
-                    let V::Inst(j) = v else { return false };
-                    let Op::Bin(Bin::Xor, x, y) = m.insts[j as usize].op else {
-                        return false;
-                    };
-                    (x == target && m.int_k(y).is_some_and(|(_, k)| k == all))
-                        || (y == target && m.int_k(x).is_some_and(|(_, k)| k == all))
-                };
-                if is_not_of(self, b, a) || is_not_of(self, a, b) {
+                if self.is_not_of(b, a, all) || self.is_not_of(a, b, all) {
                     return Some(self.k(ty, bits, all));
                 }
                 None
