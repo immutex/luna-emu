@@ -1936,52 +1936,58 @@ mod shader_registry_tests {
 
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
-        let mut t = Translated {
-            host: luna_shader::emit::HostShader {
-                stage: luna_shader::HwStage::Ps,
-                dxil: vec![1, 2, 3, 4],
-                user_data: Vec::new(),
-                samplers: Vec::new(),
-                static_samplers: Vec::new(),
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
-                half_accesses: 0,
-                lds_meetings: [0; 2],
-                constant_reads: Vec::new(),
-                slot_views: Vec::new(),
-                direct_constants: Vec::new(),
-            },
-            used: Vec::new(),
-            stores: false,
-            stores_by_address: false,
-            stores_images: false,
-            threads: None,
-            replaced: false,
-            dxil: Mutex::new(None),
-        };
-        let before = kept();
-        t.store_dxil();
-        assert!(t.host.dxil.is_empty());
-        assert_eq!(
-            t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
-            Some(&[1u8, 2, 3, 4][..])
-        );
-        let after = kept();
-        assert_eq!(after[2], before[2] + 1);
-        assert_eq!(after[3], before[3] + 4);
-        // Shed round-trip accounting: taking the slot decrements exactly once.
-        let taken = t
-            .dxil
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap();
-        KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        KEPT[3].fetch_sub(taken.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(kept(), before);
+        // `KEPT` is process-global and sibling tests translate in
+        // parallel: retry the measure until a quiet window, still
+        // asserting exact accounting when one is found.
+        for _ in 0..50 {
+            let mut t = Translated {
+                host: luna_shader::emit::HostShader {
+                    stage: luna_shader::HwStage::Ps,
+                    dxil: vec![1, 2, 3, 4],
+                    user_data: Vec::new(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    direct_constants: Vec::new(),
+                },
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: Mutex::new(None),
+            };
+            let before = kept();
+            t.store_dxil();
+            assert!(t.host.dxil.is_empty());
+            assert_eq!(
+                t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+                Some(&[1u8, 2, 3, 4][..])
+            );
+            let after = kept();
+            // Shed round-trip accounting: taking the slot decrements exactly once.
+            let taken = t
+                .dxil
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap();
+            KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub(taken.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if after[2] == before[2] + 1 && after[3] == before[3] + 4 && kept() == before {
+                return;
+            }
+        }
+        panic!("dxil shed accounting never matched in 50 tries (parallel tests perturb KEPT)");
     }
 
     #[test]
