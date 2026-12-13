@@ -55,10 +55,8 @@ mod workers;
 
 pub(crate) use budget::{note_gameplay_frames, note_non_gameplay_window};
 pub(crate) use done::{ready, waiting};
-#[cfg(test)]
-pub(crate) use pending::key_of;
 pub(crate) use pending::{Pending, key_of_described};
-pub(crate) use pending::{evict_idle_to, heap_budget, track};
+pub(crate) use pending::{evict_idle_to, heap_budget};
 #[cfg(feature = "diagnostics")]
 pub(crate) use pending::{missing, note_dropped};
 pub use preconfig::configure_preload_threads;

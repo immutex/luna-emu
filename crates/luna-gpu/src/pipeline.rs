@@ -1288,7 +1288,6 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
-    make::track(&host);
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

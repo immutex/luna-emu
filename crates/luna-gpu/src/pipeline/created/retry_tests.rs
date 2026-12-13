@@ -28,8 +28,10 @@ impl Write for FailAfter {
 fn note_shader(noted: &Mutex<Option<Noted>>, shader: &Arc<Shader>) {
     let mut record = Record::new(false);
     record.shader(shader);
-    let key =
-        super::super::make::key_of(std::iter::once((shader.stage, shader.hash.as_str())), None);
+    let key = super::super::make::key_of_described(
+        std::iter::once((shader.stage, shader.hash.as_str())),
+        "",
+    );
     noted
         .lock()
         .unwrap()

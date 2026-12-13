@@ -2220,7 +2220,10 @@ mod seed_tests {
             let noted = Mutex::new(Some(Noted::default()));
             let mut record = Record::new(false);
             record.shader(&a);
-            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
+            let key = super::super::make::key_of_described(
+                std::iter::once((a.stage, a.hash.as_str())),
+                "",
+            );
             noted
                 .lock()
                 .unwrap()

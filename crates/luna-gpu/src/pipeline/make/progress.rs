@@ -108,7 +108,12 @@ pub(super) static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 pub(super) fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    let previous = WAITING
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
+            Some(waiting.saturating_sub(1))
+        })
+        .unwrap_or(0);
+    if previous == 1 {
         say_drained();
     }
 }

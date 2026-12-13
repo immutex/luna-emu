@@ -432,11 +432,6 @@ impl TranslationQueue {
             self.heap.push(TranslationItem { len, seq, shader });
         }
     }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn pop(&mut self) -> Option<Arc<Shader>> {
-        self.heap.pop().map(|item| item.shader)
-    }
 }
 
 pub(super) static TRANSLATION_QUEUE: Mutex<TranslationQueue> = Mutex::new(TranslationQueue::new());

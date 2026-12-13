@@ -31,7 +31,7 @@ pub(super) fn start_classified(p: &Arc<Pending>, priority: u8, resident: bool) -
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make_or_refuse();
             return true;
         }
         return false;
@@ -56,7 +56,7 @@ pub(super) fn queue_batch(items: Vec<(Arc<Pending>, bool)>) {
     if !workers() {
         for (p, _) in items {
             if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-                p.make();
+                p.make_or_refuse();
             }
         }
         return;
@@ -276,13 +276,6 @@ pub(super) fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
         .clamp(2, 24)
         .min(memory_cap(ram_gib))
         .max(default_workers_for(logical, ram_gib))
-}
-
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
 }
 
 /// Whether worker `index` leaves given the current phase:

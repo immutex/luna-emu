@@ -395,6 +395,15 @@ pub(super) fn listed() {
     let spawned = std::thread::Builder::new()
         .name("luna-pipelines-listed".into())
         .spawn(|| {
+            // Panic-safe release: a panic in the listing must still let
+            // the hold end, or the title sits at the menu forever.
+            struct ListedDone;
+            impl Drop for ListedDone {
+                fn drop(&mut self) {
+                    LISTED_QUEUED.store(true, Ordering::Relaxed);
+                }
+            }
+            let _done = ListedDone;
             let began = Instant::now();
             // Before any listed pipeline is queued: those it names are then
             // passed over undescribed (`Pending::make`).

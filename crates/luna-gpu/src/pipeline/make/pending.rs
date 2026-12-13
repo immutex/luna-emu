@@ -515,6 +515,7 @@ impl Pending {
         }
         *self.made.lock_or_poison() = arc;
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.translation_defers.store(0, Ordering::Relaxed);
     }
 
     /// Lets go the retained host pipeline if nothing else holds it (no
@@ -535,17 +536,34 @@ impl Pending {
                 _ => return None,
             }
         };
-        LIVE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+            Some(live.saturating_sub(bytes))
+        });
         self.generation.fetch_add(1, Ordering::AcqRel);
         // Reset for the next ask, mirroring `release_if_unasked`: without
         // it, `done` latched with `queue_state` at MAKING strands `ready`
         // on a permanent None (the next ask must requeue and remake).
+        // `done` clears inside the lock, before NOT_QUEUED is visible:
+        // storing it after the unlock could clobber a fresh remake's
+        // `done=true` that a new maker set in between.
         {
             let _queue = QUEUE.lock_or_poison();
+            self.done.store(false, Ordering::SeqCst);
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
-        self.done.store(false, Ordering::SeqCst);
+        notify_done();
         Some(bytes)
+    }
+
+    /// [`make`](Pending::make) with the worker loop's panic guard: a
+    /// panic anywhere in the make completes the pending as refused, so
+    /// a title thread waiting in `ready` wakes instead of hanging (or
+    /// the process aborting across the draw hook).
+    pub(super) fn make_or_refuse(&self) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make())).is_err() {
+            tracing::error!(pipeline = %self.key, "pipeline make panicked; completing it as refused so waiters wake");
+            self.finish_with(None);
+        }
     }
 
     pub(super) fn finish_with(&self, made: Option<HostPipeline>) {
@@ -621,17 +639,6 @@ pub(crate) fn key_of_described<'a>(
     }
     key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
-}
-
-/// What identifies a title pipeline across runs: its shaders, by stage and
-/// container hash, and all its graphics state holds.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn key_of<'a>(
-    shaders: impl Iterator<Item = (&'a str, &'a str)>,
-    graphics: Option<&GraphicsState>,
-) -> String {
-    let described = graphics.map(GraphicsState::describe);
-    key_of_described(shaders, described.as_deref().unwrap_or(""))
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its

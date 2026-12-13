@@ -20,16 +20,20 @@ use super::*;
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
 pub(super) fn waits_for_all() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
-        tracing::info!(
-            on,
-            "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
-             watchdog is fed)"
-        );
-        on
-    })
+    // Read live: the heartbeat lands at device creation, which can be
+    // after a first draw asked (caching the first read latched the
+    // bounded-wait policy on for the whole run).
+    let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+    if on {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
+                 watchdog is fed)"
+            );
+        }
+    }
+    on
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -136,6 +140,12 @@ pub(super) fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
+        // Lost-requeue guard: released/evicted back to NOT_QUEUED with
+        // no maker coming (the ask CAS raced the release) would sleep
+        // forever below — put it back at the head of the queue first.
+        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && !p.is_done() {
+            super::workers::start_classified(p, REQUESTED, p.is_resident_candidate());
+        }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
@@ -151,6 +161,9 @@ pub(super) fn wait_for(p: &Arc<Pending>, frame: u64) {
                     .wait_timeout(held, Duration::from_secs(1))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && !p.is_done() {
+                    super::workers::start_classified(p, REQUESTED, p.is_resident_candidate());
+                }
                 if started.elapsed() >= said {
                     said *= 2;
                     tracing::warn!(
@@ -406,9 +419,15 @@ pub(super) fn claim(p: &Pending) -> bool {
 /// ([`super::super::blobs::in_play`]).
 pub(super) fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::super::blobs::in_play(|| p.make());
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::super::blobs::in_play(|| p.make())
+    }));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    if made.is_err() {
+        tracing::error!(pipeline = %p.key, "pipeline make panicked; completing it as refused so waiters wake");
+        p.finish_with(None);
+    }
     finished();
 }
 

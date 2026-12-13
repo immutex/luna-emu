@@ -469,11 +469,6 @@ fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leav
             "{logical} {ram:?}"
         );
     }
-    // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-    assert!(!leaves(8, 9, false));
-    assert!(!leaves(9, 9, true));
-    assert!(leaves(9, 9, false));
-    assert!(leaves(11, 9, false));
 }
 
 #[test]
@@ -1999,7 +1994,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
 
     let mut tq = TranslationQueue::new();
     tq.push_batch(fed);
-    let order: Vec<String> = std::iter::from_fn(|| tq.pop())
+    let order: Vec<String> = std::iter::from_fn(|| tq.heap.pop().map(|i| i.shader))
         .map(|s| s.hash.clone())
         .collect();
     assert_eq!(order, ["big-a", "big-b", "mid", "small"]);
