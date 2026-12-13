@@ -88,39 +88,74 @@ pub(crate) enum Place {
 
 const PLACES: usize = 30;
 
-const NAMES: [&str; PLACES] = [
-    "lock",
-    "plan",
-    "blocked",
-    "sweep",
-    "begin",
-    "ask_once",
-    "steps",
-    "preludes",
-    "flush",
-    "snapshots",
-    "heapfeed_send",
-    "small_send",
-    "readback_send",
-    "mips_send",
-    "tex_take",
-    "tex_drain",
-    "sparse_send",
-    "card_before",
-    "execute",
-    "after",
-    "sync",
-    "queue",
-    "join",
-    "most",
-    "land",
-    "release",
-    "present",
-    "signal",
-    "wait",
-    "frame_wait",
+/// Every `Place`, in discriminant order (index = `place as usize`).
+const ALL: [Place; PLACES] = [
+    Place::Lock,
+    Place::Plan,
+    Place::Blocked,
+    Place::Sweep,
+    Place::Begin,
+    Place::AskOnce,
+    Place::Steps,
+    Place::Preludes,
+    Place::Flush,
+    Place::Snapshots,
+    Place::HeapFeedSend,
+    Place::SmallSend,
+    Place::ReadbackSend,
+    Place::MipsSend,
+    Place::TexTake,
+    Place::TexDrain,
+    Place::SparseSend,
+    Place::CardBefore,
+    Place::Execute,
+    Place::After,
+    Place::Sync,
+    Place::Queue,
+    Place::Join,
+    Place::Most,
+    Place::Land,
+    Place::Release,
+    Place::Present,
+    Place::Signal,
+    Place::Wait,
+    Place::FrameWait,
 ];
 
+fn name(place: Place) -> &'static str {
+    match place {
+        Place::Lock => "lock",
+        Place::Plan => "plan",
+        Place::Blocked => "blocked",
+        Place::Sweep => "sweep",
+        Place::Begin => "begin",
+        Place::AskOnce => "ask_once",
+        Place::Steps => "steps",
+        Place::Preludes => "preludes",
+        Place::Flush => "flush",
+        Place::Snapshots => "snapshots",
+        Place::HeapFeedSend => "heapfeed_send",
+        Place::SmallSend => "small_send",
+        Place::ReadbackSend => "readback_send",
+        Place::MipsSend => "mips_send",
+        Place::TexTake => "tex_take",
+        Place::TexDrain => "tex_drain",
+        Place::SparseSend => "sparse_send",
+        Place::CardBefore => "card_before",
+        Place::Execute => "execute",
+        Place::After => "after",
+        Place::Sync => "sync",
+        Place::Queue => "queue",
+        Place::Join => "join",
+        Place::Most => "most",
+        Place::Land => "land",
+        Place::Release => "release",
+        Place::Present => "present",
+        Place::Signal => "signal",
+        Place::Wait => "wait",
+        Place::FrameWait => "frame_wait",
+    }
+}
 static STAGE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static STAGE_CALLS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
@@ -187,12 +222,13 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let mut rows: Vec<(f64, f64, &'static str)> = Vec::new();
-    for i in 0..PLACES {
+    for &place in &ALL {
+        let i = place as usize;
         let us = STAGE_US[i].swap(0, Ordering::Relaxed);
         let calls = STAGE_CALLS[i].swap(0, Ordering::Relaxed);
         let ms = us as f64 / (frames * 1000.0);
         if ms >= 0.005 {
-            rows.push((ms, calls as f64 / frames, NAMES[i]));
+            rows.push((ms, calls as f64 / frames, name(place)));
         }
     }
     let [fg_calls, fg_close] = PRESENT_CALLS
@@ -452,5 +488,27 @@ mod tests {
         assert!(!close_present(t, t + std::time::Duration::from_millis(17)));
         // Out of order (two threads): not counted as apart.
         assert!(close_present(t + std::time::Duration::from_millis(5), t));
+    }
+
+    #[test]
+    fn every_place_is_named_once_in_discriminant_order() {
+        assert_eq!(ALL.len(), PLACES);
+        let mut seen = [false; PLACES];
+        let mut previous: Option<usize> = None;
+        let mut names: Vec<&str> = Vec::new();
+        for &place in &ALL {
+            let at = place as usize;
+            assert!(!seen[at], "duplicate place {at}");
+            seen[at] = true;
+            if let Some(prev) = previous {
+                assert!(at > prev, "ALL out of discriminant order");
+            }
+            previous = Some(at);
+            names.push(name(place));
+        }
+        assert!(seen.iter().all(|&s| s), "ALL is not a permutation of Place");
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), PLACES, "place names must be distinct");
     }
 }

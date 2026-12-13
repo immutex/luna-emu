@@ -271,35 +271,52 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
-        COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new()
-            .name("larp-stall".into())
-            .spawn(|| {
-                let mut frame = crate::frame::current();
-                let mut since = std::time::Instant::now();
-                // Said at the time, and once more at three times it (what
-                // moved between the two tells a slow wait from a stuck one).
-                let mut said = 0;
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    COARSE.store(now_ms(), Relaxed);
-                    crate::host::tick();
-                    let now = crate::frame::current();
-                    if now != frame {
-                        (frame, since, said) = (now, std::time::Instant::now(), 0);
-                        continue;
-                    }
-                    let s = since.elapsed().as_secs();
-                    if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                        said += 1;
-                        say(&format!("no frame begun for {s} s (frame {frame})"));
-                        if said == 2 {
-                            stacks("still no frame");
+        start_watcher(|| {
+            std::thread::Builder::new()
+                .name("larp-stall".into())
+                .spawn(|| {
+                    let mut frame = crate::frame::current();
+                    let mut since = std::time::Instant::now();
+                    // Said at the time, and once more at three times it (what
+                    // moved between the two tells a slow wait from a stuck one).
+                    let mut said = 0;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        COARSE.store(now_ms(), Relaxed);
+                        crate::host::tick();
+                        let now = crate::frame::current();
+                        if now != frame {
+                            (frame, since, said) = (now, std::time::Instant::now(), 0);
+                            continue;
+                        }
+                        let s = since.elapsed().as_secs();
+                        if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                            said += 1;
+                            say(&format!("no frame begun for {s} s (frame {frame})"));
+                            if said == 2 {
+                                stacks("still no frame");
+                            }
                         }
                     }
-                }
-            });
+                })
+        });
     });
+}
+
+/// Runs `spawn` and, only on success, leaves `COARSE` ticking from the new
+/// watcher (a frozen `COARSE` would poison every since-stamp). On failure
+/// `COARSE` stays 0 and [`coarse`] falls back to the live clock.
+fn start_watcher(spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>) -> bool {
+    match spawn() {
+        Ok(_handle) => {
+            COARSE.store(now_ms(), Relaxed);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "stall: no thread to watch for stalls");
+            false
+        }
+    }
 }
 
 /// What prints every thread's stack (`luna_loader::dump_stacks`,
@@ -428,7 +445,7 @@ pub(crate) fn say(why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::{parse_stall_s, start_watcher};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -438,5 +455,20 @@ mod tests {
         assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
+
+    #[test]
+    fn watcher_reports_spawn_failure_without_touching_coarse() {
+        assert!(!start_watcher(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "no thread",
+            ))
+        }));
+    }
+
+    #[test]
+    fn watcher_reports_spawn_success() {
+        assert!(start_watcher(|| std::thread::Builder::new().spawn(|| {})));
     }
 }

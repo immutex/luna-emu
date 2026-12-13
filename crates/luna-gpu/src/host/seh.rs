@@ -319,48 +319,6 @@ fn wait_card_bounded(
     CardWaitOutcome::LongWait
 }
 
-/// The rest of a wait for the card that already took long, in 1 s slices
-/// (60 s per round, said each round); a removed host device ends the run
-/// here. With vkd3d-proton's fault report or breadcrumbs on
-/// (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's fences stay
-/// where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-/// Called from `host/submit.rs`'s diagnostics path today; its release
-/// submission wait is `INFINITE` there still (out of this lane's files:
-/// the bounded replacement is `wait_card` above).
-#[allow(dead_code)]
-pub(super) fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        match wait_card_bounded(
-            60,
-            |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
-            || {
-                host_if_initialized()
-                    .is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
-            },
-        ) {
-            CardWaitOutcome::Signaled => return,
-            CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!(
-                    "host GPU device removed while {what} waited for the card"
-                ));
-            }
-            CardWaitOutcome::WaitFailed(code) => {
-                #[cfg(feature = "diagnostics")]
-                unfinished_flights();
-                fail(format_args!(
-                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
-                ));
-            }
-            CardWaitOutcome::LongWait => {
-                #[cfg(feature = "diagnostics")]
-                unfinished_flights();
-                tracing::warn!(what, "card wait: still not ended after another 60 s");
-            }
-        }
-    }
-}
-
 /// Waits for `event`, which the card sets at a fence value. Polls in
 /// 1-second slices in every build so a removed device is found promptly
 /// and no wait is `INFINITE` (#3372); a wait of more than 10 s is said

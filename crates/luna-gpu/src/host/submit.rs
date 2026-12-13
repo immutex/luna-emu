@@ -1575,7 +1575,7 @@ impl Host {
                                     );
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            wait_card(self.event, "a host submission");
                             tracing::warn!(
                                 ms = started.elapsed().as_millis(),
                                 submission = this_submission,

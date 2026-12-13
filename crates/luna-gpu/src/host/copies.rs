@@ -67,6 +67,18 @@ pub(super) static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] =
 pub(super) static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
 pub(super) const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
+
+/// Flushes one copy list's local counts into [`COPY_COUNTS`] and marks the
+/// copy fence unsignalled behind it.
+pub(super) fn flush_copy_counts(local: [u64; 2 * COPY_CLASSES]) {
+    for (idx, val) in local.into_iter().enumerate() {
+        if val != 0 {
+            COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+        }
+    }
+    COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+}
 pub(super) const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
 /// What a copy on the copy queue carries (for the counts only).

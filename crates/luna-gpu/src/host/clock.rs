@@ -116,6 +116,15 @@ fn push_trail(text: TrailText) {
 pub(super) static SUBMITTING: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+fn phase_name(phase: u64) -> &'static str {
+    match phase {
+        0 => "between submissions",
+        1 => "preparing a submission",
+        2 => "waiting for the card to run a submission",
+        _ => "copying back what a submission wrote",
+    }
+}
+
 pub(super) fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
@@ -125,12 +134,7 @@ pub(super) fn submitting(phase: u64, lists: usize) {
 /// What the submitting thread is doing now and for how long (the stall
 /// observer's report, `crate::stall::say`).
 pub(crate) fn submitting_now() -> String {
-    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions",
-        1 => "preparing a submission",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote",
-    };
+    let phase = phase_name(SUBMITTING[0].load(Ordering::Relaxed));
     format!(
         "the submitting thread is {phase} (of {} lists) for {:.1} ms",
         SUBMITTING[1].load(Ordering::Relaxed),
@@ -156,12 +160,7 @@ pub(crate) fn removal_context() -> String {
         (_, 0) => " (nothing of ours was running on the card)".to_owned(),
         (_, n) => format!(" ({n} submissions started and not finished)"),
     };
-    let phase = match phase {
-        0 => "between submissions",
-        1 => "preparing a submission",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote",
-    };
+    let phase = phase_name(phase);
     let mut text = format!(
         "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),

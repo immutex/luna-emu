@@ -187,54 +187,13 @@ fn set_event(event: usize) {
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
 
-type WakeAddress = unsafe extern "system" fn(*const c_void);
-type WaitAddress = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
-
-struct AddressWait {
-    wake: Option<WakeAddress>,
-    wait: Option<WaitAddress>,
-}
-
-fn address_wait() -> &'static AddressWait {
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, GetProcAddress, LoadLibraryW,
-    };
-
-    static API: OnceLock<AddressWait> = OnceLock::new();
-    API.get_or_init(|| {
-        let name = windows::core::w!("api-ms-win-core-synch-l1-2-0.dll");
-        // SAFETY: NUL-terminated library and procedure names. A loaded
-        // API set remains available for the life of the process.
-        unsafe {
-            let mut module = GetModuleHandleW(name.as_ptr());
-            if module.is_null() {
-                module = LoadLibraryW(name.as_ptr());
-            }
-            if module.is_null() {
-                return AddressWait {
-                    wake: None,
-                    wait: None,
-                };
-            }
-            type Procedure = unsafe extern "system" fn() -> isize;
-            AddressWait {
-                wake: GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast())
-                    .map(|proc| std::mem::transmute::<Procedure, WakeAddress>(proc)),
-                wait: GetProcAddress(module, c"WaitOnAddress".as_ptr().cast())
-                    .map(|proc| std::mem::transmute::<Procedure, WaitAddress>(proc)),
-            }
-        }
-    })
-}
-
 pub(crate) fn wake_address(addr: *const c_void) {
-    if let Some(wake) = address_wait().wake {
-        // SAFETY: the live address is a key for waking blocked threads.
-        unsafe { wake(addr) };
-    }
+    // SAFETY: `addr` is the live `&fence.value` of the fence being set
+    // (`set_inner`); waking its address waiters is the API's purpose.
+    unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(addr) };
 }
 
-/// Wait for a value change, or the timeout if address waits are unavailable.
+/// Wait for a value change, or the timeout.
 ///
 /// # Safety
 ///
@@ -247,12 +206,11 @@ pub unsafe fn wait_on_address(
     size: usize,
     timeout_ms: u32,
 ) -> bool {
-    if let Some(wait) = address_wait().wait {
-        // SAFETY: the caller passes live equally sized values.
-        unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
-        false
+    // SAFETY: the caller upholds the documented contract (live, aligned,
+    // `size`-byte address/compare for the call's duration). `u32::MAX`
+    // (INFINITE) is honored by the API itself.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(addr, cmp, size, timeout_ms) != 0
     }
 }
 
@@ -493,6 +451,7 @@ fn set_inner(this: This, value: u64, monotonic: bool) {
     let mut inline_len = 0usize;
     let mut overflow: Vec<(usize, usize)> = Vec::new();
     let effective: u64;
+    let changed_value: bool;
     {
         let mut waiters = Some(fence.waiters.lock_or_poison());
         #[cfg(test)]
@@ -518,7 +477,16 @@ fn set_inner(this: This, value: u64, monotonic: bool) {
             fence.value.store(value, Ordering::Release);
             value
         };
-        wake_address((&raw const fence.value).cast());
+        // A no-op set (effective == prev, monotonic or literal) changed no
+        // sleeper's condition: address/null-event sleepers recheck-false and
+        // a `framewaits` pending at/below `effective` was already consumed
+        // when `prev` was reached (a late Signal lingers to the next real
+        // advance; diagnostics-only skew, bounded by framewaits' self-clear).
+        // Rewinds (`effective != prev`) still wake, as before.
+        changed_value = effective != prev;
+        if changed_value {
+            wake_address((&raw const fence.value).cast());
+        }
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {
@@ -560,8 +528,10 @@ fn set_inner(this: This, value: u64, monotonic: bool) {
     // Wake blocking null-event waiters and run post-signal hooks strictly after
     // `with_signal_guard` and `waiters` have both been released so no lock is
     // acquired while pinned.
-    fence.changed.notify_all();
-    crate::framewaits::reached(this as usize, effective);
+    if changed_value {
+        fence.changed.notify_all();
+        crate::framewaits::reached(this as usize, effective);
+    }
     #[cfg(feature = "diagnostics")]
     for &(_, original) in inline[..inline_len].iter().chain(overflow.iter()) {
         crate::copystat::fence_set(original);
@@ -1087,6 +1057,60 @@ mod tests {
         unsafe {
             CloseHandle(ev);
         }
+    }
+
+    #[test]
+    fn monotonic_noop_keeps_blocked_waiter_blocked_then_real_advance_wakes() {
+        let f = Arc::new(TestFence::new(6));
+        let waiter = Waiter::spawn(&f, 8);
+        f.wait_until_blocked(1);
+        set_monotonic(f.ptr(), 5);
+        set_monotonic(f.ptr(), 5);
+        Waiter::short_while();
+        waiter.assert_blocked();
+        assert_eq!(completed(f.ptr()), 6);
+        set_monotonic(f.ptr(), 8);
+        waiter.assert_returns_ok();
+    }
+
+    #[test]
+    fn address_wait_times_out_on_the_unchanged_value() {
+        let value = std::sync::atomic::AtomicU64::new(0);
+        let cmp = 0u64;
+        // SAFETY: both live for the call; `size` is the width of `value`.
+        let woken = unsafe {
+            wait_on_address(
+                (&raw const value).cast(),
+                (&raw const cmp).cast(),
+                std::mem::size_of::<u64>(),
+                25,
+            )
+        };
+        assert!(!woken);
+    }
+
+    #[test]
+    fn address_wait_returns_true_when_woken_after_a_change() {
+        let value = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let addr = std::sync::Arc::as_ptr(&value) as usize;
+        let cmp = 0u64;
+        let (send, returned) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: `value` outlives the wait (the test joins by recv).
+            let woken = unsafe {
+                wait_on_address(
+                    addr as *const c_void,
+                    (&raw const cmp).cast(),
+                    std::mem::size_of::<u64>(),
+                    5_000,
+                )
+            };
+            let _ = send.send(woken);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        value.store(1, Ordering::Release);
+        wake_address((&raw const *value).cast());
+        assert!(returned.recv_timeout(HANG_GUARD).unwrap());
     }
 
     #[test]

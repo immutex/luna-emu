@@ -196,13 +196,7 @@ impl Host {
                     ));
                 }
                 keep_copy(number, (lease, list));
-                for (idx, val) in local.into_iter().enumerate() {
-                    if val != 0 {
-                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                    }
-                }
-                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                flush_copy_counts(local);
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -229,13 +223,7 @@ impl Host {
                 ));
             }
             keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
-                if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                }
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            flush_copy_counts(local);
         }
     }
 
@@ -565,6 +553,11 @@ impl Host {
             }
             None => 0,
         };
+        // Peek first: with no card work yet, returning must not consume the
+        // dirty ranges or copies below (CARD_WORK is set once, never cleared).
+        if CARD_WORK.lock_or_poison().is_none() {
+            return None;
+        }
         let mut dirty = crate::shadow::card_dirty(sent_as);
         // The submission's copies between host copies ([`copy_late`],
         // [`refresh_late`]).
@@ -1700,7 +1693,7 @@ impl Host {
         let mut total = 0u64;
         for (i, r) in plan.ranges.iter().enumerate() {
             for p in 0..r.span.pieces {
-                if r.compared && differs[(r.at + p) as usize] == 0 {
+                if r.compared && differs.get((r.at + p) as usize).is_some_and(|&d| d == 0) {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);

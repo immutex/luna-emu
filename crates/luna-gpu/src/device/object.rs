@@ -260,7 +260,7 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 /// The names the title gave its objects, by object, while host objects are
 /// named (`crate::host::names_on`): each is taken by the naming of the
 /// object's host copy ([`title_name`]) or cleared when the object is released.
-static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> =
+static NAMED: std::sync::Mutex<Option<crate::host::FastMap<usize, String>>> =
     std::sync::Mutex::new(None);
 static NAMED_LEN: AtomicUsize = AtomicUsize::new(0);
 
