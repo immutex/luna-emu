@@ -48,29 +48,8 @@ impl Module {
         // when it has no `extractvalue(..., 4)` (residency/OOB status) or
         // non-extract use, because OOB status can differ across widths.
         let raw_load_unsafe_narrow: Vec<bool> = if has_raw_load {
-            let mut flags = vec![false; self.insts.len()];
-            for blk in &self.blocks {
-                for &u in blk.phis.iter().chain(&blk.body) {
-                    match &self.insts[u as usize].op {
-                        Op::Extract(V::Inst(src), lane) => {
-                            if *lane >= 4 {
-                                flags[*src as usize] = true;
-                            }
-                        }
-                        op => {
-                            for_each_operand(op, |v| {
-                                if let V::Inst(src) = v {
-                                    flags[src as usize] = true;
-                                }
-                            });
-                        }
-                    }
-                }
-                if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
-                    flags[src as usize] = true;
-                }
-            }
-            flags
+            let scan = self.raw_use_scan();
+            (0..self.insts.len()).map(|i| scan.unsafe_narrow(i)).collect()
         } else {
             Vec::new()
         };
@@ -812,20 +791,13 @@ impl Module {
                 .collect();
 
             if !phi_trampolines.is_empty() {
-                let (rpo, preds, idom) = self.analyze();
-                let dominates = |a: usize, mut b: usize| loop {
-                    if a == b {
-                        return true;
-                    }
-                    if b == 0 || idom[b] == usize::MAX {
-                        return false;
-                    }
-                    b = idom[b];
-                };
+                // Fresh: the trampolines above rewired blocks since `tree`.
+                let tree = self.dominator_tree();
+                let (rpo, preds, idom) = (&tree.order, &tree.preds, &tree.idom);
                 let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
-                for &h in &rpo {
+                for &h in rpo {
                     for &u in &preds[h] {
-                        if dominates(h, u) {
+                        if dominates(idom, h, u) {
                             latches[h].push(u);
                         }
                     }
@@ -836,7 +808,7 @@ impl Module {
                 let mut exits_loop = |p: usize, t: usize| -> bool {
                     let mut h = p;
                     loop {
-                        if dominates(h, t) {
+                        if dominates(idom, h, t) {
                             return false;
                         }
                         if !latches[h].is_empty() {
@@ -904,7 +876,7 @@ impl Module {
                     if already_in_phi {
                         continue;
                     }
-                    if dominates(t, p) || exits_loop(p, t) {
+                    if dominates(idom, t, p) || exits_loop(p, t) {
                         continue;
                     }
                     self.blocks[p].term = Some(new_term);

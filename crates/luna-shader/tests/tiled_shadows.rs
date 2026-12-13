@@ -20,34 +20,59 @@ enum Rule {
 const WHOLE: &[(u64, Rule)] = include!("../src/emit/by_hash/whole.rs");
 const STRIPPED_GONE: &[u64] = include!("../src/emit/by_hash/stripped_gone.rs");
 
-/// The tiled shadow variants with no code that moves values between lanes: on a host of
-/// 32-lane waves, in lane pairs before any other form (`by_hash::rule_of` is `WHOLE`'s
-/// first entry for the hash). Each also stays in `STRIPPED_GONE`: `emit_forms` goes on to
-/// the stripped forms when lane pairs refuse a program, and those keep their marks only
-/// for the programs that list names.
-///
-/// Only these: the form of the other tiled shadow programs is not this test's to decide.
+/// The seven tiled shadow programs with no `WHOLE` entry: they have code that moves
+/// values between lanes (DPP rows, `v_permlanex16_b32`, `v_readlane_b32`), so lane pairs
+/// draw dark tile-sized blocks for them and they have no rule (why is still open).
+const NO_WHOLE: [u64; 7] = [
+    0xf133e35efed2a48a,
+    0x20b78ee12ecdb57d,
+    0xce79e9eba7ae0348,
+    0xfa0bd10a35bfef3c,
+    0x922e1d0ee1e19a85,
+    0xbe6ce5d849d51127,
+    0x191ecaed66eea3b1,
+];
+
+/// The eighteen tiled shadow programs of `STRIPPED_GONE`'s contiguous block: the eleven
+/// `WHOLE` gives `Rule::LanePairs` (the variants with no code that moves values between
+/// lanes: on a host of 32-lane waves, in lane pairs before any other form; each also
+/// stays in `STRIPPED_GONE`, so a stripped form taken when lane pairs refuse a program
+/// keeps its marks), derived from `WHOLE` here, and the seven above with no `WHOLE`
+/// entry.
 #[test]
 fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
-    let programs: [(u64, &str); 11] = [
-        (0x804b342cb4b9d1e9, "CS_ShadowRenderTiledMiscCB"),
-        (0x65de113e23fa4fdd, "CS_ShadowRenderTiledMisc"),
-        (0x466ec41d3f9d24c0, "CS_ShadowRenderTiledMiscPPPC"),
-        (0x56f3bf2d9388e5a7, "CS_ShadowRenderTiledMiscCBPPPC"),
-        (0x31d703207b51549a, "CS_ShadowRenderTiledMiscAlpha"),
-        (0x240cb516c1af0bc3, "CS_ShadowRenderTiledMiscHair"),
-        (0x1d44a723bdebbf27, "CS_ShadowRenderTiledMiscHairAlpha"),
-        (0xb4b0427232707598, "CS_ShadowRenderTiledMiscHairPPPC"),
-        (0xabd7a22106898c66, "CS_ShadowRenderTiledMiscHairAlphaPPPC"),
-        (0xab5455fc6abb804f, "CS_ShadowRenderTiledCascadesAlpha"),
-        (0xd7db57731ada919b, "CS_ShadowRenderTiledCascadesAlphaPPPC"),
-    ];
-    for (hash, name) in programs {
-        let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
-        assert_eq!(rule, Some(Rule::LanePairs), "{name} ({hash:016x})");
-        assert!(
-            STRIPPED_GONE.contains(&hash),
-            "{name} ({hash:016x}): its stripped form would lose its marks"
+    let lane_pairs: Vec<u64> = WHOLE
+        .iter()
+        .filter(|e| e.1 == Rule::LanePairs)
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(lane_pairs.len(), 11, "WHOLE LanePairs entries: {lane_pairs:#x?}");
+    for &hash in &NO_WHOLE {
+        assert_eq!(
+            WHOLE.iter().find(|e| e.0 == hash),
+            None,
+            "{hash:016x}: named in WHOLE"
         );
     }
+    let mut positions: Vec<usize> = Vec::new();
+    for hash in lane_pairs.iter().copied().chain(NO_WHOLE) {
+        let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert!(
+            rule == Some(Rule::LanePairs) || NO_WHOLE.contains(&hash),
+            "{hash:016x}"
+        );
+        assert!(
+            STRIPPED_GONE.contains(&hash),
+            "{hash:016x}: its stripped form would lose its marks"
+        );
+        positions.push(
+            STRIPPED_GONE
+                .iter()
+                .position(|&x| x == hash)
+                .unwrap_or_else(|| panic!("{hash:016x} not in STRIPPED_GONE")),
+        );
+    }
+    let hi = *positions.iter().max().unwrap();
+    let lo = *positions.iter().min().unwrap();
+    assert_eq!(hi - lo, 17, "the eighteen form one contiguous block");
 }

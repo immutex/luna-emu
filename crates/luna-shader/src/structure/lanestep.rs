@@ -213,7 +213,6 @@ impl<'a> super::Lanes<'a> {
             changed_at[entry] = stamp;
         }
         let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
-        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -227,10 +226,7 @@ impl<'a> super::Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
-                            forget_memo.clear();
-                            self.b.forget(e, i, &mut forget_memo)
-                        });
+                        e = *forget_cache.entry((e, i)).or_insert_with(|| self.b.forget(e, i));
                     }
                     c = self.b.or(c, e);
                 }

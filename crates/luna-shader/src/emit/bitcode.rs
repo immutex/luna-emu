@@ -1057,10 +1057,10 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
-        let analysis = self.analyze();
+        let analysis = self.dominators();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
-            let analysis = self.analyze();
+            let analysis = self.dominators();
             self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
         } else {
             self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
@@ -1074,24 +1074,15 @@ impl Module {
     /// with such a block. Returns whether any latch was split.
     fn split_shared_latches(&mut self, rpo: &[usize], idom: &[usize]) -> bool {
         let mut changed = false;
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
         for &u in rpo {
             let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else {
                 continue;
             };
-            if t == f || !dominates(t, u) || !dominates(f, u) {
+            if t == f || !opt::dominates(idom, t, u) || !opt::dominates(idom, f, u) {
                 continue;
             }
             // The outer header dominates the inner one.
-            let outer_is_t = dominates(t, f);
+            let outer_is_t = opt::dominates(idom, t, f);
             let outer = if outer_is_t { t } else { f };
             let latch = self.new_block();
             self.terminate(latch, Term::Br(outer));
@@ -1118,20 +1109,11 @@ impl Module {
     /// on compute programs with such a header (the title's
     /// irradiance cache shading).
     fn unify_latches(&mut self, rpo: &[usize], preds: &[Vec<usize>], idom: &[usize]) {
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
         for &h in rpo {
             let mut back: Vec<usize> = preds[h]
                 .iter()
                 .copied()
-                .filter(|&u| dominates(h, u))
+                .filter(|&u| opt::dominates(idom, h, u))
                 .collect();
             back.sort_unstable();
             back.dedup();
@@ -1171,75 +1153,11 @@ impl Module {
         }
     }
 
-    /// Reverse postorder from the entry, predecessors, immediate dominators
-    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
-        let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let rpo = post;
-        let mut order = vec![usize::MAX; n];
-        for (i, &b) in rpo.iter().enumerate() {
-            order[b] = i;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &rpo {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new = usize::MAX;
-                for &p in &preds[b] {
-                    if idom[p] == usize::MAX {
-                        continue;
-                    }
-                    new = if new == usize::MAX {
-                        p
-                    } else {
-                        let (mut x, mut y) = (p, new);
-                        while x != y {
-                            while order[x] > order[y] {
-                                x = idom[x];
-                            }
-                            while order[y] > order[x] {
-                                y = idom[y];
-                            }
-                        }
-                        x
-                    };
-                }
-                if new != idom[b] {
-                    idom[b] = new;
-                    changed = true;
-                }
-            }
-        }
-        (rpo, preds, idom)
+    /// Reverse postorder from the entry, predecessors, immediate dominators:
+    /// [cooper_idoms] over this module's blocks.
+    fn dominators(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let succs: Vec<Succs> = self.blocks.iter().map(|b| successors(b.term)).collect();
+        cooper_idoms(&succs, 0)
     }
 
     /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
@@ -1789,27 +1707,8 @@ impl Module {
         // Blocks are laid out in reverse postorder, so every block follows
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
+        let post = self.dominators().0;
         let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in post.iter().enumerate() {
             pos[b] = n as u64;
@@ -2059,6 +1958,90 @@ impl std::ops::Deref for Succs {
     }
 }
 
+impl AsRef<[usize]> for Succs {
+    fn as_ref(&self) -> &[usize] {
+        &self.to[..self.len]
+    }
+}
+
+/// Reverse postorder from `root`, predecessors, immediate dominators
+/// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+/// The one dominator computation of this module, over any successor lists
+/// (`Succs` for a module's blocks, a reversed graph's lists in `pairs`).
+pub(crate) fn cooper_idoms<S: AsRef<[usize]>>(
+    succs: &[S],
+    root: usize,
+) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+    let n = succs.len();
+    let mut preds = vec![Vec::new(); n];
+    let mut idom = vec![usize::MAX; n];
+    if root >= n {
+        return (Vec::new(), preds, idom);
+    }
+    let mut seen = vec![false; n];
+    let mut post = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    seen[root] = true;
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        top.1 += 1;
+        match succs[b].as_ref().get(k) {
+            Some(&s) if !seen[s] => {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+            Some(_) => {}
+            None => {
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    let rpo = post;
+    let mut order = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        order[b] = i;
+    }
+    for &b in &rpo {
+        for &s in succs[b].as_ref() {
+            preds[s].push(b);
+        }
+    }
+    idom[root] = root;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    p
+                } else {
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while order[x] > order[y] {
+                            x = idom[x];
+                        }
+                        while order[y] > order[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    (rpo, preds, idom)
+}
+
 fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
@@ -2191,141 +2174,9 @@ impl Writer {
     }
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod mesh_test_helpers;
 
-    #[test]
-    fn writer_record_bytes_and_finish_match_reference() {
-        let payloads: &[(&[u64], &[u8])] = &[
-            (&[], b""),
-            (&[], b"dxil-ms-dx"),
-            (&[0], b"dbg"),
-            (&[42, 999], b"dx.op.rawBufferLoad.i32"),
-            (
-                &[],
-                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        ];
-        for &(prefix, bytes) in payloads {
-            let mut w_new = Writer::with_capacity(16);
-            w_new.enter(MODULE_BLOCK, 3);
-            w_new.record_bytes(6, prefix, bytes);
-            w_new.exit();
-            let got = w_new.finish();
-
-            let mut w_ref = Writer::default();
-            w_ref.enter(MODULE_BLOCK, 3);
-            let mut ops = prefix.to_vec();
-            ops.extend(bytes.iter().map(|&b| u64::from(b)));
-            w_ref.record(6, &ops);
-            w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
-        }
-    }
-
-    #[test]
-    fn primitive_type_cache_preserves_insertion_order_and_single_latches() {
-        let mut m = Module::default();
-        let f = m.float();
-        let i32t = m.int(32);
-        let i1t = m.int(1);
-        let i8t = m.int(8);
-        let void = m.void();
-        assert_eq!(
-            m.types,
-            vec![
-                TypeDef::Float,
-                TypeDef::Int(32),
-                TypeDef::Int(1),
-                TypeDef::Int(8),
-                TypeDef::Void
-            ]
-        );
-        assert_eq!(m.float(), f);
-        assert_eq!(m.int(32), i32t);
-        assert_eq!(m.int(1), i1t);
-        assert_eq!(m.int(8), i8t);
-        assert_eq!(m.void(), void);
-
-        // Nested loop with shared latch (triggers split_shared_latches + unify_latches).
-        let fty = m.func_ty(void, vec![]);
-        m.ptr(fty);
-        let _main = m.function("main", fty, None, true);
-        let entry = m.new_block();
-        let outer = m.new_block();
-        let inner = m.new_block();
-        let latch = m.new_block();
-        let exit = m.new_block();
-        let zero = m.i32(0);
-        let one = m.i32(1);
-        let p_outer = m.phi(outer, i32t);
-        let p_inner = m.phi(inner, i32t);
-        let next = m.bin(latch, Bin::Add, p_inner, one);
-        let c1 = m.cmp(latch, pred::IULT, next, one);
-        let c2 = m.cmp(outer, pred::EQ, p_outer, zero);
-        m.terminate(entry, Term::Br(outer));
-        m.terminate(outer, Term::CondBr(c2, inner, exit));
-        m.terminate(inner, Term::Br(latch));
-        m.terminate(latch, Term::CondBr(c1, inner, outer));
-        m.terminate(exit, Term::Ret);
-        m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
-        m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
-
-        m.single_latches();
-        let bytes = m.write();
-        assert!(bytes.starts_with(b"BC\xC0\xDE"));
-    }
-
-    #[test]
-    fn mod4_mask_tracks_even_and_zero_mod4_expressions() {
-        use std::collections::HashSet;
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let b = m.new_block();
-        let unk = m.phi(b, i32t);
-        let shift = m.phi(b, i32t);
-        let zero_mod4: HashSet<V> = [shift].into_iter().collect();
-
-        let k1 = m.i32(1);
-        let k2 = m.i32(2);
-        let k3 = m.i32(3);
-        let k4 = m.i32(4);
-
-        assert_eq!(m.mod4_mask(k3, &zero_mod4), 1 << 3);
-        assert_eq!(m.mod4_mask(shift, &zero_mod4), 0b0001);
-        assert_eq!(m.mod4_mask(unk, &zero_mod4), 0b1111);
-
-        // `(unk << 1) + 4 + shift` is always even (0 or 2 mod 4, never 3 mod 4).
-        let sh1 = m.bin(b, Bin::Shl, unk, k1);
-        assert_eq!(m.mod4_mask(sh1, &zero_mod4), 0b0101);
-        let plus4 = m.bin(b, Bin::Add, sh1, k4);
-        let biased = m.bin(b, Bin::Add, plus4, shift);
-        assert_eq!(m.mod4_mask(biased, &zero_mod4), 0b0101);
-        assert_eq!(m.mod4_mask(biased, &zero_mod4) & (1 << 3), 0);
-
-        // `select(cond, plus4, biased)` stays even.
-        let cond = m.cmp(b, pred::IULT, biased, shift);
-        let sel = m.select(b, cond, plus4, biased);
-        assert_eq!(m.mod4_mask(sel, &zero_mod4), 0b0101);
-
-        // `(unk << 1) | 1` can be 1 or 3 mod 4 (must keep straddle load).
-        let odd = m.bin(b, Bin::Or, sh1, k1);
-        assert_eq!(m.mod4_mask(odd, &zero_mod4), 0b1010);
-        assert_ne!(m.mod4_mask(odd, &zero_mod4) & (1 << 3), 0);
-
-        // `unk << (1 & 31)` (unfolded shift-mask before opt.rs) still proves even.
-        let k31 = m.i32(31);
-        let masked1 = m.bin(b, Bin::And, k1, k31);
-        let sh1_masked = m.bin(b, Bin::Shl, unk, masked1);
-        assert_eq!(m.mod4_mask(sh1_masked, &zero_mod4), 0b0101);
-
-        // `unk << 2` and `unk * 2`
-        let sh2 = m.bin(b, Bin::Shl, unk, k2);
-        assert_eq!(m.mod4_mask(sh2, &zero_mod4), 0b0001);
-        let mul2 = m.bin(b, Bin::Mul, unk, k2);
-        assert_eq!(m.mod4_mask(mul2, &zero_mod4), 0b0101);
-    }
-}
+#[cfg(test)]
+mod tests;

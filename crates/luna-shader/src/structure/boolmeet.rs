@@ -1,6 +1,16 @@
 use super::bools::*;
 use super::hash::*;
 
+/// Which two-function question [`Bools::pair_in`] asks of a pair: whether the
+/// first implies the second, or whether the two are disjoint. Only the
+/// disjoint question swaps the pair into one order for its `seen` set (the
+/// relation is symmetric); implication's direction is the question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairMode {
+    Implies,
+    Disjoint,
+}
+
 impl super::Bools {
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
     /// `b` where `holds`, its negation where not. Yes when the search grows
@@ -128,11 +138,38 @@ impl super::Bools {
     }
 
     pub(super) fn implies_in(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
-        if a == Bool::FALSE || b == Bool::TRUE || a == b {
-            return true;
-        }
-        if a == Bool::TRUE || b == Bool::FALSE {
-            return false;
+        self.pair_in(PairMode::Implies, a, b, seen)
+    }
+
+    /// The shared search of [`Self::implies_in`] and [`Self::disjoint_in`]: split
+    /// both functions at their top variable and ask the question of both cofactors.
+    fn pair_in(
+        &self,
+        mode: PairMode,
+        mut a: Bool,
+        mut b: Bool,
+        seen: &mut Set<(Bool, Bool)>,
+    ) -> bool {
+        match mode {
+            PairMode::Implies => {
+                if a == Bool::FALSE || b == Bool::TRUE || a == b {
+                    return true;
+                }
+                if a == Bool::TRUE || b == Bool::FALSE {
+                    return false;
+                }
+            }
+            PairMode::Disjoint => {
+                if a == Bool::FALSE || b == Bool::FALSE {
+                    return true;
+                }
+                if a == Bool::TRUE || b == Bool::TRUE || a == b {
+                    return false;
+                }
+                if b.0 < a.0 {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
         }
         if !seen.insert((a, b)) {
             return true;
@@ -140,7 +177,7 @@ impl super::Bools {
         let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
         let (a0, a1) = self.split(a, v);
         let (b0, b1) = self.split(b, v);
-        self.implies_in(a0, b0, seen) && self.implies_in(a1, b1, seen)
+        self.pair_in(mode, a0, b0, seen) && self.pair_in(mode, a1, b1, seen)
     }
 
     pub(super) fn disjoint_with(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
@@ -156,25 +193,10 @@ impl super::Bools {
 
     pub(super) fn disjoint_in(
         &self,
-        mut a: Bool,
-        mut b: Bool,
+        a: Bool,
+        b: Bool,
         seen: &mut Set<(Bool, Bool)>,
     ) -> bool {
-        if a == Bool::FALSE || b == Bool::FALSE {
-            return true;
-        }
-        if a == Bool::TRUE || b == Bool::TRUE || a == b {
-            return false;
-        }
-        if b.0 < a.0 {
-            std::mem::swap(&mut a, &mut b);
-        }
-        if !seen.insert((a, b)) {
-            return true;
-        }
-        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
-        let (a0, a1) = self.split(a, v);
-        let (b0, b1) = self.split(b, v);
-        self.disjoint_in(a0, b0, seen) && self.disjoint_in(a1, b1, seen)
+        self.pair_in(PairMode::Disjoint, a, b, seen)
     }
 }

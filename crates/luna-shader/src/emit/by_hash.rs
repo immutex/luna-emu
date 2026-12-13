@@ -139,8 +139,19 @@ pub(super) struct Unread {
     pub regs: &'static [Reg],
 }
 
-/// (code hash, the saved container and the program's name, what is overridden).
-const TABLE: &[(u64, &str, Rules)] = include!("by_hash/rules.rs");
+/// One [`Unread`] entry, for the rows of [`TABLE`]: `unread!(join, from, [regs])`.
+macro_rules! unread {
+    ($join:expr, $from:expr, [$($reg:expr),* $(,)?]) => {
+        Unread {
+            join: $join,
+            from: $from,
+            regs: &[$($reg),*],
+        }
+    };
+}
+
+/// (code hash, what is overridden).
+const TABLE: &[(u64, Rules)] = include!("by_hash/rules.rs");
 
 /// The key of the program in `c`: see the module notes. None without a `DXIL` part.
 fn key(c: &Container) -> Option<u64> {
@@ -159,58 +170,44 @@ pub(super) fn rules(c: &Container) -> Rules {
     let Some(row) = TABLE.iter().find(|row| row.0 == key) else {
         return Rules::default();
     };
-    row.2
+    row.1
 }
 
-thread_local! {
-    /// The rules of the program being emitted on this thread ([`enter`]).
-    static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+/// A "the program being emitted on this thread" value of type `$ty`: its thread-local
+/// cell (starting at `$ty::default()`; 0 and the default rules/lowering outside an
+/// `enter`), the guard that restores the previous value when dropped, and the
+/// enter/current pair. The lowering reads the current value for every form of the
+/// program it tries.
+macro_rules! tls_rule {
+    ($cell:ident, $entered:ident, $ty:ty, $enter:ident, $current:ident) => {
+        thread_local! {
+            /// The `$ty` of the program being emitted on this thread.
+            static $cell: std::cell::Cell<$ty> = std::cell::Cell::new(<$ty>::default());
+        }
+
+        /// Restores the value that held before the matching enter when dropped.
+        pub(super) struct $entered($ty);
+
+        impl Drop for $entered {
+            fn drop(&mut self) {
+                $cell.set(self.0);
+            }
+        }
+
+        /// Makes the value the current one on this thread until the result is dropped.
+        pub(super) fn $enter(value: $ty) -> $entered {
+            $entered($cell.replace(value))
+        }
+
+        /// The value of the program being emitted on this thread; the default outside.
+        pub(super) fn $current() -> $ty {
+            $cell.get()
+        }
+    };
 }
 
-/// Restores the rules that held before [`enter`] when dropped.
-pub(super) struct Entered(Rules);
-
-impl Drop for Entered {
-    fn drop(&mut self) {
-        CURRENT.set(self.0);
-    }
-}
-
-/// Makes `rules` the current ones on this thread until the result is dropped: the lowering
-/// reads them ([`current`]) for every form of the program it tries.
-pub(super) fn enter(rules: Rules) -> Entered {
-    Entered(CURRENT.replace(rules))
-}
-
-/// The rules of the program being emitted on this thread; none outside [`enter`].
-pub(super) fn current() -> Rules {
-    CURRENT.get()
-}
-
-thread_local! {
-    /// The hash of the program being emitted on this thread ([`enter_hash`]).
-    static HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Restores the hash that held before [`enter_hash`] when dropped.
-pub(super) struct EnteredHash(u64);
-
-impl Drop for EnteredHash {
-    fn drop(&mut self) {
-        HASH.set(self.0);
-    }
-}
-
-/// Makes `hash` ([`hash`]) the current program's on this thread until the result is dropped.
-pub(super) fn enter_hash(hash: u64) -> EnteredHash {
-    EnteredHash(HASH.replace(hash))
-}
-
-/// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
-pub(super) fn current_hash() -> u64 {
-    HASH.get()
-}
+tls_rule!(CURRENT, Entered, Rules, enter, current);
+tls_rule!(HASH, EnteredHash, u64, enter_hash, current_hash);
 
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +356,11 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs with a table view containing a scalar unsigned UAV (`Lowering::uint_buffer`):
+/// hash, and (user-data index, table dword) of the view. The shadow and raster
+/// classifiers access packed tile flags through R32_UINT.
+pub(super) const UINT_BUFFER: &[(u64, (u8, u32))] = include!("by_hash/uint_buffer.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -417,52 +419,11 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(
-            h,
-            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272
-        )
-        .then_some((4, 480)),
+        uint_buffer: UINT_BUFFER.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
-thread_local! {
-    /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
-    static LOWERING: std::cell::Cell<Lowering> =
-        const { std::cell::Cell::new(Lowering {
-            alike: false,
-            halves: false,
-            batch: false,
-            counted: false,
-            chosen_samplers: false,
-            own_barriers: None,
-            ordered_views: false,
-            exchanged_adds: false,
-            rounded_points: false,
-            uint_buffer: None,
-        }) };
-}
-
-/// Restores the details that held before [`enter_lowering`] when dropped.
-pub(super) struct EnteredLowering(Lowering);
-
-impl Drop for EnteredLowering {
-    fn drop(&mut self) {
-        LOWERING.set(self.0);
-    }
-}
-
-/// Makes `l` the current details on this thread until the result is dropped: the lowering
-/// reads them ([`current_lowering`]) for every form of the program it tries.
-pub(super) fn enter_lowering(l: Lowering) -> EnteredLowering {
-    EnteredLowering(LOWERING.replace(l))
-}
-
-/// The lowering details of the program being emitted on this thread; none outside
-/// [`enter_lowering`].
-pub(super) fn current_lowering() -> Lowering {
-    LOWERING.get()
-}
+tls_rule!(LOWERING, EnteredLowering, Lowering, enter_lowering, current_lowering);
 
 /// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`, alone or under
 /// the wave-wide branches) keep each `s_cbranch_execz` they leave out as a mark, and keep a wave
@@ -501,28 +462,6 @@ fn rule_of(h: u64) -> Option<Rule> {
 
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
-
-fn scoped_digest(
-    cell: &'static std::sync::OnceLock<[u8; 32]>,
-    text: &'static str,
-) -> &'static [u8; 32] {
-    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
-}
-
-fn scoped_rayquery_digest() -> &'static [u8; 32] {
-    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
-}
-
-fn scoped_alike_digest() -> &'static [u8; 32] {
-    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
-}
-
-fn scoped_own_bits_digest() -> &'static [u8; 32] {
-    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
-}
 
 /// Whether tag 13 is fed for this program: a wave64 compute program of more
 /// than 32 threads translated for a host of 32-lane waves. A superset of
@@ -578,14 +517,21 @@ fn rules_digest(
     host_wave32: bool,
     #[cfg(test)] tags: Option<&mut Vec<u64>>,
 ) -> [u8; 32] {
+    // The scoped subsystems' digests, computed once: editing a scoped source
+    // rekeys only the programs its tag is fed for (see `rules_for`).
+    static RAYQUERY_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    static ALIKE_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    static OWN_BITS_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     rules_digest_with_scoped(
         h,
         program,
         r,
         host_wave32,
-        scoped_rayquery_digest(),
-        scoped_alike_digest(),
-        scoped_own_bits_digest(),
+        RAYQUERY_DIGEST
+            .get_or_init(|| *blake3::hash(crate::SCOPED_RAYQUERY.as_bytes()).as_bytes()),
+        ALIKE_DIGEST.get_or_init(|| *blake3::hash(crate::SCOPED_ALIKE.as_bytes()).as_bytes()),
+        OWN_BITS_DIGEST
+            .get_or_init(|| *blake3::hash(crate::SCOPED_OWN_BITS.as_bytes()).as_bytes()),
         #[cfg(test)]
         tags,
     )

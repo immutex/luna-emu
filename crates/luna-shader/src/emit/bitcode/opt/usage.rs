@@ -31,20 +31,9 @@ impl Module {
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
-            let target = annotate_id?;
-            let V::Inst(a) = h else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
-                return None;
-            };
-            if *f != target {
-                return None;
-            }
-            let V::Const(props) = *args.get(2)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-                return None;
-            };
+            let args = self.call_args(h, annotate_id?)?;
+            let fields = self.const_aggregate(*args.get(2)?)?;
+            // Direct indexing, as before: a short aggregate panics here.
             match (
                 &self.consts[fields[0] as usize].1,
                 &self.consts[fields[1] as usize].1,

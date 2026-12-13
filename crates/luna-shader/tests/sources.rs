@@ -290,4 +290,15 @@ fn only_modules_declared_for_tests_are_left_out() {
         !included(&src, "emit/buffer_tests.rs"),
         "buffer tests in the translator's key"
     );
+    // The relocated test modules: each declared `#[cfg(test)]` by its parent
+    // at that parent's end (`emit/shader.rs`, `emit/bitcode.rs`, `pairs.rs`).
+    for name in [
+        "emit/shader/bound_tests.rs",
+        "emit/bitcode/tests.rs",
+        "emit/bitcode/mesh_test_helpers.rs",
+        "emit/bitcode/pairs/tests.rs",
+    ] {
+        assert!(test_only(&src, name), "{name}");
+        assert!(!included(&src, name), "{name} in the translator's key");
+    }
 }

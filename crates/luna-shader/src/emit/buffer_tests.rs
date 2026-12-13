@@ -573,10 +573,10 @@ mod gpu {
 
     #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
-        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::by_hash::{Lowering, UINT_BUFFER, enter_lowering};
 
         let _lowering = enter_lowering(Lowering {
-            uint_buffer: Some((4, 480)),
+            uint_buffer: Some(UINT_BUFFER[0].1),
             ..Lowering::default()
         });
         for (dword, format, ty) in [(480, 0x105, "i32"), (484, 0x409, "f32")] {

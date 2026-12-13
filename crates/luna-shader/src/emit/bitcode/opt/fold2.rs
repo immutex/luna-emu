@@ -55,7 +55,7 @@ impl Module {
         match (op, ka, kb) {
             (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
             (Bin::And | Bin::Or, _, _)
-                if bits == 1 && (self.bool_not(a) == Some(b) || self.bool_not(b) == Some(a)) =>
+                if bits == 1 && (self.is_i1_not(a) == Some(b) || self.is_i1_not(b) == Some(a)) =>
             {
                 Some(self.bool(op == Bin::Or))
             }

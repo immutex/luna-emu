@@ -1,6 +1,70 @@
 use super::*;
 
 impl Module {
+    /// Peel one arm of an i1 select under its condition `c`: on the `then`
+    /// arm (`c` true) an inner select's then-value, an `and` with `c`, or an
+    /// `or` with `!c` gives its other operand; on the `else` arm (`c` false)
+    /// the mirror images. At most eight peels, as the scans this replaces
+    /// did. Returns the peeled value and whether any peel applied.
+    fn peel_i1_arm(&self, mut arm: V, c: V, then_arm: bool) -> (V, bool) {
+        let (with_c, with_not) = if then_arm {
+            (Bin::And, Bin::Or)
+        } else {
+            (Bin::Or, Bin::And)
+        };
+        let mut peeled = false;
+        for _ in 0..8 {
+            let V::Inst(x) = arm else { break };
+            let next = match self.insts[x as usize].op {
+                Op::Select(c2, t2, f2) if c2 == c => Some(if then_arm { t2 } else { f2 }),
+                Op::Bin(kind, a, b) if kind == with_c && a == c && !self.is_undef(b) => Some(b),
+                Op::Bin(kind, a, b) if kind == with_c && b == c && !self.is_undef(a) => Some(a),
+                Op::Bin(kind, a, b)
+                    if kind == with_not && self.is_i1_not(a) == Some(c) && !self.is_undef(b) =>
+                {
+                    Some(b)
+                }
+                Op::Bin(kind, a, b)
+                    if kind == with_not && self.is_i1_not(b) == Some(c) && !self.is_undef(a) =>
+                {
+                    Some(a)
+                }
+                _ => None,
+            };
+            match next {
+                Some(n) if n != arm => {
+                    arm = n;
+                    peeled = true;
+                }
+                _ => break,
+            }
+        }
+        (arm, peeled)
+    }
+
+    /// The `!c` operand select absorption reads off an arm: the arm itself
+    /// where it is `!c`, else the `!c` operand of a `bin` of it whose other
+    /// operand is defined.
+    fn i1_not_operand(&self, v: V, c: V, bin: Bin) -> Option<V> {
+        if self.is_i1_not(v) == Some(c) {
+            return Some(v);
+        }
+        let V::Inst(x) = v else { return None };
+        let Op::Bin(kind, a, b) = self.insts[x as usize].op else {
+            return None;
+        };
+        if kind != bin {
+            return None;
+        }
+        if self.is_i1_not(a) == Some(c) && !self.is_undef(b) {
+            Some(a)
+        } else if self.is_i1_not(b) == Some(c) && !self.is_undef(a) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     /// Whether `v` is `c` or a `bin` of `c` with a defined other operand
     /// (select absorption's implied-true/false scans).
     fn implied_bin(&self, v: V, c: V, bin: Bin) -> bool {
@@ -173,7 +237,7 @@ impl Module {
                 }
                 // On a condition's opposite: the operands the other way round.
                 let mut inner = false;
-                while let Some(x) = self.bool_not(c) {
+                while let Some(x) = self.is_i1_not(c) {
                     (c, t, f, inner) = (x, f, t, true);
                 }
                 // Under the same condition an inner select is one of its
@@ -194,60 +258,14 @@ impl Module {
                     return Some(t);
                 }
                 if self.int_bits(ty) == Some(1) && !self.is_undef(c) {
-                    // Under `c == true`: `and(c, x) == x` and `or(!c, x) == x`.
-                    for _ in 0..8 {
-                        let V::Inst(x) = t else { break };
-                        let next = match self.insts[x as usize].op {
-                            Op::Select(c2, t2, _) if c2 == c => Some(t2),
-                            Op::Bin(Bin::And, a, b) if a == c && !self.is_undef(b) => Some(b),
-                            Op::Bin(Bin::And, a, b) if b == c && !self.is_undef(a) => Some(a),
-                            Op::Bin(Bin::Or, a, b)
-                                if self.is_i1_not(a) == Some(c) && !self.is_undef(b) =>
-                            {
-                                Some(b)
-                            }
-                            Op::Bin(Bin::Or, a, b)
-                                if self.is_i1_not(b) == Some(c) && !self.is_undef(a) =>
-                            {
-                                Some(a)
-                            }
-                            _ => None,
-                        };
-                        match next {
-                            Some(n) if n != t => {
-                                t = n;
-                                inner = true;
-                            }
-                            _ => break,
-                        }
-                    }
-                    // Under `c == false`: `or(c, x) == x` and `and(!c, x) == x`.
-                    for _ in 0..8 {
-                        let V::Inst(x) = f else { break };
-                        let next = match self.insts[x as usize].op {
-                            Op::Select(c2, _, f2) if c2 == c => Some(f2),
-                            Op::Bin(Bin::Or, a, b) if a == c && !self.is_undef(b) => Some(b),
-                            Op::Bin(Bin::Or, a, b) if b == c && !self.is_undef(a) => Some(a),
-                            Op::Bin(Bin::And, a, b)
-                                if self.is_i1_not(a) == Some(c) && !self.is_undef(b) =>
-                            {
-                                Some(b)
-                            }
-                            Op::Bin(Bin::And, a, b)
-                                if self.is_i1_not(b) == Some(c) && !self.is_undef(a) =>
-                            {
-                                Some(a)
-                            }
-                            _ => None,
-                        };
-                        match next {
-                            Some(n) if n != f => {
-                                f = n;
-                                inner = true;
-                            }
-                            _ => break,
-                        }
-                    }
+                    // Under `c == true`: `and(c, x) == x` and `or(!c, x) == x`;
+                    // under `c == false`: `or(c, x) == x` and `and(!c, x) == x`.
+                    let (t2, peeled) = self.peel_i1_arm(t, c, true);
+                    t = t2;
+                    inner |= peeled;
+                    let (f2, peeled) = self.peel_i1_arm(f, c, false);
+                    f = f2;
+                    inner |= peeled;
                     // Under `c == true`: `c` and `or(c, x)` evaluate to `true`;
                     // under `c == false`: `c` and `and(c, x)` to `false`.
                     if self.implied_bin(t, c, Bin::Or) {
@@ -263,21 +281,7 @@ impl Module {
                     }
                     // `select(c, !c, f)` / `select(c, and(!c, x), f)` -> `and(!c, f)`
                     // (zero-alloc: `!c` already exists).
-                    let t_not_c = if self.is_i1_not(t) == Some(c) {
-                        Some(t)
-                    } else if let V::Inst(x) = t
-                        && let Op::Bin(Bin::And, a, b) = self.insts[x as usize].op
-                    {
-                        if self.is_i1_not(a) == Some(c) && !self.is_undef(b) {
-                            Some(a)
-                        } else if self.is_i1_not(b) == Some(c) && !self.is_undef(a) {
-                            Some(b)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let t_not_c = self.i1_not_operand(t, c, Bin::And);
                     if let Some(not_c) = t_not_c
                         && !self.is_undef(f)
                     {
@@ -285,21 +289,7 @@ impl Module {
                     }
                     // `select(c, t, !c)` / `select(c, t, or(!c, x))` -> `or(t, !c)`
                     // (zero-alloc: `!c` already exists).
-                    let f_not_c = if self.is_i1_not(f) == Some(c) {
-                        Some(f)
-                    } else if let V::Inst(x) = f
-                        && let Op::Bin(Bin::Or, a, b) = self.insts[x as usize].op
-                    {
-                        if self.is_i1_not(a) == Some(c) && !self.is_undef(b) {
-                            Some(a)
-                        } else if self.is_i1_not(b) == Some(c) && !self.is_undef(a) {
-                            Some(b)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let f_not_c = self.i1_not_operand(f, c, Bin::Or);
                     if let Some(not_c) = f_not_c
                         && !self.is_undef(t)
                     {

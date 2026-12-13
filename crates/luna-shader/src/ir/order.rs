@@ -44,6 +44,21 @@ pub(super) fn link(blocks: &mut [Block]) {
     }
 }
 
+/// Whether `a` dominates `b` under the immediate dominators `idom`
+/// (`usize::MAX` past the end of the table or at an unreachable block).
+pub(crate) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    loop {
+        if a == b {
+            return true;
+        }
+        let d = *idom.get(b).unwrap_or(&usize::MAX);
+        if d == b || d == usize::MAX {
+            return false;
+        }
+        b = d;
+    }
+}
+
 /// An edge to an earlier block in reverse postorder whose target does not
 /// dominate its source, if any: there the control flow is irreducible.
 /// `index` is each block's position in `order`.
@@ -52,18 +67,13 @@ pub(crate) fn irreducible_edge(
     order: &[usize],
     index: &[usize],
 ) -> Option<(usize, usize)> {
-    let &entry = order.first()?;
     let idom = idoms(blocks, order, index);
     for &b in order {
         for s in blocks[b].exit.successors() {
             if index[s] > index[b] {
                 continue;
             }
-            let mut d = b;
-            while d != s && d != entry {
-                d = idom[d];
-            }
-            if d != s {
+            if !dominates(&idom, s, b) {
                 return Some((b, s));
             }
         }

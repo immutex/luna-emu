@@ -1,27 +1,47 @@
-use super::stripped_gone_of;
+use super::{Rule, STRIPPED_GONE, WHOLE, rule_of, stripped_gone_of};
 
-/// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
-/// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
-/// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
-/// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
-/// program.
-const SHADOWS: [u64; 9] = [
-    0xd7db57731ada919b,
-    0xb4b0427232707598,
-    0xabd7a22106898c66,
+/// The seven tiled shadow programs with no `WHOLE` entry: they have code that moves
+/// values between lanes (DPP rows, `v_permlanex16_b32`, `v_readlane_b32`), so lane pairs
+/// draw dark tile-sized blocks for them and they have no rule (why is still open).
+const NO_WHOLE: [u64; 7] = [
     0xf133e35efed2a48a,
     0x20b78ee12ecdb57d,
     0xce79e9eba7ae0348,
     0xfa0bd10a35bfef3c,
     0x922e1d0ee1e19a85,
     0xbe6ce5d849d51127,
+    0x191ecaed66eea3b1,
 ];
 
+/// The eighteen tiled shadow programs of `STRIPPED_GONE`'s contiguous block: the eleven
+/// `WHOLE` gives `Rule::LanePairs`, derived from `WHOLE` here, and the seven above with
+/// no `WHOLE` entry. A stripped form of any of them keeps its marks; for the lane-pairs
+/// eleven a stripped form, and the whole stall guard in it, runs only if lane pairs
+/// refuse the program.
 #[test]
 fn every_shadow_program_is_stripped_gone() {
-    for h in SHADOWS {
-        assert!(stripped_gone_of(h), "{h:#018x}");
+    let lane_pairs: Vec<u64> = WHOLE
+        .iter()
+        .filter(|e| e.1 == Rule::LanePairs)
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(lane_pairs.len(), 11, "WHOLE LanePairs entries: {lane_pairs:#x?}");
+    for &h in &NO_WHOLE {
+        assert_eq!(rule_of(h), None, "{h:#018x}: named in WHOLE");
     }
+    let mut positions: Vec<usize> = Vec::new();
+    for h in lane_pairs.iter().copied().chain(NO_WHOLE) {
+        assert!(stripped_gone_of(h), "{h:#018x}");
+        positions.push(
+            STRIPPED_GONE
+                .iter()
+                .position(|&x| x == h)
+                .unwrap_or_else(|| panic!("{h:#018x} not in STRIPPED_GONE")),
+        );
+    }
+    let hi = *positions.iter().max().unwrap();
+    let lo = *positions.iter().min().unwrap();
+    assert_eq!(hi - lo, 17, "the eighteen form one contiguous block");
 }
 
 /// An entry of [`LDS_BYTES`] goes with code [`CODE`] replaces on every host (the header's

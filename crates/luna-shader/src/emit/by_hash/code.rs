@@ -43,6 +43,96 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+
+// Entry constructors, so a rule is one line of key and stretch plus its words. `every`:
+// the rule holds on every host. `host32`: only on a host of 32-lane waves. `pops`: an
+// `every` rule whose words are `POPS_NOTHING_TO_WAIT_FOR`. `tv_nop`: an `every` rule
+// replacing one instruction with `s_nop` (the TV-tiled thread-0 stores' `v_cmpx`).
+const fn every(
+    len: usize,
+    fnv: u64,
+    from: usize,
+    to: usize,
+    words: &'static [u32],
+) -> Code {
+    Code {
+        len,
+        fnv,
+        from,
+        to,
+        every_host: true,
+        words,
+    }
+}
+
+const fn host32(
+    len: usize,
+    fnv: u64,
+    from: usize,
+    to: usize,
+    words: &'static [u32],
+) -> Code {
+    Code {
+        len,
+        fnv,
+        from,
+        to,
+        every_host: false,
+        words,
+    }
+}
+
+const fn pops(len: usize, fnv: u64, from: usize, to: usize) -> Code {
+    every(len, fnv, from, to, POPS_NOTHING_TO_WAIT_FOR)
+}
+
+const fn tv_nop(len: usize, fnv: u64, from: usize) -> Code {
+    every(len, fnv, from, from + 4, &[0xBF80_0000])
+}
+
+// The two spatial filters (`SpatialFilter_Std` 63381c3250b287fa and `SpatialFilter`
+// ff6fdf23ce0b9048, below) carry the same words for the stretches named here, at their
+// own offsets (the comments give SpatialFilter_Std's); the entries below share them.
+const SF_S90_MAKE: &[u32] = &[
+    0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
+];
+const SF_STORE_B: &[u32] = &[
+    0xD76F_0003, // 1410 v_lshl_or_b32 v3, v1, s90, s90 (1, 1)
+    0x0168_B501,
+    0xD76F_0002, // 1418 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
+    0x0168_B500,
+];
+const SF_STORE_C: &[u32] = &[
+    0x3406_025A, // 145c v_lshlrev_b32 v3, s90, v1 (1)
+    0xD76F_0002, // 1460 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
+    0x0168_B500,
+];
+const SF_STORE_D: &[u32] = &[
+    0x3406_025A, // 14a4 v_lshlrev_b32 v3, s90, v1 (1)
+    0x3404_005A, // 14a8 v_lshlrev_b32 v2, s90, v0 (1)
+];
+const SF_TILE_PASSES: &[u32] = &[
+    0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
+    0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
+    0xBF82_0014, // 6c s_branch 0xc0
+    0x815B_815B, // 70 s_add_i32 s91, s91, 1
+    0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
+    0xBF84_0006, // 78 s_cbranch_scc0 0x94
+    0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
+    0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
+    0x3602_0287, // 84 v_and_b32 v1, 7, v1
+    0xBE84_0360, // 88 s_mov_b32 s4, s96
+    0xBE85_0380, // 8c s_mov_b32 s5, 0
+    0xBF82_FFE5, // 90 s_branch 0x28
+    0xBF81_0000, // 94 s_endpgm
+];
+const SF_TILE_CORNER: &[u32] = &[
+    0xBE80_035B, // f0 s_mov_b32 s0, s91
+    0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
+    0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
+    0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
+];
+
 &[
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
     // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
@@ -101,288 +191,113 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // 0xddc, and the position's entry is made at 0x1008 and 0x12b8).
     //
     // 71883e40620a567a: the fill's (x, y).
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x2a8,
-        to: 0x2b0,
-        every_host: true,
-        words: &[
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x2a8, 0x2b0, &[
             0x3616_0E8F, // 2a8 v_and_b32 v11, 15, v7 (7): x
             0x2C18_0E84, // 2ac v_lshrrev_b32 v12, 4, v7 (3): y
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x3a8,
-        to: 0x3b0,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x3a8, 0x3b0, &[
             0xD746_000B, // 3a8 v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
             0x0431_090B,
-        ],
-    },
+        ]),
     // The position's store, and the fill's test: three passes.
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x478,
-        to: 0x488,
-        every_host: true,
-        words: &[
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x478, 0x488, &[
             0xD834_0D04, // 478 ds_write_b32 v19, v12 offset:3332 (offset:4): the position
             0x0000_0C13,
             0x7DA6_0EFF, // 480 v_cmpx_le_u32 exec, 128, v7 (v_cmpx_gt_u32 exec, 0xffffffc0, v7)
             0x0000_0080,
-        ],
-    },
+        ]),
     // The reads.
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x668,
-        to: 0x670,
-        every_host: true,
-        words: &[
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x668, 0x670, &[
             0xD746_0006, // 668 v_lshl_add_u32 v6, v12, 4, v11 (3): the pixel's own entry
             0x042D_090C,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x7e8,
-        to: 0x7f0,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x7e8, 0x7f0, &[
             0xD747_0027, // 7e8 v_add_lshl_u32 v39, s12, v12, 4 (3): the entries of column x + s12
             0x0212_180C,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x868,
-        to: 0x870,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x868, 0x870, &[
             0xD8D8_0D04, // 868 ds_read_b32 v43, v43 offset:3332 (offset:4)
             0x2B00_002B,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x938,
-        to: 0x940,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0x938, 0x940, &[
             0xD8D8_0D04, // 938 ds_read_b32 v43, v43 offset:3332 (offset:4)
             0x2B00_002B,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0xa08,
-        to: 0xa10,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0xa08, 0xa10, &[
             0xD8D8_0D04, // a08 ds_read_b32 v43, v43 offset:3332 (offset:4)
             0x2B00_002B,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0xad8,
-        to: 0xae0,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0xad8, 0xae0, &[
             0xD8D8_0D04, // ad8 ds_read_b32 v43, v43 offset:3332 (offset:4)
             0x2B00_002B,
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0xba4,
-        to: 0xbac,
-        every_host: true,
-        words: &[
+        ]),
+    every(8512, 0x425f_4f8e_ab8c_7578, 0xba4, 0xbac, &[
             0xD8D8_0D04, // ba4 ds_read_b32 v42, v42 offset:3332 (offset:4)
             0x2A00_002A,
-        ],
-    },
+        ]),
     // 34992f2b65a789a5: the fill's (x, y).
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x2d0,
-        to: 0x2d8,
-        every_host: true,
-        words: &[
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x2d0, 0x2d8, &[
             0x361C_0C8F, // 2d0 v_and_b32 v14, 15, v6 (7): x
             0x2C1E_0C84, // 2d4 v_lshrrev_b32 v15, 4, v6 (3): y
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x39c,
-        to: 0x3a4,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x39c, 0x3a4, &[
             0xD746_000E, // 39c v_lshl_add_u32 v14, v14, 4, v15 (3): the entry written
             0x043D_090E,
-        ],
-    },
+        ]),
     // The position's store, and the fill's test: three passes.
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x470,
-        to: 0x480,
-        every_host: true,
-        words: &[
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x470, 0x480, &[
             0xD834_0D04, // 470 ds_write_b32 v21, v15 offset:3332 (offset:4): the position
             0x0000_0F15,
             0x7DA6_0CFF, // 478 v_cmpx_le_u32 exec, 128, v6 (v_cmpx_gt_u32 exec, 0xffffffc0, v6)
             0x0000_0080,
-        ],
-    },
+        ]),
     // The reads.
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x8c8,
-        to: 0x8d0,
-        every_host: true,
-        words: &[
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x8c8, 0x8d0, &[
             0xD746_0009, // 8c8 v_lshl_add_u32 v9, v7, 4, v8 (3): the pixel's own entry
             0x0421_0907,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xa48,
-        to: 0xa50,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xa48, 0xa50, &[
             0xD747_001B, // a48 v_add_lshl_u32 v27, v27, v7, 4 (3)
             0x0212_0F1B,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xab0,
-        to: 0xab8,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xab0, 0xab8, &[
             0xD8D8_0D04, // ab0 ds_read_b32 v30, v30 offset:3332 (offset:4)
             0x1E00_001E,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xb6c,
-        to: 0xb74,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xb6c, 0xb74, &[
             0xD746_001E, // b6c v_lshl_add_u32 v30, v27, 4, v8 (3)
             0x0421_091B,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xbd0,
-        to: 0xbd8,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xbd0, 0xbd8, &[
             0xD8D8_0D04, // bd0 ds_read_b32 v30, v30 offset:3332 (offset:4)
             0x1E00_001E,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xc98,
-        to: 0xca0,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xc98, 0xca0, &[
             0xD747_001C, // c98 v_add_lshl_u32 v28, v28, v7, 4 (3)
             0x0212_0F1C,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xd00,
-        to: 0xd08,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xd00, 0xd08, &[
             0xD8D8_0D04, // d00 ds_read_b32 v30, v30 offset:3332 (offset:4)
             0x1E00_001E,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0xdd8,
-        to: 0xde0,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0xdd8, 0xde0, &[
             0x3434_2E84, // dd8 v_lshlrev_b32 v26, 4, v23 (3): column x + s14
             0x3432_3084, // ddc v_lshlrev_b32 v25, 4, v24 (3): column x + 2 * s14
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x1008,
-        to: 0x100c,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x1008, 0x100c, &[
             0x343E_3E84, // 1008 v_lshlrev_b32 v31, 4, v31 (3): the column of the position read
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x1020,
-        to: 0x1028,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x1020, 0x1028, &[
             0xD8D8_0D04, // 1020 ds_read_b32 v27, v27 offset:3332 (offset:4)
             0x1B00_001B,
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x12b8,
-        to: 0x12bc,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x12b8, 0x12bc, &[
             0x343E_3E84, // 12b8 v_lshlrev_b32 v31, 4, v31 (3): the same in the pass's second half
-        ],
-    },
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x12d0,
-        to: 0x12d8,
-        every_host: true,
-        words: &[
+        ]),
+    every(9728, 0x4a91_3b36_d8c4_f41d, 0x12d0, 0x12d8, &[
             0xD8D8_0D04, // 12d0 ds_read_b32 v27, v27 offset:3332 (offset:4)
             0x1B00_001B,
-        ],
-    },
+        ]),
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console
@@ -433,9 +348,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0xcc,
         to: 0xd0,
         every_host: true,
-        words: &[
-            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
-        ],
+        words: SF_S90_MAKE,
     },
     // The four stores' coordinates, in the title's order: (0, 1), (1, 1), (1, 0), (0, 0).
     Code {
@@ -456,12 +369,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x1410,
         to: 0x1420,
         every_host: true,
-        words: &[
-            0xD76F_0003, // 1410 v_lshl_or_b32 v3, v1, s90, s90 (1, 1)
-            0x0168_B501,
-            0xD76F_0002, // 1418 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
-            0x0168_B500,
-        ],
+        words: SF_STORE_B,
     },
     Code {
         len: 5504,
@@ -469,11 +377,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x145c,
         to: 0x1468,
         every_host: true,
-        words: &[
-            0x3406_025A, // 145c v_lshlrev_b32 v3, s90, v1 (1)
-            0xD76F_0002, // 1460 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
-            0x0168_B500,
-        ],
+        words: SF_STORE_C,
     },
     Code {
         len: 5504,
@@ -481,10 +385,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x14a4,
         to: 0x14ac,
         every_host: true,
-        words: &[
-            0x3406_025A, // 14a4 v_lshlrev_b32 v3, s90, v1 (1)
-            0x3404_005A, // 14a8 v_lshlrev_b32 v2, s90, v0 (1)
-        ],
+        words: SF_STORE_D,
     },
     // ff6fdf23ce0b9048: the same.
     Code {
@@ -493,9 +394,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0xcc,
         to: 0xd0,
         every_host: true,
-        words: &[
-            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
-        ],
+        words: SF_S90_MAKE,
     },
     Code {
         len: 14336,
@@ -515,12 +414,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x36a0,
         to: 0x36b0,
         every_host: true,
-        words: &[
-            0xD76F_0003, // 36a0 v_lshl_or_b32 v3, v1, s90, s90 (1, 1)
-            0x0168_B501,
-            0xD76F_0002, // 36a8 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
-            0x0168_B500,
-        ],
+        words: SF_STORE_B,
     },
     Code {
         len: 14336,
@@ -528,11 +422,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x36ec,
         to: 0x36f8,
         every_host: true,
-        words: &[
-            0x3406_025A, // 36ec v_lshlrev_b32 v3, s90, v1 (1)
-            0xD76F_0002, // 36f0 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
-            0x0168_B500,
-        ],
+        words: SF_STORE_C,
     },
     Code {
         len: 14336,
@@ -540,10 +430,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x3734,
         to: 0x373c,
         every_host: true,
-        words: &[
-            0x3406_025A, // 3734 v_lshlrev_b32 v3, s90, v1 (1)
-            0x3404_005A, // 3738 v_lshlrev_b32 v2, s90, v0 (1)
-        ],
+        words: SF_STORE_D,
     },
     // The same two filters: the tiles they are run for when the reflections are traced at the
     // screen's resolution. (Offsets as above: SpatialFilter_Std's, SpatialFilter's in brackets.)
@@ -631,21 +518,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x64,
         to: 0xc0,
         every_host: true,
-        words: &[
-            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
-            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
-            0xBF82_0014, // 6c s_branch 0xc0
-            0x815B_815B, // 70 s_add_i32 s91, s91, 1
-            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
-            0xBF84_0006, // 78 s_cbranch_scc0 0x94
-            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
-            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
-            0x3602_0287, // 84 v_and_b32 v1, 7, v1
-            0xBE84_0360, // 88 s_mov_b32 s4, s96
-            0xBE85_0380, // 8c s_mov_b32 s5, 0
-            0xBF82_FFE5, // 90 s_branch 0x28
-            0xBF81_0000, // 94 s_endpgm
-        ],
+        words: SF_TILE_PASSES,
     },
     // The group in the tile is the pass, and the tile's corner is in texels.
     Code {
@@ -654,12 +527,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0xf0,
         to: 0x100,
         every_host: true,
-        words: &[
-            0xBE80_035B, // f0 s_mov_b32 s0, s91
-            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
-            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
-            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
-        ],
+        words: SF_TILE_CORNER,
     },
     // The program's two ends.
     Code {
@@ -706,21 +574,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x64,
         to: 0xc0,
         every_host: true,
-        words: &[
-            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
-            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
-            0xBF82_0014, // 6c s_branch 0xc0
-            0x815B_815B, // 70 s_add_i32 s91, s91, 1
-            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
-            0xBF84_0006, // 78 s_cbranch_scc0 0x94
-            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
-            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
-            0x3602_0287, // 84 v_and_b32 v1, 7, v1
-            0xBE84_0360, // 88 s_mov_b32 s4, s96
-            0xBE85_0380, // 8c s_mov_b32 s5, 0
-            0xBF82_FFE5, // 90 s_branch 0x28
-            0xBF81_0000, // 94 s_endpgm
-        ],
+        words: SF_TILE_PASSES,
     },
     // The group in the tile is the pass, and the tile's corner is in texels.
     Code {
@@ -729,12 +583,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0xf0,
         to: 0x100,
         every_host: true,
-        words: &[
-            0xBE80_035B, // f0 s_mov_b32 s0, s91
-            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
-            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
-            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
-        ],
+        words: SF_TILE_CORNER,
     },
     // The program's two ends.
     Code {
@@ -824,28 +673,14 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // the scan and the heap dwords read are identical, and so are the program's final outputs
     // wherever the order of the atomics is fixed.
     // The program 02384a60fda6f2d0 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 2880,
-        fnv: 0xbb0a_7864_d480_5479,
-        from: 0xcc,
-        to: 0x5dc,
-        every_host: false,
-        words: DEFRAG_SCAN,
-    },
+    host32(2880, 0xbb0a_7864_d480_5479, 0xcc, 0x5dc, DEFRAG_SCAN),
     // The same program in another build, 22338086ea4c5364: 2880 bytes too, and outside
     // 0xcc..0x5dc its instruction words are those of 02384a60fda6f2d0 but for the payloads of the
     // two `v_nop`s at 0x0 and 0xc. Inside, the compiler ordered independent instructions
     // otherwise: the moves at 0x130/0x138, 0x208/0x20c and 0x3d4/0x3d8 swapped, the operands of
     // `s_and_b64` at 0x230 commuted. So what the replacement reads (v0, v4, v24, v25, s8..s11,
     // set before 0xcc) and what the code after 0x5dc reads of it are the same.
-    Code {
-        len: 2880,
-        fnv: 0xd18d_1f34_9527_02ae,
-        from: 0xcc,
-        to: 0x5dc,
-        every_host: false,
-        words: DEFRAG_SCAN,
-    },
+    host32(2880, 0xd18d_1f34_9527_02ae, 0xcc, 0x5dc, DEFRAG_SCAN),
     // CalcChunkOffsets (the tessellation's compute pass): the mesh dispatch record it writes.
     //
     // A mesh dispatch of the console has one dimension. Its indirect signature is a single
@@ -907,95 +742,25 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // (`by_hash::ORDERED_VIEWS`), under which the host orders the accesses of overlapping
     // fragments at one pixel in primitive order.
     // The program 8c5ae9ea0f2158eb (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 12544,
-        fnv: 0xc0b5_fee4_8189_eac6,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0xc0b5_fee4_8189_eac6, 0x2d3c, 0x2dc8),
     // The same, a76619e2dcb45652.
-    Code {
-        len: 12544,
-        fnv: 0x0d3d_a701_c314_2bfc,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0x0d3d_a701_c314_2bfc, 0x2d3c, 0x2dc8),
     // The same, aafcf40b30b9df18.
-    Code {
-        len: 12544,
-        fnv: 0x9dae_2159_b3ba_f2da,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0x9dae_2159_b3ba_f2da, 0x2d3c, 0x2dc8),
     // The same, c1dacd75698a5db8.
-    Code {
-        len: 12544,
-        fnv: 0x360c_f888_fda3_ba53,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0x360c_f888_fda3_ba53, 0x2d3c, 0x2dc8),
     // The same, c94ff21793ffd81e.
-    Code {
-        len: 12544,
-        fnv: 0xb9e3_5213_7512_6957,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0xb9e3_5213_7512_6957, 0x2d3c, 0x2dc8),
     // The same, f0296ce9fbe481cb.
-    Code {
-        len: 12544,
-        fnv: 0x6e52_c079_642e_05b6,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(12544, 0x6e52_c079_642e_05b6, 0x2d3c, 0x2dc8),
     // The same, 09cee52e3ebbdf51.
-    Code {
-        len: 13120,
-        fnv: 0xafe8_a8de_c021_bf16,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(13120, 0xafe8_a8de_c021_bf16, 0x2f94, 0x3020),
     // The same, 1b1bee1ab00a82b5.
-    Code {
-        len: 13120,
-        fnv: 0x666d_e27d_4f9d_bbb1,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(13120, 0x666d_e27d_4f9d_bbb1, 0x2f94, 0x3020),
     // The same, 5ac9e7769a54e90c.
-    Code {
-        len: 13120,
-        fnv: 0x05f9_7ee1_33cf_94b3,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(13120, 0x05f9_7ee1_33cf_94b3, 0x2f94, 0x3020),
     // The same, bb3f113d13bd2788.
-    Code {
-        len: 13120,
-        fnv: 0x3865_f318_9dcb_baa7,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
+    pops(13120, 0x3865_f318_9dcb_baa7, 0x2f94, 0x3020),
     // PS_VoxelizeVisiblity: v56 is a park for scalars, lanes 0-4 (`v_writelane_b32` /
     // `v_readlane_b32`, and no other instruction names v56). The lane mask s[34:35] is parked
     // in lanes 3 and 4 at 0xa18/0xa38 and taken back at 0xe44/0xe4c; later, in the block
@@ -1281,16 +1046,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // water the words get the values they got before. On the console the code is as valid and
     // gives the same words.
     // The program 5dc3b25986622949 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 14528,
-        fnv: 0xdd96_a4a9_16a1_62b7,
-        from: 0x224,
-        to: 0x228,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 224 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
+    tv_nop(14528, 0xdd96_a4a9_16a1_62b7, 0x224),
     // TV_Tiled_LocalLights 6f225b641c5b0708: the same tile and the same words as
     // CS_TV_Tiled 5dc3b25986622949 above. EXEC holds the water lanes from 0x200
     // (`s_andn2_b64 exec`; the lanes taken out on the way in are put back only for the wave
@@ -1300,16 +1056,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // `ds_max_u32` at 0x454, `ds_read2_b32` at 0x4e4, the lanes picked by the coordinate bytes
     // from 0x520. The replacement is the `v_cmpx` at 0x238, for the same reason; v19 and v20
     // are written again at 0x260 and 0x268.
-    Code {
-        len: 22592,
-        fnv: 0x8ea4_3934_218a_8a8f,
-        from: 0x238,
-        to: 0x23c,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 238 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
+    tv_nop(22592, 0x8ea4_3934_218a_8a8f, 0x238),
     // TV_Tiled_LocalLights 6f225b641c5b0708 again (a second stretch of the same code): the loop
     // over the light bits of one word, 0x3038-0x48bc, inside the loop over the words
     // 0x2f50-0x48c4 ([`WHOLE`]). On entry s0 is the word's bits in range (0x301c: the
@@ -1330,19 +1077,18 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // two v_movs, and no read at 0x3040. v105 is written again at 0x3054 under the same EXEC
     // before any other read (0x3058; 0x4880 on), so no lane's v105 changes for anything that
     // reads it. On the console the code gives the same s88.
-    Code {
-        len: 22592,
-        fnv: 0x8ea4_3934_218a_8a8f,
-        from: 0x3030,
-        to: 0x3044,
-        every_host: false,
-        words: &[
+    host32(
+        22592,
+        0x8ea4_3934_218a_8a8f,
+        0x3030,
+        0x3044,
+        &[
             0xBED8_0300, // 3030 s_mov_b32 s88, s0 (v_mov_b32 v105, s0 in the title's code)
             0xBF82_0002, // 3034 s_branch 2 (to 0x3040, as in the title's code)
             0xBED8_0306, // 3038 s_mov_b32 s88, s6 (v_mov_b32 v105, s6)
             // 303c s_nop 0; 3040 s_nop 0 (v_readfirstlane_b32 s88, v105)
         ],
-    },
+    ),
     // CS_TransmissionVolumetrics 6871d6e4b3ac9a10, the transmission volumetrics for water
     // run over the whole half-size image (8x8 groups, one console wave, group ids x and y
     // from s7 and s8), where CS_TV_Tiled 5dc3b25986622949 runs over a tile list: the title
@@ -1372,53 +1118,17 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // 0 runs the copy the words are those it wrote before. v19 and v20 are written again
     // before any read (0x1d8 and 0x1e0; 0x5934 and 0x5a88), the `v_cmpx` writes no other
     // register, and nothing between it and the EXEC restore reads EXEC but the store.
-    Code {
-        len: 44800,
-        fnv: 0x19f9_5310_bb6c_3a94,
-        from: 0x1c0,
-        to: 0x1c4,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
-        ],
-    },
+    tv_nop(44800, 0x19f9_5310_bb6c_3a94, 0x1c0),
     // CS_TransmissionVolumetrics 6871d6e4b3ac9a10 again: the second copy's thread 0 store.
-    Code {
-        len: 44800,
-        fnv: 0x19f9_5310_bb6c_3a94,
-        from: 0x58b8,
-        to: 0x58bc,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 58b8 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
-        ],
-    },
+    tv_nop(44800, 0x19f9_5310_bb6c_3a94, 0x58b8),
     // CS_TransmissionVolumetrics_VolumePortalsOnly a10179ab7eda0dc3: the same program with
     // the same two copies and the same words (first copy `v_cmpx_eq_u32 exec, 0, v19` at
     // 0x1c0 before the `ds_write2_b32` at 0x1cc, v19 and v20 written again at 0x1e0 and
     // 0x1e8; second copy from 0x5714, the `v_cmpx` at 0x5728 before the store at 0x5734, v19
     // and v20 written again at 0x5748 and 0x57b8). The replacement is each `v_cmpx`, for the
     // same reason.
-    Code {
-        len: 44032,
-        fnv: 0x3167_8bb5_96b1_579e,
-        from: 0x1c0,
-        to: 0x1c4,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
-    Code {
-        len: 44032,
-        fnv: 0x3167_8bb5_96b1_579e,
-        from: 0x5728,
-        to: 0x572c,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 5728 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
+    tv_nop(44032, 0x3167_8bb5_96b1_579e, 0x1c0),
+    tv_nop(44032, 0x3167_8bb5_96b1_579e, 0x5728),
     // VS_WaterResolveTiled_Variant 24abbd85477b8da6, the vertex program of the four water surface
     // draws (PS_ResolveDeferred_0..3): six vertices for each 128x128 block of the screen, the
     // block the vertex number / 6, two triangles that cover it. The corner comes from bits 1

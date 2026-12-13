@@ -4,23 +4,9 @@ use super::hash::*;
 impl super::Bools {
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    pub(super) fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (v, lo, hi) = self.nodes[b.0 as usize];
-        if v == TERMINAL {
-            return b;
-        }
-        if let Some(&r) = memo.get(&b) {
-            return r;
-        }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
-        } else {
-            self.mk(v, lo, hi)
-        };
-        memo.insert(b, r);
-        r
+    /// [`Self::forget_where`] with that one birth bound.
+    pub(super) fn forget(&mut self, b: Bool, from: usize) -> Bool {
+        self.forget_where(b, &|born| born >= from)
     }
 
     pub(super) fn restrict(

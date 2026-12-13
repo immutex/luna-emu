@@ -3124,6 +3124,75 @@ mod fold_tests {
         }
     }
 
+    /// The `Bin` mirror of the cmp contract above: `canonical_bin_operands`
+    /// orders integer commutative operands in both `inst_key_hash` and
+    /// `inst_key_eq`, so a swapped integer `add`/`mul`/`and`/`or`/`xor` keys
+    /// and compares equal, while a swapped float `add` (operand-chosen NaN)
+    /// and a swapped integer `sub` do not compare equal.
+    #[test]
+    fn inst_key_hash_eq_contract_bin_operands() {
+        let Kit {
+            mut m, b, reads, ..
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let a = m.call(b, reads, vec![one, one]);
+        let c = m.call(b, reads, vec![two, two]);
+        let f32t = m.float();
+        let (fx, fy) = (
+            m.cast(b, Cast::Bitcast, a, f32t),
+            m.cast(b, Cast::Bitcast, c, f32t),
+        );
+        let mut ids = Vec::new();
+        let mut swapped_int_eq = Vec::new();
+        for op in [Bin::Add, Bin::Mul, Bin::And, Bin::Or, Bin::Xor, Bin::Sub] {
+            let x = m.bin(b, op, a, c);
+            let y = m.bin(b, op, c, a);
+            let (V::Inst(x), V::Inst(y)) = (x, y) else {
+                unreachable!()
+            };
+            swapped_int_eq.push((op, x, y));
+            ids.push(x);
+            ids.push(y);
+        }
+        let xf = m.bin(b, Bin::Add, fx, fy);
+        let yf = m.bin(b, Bin::Add, fy, fx);
+        let (V::Inst(xf), V::Inst(yf)) = (xf, yf) else {
+            unreachable!()
+        };
+        ids.push(xf);
+        ids.push(yf);
+        for (op, x, y) in &swapped_int_eq {
+            let eq = inst_key_eq(&m.insts, &m.types, *x, *y);
+            assert_eq!(
+                eq,
+                *op != Bin::Sub,
+                "{op:?} swapped integer operands: eq={eq}"
+            );
+            if eq {
+                assert_eq!(
+                    inst_key_hash(&m.insts, &m.types, *x),
+                    inst_key_hash(&m.insts, &m.types, *y),
+                    "{op:?} swapped integer operands hash differently"
+                );
+            }
+        }
+        assert!(!inst_key_eq(&m.insts, &m.types, xf, yf), "swapped float add");
+        let hashes: Vec<u64> = ids
+            .iter()
+            .map(|&id| inst_key_hash(&m.insts, &m.types, id).expect("bin keyable"))
+            .collect();
+        for (i_idx, &id1) in ids.iter().enumerate() {
+            for (j_idx, &id2) in ids.iter().enumerate() {
+                if inst_key_eq(&m.insts, &m.types, id1, id2) {
+                    assert_eq!(
+                        hashes[i_idx], hashes[j_idx],
+                        "hash mismatch for equal bin instructions {id1} and {id2}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn facts_float_else_arm_keeps_ordered_ge() {
         let Kit {

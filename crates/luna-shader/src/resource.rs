@@ -13,7 +13,7 @@
 //! parameters, by data flow: copies, phis that agree, and additions.
 
 use crate::ShaderError;
-use crate::gfx10::{Fields, NULL, Operand};
+use crate::gfx10::{Fields, NULL, Operand, Valu};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
@@ -48,13 +48,57 @@ pub const MEMORY: usize = usize::MAX - 1;
 
 /// The reasons an address traces to no root parameter for which the
 /// address is then taken as it stands ([`MEMORY`]).
-const RAW: [&str; 5] = [
-    "an address not from a root parameter",
-    "an address from a root parameter that is no address",
-    "an address in an SGPR that is no root parameter",
-    "an address loaded from memory",
-    "an address from a phi",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoBase {
+    /// "an address not from a root parameter"
+    NotFromRootParameter,
+    /// "an address from a root parameter that is no address"
+    FromRootParameterNoAddress,
+    /// "an address in an SGPR that is no root parameter"
+    SgprNoRootParameter,
+    /// "an address loaded from memory"
+    LoadedFromMemory,
+    /// "an address from a phi"
+    FromPhi,
+}
+
+impl NoBase {
+    fn why(self) -> &'static str {
+        match self {
+            NoBase::NotFromRootParameter => "an address not from a root parameter",
+            NoBase::FromRootParameterNoAddress => {
+                "an address from a root parameter that is no address"
+            }
+            NoBase::SgprNoRootParameter => "an address in an SGPR that is no root parameter",
+            NoBase::LoadedFromMemory => "an address loaded from memory",
+            NoBase::FromPhi => "an address from a phi",
+        }
+    }
+}
+
+/// How tracing an address to a root parameter can fail. [`AddrFail::Raw`]
+/// is the no-base case a compute program may take as title memory
+/// ([`MEMORY`], in `Tracer::by_address`); `PcRelative` and `Msg` hard-fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddrFail {
+    /// No root parameter gives the address: taken as it stands in a
+    /// compute program (`by_address`).
+    Raw(NoBase),
+    /// Relative to the program counter: never `MEMORY`.
+    PcRelative,
+    /// Any other failure, by its message: never `MEMORY`.
+    Msg(&'static str),
+}
+
+impl AddrFail {
+    fn why(&self) -> &'static str {
+        match self {
+            AddrFail::Raw(v) => v.why(),
+            AddrFail::PcRelative => "an address relative to the program counter",
+            AddrFail::Msg(m) => m,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -430,6 +474,16 @@ type Known = Vec<(Bool, bool)>;
 
 const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;
+/// How many `v_mov_b32` hops [`Tracer::vorigin`] follows before it stops at the
+/// propagated origin: a bound on the recursion, sized to the copy chains the
+/// title's compiler makes.
+const VORIGIN_DEPTH: u32 = 4;
+/// How deep [`Tracer::sum`] follows additions, [`Tracer::carried`] carries, and
+/// [`Tracer::leaves`] walks terms: bounds on those recursions, sized to the
+/// address computations the title's compiler makes.
+const SUM_DEPTH: u32 = 32;
+const CARRIED_DEPTH: u32 = 32;
+const LEAVES_DEPTH: u32 = 32;
 /// VGPR values followed for one dword of a descriptor kept per lane.
 const MAX_COPIES: usize = 64;
 
@@ -647,6 +701,11 @@ impl<'a> Tracer<'a> {
     }
 
     fn sum(&self, t: Term) -> Sum {
+        self.sum_in(t, SUM_DEPTH)
+    }
+
+    /// [`Self::sum`] with `depth` addition hops left.
+    fn sum_in(&self, t: Term, depth: u32) -> Sum {
         let v = match t {
             Term::Const(c) => {
                 return Sum {
@@ -699,8 +758,11 @@ impl<'a> Tracer<'a> {
         // what tells lowering that they read one descriptor. With
         // `read_first_lane` a first-lane read of an index alone stays the
         // computed term ([`Self::first_lane_offset`]).
+        if depth == 0 {
+            return dynamic;
+        }
         if let Some(lane) = self.first_lane(v) {
-            let per_lane = self.sum(self.vorigin(lane));
+            let per_lane = self.sum_in(self.vorigin(lane), depth - 1);
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
             } else {
@@ -714,7 +776,7 @@ impl<'a> Tracer<'a> {
         else {
             return dynamic;
         };
-        let (x, y) = (self.sum(a), self.sum(b));
+        let (x, y) = (self.sum_in(a, depth - 1), self.sum_in(b, depth - 1));
         if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
             return dynamic;
         }
@@ -775,10 +837,11 @@ impl<'a> Tracer<'a> {
         if self.getpc(v).is_some() {
             return Some(v);
         }
-        // Computed in VGPRs and taken from the first lane.
+        // Computed in VGPRs and taken from the first lane. The hop consumes
+        // one of `depth`, as an addition hop does.
         if let Some(lane) = self.first_lane(v) {
             return match self.vorigin(lane) {
-                Term::Value(x) => self.code_base(x, depth),
+                Term::Value(x) => self.code_base(x, depth.checked_sub(1)?),
                 Term::Const(_) => None,
             };
         }
@@ -817,7 +880,7 @@ impl<'a> Tracer<'a> {
         let Fields::Valu(f) = &inst.fields else {
             return None;
         };
-        if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+        if !plain(f) {
             return None;
         }
         match *f.src.first()? {
@@ -846,10 +909,7 @@ impl<'a> Tracer<'a> {
                 Operand::Vector { reg, .. } => reg,
                 _ => return None,
             })) != Some(v)
-            || f.abs != 0
-            || f.neg != 0
-            || f.sdwa.is_some()
-            || f.dpp.is_some()
+            || !plain(f)
         {
             return None;
         }
@@ -861,22 +921,33 @@ impl<'a> Tracer<'a> {
 
     /// The origin of a VALU operand.
     fn vterm(&self, inst: &Inst, op: &Operand) -> Option<Term> {
+        self.vterm_in(inst, op, VORIGIN_DEPTH)
+    }
+
+    fn vterm_in(&self, inst: &Inst, op: &Operand, depth: u32) -> Option<Term> {
         match *op {
-            Operand::Vector { reg, .. } => Some(self.vorigin(inst.read(Reg::V(reg))?)),
+            Operand::Vector { reg, .. } => Some(self.vorigin_in(inst.read(Reg::V(reg))?, depth)),
             op => self.term(inst, &op),
         }
     }
 
     /// A VGPR value's origin through `v_mov_b32` copies.
     fn vorigin(&self, v: Value) -> Term {
-        if let Some(inst) = self.def(v)
+        self.vorigin_in(v, VORIGIN_DEPTH)
+    }
+
+    /// [`Self::vorigin`] with `depth` copy hops left: following one `v_mov_b32`
+    /// into its source operand consumes one.
+    fn vorigin_in(&self, v: Value, depth: u32) -> Term {
+        if depth > 0
+            && let Some(inst) = self.def(v)
             && inst.name() == "v_mov_b32"
             && let Fields::Valu(f) = &inst.fields
-            && f.abs == 0
-            && f.neg == 0
-            && f.sdwa.is_none()
-            && f.dpp.is_none()
-            && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
+            && plain(f)
+            && let Some(t) = f
+                .src
+                .first()
+                .and_then(|s| self.vterm_in(inst, s, depth - 1))
         {
             return t;
         }
@@ -886,15 +957,14 @@ impl<'a> Tracer<'a> {
     /// The address of an access that traces to no root parameter (`why`
     /// says how it failed): title memory at the address as it stands, in a
     /// compute program.
-    fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
-        if self.stage == HwStage::Cs && RAW.contains(&why) {
-            Ok(Address {
+    fn by_address(&self, why: AddrFail) -> Result<Address, &'static str> {
+        match why {
+            AddrFail::Raw(_) if self.stage == HwStage::Cs => Ok(Address {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
-            })
-        } else {
-            Err(why)
+            }),
+            w => Err(w.why()),
         }
     }
 
@@ -906,21 +976,21 @@ impl<'a> Tracer<'a> {
         addr: Option<&Operand>,
         saddr: Option<&Operand>,
         offset: i16,
-    ) -> Result<Address, &'static str> {
+    ) -> Result<Address, AddrFail> {
         let Some(&Operand::Vector { reg, .. }) = addr else {
-            return Err("a global address not in VGPRs");
+            return Err(AddrFail::Msg("a global address not in VGPRs"));
         };
         let off = offset as i32 as u32;
         match saddr {
             Some(&Operand::Scalar { code, .. }) if code != NULL => {
                 let word = |k| Some(self.origin(inst.read(Reg::S(code + k))?));
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
-                    return Err("an address not in SGPRs");
+                    return Err(AddrFail::Msg("an address not in SGPRs"));
                 };
-                let v = inst.read(Reg::V(reg)).ok_or("a global address")?;
+                let v = inst.read(Reg::V(reg)).ok_or(AddrFail::Msg("a global address"))?;
                 let mut extra = self.sum(self.vorigin(v));
                 if extra.base.is_some() {
-                    return Err("an offset from a root parameter");
+                    return Err(AddrFail::Msg("an offset from a root parameter"));
                 }
                 extra.offset = extra.offset.wrapping_add(off);
                 self.address(lo, hi, extra)
@@ -928,7 +998,7 @@ impl<'a> Tracer<'a> {
             _ => {
                 let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
-                    return Err("a global address");
+                    return Err(AddrFail::Msg("a global address"));
                 };
                 self.address(
                     lo,
@@ -945,7 +1015,7 @@ impl<'a> Tracer<'a> {
 
     /// The address `lo` and `hi` hold, plus `extra` (an instruction's
     /// immediate and offset register).
-    fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, &'static str> {
+    fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, AddrFail> {
         // The high half as the lanes that read through the address hold
         // it, where that is a constant or what a register held on entry
         // (the code clears a table address's high half inside a branch
@@ -957,14 +1027,14 @@ impl<'a> Tracer<'a> {
         };
         let s = self.sum(lo);
         if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
+            return Err(AddrFail::Msg("an address with two computed terms"));
         }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
-                return Err("an address with an untracked high half");
+                return Err(AddrFail::Msg("an address with an untracked high half"));
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
@@ -980,18 +1050,18 @@ impl<'a> Tracer<'a> {
                 dynamic: s.dynamic.or(extra.dynamic),
             });
         }
-        let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
+        let reg = self.inputs[base.0 as usize].ok_or(AddrFail::Raw(NoBase::NotFromRootParameter))?;
         let (param, _) = self
             .param_of(reg)
-            .ok_or("an address not from a root parameter")?;
+            .ok_or(AddrFail::Raw(NoBase::NotFromRootParameter))?;
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
             RootType::Descriptor => {
                 let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
-                Some(input.ok_or("a root descriptor without its high half")?.1)
+                Some(input.ok_or(AddrFail::Msg("a root descriptor without its high half"))?.1)
             }
-            _ => return Err("an address from a root parameter that is no address"),
+            _ => return Err(AddrFail::Raw(NoBase::FromRootParameterNoAddress)),
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
@@ -999,7 +1069,7 @@ impl<'a> Tracer<'a> {
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
-            return Err("an address with an untracked high half");
+            return Err(AddrFail::Msg("an address with an untracked high half"));
         }
         Ok(Address {
             param,
@@ -1020,6 +1090,11 @@ impl<'a> Tracer<'a> {
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
     /// `v_add_co_ci_u32` with `high` as an operand.
     fn carried(&self, hi: Term, high: Value) -> bool {
+        self.carried_in(hi, high, CARRIED_DEPTH)
+    }
+
+    /// [`Self::carried`] with `depth` carry hops left.
+    fn carried_in(&self, hi: Term, high: Value, depth: u32) -> bool {
         let Term::Value(v) = hi else { return false };
         if v == high {
             return true;
@@ -1054,11 +1129,14 @@ impl<'a> Tracer<'a> {
                         .any(|o| self.vterm(inst, o).is_some_and(high_of))
             });
         }
+        if depth == 0 {
+            return false;
+        }
         if let Some(lane) = self.first_lane(v) {
-            return self.carried(self.vorigin(lane), high);
+            return self.carried_in(self.vorigin(lane), high, depth - 1);
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
+            return self.carried_in(a, high, depth - 1) || self.carried_in(b, high, depth - 1);
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -1069,34 +1147,42 @@ impl<'a> Tracer<'a> {
         inst.name() == "v_add_co_ci_u32"
             && f.src[..2.min(f.src.len())]
                 .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried_in(t, high, depth - 1)))
     }
 
-    fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
+    fn why_no_base(&self, dynamic: Option<Value>) -> AddrFail {
         let Some(v) = dynamic else {
-            return "a constant address";
+            return AddrFail::Msg("a constant address");
         };
         if self.inputs[v.0 as usize].is_some() {
-            return "an address in an SGPR that is no root parameter";
+            return AddrFail::Raw(NoBase::SgprNoRootParameter);
         }
         if self
             .leaves(v)
             .any(|l| self.def(l).is_some_and(|i| i.name() == "s_getpc_b64"))
         {
-            return "an address relative to the program counter";
+            return AddrFail::PcRelative;
         }
         match self.def(v).map(|i| i.name()) {
-            Some(n) if n.starts_with("s_load_") => "an address loaded from memory",
-            None => "an address from a phi",
-            _ => "an address not from a root parameter",
+            Some(n) if n.starts_with("s_load_") => AddrFail::Raw(NoBase::LoadedFromMemory),
+            None => AddrFail::Raw(NoBase::FromPhi),
+            _ => AddrFail::Raw(NoBase::NotFromRootParameter),
         }
     }
 
     /// The terms of the additions that compute `v`.
     fn leaves(&self, v: Value) -> Box<dyn Iterator<Item = Value> + '_> {
+        self.leaves_in(v, LEAVES_DEPTH)
+    }
+
+    /// [`Self::leaves`] with `depth` addition hops left.
+    fn leaves_in(&self, v: Value, depth: u32) -> Box<dyn Iterator<Item = Value> + '_> {
+        if depth == 0 {
+            return Box::new(std::iter::once(v));
+        }
         match self.sop2(v, &["s_add_u32", "s_add_i32"]) {
             Some((_, terms)) => Box::new(terms.into_iter().flat_map(move |t| match t {
-                Term::Value(x) => self.leaves(x),
+                Term::Value(x) => self.leaves_in(x, depth - 1),
                 Term::Const(_) => Box::new(std::iter::empty()),
             })),
             None => Box::new(std::iter::once(v)),
@@ -1109,20 +1195,20 @@ impl<'a> Tracer<'a> {
         base: &Operand,
         offset: i32,
         soffset: &Operand,
-    ) -> Result<Address, &'static str> {
+    ) -> Result<Address, AddrFail> {
         let Operand::Scalar { code, .. } = *base else {
-            return Err("an address not in SGPRs");
+            return Err(AddrFail::Msg("an address not in SGPRs"));
         };
         let word = |k| Some(self.origin(inst.read(Reg::S(code + k))?));
         let (Some(lo), Some(hi)) = (word(0), word(1)) else {
-            return Err("an address not in SGPRs");
+            return Err(AddrFail::Msg("an address not in SGPRs"));
         };
         let mut extra = self.sum(
             self.term(inst, soffset)
-                .ok_or("an unknown offset operand")?,
+                .ok_or(AddrFail::Msg("an unknown offset operand"))?,
         );
         if extra.base.is_some() {
-            return Err("an offset from a root parameter");
+            return Err(AddrFail::Msg("an offset from a root parameter"));
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
         self.address(lo, hi, extra)
@@ -1158,6 +1244,9 @@ impl<'a> Tracer<'a> {
         joins: &mut Vec<usize>,
         known: &mut Known,
     ) -> Result<Source, &'static str> {
+        if words.is_empty() {
+            return Err("a descriptor with no words");
+        }
         if let Some(source) = self.phi(words, joins, known)? {
             return Ok(source);
         }
@@ -1201,15 +1290,17 @@ impl<'a> Tracer<'a> {
             {
                 (hi, bits) = (x, bits | more);
             }
-            let address = self.address(
-                lo,
-                hi,
-                Sum {
-                    base: None,
-                    offset: 0,
-                    dynamic: None,
-                },
-            )?;
+            let address = self
+                .address(
+                    lo,
+                    hi,
+                    Sum {
+                        base: None,
+                        offset: 0,
+                        dynamic: None,
+                    },
+                )
+                .map_err(|w| w.why())?;
             return Ok(Source::Built {
                 address,
                 bits,
@@ -1334,10 +1425,7 @@ impl<'a> Tracer<'a> {
             return Err("a descriptor that changes in a loop");
         }
         // Each level multiplies the sources by the predecessor count.
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(block);
+        push_join(joins, block)?;
         let phis = &self.p.blocks[block].phis;
         let edge = |j: usize| -> Vec<Term> {
             words
@@ -1415,29 +1503,10 @@ impl<'a> Tracer<'a> {
         }
         // Each level doubles the sources; selects count like joins (a
         // marker no block index reaches).
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(usize::MAX);
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
+        push_join(joins, usize::MAX)?;
         let args = [true, false]
             .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
+            .map(|set| self.classify(&side_words(words, &picks, set), joins, known))
             .collect::<Result<_, _>>();
         joins.pop();
         Ok(Some(Source::Select { scc, args: args? }))
@@ -1624,10 +1693,7 @@ impl<'a> Tracer<'a> {
         if let Some(inst) = self.def(v)
             && inst.name() == "v_mov_b32"
             && let Fields::Valu(f) = &inst.fields
-            && f.abs == 0
-            && f.neg == 0
-            && f.sdwa.is_none()
-            && f.dpp.is_none()
+            && plain(f)
             && let Some(t) = f.src.first().and_then(|s| self.raw(inst, s))
         {
             return t;
@@ -1743,8 +1809,11 @@ impl<'a> Tracer<'a> {
                 return Err("a global load");
             };
             self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                .map_err(|w| w.why())
         };
-        let (load, first) = sites[0];
+        let Some(&(load, first)) = sites.first() else {
+            return Ok(None);
+        };
         let a0 = address(load)?;
         for (k, &(site, dword)) in sites.iter().enumerate() {
             self.runs(site, known)?;
@@ -1790,34 +1859,15 @@ impl<'a> Tracer<'a> {
                 self.runs(site, known)?;
             }
         }
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(usize::MAX);
+        push_join(joins, usize::MAX)?;
         // Each side holds where the lane's bit of the mask is set, or clear.
         let bit = self.lanes.and_then(|l| l.masks.get(&mask).copied());
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
         let args = [true, false]
             .into_iter()
             .map(|set| {
                 let n = known.len();
                 known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known);
+                let arg = self.per_lane(&side_words(words, &picks, set), joins, known);
                 known.truncate(n);
                 arg
             })
@@ -1839,12 +1889,9 @@ impl<'a> Tracer<'a> {
         };
         if inst.name() != "v_cndmask_b32"
             || inst.write(Reg::V(reg)) != Some(v)
-            || f.abs != 0
-            || f.neg != 0
+            || !plain(f)
             || f.clamp
             || f.omod != 0
-            || f.sdwa.is_some()
-            || f.dpp.is_some()
         {
             return None;
         }
@@ -1901,10 +1948,7 @@ impl<'a> Tracer<'a> {
                 return Err("a descriptor partly joined by control flow");
             }
         }
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(block);
+        push_join(joins, block)?;
         let phis = &self.p.blocks[block].phis;
         let mut args = Vec::new();
         for (j, &q) in preds.iter().enumerate() {
@@ -2039,7 +2083,7 @@ impl<'a> Tracer<'a> {
                 "u64" | "i64" => 2,
                 _ => continue,
             };
-            if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+            if !plain(f) {
                 continue;
             }
             // The first lane's dwords on one side, the lane's own on the
@@ -2114,7 +2158,7 @@ impl<'a> Tracer<'a> {
 
     /// Consecutive dwords of one scalar load.
     fn loaded(&self, words: &[Term]) -> Option<Source> {
-        let Term::Value(v0) = words[0] else {
+        let Term::Value(v0) = *words.first()? else {
             return None;
         };
         let load = self.defs[v0.0 as usize]?;
@@ -2239,7 +2283,7 @@ impl<'a> Tracer<'a> {
                 "v_cndmask_b32" => 2,
                 _ => continue,
             };
-            if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+            if !plain(f) {
                 continue;
             }
             for op in f.src.iter().take(sources) {
@@ -2369,6 +2413,43 @@ fn lane_of(op: Operand) -> Option<u32> {
     }
 }
 
+/// A VALU instruction with no operand modification (`abs`/`neg` clear, no
+/// `sdwa`/`dpp`): the plain form the tracing below follows. (A check that
+/// also leaves `clamp`/`omod` alone, or only part of this, stays inline.)
+fn plain(f: &Valu) -> bool {
+    f.abs == 0 && f.neg == 0 && f.sdwa.is_none() && f.dpp.is_none()
+}
+
+/// Marks one more join level on `joins`, failing once there are `MAX_JOINS`:
+/// the bound every traced join (phi, select, lane select, lane phi) shares,
+/// each level multiplying the sources traced under it.
+fn push_join(joins: &mut Vec<usize>, marker: usize) -> Result<(), &'static str> {
+    if joins.len() >= MAX_JOINS {
+        return Err("a descriptor joined too often");
+    }
+    joins.push(marker);
+    Ok(())
+}
+
+/// One side of a select: each word the picked term where it is picked, else
+/// the word itself. `picks` is `picked`/`lane_picked` per word (set, then clear).
+fn side_words(words: &[Term], picks: &[Option<(Value, Term, Term)>], set: bool) -> Vec<Term> {
+    words
+        .iter()
+        .zip(picks)
+        .map(|(w, p)| match p {
+            Some((_, t, f)) => {
+                if set {
+                    *t
+                } else {
+                    *f
+                }
+            }
+            None => *w,
+        })
+        .collect()
+}
+
 /// What dword `k` of a move's result copies.
 fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     let Fields::Sop { src, imm, .. } = &inst.fields else {
@@ -2380,7 +2461,8 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     let src = src.first()?;
     match (inst.name(), *src) {
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
-            inst.read(Reg::S(code + k as u8)).map(Moved::Value)
+            let at = code.checked_add(u8::try_from(k).ok()?)?;
+            inst.read(Reg::S(at)).map(Moved::Value)
         }
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { .. }) => Some(Moved::Const(0)),
         ("s_mov_b32", Operand::Literal(x)) => Some(Moved::Const(x)),

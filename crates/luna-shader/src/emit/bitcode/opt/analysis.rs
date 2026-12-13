@@ -26,75 +26,12 @@ impl Module {
     }
 
     pub(super) fn dominator_tree(&self) -> Tree {
+        // Reverse postorder, predecessors and immediate dominators from the
+        // one computation ([super::super::cooper_idoms] over this module).
+        let (order, preds, idom) = self.dominators();
         let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        // Reverse postorder, as `write` lays the blocks out.
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let order = post;
-        let mut number = vec![usize::MAX; n];
-        for (k, &b) in order.iter().enumerate() {
-            number[b] = k;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &order {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        // Immediate dominators (Cooper, Harvey and Kennedy's iteration).
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &order[1..] {
-                let mut new = usize::MAX;
-                for &p in &preds[b] {
-                    if idom[p] == usize::MAX {
-                        continue;
-                    }
-                    if new == usize::MAX {
-                        new = p;
-                        continue;
-                    }
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while number[x] > number[y] {
-                            x = idom[x];
-                        }
-                        while number[y] > number[x] {
-                            y = idom[y];
-                        }
-                    }
-                    new = x;
-                }
-                if idom[b] != new {
-                    idom[b] = new;
-                    changed = true;
-                }
-            }
-        }
         let mut children = vec![Vec::new(); n];
-        for &b in &order[1..] {
+        for &b in order.get(1..).unwrap_or_default() {
             children[idom[b]].push(b);
         }
         Tree {

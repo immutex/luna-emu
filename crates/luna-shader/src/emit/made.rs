@@ -194,7 +194,7 @@ fn copied_from(
     p: &Program,
     st: &Structured,
     def: &HashMap<Value, (usize, Option<usize>)>,
-    dominates: &dyn Fn(usize, usize) -> bool,
+    idom: &[usize],
     x: Value,
 ) -> Option<(usize, Vec<(Bool, usize)>, bool)> {
     let join = |e: Bool| match st.bools.node(e) {
@@ -218,7 +218,7 @@ fn copied_from(
         for (&e, &q) in edges.iter().zip(preds) {
             match join(e) {
                 Some((z, zb))
-                    if st.phi_masks.contains_key(&z) && dominates(head, zb) && dominates(zb, q) =>
+                    if st.phi_masks.contains_key(&z) && crate::ir::dominates(idom, head, zb) && crate::ir::dominates(idom, zb, q) =>
                 {
                     handed_round = true;
                     if !inside.contains(&z) {
@@ -252,7 +252,7 @@ fn implied(
     p: &Program,
     st: &Structured,
     def: &HashMap<Value, (usize, Option<usize>)>,
-    dominates: &dyn Fn(usize, usize) -> bool,
+    idom: &[usize],
     (seen, steps): (&std::cell::RefCell<Meets>, &std::cell::Cell<usize>),
     (facts, at, through): (&[(Bool, bool)], usize, &[usize]),
     t: Bool,
@@ -276,14 +276,14 @@ fn implied(
         st.bools.support(e).iter().any(|a| {
             a.values().any(|v| {
                 def.get(&v)
-                    .is_some_and(|&(d, _)| blocks.iter().any(|&j| dominates(j, d)))
+                    .is_some_and(|&(d, _)| blocks.iter().any(|&j| crate::ir::dominates(idom, j, d)))
             })
         })
     };
     if let Some((Atom::Phi(x), Bool::FALSE, Bool::TRUE)) = st.bools.node(t)
         && st.masks.get(&x) == Some(&t)
-        && let Some((head, outside, _)) = copied_from(p, st, def, dominates, x)
-        && dominates(head, at)
+        && let Some((head, outside, _)) = copied_from(p, st, def, idom, x)
+        && crate::ir::dominates(idom, head, at)
     {
         let mut through = through.to_vec();
         through.push(head);
@@ -293,7 +293,7 @@ fn implied(
                     p,
                     st,
                     def,
-                    dominates,
+                    idom,
                     (seen, steps),
                     (facts, at, &through),
                     e,
@@ -315,10 +315,10 @@ fn implied(
         let Some(&bit) = st.masks.get(&x) else {
             return false;
         };
-        let Some((head, outside, handed_round)) = copied_from(p, st, def, dominates, x) else {
+        let Some((head, outside, handed_round)) = copied_from(p, st, def, idom, x) else {
             return false;
         };
-        if !dominates(head, at) {
+        if !crate::ir::dominates(idom, head, at) {
             return false;
         }
         let mut through = through.to_vec();
@@ -335,7 +335,7 @@ fn implied(
                 p,
                 st,
                 def,
-                dominates,
+                idom,
                 (seen, steps),
                 (&f, at, &through),
                 t,
@@ -359,16 +359,6 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
         index[b] = n;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| loop {
-        if a == b {
-            return true;
-        }
-        let d = idom.get(b).copied().unwrap_or(usize::MAX);
-        if d == b || d == usize::MAX {
-            return false;
-        }
-        b = d;
-    };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
     let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
@@ -405,7 +395,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     let settled = |t: Bool, b: usize| {
         st.bools.support(t).iter().all(|a| {
             a.values()
-                .all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && dominates(d, b)))
+                .all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && crate::ir::dominates(&idom, d, b)))
         })
     };
     // whether `t` holds in every lane that is in block `at` with all of `facts` holding
@@ -422,7 +412,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             p,
             st,
             &def,
-            &dominates,
+            &idom,
             (&seen, &steps),
             (facts, at, &[]),
             t,
@@ -581,7 +571,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                         let s = if any { taken } else { not_taken };
                         taken != not_taken
                             && p.blocks[s].preds.as_slice() == [q]
-                            && dominates(s, b)
+                            && crate::ir::dominates(&idom, s, b)
                             && implies(&[(when, any), (st.reach[b], true)], b, g)
                     });
                 if !some_lane {

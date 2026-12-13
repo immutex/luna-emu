@@ -169,13 +169,7 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             // Integer sums, products and bit operations whichever way round;
             // float ones as written (which NaN an operation of two NaNs gives
             // is the hardware's choice by operand).
-            let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
-            let (a, b) = if commutes && b < a {
-                (*b, *a)
-            } else {
-                (*a, *b)
-            };
+            let (a, b) = canonical_bin_operands(*op, &types[inst.ty.0 as usize], *a, *b);
             h.add(0);
             h.add(u64::from(*op as u8));
             a.hash(&mut h);
@@ -240,20 +234,8 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
             if op1 != op2 {
                 return false;
             }
-            let c1 = matches!(op1, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                && matches!(types[ia.ty.0 as usize], TypeDef::Int(_));
-            let c2 = matches!(op2, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                && matches!(types[ib.ty.0 as usize], TypeDef::Int(_));
-            let (x1, y1) = if c1 && y1 < x1 {
-                (*y1, *x1)
-            } else {
-                (*x1, *y1)
-            };
-            let (x2, y2) = if c2 && y2 < x2 {
-                (*y2, *x2)
-            } else {
-                (*x2, *y2)
-            };
+            let (x1, y1) = canonical_bin_operands(*op1, &types[ia.ty.0 as usize], *x1, *y1);
+            let (x2, y2) = canonical_bin_operands(*op2, &types[ib.ty.0 as usize], *x2, *y2);
             x1 == x2 && y1 == y2
         }
         (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
@@ -387,13 +369,13 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(crate) struct Tree {
+    pub(crate) order: Vec<usize>,
+    pub(crate) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(crate) preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`usize::MAX` if unreachable).
-    idom: Vec<usize>,
+    pub(crate) idom: Vec<usize>,
 }
 
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -413,6 +395,26 @@ pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
         }
         b = d;
     }
+}
+
+/// The operands of a binary operation as [`inst_key_hash`] and [`inst_key_eq`]
+/// key it: integer sums, products and bit operations whichever way round
+/// (ordered, so the two agree), float ones and the rest as written (which NaN
+/// an operation of two NaNs gives is the hardware's choice by operand).
+fn canonical_bin_operands(op: Bin, ty: &TypeDef, a: V, b: V) -> (V, V) {
+    let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+        && matches!(ty, TypeDef::Int(_));
+    if commutes && b < a {
+        (b, a)
+    } else {
+        (a, b)
+    }
+}
+
+/// Whether `b32` read as an `f32` is a signaling NaN: exponent all ones with
+/// the quiet bit clear and a nonzero payload.
+fn is_snan_f32_bits(b32: u32) -> bool {
+    (b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0
 }
 
 /// Canonical `(pred, a, b)` for comparison equivalence: symmetric predicates
@@ -515,26 +517,10 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
     v
 }
 
-/// Replaces every value `op` reads by `f` of it.
+/// Replaces every value `op` reads by `f` of it: [`super::map_operands`] with
+/// the by-value closure this module's callers use.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
-    match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
-            *a = f(*a);
-            *b = f(*b);
-        }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
-        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
-            *a = f(*a);
-            *b = f(*b);
-            *c = f(*c);
-        }
-        Op::Call(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
-        Op::Phi(inc) => inc.iter_mut().for_each(|x| x.0 = f(x.0)),
-        Op::Gep(_, p, idx) => {
-            *p = f(*p);
-            idx.iter_mut().for_each(|i| *i = f(*i));
-        }
-    }
+    super::map_operands(op, |v| *v = f(*v));
 }
 
 /// What a call does besides returning its result.

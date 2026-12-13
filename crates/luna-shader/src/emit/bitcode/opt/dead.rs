@@ -169,11 +169,7 @@ impl Module {
                                 is_cand[src as usize] || is_bitcast_f32_to_i32(m, v).is_some()
                             }
                             V::Const(c) => match m.consts[c as usize].1 {
-                                Const::Int(bits) => {
-                                    let b32 = bits as u32;
-                                    !((b32 & 0x7fc0_0000) == 0x7f80_0000
-                                        && (b32 & 0x003f_ffff) != 0)
-                                }
+                                Const::Int(bits) => !is_snan_f32_bits(bits as u32),
                                 Const::Undef => true,
                                 _ => false,
                             },

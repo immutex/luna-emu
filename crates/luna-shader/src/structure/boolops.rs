@@ -56,10 +56,8 @@ impl super::Bools {
         } else if g == Bool::TRUE && h.0 < f.0 {
             std::mem::swap(&mut f, &mut h);
         }
-        let slot = memo_slot(f, g, h, self.memo.len());
-        let e = self.memo[slot];
-        if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
-            return Some(Bool(e[3]));
+        if let Some(r) = self.memo_get(f, g, h) {
+            return Some(r);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -84,10 +82,8 @@ impl super::Bools {
         if b.0 < a.0 {
             std::mem::swap(&mut a, &mut b);
         }
-        let slot = memo_slot(a, b, Bool::FALSE, self.memo.len());
-        let e = self.memo[slot];
-        if e[0] == a.0 && e[1] == b.0 && e[2] == Bool::FALSE.0 {
-            return Bool(e[3]);
+        if let Some(r) = self.memo_get(a, b, Bool::FALSE) {
+            return r;
         }
         let (va, a0, a1) = self.nodes[a.0 as usize];
         let (vb, b0, b1) = self.nodes[b.0 as usize];
@@ -114,10 +110,8 @@ impl super::Bools {
         if b.0 < a.0 {
             std::mem::swap(&mut a, &mut b);
         }
-        let slot = memo_slot(a, Bool::TRUE, b, self.memo.len());
-        let e = self.memo[slot];
-        if e[0] == a.0 && e[1] == Bool::TRUE.0 && e[2] == b.0 {
-            return Bool(e[3]);
+        if let Some(r) = self.memo_get(a, Bool::TRUE, b) {
+            return r;
         }
         let (va, a0, a1) = self.nodes[a.0 as usize];
         let (vb, b0, b1) = self.nodes[b.0 as usize];
@@ -138,10 +132,8 @@ impl super::Bools {
         if a == Bool::TRUE {
             return Bool::FALSE;
         }
-        let slot = memo_slot(a, Bool::FALSE, Bool::TRUE, self.memo.len());
-        let e = self.memo[slot];
-        if e[0] == a.0 && e[1] == Bool::FALSE.0 && e[2] == Bool::TRUE.0 {
-            return Bool(e[3]);
+        if let Some(r) = self.memo_get(a, Bool::FALSE, Bool::TRUE) {
+            return r;
         }
         let (va, a0, a1) = self.nodes[a.0 as usize];
         let lo = self.not(a0);
@@ -149,6 +141,14 @@ impl super::Bools {
         let r = self.mk(va, lo, hi);
         self.memo_put(a, Bool::FALSE, Bool::TRUE, r);
         r
+    }
+
+    /// The memoised `ite(f, g, h)`, if it was stored.
+    #[inline]
+    pub(super) fn memo_get(&self, f: Bool, g: Bool, h: Bool) -> Option<Bool> {
+        let slot = memo_slot(f, g, h, self.memo.len());
+        let e = self.memo[slot];
+        (e[0] == f.0 && e[1] == g.0 && e[2] == h.0).then_some(Bool(e[3]))
     }
 
     #[inline]

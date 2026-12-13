@@ -88,8 +88,7 @@ impl Module {
         let to_float = matches!(to_ty, TypeDef::Float);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
-                let b32 = *bits as u32;
-                !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
+                !is_snan_f32_bits(*bits as u32)
             }
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
             Some(Const::Undef) => true,
@@ -116,11 +115,10 @@ impl Module {
         let to_half = matches!(self.types.get(to.0 as usize)?, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                let b32 = bits as u32;
-                if (b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0 {
+                if is_snan_f32_bits(bits as u32) {
                     return None;
                 }
-                Some(self.f32(b32))
+                Some(self.f32(bits as u32))
             }
             Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
                 Some(self.f16(bits as u16))

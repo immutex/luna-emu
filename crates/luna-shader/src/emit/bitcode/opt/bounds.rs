@@ -59,29 +59,15 @@ impl Module {
         {
             return None;
         }
-        let call = |val: V, want: &str| -> Option<&[V]> {
-            let V::Inst(a) = val else { return None };
-            let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
-                return None;
-            };
-            (self.funcs[*cf as usize].name == want).then_some(&cargs[..])
-        };
-        let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
-        let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
-        let V::Const(bind) = *made.get(1)? else {
-            return None;
-        };
-        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
-            return None;
-        };
-        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-            _ => None,
-        };
-        if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
+        let annotated = self.call_args_named(*args.get(1)?, "dx.op.annotateHandle")?;
+        let made = self.call_args_named(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+        let fields = self.const_aggregate(*made.get(1)?)?;
+        if self.agg_field_u32(fields, 2)? != u64::from(ROOT_CBV_SPACE)
+            || self.agg_field_u32(fields, 3)? != 0
+        {
             return None;
         }
-        let slot = field(0)?;
+        let slot = self.agg_field_u32(fields, 0)?;
         if slot == u64::from(SLOT_SHIFTS) {
             Some(SLOT_SHIFTS)
         } else if slot == u64::from(SLOT_TABLES) {
@@ -197,17 +183,6 @@ impl Module {
         self.insts[i as usize].op = op;
         *changed = true;
         None
-    }
-
-    /// `x` where `v` is `x ^ true`.
-    pub(super) fn bool_not(&self, v: V) -> Option<V> {
-        let V::Inst(i) = v else { return None };
-        match self.insts[i as usize].op {
-            Op::Bin(Bin::Xor, x, k) | Op::Bin(Bin::Xor, k, x) if self.int_k(k) == Some((1, 1)) => {
-                Some(x)
-            }
-            _ => None,
-        }
     }
 
     /// A bound the 32-bit integer `v` does not pass (`u32::MAX`: none
@@ -656,8 +631,6 @@ impl Module {
 
     /// Whether `v` is a provably finite, non-zero, normal `f32` value (never 0,
     /// subnormal, Inf, or NaN).
-    // Used by the P3c3a fold slice when it lands; until then only tests call it.
-    #[allow(dead_code)]
     pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
         if self.is_provably_nonzero_finite_f32_rec(v, 4) {
             return true;
@@ -675,7 +648,6 @@ impl Module {
         false
     }
 
-    #[allow(dead_code)]
     fn is_provably_nonzero_finite_f32_rec(&self, v: V, depth: u32) -> bool {
         if self.float_k(v).is_some_and(|k| k.is_normal()) {
             return true;
@@ -1355,8 +1327,6 @@ impl Module {
     }
 
     /// Whether `v` (an `f32` value) is provably finite (never `±Inf` or `NaN`).
-    // Used by the P3c3a fold slice when it lands; until then only tests call it.
-    #[allow(dead_code)]
     pub fn is_provably_finite_f32(&self, v: V, depth: u32) -> bool {
         let mut visiting = Vec::new();
         self.max_abs_f32(v, depth, &mut visiting).is_some()
@@ -1364,7 +1334,6 @@ impl Module {
 
     /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
     /// (never `-0.0` or negative).
-    #[allow(dead_code)]
     pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
         if let Some(k) = self.float_k(v) {
             return !k.is_nan() && k.is_sign_positive();

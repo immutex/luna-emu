@@ -11,7 +11,65 @@ enum CoalesceHandle {
     AlignedGranule16,
 }
 
+/// How every instruction's result is used, for the raw-load coalescing and
+/// narrow-reuse checks that read it: the highest `extractvalue` lane reading
+/// it, whether anything but an `extractvalue` reads it (a phi operand, any
+/// other instruction's operand, a branch condition), and the
+/// `extractvalue(..., 0)` instructions reading it, in scan order.
+pub(super) struct RawUseScan {
+    pub(super) max_extract_lane: Vec<Option<u32>>,
+    pub(super) has_non_extract_use: Vec<bool>,
+    pub(super) extract0_users: FxHashMap<u32, Vec<u32>>,
+}
+
+impl RawUseScan {
+    /// Whether instruction `i` has any use other than `extractvalue(..., 0)`:
+    /// a non-extract use, or an `extractvalue` of a lane above 0.
+    pub(super) fn bad(&self, i: usize) -> bool {
+        self.has_non_extract_use[i] || self.max_extract_lane[i].is_some_and(|l| l >= 1)
+    }
+
+    /// Whether instruction `i` is unsafe for narrow raw-load reuse: a
+    /// non-extract use, or an `extractvalue` of lane 4 (the status dword)
+    /// or above.
+    pub(super) fn unsafe_narrow(&self, i: usize) -> bool {
+        self.has_non_extract_use[i] || self.max_extract_lane[i].is_some_and(|l| l >= 4)
+    }
+}
+
 impl Module {
+    /// The [`RawUseScan`] of this module: one walk over every block's phis
+    /// and body and its branch condition.
+    pub(super) fn raw_use_scan(&self) -> RawUseScan {
+        let mut scan = RawUseScan {
+            max_extract_lane: vec![None; self.insts.len()],
+            has_non_extract_use: vec![false; self.insts.len()],
+            extract0_users: FxHashMap::default(),
+        };
+        for blk in &self.blocks {
+            for &u in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[u as usize].op {
+                    Op::Extract(V::Inst(src), lane) => {
+                        let slot = &mut scan.max_extract_lane[*src as usize];
+                        *slot = Some(slot.map_or(*lane, |m| m.max(*lane)));
+                        if *lane == 0 {
+                            scan.extract0_users.entry(*src).or_default().push(u);
+                        }
+                    }
+                    op => for_each_operand(op, |v| {
+                        if let V::Inst(src) = v {
+                            scan.has_non_extract_use[src as usize] = true;
+                        }
+                    }),
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                scan.has_non_extract_use[src as usize] = true;
+            }
+        }
+        scan
+    }
+
     /// [`COALESCE`]: merges contiguous provably non-wrapping intra-block scalar
     /// `rawBufferLoad.f32` calls (`mask = 1`, `align = 4`) on the same
     /// `(handle, base, shift)` into wide `mask = 3/7/15` loads.
@@ -29,40 +87,24 @@ impl Module {
         }
 
         let effects = self.effects();
-        let n_insts = self.insts.len();
-        let mut bad_use = vec![false; n_insts];
-        let mut extract0_users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
-        for b in 0..self.blocks.len() {
-            for &p in &self.blocks[b].phis {
-                for_each_operand(&self.insts[p as usize].op, |v| {
-                    if let V::Inst(s) = v {
-                        bad_use[s as usize] = true;
-                    }
-                });
-            }
-            for &j in &self.blocks[b].body {
-                if let Op::Extract(V::Inst(src), 0) = self.insts[j as usize].op {
-                    extract0_users.entry(src).or_default().push(j);
-                } else {
-                    for_each_operand(&self.insts[j as usize].op, |v| {
-                        if let V::Inst(s) = v {
-                            bad_use[s as usize] = true;
-                        }
-                    });
-                }
-            }
-            if let Some(Term::CondBr(V::Inst(s), _, _)) = self.blocks[b].term {
-                bad_use[s as usize] = true;
-            }
-        }
+        // The f32 raw-load function by id, as the i32 form below precomputes
+        // its own: candidate calls then compare ids, not names.
+        let Some(raw_load_f32_fn) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rawBufferLoad.f32")
+            .map(|i| i as u32)
+        else {
+            return false;
+        };
+        let scan = self.raw_use_scan();
 
         let parse_load = |m: &Self, inst_idx: u32, pos: usize| -> Option<RawLoadInfo> {
             let Op::Call(f, ref args) = m.insts[inst_idx as usize].op else {
                 return None;
             };
             if args.len() != 6
-                || m.funcs[f as usize].name != "dx.op.rawBufferLoad.f32"
+                || f != raw_load_f32_fn
                 || m.int_k(args[0]) != Some((32, 139))
                 || m.int_k(args[4]) != Some((8, 1))
                 || m.int_k(args[5]) != Some((32, 4))
@@ -193,7 +235,7 @@ impl Module {
                     FxHashMap::default();
                 for pos in seg_start..seg_end {
                     let inst_id = body[pos];
-                    if bad_use[inst_id as usize] || !extract0_users.contains_key(&inst_id) {
+                    if scan.bad(inst_id as usize) || !scan.extract0_users.contains_key(&inst_id) {
                         continue;
                     }
                     if let Some(info) = parse_load(self, inst_id, pos) {
@@ -316,7 +358,7 @@ impl Module {
 
                         for (ch, e) in entries[idx..end].iter().enumerate() {
                             if ch > 0 {
-                                if let Some(users) = extract0_users.get(&e.1.inst) {
+                                if let Some(users) = scan.extract0_users.get(&e.1.inst) {
                                     for &u in users {
                                         self.insts[u as usize].op =
                                             Op::Extract(V::Inst(lead.inst), ch as u32);
@@ -325,7 +367,7 @@ impl Module {
                                 deleted.insert(e.1.inst);
                             }
                             for &dup in &e.2 {
-                                if let Some(users) = extract0_users.get(&dup) {
+                                if let Some(users) = scan.extract0_users.get(&dup) {
                                     for &u in users {
                                         self.insts[u as usize].op =
                                             Op::Extract(V::Inst(lead.inst), ch as u32);
@@ -386,31 +428,10 @@ impl Module {
         ff: &FixedFuncs,
         heap_fn: Option<u32>,
     ) -> Option<CoalesceHandle> {
-        let call = |v: V, expected_fn: Option<u32>| -> Option<&[V]> {
-            let target = expected_fn?;
-            let V::Inst(a) = v else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
-                return None;
-            };
-            (*f == target).then_some(&args[..])
-        };
-        let annotated = call(h, ff.annotate)?;
+        let annotated = self.call_args(h, ff.annotate?)?;
         let raw_h = *annotated.get(1)?;
-        if let Some(made) = call(raw_h, ff.binding) {
-            let V::Const(bind) = *made.get(1)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
-                return None;
-            };
-            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-                _ => None,
-            };
-            if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
-                return None;
-            }
-            let slot = field(0)?;
+        if ff.binding.is_some_and(|bid| self.call_args(raw_h, bid).is_some()) {
+            let slot = self.binding_slot(h, ff)?;
             if slot == u64::from(SLOT_TABLES)
                 || slot == u64::from(SLOT_SHIFTS)
                 || slot == u64::from(SLOT_STRIDES)
@@ -422,21 +443,13 @@ impl Module {
             }
             return None;
         }
-        if let Some(made) = call(raw_h, heap_fn) {
+        if let Some(made) = heap_fn.and_then(|hf| self.call_args(raw_h, hf)) {
             // Must be view heap (`sampler == false`) and raw SRV (`props0 == 11`, not UAV).
             if self.int_k(*made.get(2)?) != Some((1, 0)) {
                 return None;
             }
-            let V::Const(props) = *annotated.get(2)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-                return None;
-            };
-            let props0 = match self.consts[*fields.first()? as usize].1 {
-                Const::Int(x) => x as u64 & 0xffff_ffff,
-                _ => return None,
-            };
+            let fields = self.const_aggregate(*annotated.get(2)?)?;
+            let props0 = self.agg_field_u32(fields, 0)?;
             if props0 != 11 {
                 return None;
             }
@@ -528,24 +541,7 @@ impl Module {
             .position(|f| f.name == "dx.op.createHandleFromHeap")
             .map(|i| i as u32);
         let n_insts = self.insts.len();
-        let mut unsafe_coalesce = vec![false; n_insts];
-        let mut has_extract0 = vec![false; n_insts];
-        for blk in &self.blocks {
-            for &u in blk.phis.iter().chain(&blk.body) {
-                match &self.insts[u as usize].op {
-                    Op::Extract(V::Inst(src), 0) => has_extract0[*src as usize] = true,
-                    Op::Extract(V::Inst(src), _) => unsafe_coalesce[*src as usize] = true,
-                    op => for_each_operand(op, |v| {
-                        if let V::Inst(src) = v {
-                            unsafe_coalesce[src as usize] = true;
-                        }
-                    }),
-                }
-            }
-            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
-                unsafe_coalesce[src as usize] = true;
-            }
-        }
+        let scan = self.raw_use_scan();
 
         const COALESCE_MAX_DIST: usize = 24;
 
@@ -651,7 +647,7 @@ impl Module {
                     flush_seg(self, &mut seg, &mut widened, &mut rewrites);
                     continue;
                 }
-                if unsafe_coalesce[id as usize] || !has_extract0[id as usize] {
+                if scan.bad(id as usize) || !scan.extract0_users.contains_key(&id) {
                     continue;
                 }
                 let Op::Call(f, args) = &self.insts[id as usize].op else {
