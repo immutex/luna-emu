@@ -380,6 +380,9 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Before anything else prints: the log's first line is the
+            // launcher's contract, so mods/advisor/NvAPI lines land in it.
+            own_log::keep();
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -401,13 +404,7 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let mut heap = heap;
             #[cfg(windows)]
-            if execute
-                && nvheap_auto::apply(
-                    nvprofile::startup_heap(),
-                    std::env::current_exe().ok().as_deref(),
-                    &exe,
-                )
-            {
+            if execute && nvheap_auto::apply(nvprofile::startup_heap(), own_exe.as_deref(), &exe) {
                 heap = nvprofile::query_heap_mb(&own).or(heap);
             }
             luna_hle::settings::shader_heap_is(heap);
@@ -418,9 +415,6 @@ fn main() -> Result<()> {
                 advisor::check(heap, own_exe.as_deref());
                 mods::load_all(host);
             }
-            // Started by itself (as Steam starts it), with no launcher to keep the log:
-            // keep it in the package's logs\play.log, as the launchers do.
-            own_log::keep();
             header::print(&run_options(
                 unimplemented,
                 strict,

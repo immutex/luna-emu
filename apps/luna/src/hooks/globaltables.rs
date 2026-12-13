@@ -37,6 +37,11 @@ pub(super) fn global_table_bound<const N: usize>(context: u64, block: u64) -> u6
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { luna_loader::original(&GLOBAL_TABLE_BINDS[N]) };
     let index = block as u32 as usize;
+    // Out-of-range blocks can never be marked written: call the original
+    // unlocked instead of taking the lock on every bind forever.
+    if index >= GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed) {
+        return original(context, block);
+    }
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;

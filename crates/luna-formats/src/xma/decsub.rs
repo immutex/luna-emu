@@ -146,7 +146,7 @@ impl super::Decoder {
                     let quant = quants
                         .get((exp - QUANT_MIN) as usize)
                         .copied()
-                        .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
+                        .unwrap_or_else(|| 10f32.powf(exp.clamp(QUANT_MIN, 760) as f32 / 20.0));
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])

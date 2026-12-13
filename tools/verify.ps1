@@ -11,15 +11,15 @@ Write-Host "== fmt check =="
 cargo fmt --all -- --check
 if ($LASTEXITCODE -ne 0) { Write-Host "FMT FAILED (run: cargo fmt --all)"; exit 1 }
 
-Write-Host "== clippy (lib/bins, warnings denied) =="
-cargo clippy --workspace --lib --bins -- -D warnings
+Write-Host "== clippy (all targets, warnings denied) =="
+cargo clippy --workspace --all-targets -- -D warnings
 if ($LASTEXITCODE -ne 0) { Write-Host "CLIPPY FAILED"; exit 1 }
 
 Write-Host "== tests =="
 if ($Full) {
     cargo test --workspace
 } else {
-    cargo test --workspace --lib --tests
+    cargo test --workspace --all-targets
 }
 if ($LASTEXITCODE -ne 0) { Write-Host "TESTS FAILED"; exit 1 }
 

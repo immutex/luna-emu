@@ -841,9 +841,9 @@ pub fn run() -> Result<()> {
             add_file(name.to_owned(), &path);
         }
     }
-    let configured = luna_core::Config::load().ok().map(|c| c.data_dir);
-    let cache = configured.clone();
-    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
+    let configured = luna_core::Config::load().ok();
+    let cache = configured.as_ref().map(|c| c.cache_dir.clone());
+    let settings_dir = configured.as_ref().map(|c| c.data_dir.join("7952987A"));
     let explicit = luna_core::config::env_var_result("CONTROLS_INI").ok();
     if let Some(controls) = controls_file(
         explicit.as_deref(),
@@ -857,7 +857,7 @@ pub fn run() -> Result<()> {
 
     // 3. data\*\crashes.log & settings.ini
     let env_set = luna_core::config::env_var_os("DATA_DIR").is_some_and(|v| !v.is_empty());
-    for (prefix, data_dir) in data_dirs(configured, env_set, root) {
+    for (prefix, data_dir) in data_dirs(configured.map(|c| c.data_dir), env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
                 let sub = ent.path();

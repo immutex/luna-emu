@@ -175,14 +175,18 @@ extern "system" fn fsr_render_size(
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { luna_loader::original(&FSR_RENDER_SIZE) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
     let (w, h) = luna_hle::dlss::render_size(out_width, out_height);
-    // SAFETY: the two results the title's function has just written.
+    // SAFETY: the out-pointers the title's function just wrote through.
     unsafe {
-        width.write(w);
-        height.write(h);
+        if !width.is_null() {
+            width.write(w);
+        }
+        if !height.is_null() {
+            height.write(h);
+        }
     }
-    h
+    result
 }
 
 /// The title's own upscaler's render size and resolve size as they were.

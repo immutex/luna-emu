@@ -225,13 +225,16 @@ pub(super) fn forgot_in(
     generation: u32,
 ) -> Option<Ended> {
     let e = table.made(i)?;
+    // Under the lock before the CAS: a maker installs its successor
+    // (view+key) only under this lock, so CAS-then-lock could retire
+    // the successor it just installed while its key stays live.
+    let mut held = e.kept.lock_or_poison();
     let key = e.key.load(Acquire);
     if !answers(key, generation) || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
         return None;
     }
     moved_now();
     count(N::Cleared);
-    let mut held = e.kept.lock_or_poison();
     e.view.store(std::ptr::null_mut(), Release);
     let kept = held.take()?;
     if kept.range.is_some()

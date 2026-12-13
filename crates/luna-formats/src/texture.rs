@@ -460,7 +460,7 @@ impl Layout {
                 offset,
                 tail: None,
             });
-            offset += u64::from(pitch) * u64::from(h) * bpe;
+            offset += u64::from(pitch) * u64::from(h) * bpe * u64::from(d.samples.max(1));
         }
         mips.reverse();
         Layout {
@@ -701,7 +701,7 @@ impl Layout {
     /// differ). Titles use them for render targets and depth, which the
     /// host renders; add them when a title copies into or out of one.
     pub fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || self.table.is_some()
+        (self.desc.swizzle == Swizzle::LINEAR && self.desc.samples <= 1) || self.table.is_some()
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D

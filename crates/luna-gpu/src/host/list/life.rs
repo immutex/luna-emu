@@ -264,6 +264,12 @@ impl HostList {
         if sparse & LIST_SPARSE_CARD_FILLS != 0 {
             self.card_fills.lock_or_poison().reuse();
         }
+        if sparse & LIST_SPARSE_CARD_DECLARED != 0 {
+            self.card_declared.lock_or_poison().reuse();
+        }
+        if sparse & LIST_SPARSE_CARD_CLOSED != 0 {
+            self.card_closed.lock_or_poison().reuse();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if sparse & (LIST_SPARSE_BUDGET | LIST_SPARSE_CARD_CONSTANTS | LIST_SPARSE_INDIRECT_ARGS)
