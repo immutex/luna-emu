@@ -2,10 +2,9 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -61,17 +60,12 @@ fn find_log(cwd: &Path, bin: &Path) -> Option<PathBuf> {
         .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
         .then(|| bin.parent())
         .flatten();
-    [root, Some(bin), Some(cwd)]
+    let candidates: Vec<PathBuf> = [root, Some(bin), Some(cwd)]
         .into_iter()
         .flatten()
-        .filter_map(|dir| {
-            let path = dir.join("logs/play.log");
-            let meta = fs::metadata(&path).ok()?;
-            meta.is_file()
-                .then(|| (meta.modified().unwrap_or(UNIX_EPOCH), path))
-        })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)
+        .map(Path::to_path_buf)
+        .collect();
+    crate::own_log::newest_log(&candidates)
 }
 
 /// The default tracing timestamp is UTC. Convert it to milliseconds on a common day axis.
@@ -386,6 +380,8 @@ fn summarize(log: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::time::UNIX_EPOCH;
 
     const LOG: &str = concat!(
         "2026-12-08T11:46:21.180225Z INFO larp::mods: C:\\Users\\private\\winmm.dll\r\n",

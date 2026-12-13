@@ -293,108 +293,17 @@ fn rounded_rect(left: f64, top: f64, right: f64, bottom: f64, radii: [f64; 4]) -
     close_contour(start, edges)
 }
 
-/// Forces a contour's last edge endpoint to match `start` exactly.
-fn close_contour(start: Twips, mut edges: Vec<Edge<Twips>>) -> Contour<Twips> {
-    if let Some(last) = edges.last_mut() {
-        match last {
-            Edge::Line(to) => *to = start,
-            Edge::Curve { to, .. } => *to = start,
-        }
-    }
-    Contour { start, edges }
+/// Forces a contour's last edge endpoint to match `start` exactly
+/// (the shared [`Contour::close`]).
+fn close_contour(start: Twips, edges: Vec<Edge<Twips>>) -> Contour<Twips> {
+    Contour { start, edges }.close()
 }
 
 /// Mirrors a clockwise contour horizontally across `x = axis_x`, reversing edge
 /// order so the mirrored contour remains clockwise.
 fn mirror_x(contour: &Contour<Twips>, axis_x: f64) -> Contour<Twips> {
     let reflect = |[x, y]: Twips| [2.0 * axis_x - x, y];
-    let mut points = Vec::with_capacity(contour.edges.len() + 1);
-    points.push(reflect(contour.start));
-    let mut reflected = Vec::with_capacity(contour.edges.len());
-    for &edge in &contour.edges {
-        match edge {
-            Edge::Line(to) => {
-                let p = reflect(to);
-                reflected.push(Edge::Line(p));
-                points.push(p);
-            }
-            Edge::Curve { control, to } => {
-                let c = reflect(control);
-                let p = reflect(to);
-                reflected.push(Edge::Curve { control: c, to: p });
-                points.push(p);
-            }
-        }
-    }
-    let start = *points.last().unwrap_or(&points[0]);
-    let edges = reflected
-        .into_iter()
-        .enumerate()
-        .rev()
-        .map(|(idx, edge)| match edge {
-            Edge::Line(_) => Edge::Line(points[idx]),
-            Edge::Curve { control, .. } => Edge::Curve {
-                control,
-                to: points[idx],
-            },
-        })
-        .collect();
-    close_contour(start, edges)
-}
-
-/// Reverses a closed floating-point contour's winding direction (CW <-> CCW).
-fn reverse_twips_contour(contour: &Contour<Twips>) -> Contour<Twips> {
-    let mut points = Vec::with_capacity(contour.edges.len() + 1);
-    points.push(contour.start);
-    for &edge in &contour.edges {
-        points.push(edge.points()[1]);
-    }
-    let start = *points.last().unwrap_or(&contour.start);
-    let edges = contour
-        .edges
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(idx, &edge)| match edge {
-            Edge::Line(_) => Edge::Line(points[idx]),
-            Edge::Curve { control, .. } => Edge::Curve {
-                control,
-                to: points[idx],
-            },
-        })
-        .collect();
-    close_contour(start, edges)
-}
-
-/// Reverses a closed integer [`Contour`]'s winding direction (CW <-> CCW),
-/// e.g. to punch a glyph cutout out of a white keycap in a 2-shape fallback.
-pub(crate) fn reverse_point_contour(contour: &Contour) -> Contour {
-    let mut points = Vec::with_capacity(contour.edges.len() + 1);
-    points.push(contour.start);
-    for &edge in &contour.edges {
-        points.push(edge.points()[1]);
-    }
-    let start = *points.last().unwrap_or(&contour.start);
-    let mut edges: Vec<Edge> = contour
-        .edges
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(idx, &edge)| match edge {
-            Edge::Line(_) => Edge::Line(points[idx]),
-            Edge::Curve { control, .. } => Edge::Curve {
-                control,
-                to: points[idx],
-            },
-        })
-        .collect();
-    if let Some(last) = edges.last_mut() {
-        match last {
-            Edge::Line(to) => *to = start,
-            Edge::Curve { to, .. } => *to = start,
-        }
-    }
-    Contour { start, edges }
+    contour.map(reflect).reversed()
 }
 
 /// Rounds floating-point twip contours into integer GFx [`Contour`] values
@@ -802,7 +711,7 @@ pub(crate) fn composite_in_box(button: MouseButton, box_twips: [f64; 4]) -> Mous
     let mut frame_twips = Vec::with_capacity(1 + raw.inactive.len());
     frame_twips.push(raw.casing);
     for inactive_panel in &raw.inactive {
-        frame_twips.push(reverse_twips_contour(inactive_panel));
+        frame_twips.push(inactive_panel.reversed());
     }
 
     MouseCompositeLayers {

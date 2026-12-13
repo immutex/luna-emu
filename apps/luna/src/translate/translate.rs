@@ -4,7 +4,7 @@
 use luna_core::LockOrPoison as _;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -105,51 +105,60 @@ impl Tally {
     }
 
     fn merge(&mut self, other: Tally) {
-        self.containers += other.containers;
-        self.duplicates += other.duplicates;
-        self.programs += other.programs;
-        self.translated += other.translated;
-        self.instructions += other.instructions;
-        self.structured += other.structured;
-        self.vector += other.vector;
-        self.guarded += other.guarded;
-        self.opaque += other.opaque;
-        self.lane_branches += other.lane_branches;
-        self.uniform_branches += other.uniform_branches;
-        self.tracked += other.tracked;
-        self.loaded += other.loaded;
-        self.built += other.built;
-        self.constant += other.constant;
-        self.dynamic += other.dynamic;
-        self.scalar += other.scalar;
-        self.used += other.used;
+        // Every scalar count, listed once: a field added to `Tally` belongs
+        // in this list (the sentinel test below pins each one).
+        macro_rules! add_scalars {
+            ($($field:ident),+ $(,)?) => {
+                $(self.$field += other.$field;)+
+            };
+        }
+        add_scalars!(
+            containers,
+            duplicates,
+            programs,
+            translated,
+            instructions,
+            structured,
+            vector,
+            guarded,
+            opaque,
+            lane_branches,
+            uniform_branches,
+            tracked,
+            loaded,
+            built,
+            constant,
+            dynamic,
+            scalar,
+            used,
+            unlisted,
+            io_programs,
+            io_raised,
+            interpolated,
+            vertex_values,
+            compressed,
+            emit_programs,
+            emitted,
+            validated,
+            pipelines,
+            cs_programs,
+            cs_emitted,
+            cs_validated,
+            cs_pipelines,
+            ms_programs,
+            ms_emitted,
+            ms_validated,
+            ms_pipelines,
+            replaced,
+            live_quads,
+            live_quads_before,
+            lds_split
+        );
         for (k, n) in other.untraced_used {
             *self.untraced_used.entry(k).or_default() += n;
         }
-        self.unlisted += other.unlisted;
-        self.io_programs += other.io_programs;
-        self.io_raised += other.io_raised;
-        self.interpolated += other.interpolated;
-        self.vertex_values += other.vertex_values;
-        self.compressed += other.compressed;
-        self.emit_programs += other.emit_programs;
-        self.emitted += other.emitted;
-        self.validated += other.validated;
-        self.pipelines += other.pipelines;
-        self.cs_programs += other.cs_programs;
-        self.cs_emitted += other.cs_emitted;
-        self.cs_validated += other.cs_validated;
-        self.cs_pipelines += other.cs_pipelines;
-        self.ms_programs += other.ms_programs;
-        self.ms_emitted += other.ms_emitted;
-        self.ms_validated += other.ms_validated;
-        self.ms_pipelines += other.ms_pipelines;
-        self.replaced += other.replaced;
-        self.live_quads += other.live_quads;
         self.live_quad_kills[0] += other.live_quad_kills[0];
         self.live_quad_kills[1] += other.live_quad_kills[1];
-        self.live_quads_before += other.live_quads_before;
-        self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
         for (k, n) in other.exports {
@@ -162,10 +171,12 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread.
+/// The optional checks after emission, shared by every worker thread:
+/// the validator behind its mutex (validating one shader at a time is
+/// what the validator requires anyway), and the one host device.
 struct Checks {
-    validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    validator: Option<Arc<Mutex<Validator>>>,
+    host: Option<(Arc<Host>, emit::HostShader)>,
 }
 
 pub fn run(
@@ -203,31 +214,58 @@ pub fn run(
         luna_shader::emit::set_host_uses_native_f16(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
+    // One validator for the run, loaded once behind a OnceLock the workers
+    // share (a load failure is this run's error, as before); validating
+    // serializes on its mutex. One host device likewise.
+    let validator: OnceLock<Result<Arc<Mutex<Validator>>, String>> = OnceLock::new();
     if validate {
-        Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
-            "validator    {}",
-            dll.as_ref()
-                .map_or("dxil.dll".into(), |p| p.display().to_string())
-        );
+        match validator.get_or_init(|| {
+            Validator::load(dll.as_deref()).map(|v| Arc::new(Mutex::new(v)))
+        }) {
+            Ok(_) => println!(
+                "validator    {}",
+                dll.as_ref()
+                    .map_or("dxil.dll".into(), |p| p.display().to_string())
+            ),
+            Err(e) => return Err(anyhow::Error::msg(e.clone())),
+        }
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
-    }
+    let shared_validator: Option<Arc<Mutex<Validator>>> = validate
+        .then(|| validator.get().and_then(|r| r.as_ref().ok()).cloned())
+        .flatten();
+    let shared_host: Option<Arc<Host>> = if pipelines {
+        Some(Arc::new(Host::new().map_err(anyhow::Error::msg)?))
+    } else {
+        None
+    };
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let unreadable = AtomicUsize::new(0);
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    unreadable.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "skipping unreadable {}: {e}",
+                        e.path().map(|p| p.display().to_string()).unwrap_or_else(|| root.display().to_string())
+                    );
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
+            let data = match std::fs::read(entry.path()) {
+                Ok(data) => data,
+                Err(e) => {
+                    unreadable.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("skipping unreadable {}: {e}", entry.path().display());
+                    continue;
+                }
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
@@ -244,12 +282,8 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
+                            validator: shared_validator.clone(),
+                            host: shared_host.clone().map(|h| (h, host::stub_ps())),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -334,6 +368,10 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
+    }
+    let unreadable = unreadable.load(Ordering::Relaxed);
+    if unreadable > 0 {
+        println!("unreadable     {unreadable} files skipped (walk and read errors above)");
     }
     Ok(())
 }
@@ -628,10 +666,12 @@ fn check(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let _ = std::fs::write(
+        if let Err(e) = std::fs::write(
             format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
             &shader.dxil,
-        );
+        ) {
+            t.fail(format!("emit dump: {e}"), &label);
+        }
     }
     if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
@@ -650,10 +690,10 @@ fn check(
             Err(e) => t.fail(format!("pipeline: {e}"), &label),
         }
     }
-    let Some(v) = checks.validator.as_mut() else {
+    let Some(v) = &checks.validator else {
         return;
     };
-    match v.validate(&mut shader.dxil) {
+    match lock(v).validate(&mut shader.dxil) {
         Ok(()) => {
             *counter(t, shader.stage, 2) += 1;
             if t.list {
@@ -680,8 +720,14 @@ fn check(
                             .take(40)
                             .collect::<String>()
                     );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
+                    if let Err(e) = std::fs::write(format!("{name}.dxil"), &shader.dxil) {
+                        t.fail(format!("emit dump: {e}"), &label);
+                    }
+                    if let Err(e) =
+                        std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()))
+                    {
+                        t.fail(format!("emit dump: {e}"), &label);
+                    }
                 }
             }
             t.fail(format!("validator: {first}"), label);
@@ -871,6 +917,119 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// as other LARP switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tally_merge_tests {
+    use super::Tally;
+    use std::collections::BTreeMap;
+
+    /// Every scalar field at a distinct sentinel, merged into a zero
+    /// tally: each field must come across exactly, so a scalar dropped
+    /// from `merge`'s list (or merged into the wrong field) fails here.
+    #[test]
+    fn merge_carries_every_scalar_at_its_sentinel() {
+        let other = Tally {
+            containers: 1,
+            duplicates: 2,
+            programs: 3,
+            translated: 4,
+            instructions: 5,
+            structured: 6,
+            vector: 7,
+            guarded: 8,
+            opaque: 9,
+            lane_branches: 10,
+            uniform_branches: 11,
+            tracked: 12,
+            loaded: 13,
+            built: 14,
+            constant: 15,
+            dynamic: 16,
+            scalar: 17,
+            used: 18,
+            untraced_used: BTreeMap::from([("a".to_string(), 19)]),
+            unlisted: 20,
+            io_programs: 21,
+            io_raised: 22,
+            interpolated: 23,
+            vertex_values: 24,
+            exports: BTreeMap::from([("o0", 25)]),
+            compressed: 26,
+            emit_programs: 27,
+            emitted: 28,
+            validated: 29,
+            pipelines: 30,
+            cs_programs: 31,
+            cs_emitted: 32,
+            cs_validated: 33,
+            cs_pipelines: 34,
+            ms_programs: 35,
+            ms_emitted: 36,
+            ms_validated: 37,
+            ms_pipelines: 38,
+            replaced: 39,
+            live_quads: 40,
+            live_quad_kills: [41, 42],
+            live_quads_before: 43,
+            lds_split: 44,
+            lds_meetings: [45, 46],
+            failed: BTreeMap::from([("why".to_string(), (47, "where".to_string()))]),
+            list: true,
+            lines: vec!["a line".to_string()],
+        };
+        let mut merged = Tally::default();
+        merged.merge(other);
+        assert_eq!(merged.containers, 1);
+        assert_eq!(merged.duplicates, 2);
+        assert_eq!(merged.programs, 3);
+        assert_eq!(merged.translated, 4);
+        assert_eq!(merged.instructions, 5);
+        assert_eq!(merged.structured, 6);
+        assert_eq!(merged.vector, 7);
+        assert_eq!(merged.guarded, 8);
+        assert_eq!(merged.opaque, 9);
+        assert_eq!(merged.lane_branches, 10);
+        assert_eq!(merged.uniform_branches, 11);
+        assert_eq!(merged.tracked, 12);
+        assert_eq!(merged.loaded, 13);
+        assert_eq!(merged.built, 14);
+        assert_eq!(merged.constant, 15);
+        assert_eq!(merged.dynamic, 16);
+        assert_eq!(merged.scalar, 17);
+        assert_eq!(merged.used, 18);
+        assert_eq!(merged.untraced_used, BTreeMap::from([("a".to_string(), 19)]));
+        assert_eq!(merged.unlisted, 20);
+        assert_eq!(merged.io_programs, 21);
+        assert_eq!(merged.io_raised, 22);
+        assert_eq!(merged.interpolated, 23);
+        assert_eq!(merged.vertex_values, 24);
+        assert_eq!(merged.exports, BTreeMap::from([("o0", 25)]));
+        assert_eq!(merged.compressed, 26);
+        assert_eq!(merged.emit_programs, 27);
+        assert_eq!(merged.emitted, 28);
+        assert_eq!(merged.validated, 29);
+        assert_eq!(merged.pipelines, 30);
+        assert_eq!(merged.cs_programs, 31);
+        assert_eq!(merged.cs_emitted, 32);
+        assert_eq!(merged.cs_validated, 33);
+        assert_eq!(merged.cs_pipelines, 34);
+        assert_eq!(merged.ms_programs, 35);
+        assert_eq!(merged.ms_emitted, 36);
+        assert_eq!(merged.ms_validated, 37);
+        assert_eq!(merged.ms_pipelines, 38);
+        assert_eq!(merged.replaced, 39);
+        assert_eq!(merged.live_quads, 40);
+        assert_eq!(merged.live_quad_kills, [41, 42]);
+        assert_eq!(merged.live_quads_before, 43);
+        assert_eq!(merged.lds_split, 44);
+        assert_eq!(merged.lds_meetings, [45, 46]);
+        assert_eq!(
+            merged.failed,
+            BTreeMap::from([("why".to_string(), (47, "where".to_string()))])
+        );
+        assert_eq!(merged.lines, vec!["a line".to_string()]);
+    }
 }
 
 #[cfg(test)]

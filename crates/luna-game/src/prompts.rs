@@ -156,14 +156,12 @@ const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
 /// and a sign of one key are drawn the same height.
 const TALLEST_ROW_TWIPS: f64 = 640.0;
-/// The distance between a label's two rows, in ems.
-const ROW_EMS: f64 = 1.05;
 
 const WHITE: [u8; 4] = [0xFF; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
 
 /// A position in ems, x right; y up from the baseline in a glyph, down from
-/// the first row's baseline once placed in a label.
+/// its baseline once placed in a label.
 pub(crate) type EmPoint = [f64; 2];
 
 /// A character's outline, outer contours clockwise, and how far the pen
@@ -512,16 +510,20 @@ fn mouse_move_for(
 }
 
 /// A rounded key cap filling `box_twips = [left, top, right, bottom]`, clockwise.
+/// Its corner radius is `radius` when given, else the box's lesser side's
+/// 21% rounded (at least 1), clamped to fit the box either way.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "keycap bounds stay within GFx icon coordinates"
 )]
-fn cap_in_box([left, top, right, bottom]: [f64; 4]) -> Contour {
+fn cap_in_box([left, top, right, bottom]: [f64; 4], radius: Option<i32>) -> Contour {
     let (low_x, high_x) = (left.round() as i32, right.round() as i32);
     let (low_y, high_y) = (top.round() as i32, bottom.round() as i32);
-    let radius = (((high_x - low_x).min(high_y - low_y) as f64) * 0.21)
-        .round()
-        .max(1.0) as i32;
+    let radius = radius.unwrap_or_else(|| {
+        (((high_x - low_x).min(high_y - low_y) as f64) * 0.21)
+            .round()
+            .max(1.0) as i32
+    });
     let radius = radius
         .min((high_x - low_x) / 2 - 1)
         .min((high_y - low_y) / 2 - 1);
@@ -586,16 +588,7 @@ fn label_in_box(
     Some(
         contours
             .iter()
-            .map(|contour| {
-                let mut mapped = contour.map(twips);
-                if let Some(last) = mapped.edges.last_mut() {
-                    match last {
-                        Edge::Line(to) => *to = mapped.start,
-                        Edge::Curve { to, .. } => *to = mapped.start,
-                    }
-                }
-                mapped
-            })
+            .map(|contour| contour.map(twips).close())
             .collect(),
     )
 }
@@ -629,7 +622,7 @@ fn render_multi_icon(
         let mut caps = Vec::with_capacity(slots.len());
         let mut labels = Vec::new();
         for ((_, rect), label_contours) in slots.iter().zip(key_labels_out) {
-            caps.push(cap_in_box(*rect));
+            caps.push(cap_in_box(*rect, None));
             if let Some(contours) = label_contours {
                 labels.extend(contours);
             }
@@ -652,7 +645,7 @@ fn render_multi_icon(
             for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
                 match slot {
                     SlotInput::Key(_) => {
-                        white_contours.push(cap_in_box(rect));
+                        white_contours.push(cap_in_box(rect, None));
                         if let Some(contours) = label_contours {
                             black_contours.extend(contours);
                         }
@@ -686,10 +679,9 @@ fn render_multi_icon(
             for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
                 match slot {
                     SlotInput::Key(_) => {
-                        white_contours.push(cap_in_box(rect));
+                        white_contours.push(cap_in_box(rect, None));
                         if let Some(contours) = label_contours {
-                            white_contours
-                                .extend(contours.iter().map(mouse_icons::reverse_point_contour));
+                            white_contours.extend(contours.iter().map(Contour::reversed));
                         }
                     }
                     SlotInput::Mouse(button) => {
@@ -708,53 +700,31 @@ fn render_multi_icon(
     }
 }
 
-/// The key cap: a rounded square, clockwise.
+/// The key cap: a rounded square, clockwise: [`cap_in_box`] over the
+/// cell's margin box with the cap's own radius, pinned identical to the
+/// hand-built outline it replaces.
 fn cap() -> Contour {
-    let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
-    let point = |x, y| Point { x, y };
-    let corner = |cx, cy, x, y| Edge::Curve {
-        control: point(cx, cy),
-        to: point(x, y),
-    };
-    Contour {
-        start: point(near, low),
-        edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
-        ],
-    }
+    let low = f64::from(CAP_MARGIN_TWIPS);
+    let high = f64::from(CELL_TWIPS - CAP_MARGIN_TWIPS);
+    cap_in_box([low, low, high, high], Some(CAP_RADIUS_TWIPS))
 }
 
-/// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
-/// in two rows of two keys for four. `None` when a character has no glyph.
+/// The labels of `keys` placed in the cell, from `glyphs`, in one row:
+/// their texts concatenated. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
-    let rows: Vec<String> = if keys.len() == 4 {
-        keys.chunks(2).map(<[&str]>::concat).collect()
-    } else {
-        vec![keys.concat()]
-    };
-    // Each row's contours, x from the row's start, y down from the first
-    // row's baseline.
+    let rows: Vec<String> = vec![keys.concat()];
+    // The row's contours, x from the row's start, y down from its baseline.
     let mut placed: Vec<Vec<Contour<EmPoint>>> = Vec::new();
-    let mut down = 0.0;
     for row in rows {
         let mut contours = Vec::new();
         let mut pen = 0.0;
         for character in row.chars() {
             let glyph = glyphs.get(&character)?;
-            let place = |[x, y]: EmPoint| [x + pen, down - y];
+            let place = |[x, y]: EmPoint| [x + pen, -y];
             contours.extend(glyph.contours.iter().map(|contour| contour.map(place)));
             pen += glyph.advance_ems;
         }
         placed.push(contours);
-        down += ROW_EMS;
     }
     let extent = |contours: &[Contour<EmPoint>], axis: usize| {
         contours
@@ -1908,6 +1878,45 @@ mod tests {
         Edge::Line(Point { x, y })
     }
 
+    /// `cap()` is [`cap_in_box`] over the margin box with the cap radius:
+    /// pinned against the explicit outline it replaces, edge for edge.
+    /// And a `None` radius derives 21% of the lesser side: a 700x860 box
+    /// gives 147 (700 * 0.21), under either half side.
+    #[test]
+    fn cap_is_the_explicit_contour_and_a_derived_radius_is_21_percent() {
+        use super::{cap, cap_in_box};
+        let point = |x, y| Point { x, y };
+        let corner = |cx, cy, x, y| Edge::Curve {
+            control: point(cx, cy),
+            to: point(x, y),
+        };
+        // CAP_MARGIN_TWIPS = 50, CELL_TWIPS - 50 = 1230, radius 220.
+        let explicit = Contour {
+            start: point(270, 50),
+            edges: vec![
+                Edge::Line(point(1010, 50)),
+                corner(1230, 50, 1230, 270),
+                Edge::Line(point(1230, 1010)),
+                corner(1230, 1230, 1010, 1230),
+                Edge::Line(point(270, 1230)),
+                corner(50, 1230, 50, 1010),
+                Edge::Line(point(50, 270)),
+                corner(50, 50, 270, 50),
+            ],
+        };
+        assert_eq!(cap(), explicit);
+
+        let derived = cap_in_box([0.0, 0.0, 700.0, 860.0], None);
+        assert_eq!(derived.start, point(147, 0), "700 * 0.21 = 147");
+        assert_eq!(derived.edges[0], Edge::Line(point(553, 0)));
+        assert_eq!(
+            derived.edges[1],
+            corner(700, 0, 700, 147),
+            "the corner arc starts the radius in"
+        );
+        assert_eq!(cap_in_box([0.0, 0.0, 700.0, 860.0], Some(147)), derived);
+    }
+
     #[test]
     fn one_character_is_centred_at_the_tallest_size() {
         // Half an em drawn 640 twips tall, around the middle of a 1280-twip
@@ -1923,44 +1932,6 @@ mod tests {
                     line(320, 960)
                 ],
             }])
-        );
-    }
-
-    #[test]
-    fn four_keys_are_set_in_two_rows_inside_the_margin() {
-        let contours = label(&["A", "B", "C", "D"], &squares("ABCD")).unwrap();
-
-        // 1.55 ems of height fill the 780 twips between the margins.
-        let starts: Vec<Point> = contours.iter().map(|contour| contour.start).collect();
-        assert_eq!(
-            starts,
-            [
-                Point { x: 363, y: 502 },
-                Point { x: 665, y: 502 },
-                Point { x: 363, y: 1030 },
-                Point { x: 665, y: 1030 },
-            ]
-        );
-        assert_eq!(
-            contours[0].edges,
-            [
-                line(363, 250),
-                line(615, 250),
-                line(615, 502),
-                line(363, 502)
-            ]
-        );
-    }
-
-    #[test]
-    fn two_keys_of_four_characters_stay_in_one_row() {
-        let contours = label(&["Esc", "\u{21B5}"], &squares("Esc\u{21B5}")).unwrap();
-
-        assert_eq!(contours.len(), 4);
-        assert!(
-            contours
-                .iter()
-                .all(|contour| contour.start.y == contours[0].start.y)
         );
     }
 
@@ -2216,6 +2187,43 @@ mod tests {
             mix_white.high.y > 1100,
             "bottom keycap fills lower half: {mix_white:?}"
         );
+    }
+
+    /// The FourWay cluster's geometry, pinned: four single-character keys
+    /// (WASD) weigh the same, so the bottom row splits the 1432 twips
+    /// between the -140 and 1420 edges (two 64-twip gaps out of 1560) into
+    /// thirds, `up` is a centred 500-twip key box above `down`, and both
+    /// rows are the key boxes' heights.
+    #[test]
+    fn four_way_slots_pin_the_wasd_geometry() {
+        use super::{MultiLayout, SlotInput};
+        let layout = MultiLayout::FourWay {
+            up: SlotInput::Key("W"),
+            left: SlotInput::Key("A"),
+            down: SlotInput::Key("S"),
+            right: SlotInput::Key("D"),
+        };
+        let slots = layout.slots();
+        assert_eq!(slots.len(), 4);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let unit = 1432.0 / 3.0;
+        let (up, left, down, right) = (
+            slots[0].1, slots[1].1, slots[2].1, slots[3].1,
+        );
+        assert_eq!(slots[0].0, SlotInput::Key("W"));
+        assert_eq!(slots[1].0, SlotInput::Key("A"));
+        assert_eq!(slots[2].0, SlotInput::Key("S"));
+        assert_eq!(slots[3].0, SlotInput::Key("D"));
+        assert_eq!(up, [390.0, 20.0, 890.0, 596.0]);
+        for row in [left, down, right] {
+            assert!(close(row[2] - row[0], unit), "{row:?} width");
+            assert_eq!([row[1], row[3]], [684.0, 1260.0], "{row:?}");
+        }
+        assert!(close(left[0], -140.0), "{left:?}");
+        assert!(close(right[2], 1420.0), "{right:?}");
+        assert!(close((down[0] + down[2]) / 2.0, 640.0), "down centred: {down:?}");
+        assert!(close((up[0] + up[2]) / 2.0, (down[0] + down[2]) / 2.0), "up over down");
+        assert!(close(left[2] + 64.0, down[0]) && close(down[2] + 64.0, right[0]), "gaps");
     }
 
     #[test]

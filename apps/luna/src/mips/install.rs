@@ -130,20 +130,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ));
     }
-    let _ = AT.set(At { m, base });
+    let _ = AT.set(At {
+        title_base: crate::TitleBase { base },
+        m,
+    });
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.
-        match unsafe { luna_loader::call_site(base + site.rva, &site.bytes, hook) } {
-            Ok(()) => tracing::debug!(
-                "hook: the colour ramp's call of {name} at title+{:#x} calls the layer (mips)",
-                site.rva
-            ),
-            Err(e) => panic!(
-                "the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}",
-                site.rva
-            ),
-        }
+        unsafe { crate::install_call_site(base, name, site, hook) };
     }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at

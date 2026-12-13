@@ -2,6 +2,7 @@
 //! with the user's own profile path and common profile paths redacted in
 //! text entries.
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,10 @@ use anyhow::{Context, Result};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn sanitize_text(input: &str) -> Cow<'_, str> {
+    // Nothing is copied (or even allocated) until a username is masked:
+    // a text with none come back borrowed, untouched.
+    let mut out = String::new();
     let mut copied = 0;
     let sep = ['/', '\\'];
     for (i, _) in input.match_indices(sep) {
@@ -51,8 +54,12 @@ fn sanitize_text(input: &str) -> String {
         out.push_str("<user>");
         copied = start + user.len();
     }
-    out.push_str(&input[copied..]);
-    out
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        out.push_str(&input[copied..]);
+        Cow::Owned(out)
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +85,18 @@ mod redaction_tests {
             assert_eq!(sanitize_text(input), expected);
             assert_eq!(sanitize_text(expected), expected);
         }
+    }
+
+    /// The lazy passes: a text with nothing to mask is borrowed, never
+    /// copied; a masked one is owned, with the same text as before.
+    #[test]
+    fn a_text_with_nothing_to_mask_is_borrowed() {
+        use std::borrow::Cow;
+        let clean = "just a log line\nwith no paths in it\n";
+        assert!(matches!(sanitize_text(clean), Cow::Borrowed(_)), "sanitize");
+        let masked = sanitize_text(r"C:\Users\Example\file");
+        assert!(matches!(masked, Cow::Owned(_)), "masked is owned");
+        assert_eq!(masked, r"C:\Users\<user>\file");
     }
 
     #[test]
@@ -163,12 +182,12 @@ fn ends_component(rest: &str) -> bool {
 /// above it (`Users`, `home`); this one knows the folder Windows gives
 /// (`USERPROFILE`), which can be anywhere (`D:\Profiles\Alice`) and need not
 /// be named as the account is.
-fn redact_profile(input: &str, profile: &str) -> String {
+fn redact_profile<'a>(input: &'a str, profile: &str) -> Cow<'a, str> {
     let Some(parts) = profile_components(profile) else {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     };
     let sep = ['/', '\\'];
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
     let mut copied = 0;
     for (start, _) in input.char_indices() {
         if start < copied {
@@ -205,8 +224,12 @@ fn redact_profile(input: &str, profile: &str) -> String {
             copied = at;
         }
     }
-    out.push_str(&input[copied..]);
-    out
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        out.push_str(&input[copied..]);
+        Cow::Owned(out)
+    }
 }
 
 /// The user's profile folder as Windows gives it (`USERPROFILE`), read once.
@@ -229,7 +252,7 @@ fn own_profile() -> Option<&'static str> {
 /// `Users`/`home` roots; [`redact_profile`] only the reader's own profile.
 /// Asset folders (`data/users/...`) are preceded by a word separator, not a
 /// boundary, and stay intact.
-fn mask_named_roots(input: &str) -> String {
+fn mask_named_roots(input: &str) -> Cow<'_, str> {
     const ROOTS: [&str; 3] = ["Users", "home", "Profiles"];
     let sep = ['/', '\\'];
     let is_root = |c: &str| ROOTS.iter().any(|r| r.eq_ignore_ascii_case(c));
@@ -273,7 +296,7 @@ fn mask_named_roots(input: &str) -> String {
         }
         Some((name_start, name_start + name.len()))
     };
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
     let mut copied = 0;
     let it = input.char_indices().peekable();
     for (i, _) in it {
@@ -327,25 +350,55 @@ fn mask_named_roots(input: &str) -> String {
             copied = ne;
         }
     }
-    out.push_str(&input[copied..]);
-    out
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        out.push_str(&input[copied..]);
+        Cow::Owned(out)
+    }
 }
 
 /// Every redaction of a text entry: the user's own profile folder by its
 /// exact path ([`redact_profile`]), then profile folders by where they
 /// lie ([`sanitize_text`]), then named roots at path starts and inside UNC
-/// paths ([`mask_named_roots`]).
-fn redact(input: &str, profile: Option<&str>) -> String {
-    let cleaned = match profile {
-        Some(profile) => sanitize_text(&redact_profile(input, profile)),
-        None => sanitize_text(input),
+/// paths ([`mask_named_roots`]). Each pass is lazy on its own (a pass that
+/// masks nothing borrows its input), and the passes stay separate: a text
+/// no pass touches is borrowed end to end, never copied.
+fn redact<'a>(input: &'a str, profile: Option<&str>) -> Cow<'a, str> {
+    let first: Cow<'a, str> = match profile {
+        Some(profile) => redact_profile(input, profile),
+        None => Cow::Borrowed(input),
     };
-    mask_named_roots(&cleaned)
+    let second: Cow<'a, str> = match sanitize_text(&first) {
+        Cow::Borrowed(_) => first,
+        Cow::Owned(cleaned) => Cow::Owned(cleaned),
+    };
+    match mask_named_roots(&second) {
+        Cow::Borrowed(_) => second,
+        Cow::Owned(masked) => Cow::Owned(masked),
+    }
 }
 
 #[cfg(test)]
 mod profile_redaction_tests {
     use super::{redact, redact_profile};
+
+    /// End to end, the whole chain stays borrowed when no pass masks
+    /// anything, and owns the text when any pass does.
+    #[test]
+    fn a_clean_text_is_borrowed_end_to_end() {
+        use std::borrow::Cow;
+        let clean = "nothing to hide here\n";
+        assert!(matches!(redact(clean, Some(r"D:\Profiles\Alice")), Cow::Borrowed(_)));
+        assert!(matches!(redact(clean, None), Cow::Borrowed(_)));
+        assert!(matches!(
+            redact_profile(clean, r"D:\Profiles\Alice"),
+            Cow::Borrowed(_)
+        ));
+        let masked = redact(r"D:\Profiles\Alice\log", Some(r"D:\Profiles\Alice"));
+        assert!(matches!(masked, Cow::Owned(_)), "masked is owned");
+        assert_eq!(masked, r"D:\Profiles\<user>\log");
+    }
 
     #[test]
     fn a_profile_outside_users_is_redacted_by_its_exact_path() {
@@ -524,8 +577,9 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
 /// read is left out.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = redact(&decode_text(&bytes), own_profile());
-        entries.push((zip_name, clean.into_bytes()));
+        let decoded = decode_text(&bytes);
+        let clean = redact(&decoded, own_profile());
+        entries.push((zip_name, clean.into_owned().into_bytes()));
     }
 }
 
@@ -807,10 +861,7 @@ fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
 }
 
 fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
-    for (dir, prefix) in [
-        (root.join("logs"), "logs"),
-        (bin_dir.join("logs"), "bin/logs"),
-    ] {
+    for (dir, prefix) in crate::own_log::log_dirs(root, bin_dir) {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();

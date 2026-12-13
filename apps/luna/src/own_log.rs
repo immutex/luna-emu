@@ -28,6 +28,27 @@ pub fn path(stdout_is_console: bool, stderr_is_console: bool, exe: &Path) -> Opt
     Some(bin.parent()?.join("logs").join("play.log"))
 }
 
+/// The logs folders a report looks in, as (folder, zip prefix): the
+/// package root's `logs` for `zip-logs`, and beside the executable's own
+/// `logs` under `bin/logs`.
+pub(crate) fn log_dirs(root: &Path, bin: &Path) -> Vec<(PathBuf, &'static str)> {
+    vec![(root.join("logs"), "logs"), (bin.join("logs"), "bin/logs")]
+}
+
+/// The newest `logs\play.log` among candidate package folders (by
+/// modification time; the last candidate wins a tie), if any is there.
+pub(crate) fn newest_log(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| {
+            let path = dir.join("logs/play.log");
+            let meta = std::fs::metadata(&path).ok()?;
+            meta.is_file()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
+}
+
 /// Sends standard output and standard error to `logs\play.log` when
 /// [`path`] gives one, replacing an earlier file there as the launchers do.
 /// If the file cannot be made, the log stays in the console.
@@ -88,7 +109,7 @@ fn redirect(file: std::fs::File) {
 
 #[cfg(test)]
 mod tests {
-    use super::{create, path};
+    use super::{create, log_dirs, newest_log, path};
     use std::path::Path;
 
     #[test]
@@ -123,6 +144,41 @@ mod tests {
             None
         );
         assert_eq!(path(true, true, Path::new("luna.exe")), None);
+    }
+
+    #[test]
+    fn log_dirs_names_root_and_bin_logs_and_newest_log_picks_the_newest() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = Path::new(r"D:\Games\Luna");
+        let bin = root.join("bin");
+        assert_eq!(
+            log_dirs(root, &bin),
+            vec![
+                (root.join("logs"), "logs"),
+                (bin.join("logs"), "bin/logs"),
+            ]
+        );
+        let base = std::env::temp_dir().join(format!("luna-own-log-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let older = base.join("older");
+        let newer = base.join("newer");
+        for (dir, secs) in [(&older, 10), (&newer, 20)] {
+            let log = dir.join("logs/play.log");
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&log)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+        assert_eq!(
+            newest_log(&[older.clone(), newer.clone()]),
+            Some(newer.join("logs/play.log"))
+        );
+        assert_eq!(newest_log(&[base.join("missing")]), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

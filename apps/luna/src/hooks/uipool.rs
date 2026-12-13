@@ -14,8 +14,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-pub(super) const RETAIL_BUILD: &str =
-    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(super) const RETAIL_BUILD: &str = luna_game::RETAIL_BLAKE3;
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -146,21 +145,26 @@ pub unsafe fn ultrawide_output(
         new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
         let mut new_pool = stock_pool;
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
-        luna_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
-        luna_loader::patch(copy, &stock_copy, &jump)?;
-        luna_loader::patch(mode, &stock_mode, &new_mode)?;
-        luna_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
-        if let Some(address) = crate::hud_virtual::pool_address() {
-            // A live resize may temporarily need the previous layout's pool.
-            // The title's assert assumes the pool is within 2 MiB of the
-            // exact current allocation, which is not true if it has grown.
-            let check = base + 0x0247_af2b;
-            let stock_check = [0x76, 0x01];
-            let oversized_ok = [0xeb, 0x01];
+        // The HUD pool check is verified with the rest, before any patch:
+        // failing it here leaves the image untouched, not half-patched.
+        let hud_address = crate::hud_virtual::pool_address();
+        let check = base + 0x0247_af2b;
+        let stock_check = [0x76, 0x01];
+        let oversized_ok = [0xeb, 0x01];
+        if hud_address.is_some() {
             anyhow::ensure!(
                 (check as *const [u8; 2]).read_unaligned() == stock_check,
                 "unexpected UI pool size check"
             );
+        }
+        luna_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
+        luna_loader::patch(copy, &stock_copy, &jump)?;
+        luna_loader::patch(mode, &stock_mode, &new_mode)?;
+        luna_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        if let Some(address) = hud_address {
+            // A live resize may temporarily need the previous layout's pool.
+            // The title's assert assumes the pool is within 2 MiB of the
+            // exact current allocation, which is not true if it has grown.
             // SAFETY: the aligned writable word belongs to our HUD storage;
             // the stub is installed before title threads start.
             (address as *mut std::sync::atomic::AtomicU32).write(

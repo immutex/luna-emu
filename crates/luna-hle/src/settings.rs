@@ -575,11 +575,15 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] = [
-                "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it",
-            ];
+            // The tag is the catalog's Language choice text for this value,
+            // so the menu's choices and this one cannot drift apart.
             let tag = match value {
-                Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
+                Some(v) if v >= 0.0 => catalog()
+                    .settings
+                    .iter()
+                    .find(|s| s.target == Target::Language)
+                    .and_then(|s| s.choices.iter().find(|c| c.value == v))
+                    .map(|c| c.text),
                 _ => None,
             };
             luna_core::i18n::set_language(tag);
@@ -724,6 +728,76 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod locale_parity_tests {
+    use std::collections::BTreeSet;
+
+    use super::SETTINGS;
+
+    /// The English catalog's `setting.<key>.label`/`.about` text is the
+    /// code's `Setting` text verbatim (the menu shows the catalog's, the
+    /// settings file's comments the code's), every bundled language has
+    /// both keys for every setting, and no other `setting.*` key is
+    /// orphaned beyond the start reasons the file's `when` text names.
+    #[test]
+    fn every_setting_is_translated_and_matches_the_code_in_english() {
+        assert_eq!(SETTINGS.len(), 118);
+        let tags = luna_core::i18n::language_tags();
+        assert_eq!(tags.len(), 11, "expected 11 bundled languages: {tags:?}");
+        let english_keys: BTreeSet<&str> = luna_core::i18n::message_keys("en")
+            .expect("en catalog")
+            .into_iter()
+            .collect();
+        for def in SETTINGS {
+            for (suffix, code) in [("label", def.label), ("about", def.about)] {
+                let key = format!("setting.{}.{suffix}", def.key);
+                assert_eq!(
+                    luna_core::i18n::lookup_tagged("en", &key),
+                    Some(code),
+                    "en {key} must be the code text verbatim"
+                );
+                for tag in &tags {
+                    assert!(
+                        luna_core::i18n::lookup_tagged(tag, &key).is_some(),
+                        "{tag} has no {key}"
+                    );
+                }
+            }
+        }
+        for tag in &tags {
+            let keys: BTreeSet<&str> = luna_core::i18n::message_keys(tag)
+                .unwrap_or_else(|| panic!("{tag} catalog"))
+                .into_iter()
+                .collect();
+            assert_eq!(keys, english_keys, "{tag} key set differs from en");
+        }
+        const START_REASONS: [&str; 3] = [
+            "setting.start_reason.no_update_hook",
+            "setting.start_reason.no_upscaler_or_reset",
+            "setting.start_reason.resolution",
+        ];
+        for key in &english_keys {
+            let Some(rest) = key.strip_prefix("setting.") else {
+                continue;
+            };
+            if START_REASONS.contains(key) {
+                continue;
+            }
+            let (setting_key, suffix) = rest
+                .rsplit_once('.')
+                .unwrap_or_else(|| panic!("{key} has no suffix"));
+            assert!(
+                matches!(suffix, "label" | "about"),
+                "{key} is not a setting label/about and not whitelisted"
+            );
+            assert!(
+                SETTINGS.iter().any(|s| s.key == setting_key),
+                "{key} orphans: no setting {setting_key:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1021,11 +1095,12 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let menu = menu::Menu::loaded(&path);
     *state() = Some(State {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu,
         manager: None,
         live: false,
         applied: false,
@@ -1267,31 +1342,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::Sharpening
-            | Target::UltimateUnlock
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::TextureDetail
-            | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Vignette
-            | Target::FilmGrain
-            | Target::LensFlares
-            | Target::HdrOutput
-            | Target::HdrPaperWhite
-            | Target::HdrPeakNits
-            | Target::Fov(_)
-            | Target::WeatherFix
-            | Target::Language
-            | Target::DrawScale
-            | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            // The draw scale has no field of its own in the block (its
+            // fields are scaled from their captured bases), and no layer
+            // option is read from the block at all.
+            Target::DrawScale => None,
+            _ if !target.in_block() => None,
+            _ => None,
         }
     }
 }
@@ -1328,31 +1384,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
             }
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::Sharpening
-            | Target::UltimateUnlock
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::TextureDetail
-            | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Vignette
-            | Target::FilmGrain
-            | Target::LensFlares
-            | Target::HdrOutput
-            | Target::HdrPaperWhite
-            | Target::HdrPeakNits
-            | Target::Fov(_)
-            | Target::WeatherFix
-            | Target::Language
-            | Target::DrawScale
-            | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            // As in [`get`]: nothing is put for the draw scale's own
+            // (absent) field, nor for any layer option.
+            Target::DrawScale => {}
+            _ if !target.in_block() => {}
+            _ => {}
         }
     }
 }

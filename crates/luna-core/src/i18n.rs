@@ -166,6 +166,25 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
 
+/// Every bundled language's tag, in catalog order.
+pub fn language_tags() -> Vec<&'static str> {
+    CATALOGS.iter().map(|c| c.tag).collect()
+}
+
+/// `key`'s text in exactly `tag`'s catalog: no English fallback, and
+/// `None` when the tag names no catalog or the key is not in it.
+pub fn lookup_tagged(tag: &str, key: &str) -> Option<&'static str> {
+    let idx = find_index(tag)?;
+    CATALOGS[idx].message(key)
+}
+
+/// Every message key in exactly `tag`'s catalog, or `None` when the tag
+/// names no catalog.
+pub fn message_keys(tag: &str) -> Option<Vec<&'static str>> {
+    let idx = find_index(tag)?;
+    Some(CATALOGS[idx].messages.iter().map(|(k, _)| *k).collect())
+}
+
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }

@@ -184,14 +184,15 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
     for (i, (name, f, hook)) in detours.into_iter().enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe {
-            luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i])
-        } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
-            Err(e) => tracing::debug!(
-                "hook: {name} at title+{:#x} not placed: {e} (mip counts)",
-                f.rva
-            ),
-        }
+        place_one(
+            super::PlaceSev::Debug,
+            name,
+            f.rva,
+            "mip counts",
+            None,
+            || unsafe {
+                luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i])
+            },
+        );
     }
 }

@@ -838,6 +838,13 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    // Pending until the next start: a menu-kept value that
+                    // needs a restart and differs from the one loaded with.
+                    let pending = !fixed
+                        && o.store == super::extra::Store::Menu
+                        && super::extra::start_needs_restart(o.key)
+                        && s.menu.starts.get(i) != Some(&at);
+                    pending_any |= pending;
                     let values: Vec<String> = o
                         .values
                         .iter()
@@ -855,7 +862,7 @@ fn view(s: &State) -> View {
                         },
                         values,
                         dim: fixed,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {

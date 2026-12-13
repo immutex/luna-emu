@@ -298,6 +298,17 @@ fn first_other_code<'a>(
     })
 }
 
+/// The first of the FidelityFX path's two entries (its render size and
+/// its pick) whose code in the image at `base` is not the code its detour
+/// was written for, if any: both are checked before either is placed (or
+/// the caps global stored), so a foreign build is refused whole.
+fn upscaler_preflight<'a>(
+    base: usize,
+    mode: &'a luna_game::hooks::UpscalerMode,
+) -> Option<&'a luna_game::hooks::Function> {
+    first_other_code(base, &[&mode.render_size, &mode.pick])
+}
+
 /// Detours the title's own upscaler's render and resolve sizes in the
 /// image at `base`, so that a render scale set in the settings counts on
 /// that path. Both or neither: both entries are checked before either is
@@ -356,6 +367,14 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &luna_game::hooks::UpscalerMod
     if PICK_MODE.load(Ordering::Acquire) != 0 {
         return true;
     }
+    if let Some(f) = first_other_code(base, &[&mode.pick]) {
+        tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: the code there is not the code \
+             the hook was written for",
+            f.rva
+        );
+        return false;
+    }
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
@@ -384,6 +403,22 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &luna_game::hooks::UpscalerMod
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &luna_game::hooks::UpscalerMode) -> bool {
+    // Both entries preflighted before either is placed or the caps stored:
+    // a foreign build is refused whole, never half-detoured.
+    if let Some(f) = upscaler_preflight(base, mode) {
+        tracing::warn!(
+            "upscaler: the code at title+{:#x} is not the code the upscaler hooks were written for; \\
+             the FidelityFX path is not taken",
+            f.rva
+        );
+        println!(
+            "dlss           not used: the code at title+{:#x} is not the code the upscaler hooks were \\
+             written for",
+            f.rva
+        );
+        luna_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+        return false;
+    }
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     // The render size first: the path is not taken without it.
     let f = &mode.render_size;
@@ -459,8 +494,8 @@ pub fn upscaler_mode(base: usize, mode: &luna_game::hooks::UpscalerMode) -> bool
 
 #[cfg(test)]
 mod own_size_tests {
-    use super::first_other_code;
-    use luna_game::hooks::Function;
+    use super::{first_other_code, upscaler_preflight};
+    use luna_game::hooks::{Function, UpscalerMode};
 
     #[test]
     fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {
@@ -493,5 +528,47 @@ mod own_size_tests {
             first_other_code(base, &[&render, &resolve]).map(|f| f.rva),
             Some(0)
         );
+    }
+
+    /// The full upscaler entry's preflight, in the same style: both the
+    /// render size and the pick must carry their expected code, and
+    /// either one foreign refuses the pair before anything is placed.
+    #[test]
+    fn upscaler_preflight_refuses_both_when_either_entry_is_other_code() {
+        let entry = |rva| Function {
+            rva,
+            entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0, 0, 0],
+            rip_relative: &[],
+        };
+        let mode = UpscalerMode {
+            pick: entry(16),
+            caps: 32,
+            render_size: entry(0),
+            reset_sizes: entry(24),
+            own_render_size: entry(32),
+            own_resolve_size: entry(40),
+            reset_request: 48,
+        };
+        let mut image = [0u8; 48];
+        for f in [
+            &mode.render_size,
+            &mode.pick,
+            &mode.reset_sizes,
+            &mode.own_render_size,
+            &mode.own_resolve_size,
+        ] {
+            image[f.rva..f.rva + f.entry.len()].copy_from_slice(f.entry);
+        }
+        let base = image.as_ptr() as usize;
+        assert!(upscaler_preflight(base, &mode).is_none());
+        // Only the pick differs: the pair is refused whole (the render
+        // size is not placed either, by the caller's early return).
+        image[16] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(upscaler_preflight(base, &mode).map(|f| f.rva), Some(16));
+        image[16] = 0xC5;
+        image[0] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(upscaler_preflight(base, &mode).map(|f| f.rva), Some(0));
     }
 }

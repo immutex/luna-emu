@@ -344,21 +344,6 @@ pub(super) fn rumble(wait: Duration) {
     s.rumble_wait.add_duration(wait);
 }
 
-/// A state worth matching across devices: not at rest.
-fn active(p: &PadState) -> bool {
-    p.buttons != 0
-        || [
-            p.left_trigger,
-            p.right_trigger,
-            p.left_x,
-            p.left_y,
-            p.right_x,
-            p.right_y,
-        ]
-        .iter()
-        .any(|v| v.abs() > 0.25)
-}
-
 /// The same state, to a few hundredths on each axis.
 fn same(a: &PadState, b: &PadState) -> bool {
     let axes = |p: &PadState| {
@@ -390,7 +375,7 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
     let mut s = stats();
     {
         s.made[device] += 1;
-        if active(state) {
+        if state.pressed() {
             let s = &mut *s;
             for other in (0..PAD_DEVICES).filter(|&o| o != device) {
                 let found = s.recent[other]

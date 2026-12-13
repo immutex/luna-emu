@@ -7,7 +7,6 @@
 //! Administrator).
 
 use luna_core::LockOrPoison as _;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::State;
@@ -321,112 +320,59 @@ pub(super) fn name(text: &'static str) -> &'static str {
     luna_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = luna_core::config::env_var_result("CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe
-        .as_deref()
-        .and_then(|e| e.parent())
-        .and_then(|p| p.parent())
-    {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe
-        .as_deref()
-        .and_then(|e| e.parent())
-        .map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places
-        .into_iter()
-        .find(|p| p.is_file())
-        .or(beside)
-        .unwrap_or_else(|| PathBuf::from("controls.ini"))
-}
-
+/// A Controls-stored start option's kept value, read live from the mouse
+/// module (`crate::modules::gameinput::mouse`), which owns `controls.ini`
+/// and keeps these in step with it: the row shows what the layer reads now,
+/// and a change below is live, not only kept for the next start.
 fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
-}
-
-/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
-/// it (UTF-16 or a code page too).
-fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(
-        &crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?),
-        key,
-    )
-}
-
-/// `key`'s value in a `controls.ini` text as the game reads it
-/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
-/// byte order mark skipped.
-fn controls_value_in(text: &str, key: &str) -> Option<String> {
-    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
-}
-
-/// `key = to` in `controls.ini`, its other lines kept.
-fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
-}
-
-/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
-/// (UTF-16 or a code page too). A file that is there but cannot be read is
-/// left as it is: written from nothing, it would lose every other line.
-fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
-            return Err(e);
-        }
-    };
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let k = l
-                .split([';', '#'])
-                .next()
-                .unwrap_or("")
-                .split_once('=')
-                .map(|(k, _)| k.trim().to_owned());
-            // (A byte order mark before the first key is kept, not taken as part of it.)
-            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
-                found = true;
-                let bom = if l.starts_with('\u{FEFF}') {
-                    "\u{FEFF}"
-                } else {
-                    ""
-                };
-                format!("{bom}{key} = {to}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        out.push(format!("{key} = {to}"));
+    use crate::modules::gameinput::mouse;
+    match key {
+        "sensitivity" => Some(mouse::look_sensitivity().to_string()),
+        "invert_y" => Some(mouse::look_invert_y().then_some("1").unwrap_or("0").to_owned()),
+        "wheel_invert" => Some(
+            mouse::wheel_invert()
+                .then_some("1")
+                .unwrap_or("0")
+                .to_owned(),
+        ),
+        "vehicle_auto_center" => Some(
+            mouse::vehicle_auto_center_mode()
+                .ini_value()
+                .to_owned(),
+        ),
+        _ => None,
     }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
+}
+
+/// The index of `key`'s live Controls value in `o.values`, when it names
+/// one: the sensitivity by number (within `1e-4`), the rest by their kept
+/// text (`1`/`0`, or the auto-center mode's `ini_value`).
+fn controls_index(o: &Start) -> Option<usize> {
+    if o.key == "sensitivity" {
+        let sens = crate::modules::gameinput::mouse::look_sensitivity();
+        return o.values.iter().position(|(v, _)| {
+            v.parse::<f32>()
+                .ok()
+                .is_some_and(|cand| (cand - sens).abs() < 1e-4)
+        });
+    }
+    let kept = controls_value(o.key)?;
+    o.values.iter().position(|(v, _)| *v == kept)
 }
 
 /// The index of a start option's active value: what goes first (environment
 /// or command line) when it fixes the option and matches a known choice,
 /// otherwise the value kept in its file (or the default when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
+    current_with(|k| menu::value(s, k), i)
+}
+
+/// [`current`] against a menu-file reader instead of a state: the menu's
+/// load baseline is taken this way, before any state exists. Controls
+/// options are read live from the mouse module either way.
+pub(super) fn current_with<F: Fn(&str) -> Option<String>>(value: F, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
+        return usize::from(value(PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1"));
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
@@ -439,11 +385,11 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     {
         return idx;
     }
-    let kept = match o.store {
-        Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
-    };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+    if o.store == Store::Controls {
+        return controls_index(o).unwrap_or_else(|| default_of(o));
+    }
+    value(o.key)
+        .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
         .unwrap_or_else(|| default_of(o))
 }
 
@@ -591,6 +537,14 @@ pub fn set_by_menu(var: &'static str) {
 
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    set_inner(s, i, to, false);
+}
+
+/// [`set`] with the menu file's write deferred when `defer` (an import
+/// batch; [`super::menu::flush_menu`] writes it once). Controls options
+/// and the live ones below are applied and saved at once either way: the
+/// mouse module owns `controls.ini` and there is no batching to share.
+pub(super) fn set_inner(s: &mut State, i: usize, to: usize, defer: bool) {
     let o = &STARTS[i];
     let value = o.values[to].0;
     if o.key == "panel_shown" {
@@ -603,15 +557,36 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     match o.store {
-        Store::Menu => menu::set_value(
+        Store::Menu => menu::set_value_inner(
             s,
             o.key,
             (to != default_of(o) && !value.is_empty()).then_some(value),
+            defer,
         ),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
+            // Live, through the mouse module, which also saves it.
+            use crate::modules::gameinput::mouse::{self, AutoCenterMode};
+            let result = match o.key {
+                "sensitivity" => value
+                    .parse::<f32>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|sens| mouse::set_sensitivity(sens)),
+                "invert_y" => mouse::set_invert_y(value == "1"),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+                "vehicle_auto_center" => AutoCenterMode::parse(value)
+                    .ok_or_else(|| format!("`{value}` is not a vehicle auto-center mode"))
+                    .and_then(mouse::set_vehicle_auto_center_mode),
+                _ => Err(format!("{} is not a Controls option", o.key)),
+            };
+            match result {
+                Ok(_) => println!(
+                    "settings       menu: {} -> {}",
+                    o.key,
+                    name(o.values[to].1)
+                ),
+                Err(e) => println!("settings       menu: controls.ini not written ({e})"),
             }
+            return;
         }
     }
     if o.key.starts_with("panel_") {
@@ -784,6 +759,33 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
     }
 }
 
+/// Whether a start option's change waits for the next start: not the display
+/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
+/// painting), not live DualSense controls (`ds_trigger_strength`,
+/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while its mixer is live),
+/// and not the Controls options (set live through `controls.ini` above).
+pub(super) fn start_needs_restart(key: &str) -> bool {
+    start_needs_restart_with_haptics(
+        key,
+        crate::modules::gameinput::dualsense_haptics_live(),
+    )
+}
+
+pub(super) fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
+    !matches!(
+        key,
+        "display_mode"
+            | "ds_trigger_strength"
+            | "ds_lightbar"
+            | "haptics_gain"
+            | "sensitivity"
+            | "invert_y"
+            | "wheel_invert"
+            | "vehicle_auto_center"
+    ) && !key.starts_with("panel_")
+        && !(key == "ds_haptics" && haptics_live)
+}
+
 // ---------------------------------------------------------------- restart
 
 /// Starts larp again with the same command line and ends this run. The
@@ -942,85 +944,6 @@ mod tests {
         );
     }
 
-    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
-    /// changes its line and keeps the others, instead of writing a file of
-    /// that one line.
-    #[test]
-    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&path, bytes).expect("the file written");
-        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            after,
-            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
-        );
-    }
-
-    /// A start option's row reads a UTF-16 controls.ini, and a first key
-    /// after a UTF-8 byte order mark, as the game does: the value in the
-    /// file, not the default.
-    #[test]
-    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let wide = dir.join("wide.ini");
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(
-            "jump = E\r\nsensitivity = 2\r\n"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes),
-        );
-        std::fs::write(&wide, bytes).expect("the file written");
-        let bom = dir.join("bom.ini");
-        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n")
-            .expect("the file written");
-        let (from_wide, from_bom) = (
-            controls_value_at(&wide, "sensitivity"),
-            controls_value_at(&bom, "sensitivity"),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_wide.as_deref(), Some("2"));
-        assert_eq!(from_bom.as_deref(), Some("1.5"));
-    }
-
-    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
-    /// order mark is changed in place, not written a second time at the end.
-    #[test]
-    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
-        set_controls_value_at(&path, "sensitivity", "3").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
-    }
-
-    /// A missing controls.ini is made with the one line; one that is there
-    /// but cannot be read (here a folder by that name) is not written over.
-    #[test]
-    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
-        let missing = dir.join("missing.ini");
-        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
-        let made = std::fs::read_to_string(&missing).unwrap_or_default();
-        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
-        let still_a_folder = dir.join("folder.ini").is_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(made, "keyboard_driving = 1\r\n");
-        assert!(refused.is_err());
-        assert!(still_a_folder);
-    }
-
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {
         for &(key, value) in PERFORMANCE_SETTINGS {
@@ -1081,18 +1004,52 @@ mod tests {
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
     }
 
+    /// A Controls row is live: setting the sensitivity here goes through
+    /// the mouse module at once, the row then shows that value, and
+    /// `controls.ini` holds it (`2.00`, as the mouse module writes it).
     #[test]
-    fn a_controls_row_shows_the_value_the_game_reads() {
-        // `crate::modules::gameinput::mouse` takes a key's last line, skips
-        // empty values and a byte order mark; the row must show the same.
-        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
-        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
-        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
-        assert_eq!(
-            controls_value_in(text, "wheel_invert").as_deref(),
-            Some("1")
-        );
-        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    fn a_controls_row_sets_the_sensitivity_live() {
+        use crate::modules::gameinput::mouse;
+        // The mouse module's globals and its file are process-wide: hold
+        // its test lock (shared with `mouse::tests`) for the whole test.
+        let _guard = mouse::MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = start("sensitivity").expect("sensitivity start");
+        if fixed(i) {
+            return; // LARP_MOUSE_SENS set where the tests run: the row is fixed
+        }
+        let to = STARTS[i]
+            .values
+            .iter()
+            .position(|(v, _)| *v == "2")
+            .expect("the 2 choice");
+        let prior = mouse::look_sensitivity();
+        let path = mouse::controls_path();
+        let existed = path.is_file();
+        let dir = std::env::temp_dir().join(format!("larp-extra-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        set(&mut s, i, to);
+        let (sens, shown) = (mouse::look_sensitivity(), current(&s, i));
+        let file = std::fs::read_to_string(&path).unwrap_or_default();
+        // Restore the globals (and the file, through the same setter).
+        let _ = mouse::set_sensitivity(prior);
+        let _ = std::fs::remove_dir_all(&dir);
+        if !existed {
+            let _ = std::fs::remove_file(&path);
+        }
+        assert_eq!(sens, 2.0);
+        assert_eq!(shown, to);
+        assert!(file.contains("sensitivity = 2.00"), "{file:?}");
     }
 
     #[test]

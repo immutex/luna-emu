@@ -455,6 +455,22 @@ mod tests {
         );
     }
 
+    /// Compatibility pin for the untested page's interim wording: a key
+    /// this build does not know survives a parse, a change of another key
+    /// and a save verbatim, so a newer file's settings are not lost.
+    #[test]
+    fn a_bogus_key_line_persists_verbatim_after_a_change() {
+        let bogus = "some_future_key = 42 ; not ours yet";
+        let mut file = File::parse(&format!("[untested]\n{bogus}\nreflection_quality = 1\n"));
+        file.set("reflection_quality", "2", Page::Untested);
+        let text = file.text();
+        assert!(text.contains(bogus), "{text}");
+        assert_eq!(
+            text,
+            format!("[untested]\n{bogus}\nreflection_quality = 2\n")
+        );
+    }
+
     #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
         let mut file = File::parse(

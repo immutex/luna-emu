@@ -61,24 +61,22 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe {
-        luna_loader::detour(
-            base + f.rva,
-            f.entry,
-            f.rip_relative,
-            phase_invoke as *const () as usize,
-            &PHASE_INVOKE,
-        )
-    } {
-        Ok(()) => tracing::debug!(
-            "hook: frame_render_phase_invoke at title+{:#x} (render phases)",
-            f.rva
-        ),
-        Err(e) => tracing::warn!(
-            "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)",
-            f.rva
-        ),
-    }
+    place_one(
+        super::PlaceSev::Warn,
+        "frame_render_phase_invoke",
+        f.rva,
+        "render phases",
+        Some(WITHOUT),
+        || unsafe {
+            luna_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                phase_invoke as *const () as usize,
+                &PHASE_INVOKE,
+            )
+        },
+    );
 }
 
 /// `frame_render_phases_create` as it was.

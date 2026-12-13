@@ -113,7 +113,12 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
 /// (`luna_gpu::streamed::filled`). The buffer has no resource of the API
 /// (bind 9: `gbuf_wants_d3d_resource` is false), so its range is read from
 /// the title's buffer object.
-pub(super) fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+pub(super) extern "system" fn vertex_copy_filled<const N: usize>(
+    owner: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) -> u64 {
     // SAFETY: the function as it was; it takes at most four integer
     // arguments and its `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
@@ -143,18 +148,6 @@ pub(super) fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: 
     result
 }
 
-extern "system" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
-    vertex_copy_filled::<0>(owner, b, c, d)
-}
-
-extern "system" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
-    vertex_copy_filled::<1>(owner, b, c, d)
-}
-
-extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
-    vertex_copy_filled::<2>(owner, b, c, d)
-}
-
 /// Detours the streaming pager's placement and releases of chunks in the
 /// image at `base`, if it is a build we have them for: what they say makes
 /// physical chunks final for the host copies (`luna_gpu::streamed`).
@@ -164,46 +157,6 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (streamed chunks): no streamed chunk is final");
         return;
     };
-    for (slot, rva) in
-        WINDOW_GLOBALS
-            .iter()
-            .zip([chunks.window_a, chunks.window_size, chunks.window_b])
-    {
-        slot.store(base + rva, Ordering::Relaxed);
-    }
-    // The vertex copies' fills: without them a vertex copy's piece keeps
-    // the bytes it had when it was made (`luna_gpu::pieces::filled`).
-    let fills = [
-        (
-            "gbuf_vertex_copy_fill_q",
-            vertex_copy_filled_0 as *const () as usize,
-        ),
-        (
-            "gbuf_vertex_copy_fill_from_editor_q",
-            vertex_copy_filled_1 as *const () as usize,
-        ),
-        (
-            "gbuf_vertex_copy_fill_b_q",
-            vertex_copy_filled_2 as *const () as usize,
-        ),
-    ];
-    for (((name, hook), f), original) in fills
-        .into_iter()
-        .zip(&chunks.vertex_copy_fills)
-        .zip(&VERTEX_FILLS)
-    {
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, and no title code runs yet.
-        match unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
-        {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
-            Err(e) => tracing::warn!(
-                "hook: {name} at title+{:#x} not placed: {e}; vertex copies it fills keep the bytes \
-                 they were made with (streamed chunks)",
-                f.rva
-            ),
-        }
-    }
     // The releases first: a placement detoured without them would leave
     // ranges final after their release.
     let detours = [
@@ -253,5 +206,46 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
                 f.rva
             );
         }
+    }
+    for (slot, rva) in
+        WINDOW_GLOBALS
+            .iter()
+            .zip([chunks.window_a, chunks.window_size, chunks.window_b])
+    {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    tracing::debug!("hook: pager window globals stored (streamed chunks)");
+    // The vertex copies' fills last: without them a vertex copy's piece keeps
+    // the bytes it had when it was made (`luna_gpu::pieces::filled`), and a
+    // fill that cannot be placed only loses that.
+    let fills = [
+        (
+            "gbuf_vertex_copy_fill_q",
+            vertex_copy_filled::<0> as *const () as usize,
+        ),
+        (
+            "gbuf_vertex_copy_fill_from_editor_q",
+            vertex_copy_filled::<1> as *const () as usize,
+        ),
+        (
+            "gbuf_vertex_copy_fill_b_q",
+            vertex_copy_filled::<2> as *const () as usize,
+        ),
+    ];
+    for (((name, hook), f), original) in fills
+        .into_iter()
+        .zip(&chunks.vertex_copy_fills)
+        .zip(&VERTEX_FILLS)
+    {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        place_one(
+            super::PlaceSev::Warn,
+            name,
+            f.rva,
+            "streamed chunks",
+            Some("vertex copies it fills keep the bytes they were made with"),
+            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+        );
     }
 }

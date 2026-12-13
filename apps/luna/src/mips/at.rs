@@ -1,10 +1,20 @@
 use super::entries::*;
 use super::*;
 
-/// The table of the build and where the image is.
+/// The table of the build and where the image is: the image base is the
+/// embedded [`crate::TitleBase`], derefed to, so `at().base`, `at().f(..)`
+/// and `at().g(..)` read as they did when the fields were its own.
 pub(super) struct At {
+    pub(super) title_base: crate::TitleBase,
     pub(super) m: &'static luna_game::mips::Mips,
-    pub(super) base: usize,
+}
+
+impl std::ops::Deref for At {
+    type Target = crate::TitleBase;
+
+    fn deref(&self) -> &crate::TitleBase {
+        &self.title_base
+    }
 }
 
 pub(super) static AT: OnceLock<At> = OnceLock::new();
@@ -68,12 +78,6 @@ impl<const N: usize> Block<N> {
 
 /// The title's calls. Every argument goes as a full register or stack slot.
 impl At {
-    pub(super) fn f(&self, rva: usize) -> usize {
-        self.base + rva
-    }
-    pub(super) fn g(&self, rva: usize) -> usize {
-        self.base + rva
-    }
     /// # Safety
     /// `rva` is a title function of no argument.
     pub(super) unsafe fn call0(&self, rva: usize) -> u64 {

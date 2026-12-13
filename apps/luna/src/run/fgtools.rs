@@ -97,13 +97,8 @@ fn version_string(rsrc: &[u8], key: &str) -> Option<String> {
         .flat_map(u16::to_le_bytes)
         .collect();
     let mut found = None;
-    let mut from = 0;
-    while let Some(at) = rsrc
-        .get(from..)
-        .and_then(|rest| rest.windows(needle.len()).position(|w| w == needle))
-    {
-        let mut start = from + at + needle.len();
-        from = start;
+    for at in memchr::memmem::find_iter(rsrc, &needle) {
+        let mut start = at + needle.len();
         // Padding: at most one NUL word.
         if u16_at(rsrc, start) == Some(0) {
             start += 2;

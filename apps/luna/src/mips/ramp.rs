@@ -268,35 +268,18 @@ pub(super) fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     bytes
 }
 
-pub(super) extern "system" fn fill0() -> u64 {
-    fill(0);
-    0
+macro_rules! ramp_fills {
+    ($($n:literal : $name:ident),+ $(,)?) => {
+        $(
+            pub(super) extern "system" fn $name() -> u64 {
+                fill($n);
+                0
+            }
+        )+
+    };
 }
-pub(super) extern "system" fn fill1() -> u64 {
-    fill(1);
-    0
-}
-pub(super) extern "system" fn fill2() -> u64 {
-    fill(2);
-    0
-}
-pub(super) extern "system" fn fill3() -> u64 {
-    fill(3);
-    0
-}
-pub(super) extern "system" fn fill4() -> u64 {
-    fill(4);
-    0
-}
-pub(super) extern "system" fn fill5() -> u64 {
-    fill(5);
-    0
-}
-pub(super) extern "system" fn fill6() -> u64 {
-    fill(6);
-    0
-}
-pub(super) extern "system" fn fill7() -> u64 {
-    fill(7);
-    0
+
+ramp_fills! {
+    0: fill0, 1: fill1, 2: fill2, 3: fill3,
+    4: fill4, 5: fill5, 6: fill6, 7: fill7
 }

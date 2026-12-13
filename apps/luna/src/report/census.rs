@@ -32,13 +32,28 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
 
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    failed.push((
+                        e.path().map(Path::to_path_buf).unwrap_or_else(|| root.clone()),
+                        e.to_string(),
+                    ));
+                    continue;
+                }
+            };
             let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
+            if !entry.file_type().is_file() {
                 continue;
+            }
+            match looks_like_pe(path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    failed.push((path.to_path_buf(), e.to_string()));
+                    continue;
+                }
             }
             let info = match std::fs::read(path)
                 .map_err(anyhow::Error::from)
@@ -114,11 +129,72 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
 }
 
 /// Cheap pre-filter: an `MZ` header, regardless of extension (console
-/// packages do not always use .exe/.dll).
-fn looks_like_pe(path: &Path) -> bool {
+/// packages do not always use .exe/.dll). A file too short for a header
+/// is simply not a PE; any other failure to read it is the caller's to
+/// count as unreadable.
+fn looks_like_pe(path: &Path) -> std::io::Result<bool> {
     let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ"
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)) {
+        Ok(()) => Ok(&magic == b"MZ"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_like_pe, run};
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-census-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        dir
+    }
+
+    #[test]
+    fn a_one_byte_file_is_not_a_pe_and_not_an_error() {
+        let dir = scratch("one-byte");
+        let path = dir.join("tiny.bin");
+        std::fs::write(&path, [b'M']).expect("written");
+        assert_eq!(looks_like_pe(&path).expect("read"), false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error_not_a_pe() {
+        let dir = scratch("missing");
+        let path = dir.join("missing.bin");
+        let err = looks_like_pe(&path).expect_err("a missing file cannot be read");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_root_that_does_not_exist_is_reported() {
+        let dir = scratch("root");
+        let missing = dir.join("no-such-root");
+        let err = run(vec![missing.clone()], false, false)
+            .expect_err("a missing scan root must be reported, not silently skipped");
+        assert!(
+            err.to_string().contains(&*missing.to_string_lossy()),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unreadable");
+        let path = dir.join("locked.bin");
+        std::fs::write(&path, b"MZ").expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+        let result = looks_like_pe(&path);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "an unreadable file must error, got {result:?}");
+    }
 }

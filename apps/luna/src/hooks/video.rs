@@ -52,7 +52,12 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         luna_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
+    // The planes a set actually has are few (the build's tables say how
+    // many): keep them on the stack up to that many, heap past it.
+    const MAX_STACK_PLANES: usize = 8;
+    let mut stack = [(0u32, 0usize); MAX_STACK_PLANES];
+    let mut heap: Vec<(u32, usize)> = Vec::new();
+    let mut present_count = 0usize;
     for plane in 0..planes {
         // SAFETY: as above: the set's planes, 16 bytes each.
         let (buffer, allocate) = unsafe {
@@ -63,10 +68,24 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             )
         };
         if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+            let entry = (plane as u32, buffer as usize);
+            if present_count < MAX_STACK_PLANES {
+                stack[present_count] = entry;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&stack);
+                }
+                heap.push(entry);
+            }
+            present_count += 1;
         }
     }
-    luna_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    let present: &[(u32, usize)] = if present_count <= MAX_STACK_PLANES {
+        &stack[..present_count]
+    } else {
+        &heap
+    };
+    luna_hle::texevents::video_written(pager_windows(), player as usize, set, present);
     result
 }
 

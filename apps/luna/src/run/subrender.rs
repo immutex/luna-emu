@@ -206,8 +206,21 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
             .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
     unsafe {
-        let first = *((*(row as *const usize) + index * 8) as *const usize);
-        std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
+        // Null row, null row base or no first view yet (the title has not
+        // made them): the leaked copy stays as it is, nothing is read.
+        let first = if row == 0 {
+            0
+        } else {
+            let base = *(row as *const usize);
+            if base == 0 {
+                0
+            } else {
+                *((base + index * 8) as *const usize)
+            }
+        };
+        if first != 0 {
+            std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
+        }
     }
     view
 }
@@ -599,22 +612,23 @@ fn slot_viewports() {
     }
 }
 
-extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
+/// The pair's shared body: the function as it was, then the added
+/// threads' viewports, then its result passed back.
+fn viewports_paired(slot: &AtomicUsize, a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { luna_loader::original(&VIEWPORTS_CREATE) };
+        unsafe { luna_loader::original(slot) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
 }
 
+extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    viewports_paired(&VIEWPORTS_CREATE, a, b, c, d)
+}
+
 extern "system" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { luna_loader::original(&VIEWPORTS_REFRESH) };
-    let result = original(a, b, c, d);
-    slot_viewports();
-    result
+    viewports_paired(&VIEWPORTS_REFRESH, a, b, c, d)
 }
 
 /// The particle manager's three arrays at its end: (offset, bytes, fill).

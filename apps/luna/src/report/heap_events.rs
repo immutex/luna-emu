@@ -1007,6 +1007,16 @@ impl Setting {
     }
 }
 
+/// A setter in flight ([`Setting`]) around `body`: entered before it
+/// runs (before the title's function) and left after it returns (after
+/// its announcement), its value passed back.
+fn with_material_setting<R>(material: usize, body: impl FnOnce() -> R) -> R {
+    let setting = Setting::new(material);
+    let result = body();
+    drop(setting);
+    result
+}
+
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
@@ -1089,28 +1099,29 @@ extern "system" fn material_param_set(
     if !heapfeed::on() {
         return original(material, param, source, size);
     }
-    let _setting = Setting::new(material);
-    let result = original(material, param, source, size);
-    // A byte, in the low byte of its register.
-    let param = param & 0xff;
-    if param != 0
-        && let Some((t, _)) = TABLE.get()
-    {
-        let m = &t.materials;
-        // SAFETY: the material the title passed, alive at the return: its
-        // shader's parameter table (read only when not 0) and the block it
-        // names.
-        unsafe {
-            if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
-                let params: usize = load(of.shader + m.params_at);
-                if params != 0 {
-                    let k = load::<u16>(params + m.param_stride * (param - 1) + m.param_block_at);
-                    block_written(t, &of, usize::from(k));
+    with_material_setting(material, || {
+        let result = original(material, param, source, size);
+        // A byte, in the low byte of its register.
+        let param = param & 0xff;
+        if param != 0
+            && let Some((t, _)) = TABLE.get()
+        {
+            let m = &t.materials;
+            // SAFETY: the material the title passed, alive at the return: its
+            // shader's parameter table (read only when not 0) and the block it
+            // names.
+            unsafe {
+                if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
+                    let params: usize = load(of.shader + m.params_at);
+                    if params != 0 {
+                        let k = load::<u16>(params + m.param_stride * (param - 1) + m.param_block_at);
+                        block_written(t, &of, usize::from(k));
+                    }
                 }
             }
         }
-    }
-    result
+        result
+    })
 }
 
 /// In place of `gbuf_material_copy_param_q(material, param, source, source
@@ -1163,11 +1174,11 @@ extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
     if !heapfeed::on() {
         return original(material, slot);
     }
-    let setting = Setting::new(material);
-    let result = original(material, slot);
-    material_written(material, false, true);
-    drop(setting);
-    result
+    with_material_setting(material, || {
+        let result = original(material, slot);
+        material_written(material, false, true);
+        result
+    })
 }
 
 /// In place of `gbuf_material_rebuild_texture_indices_q(material)`: the
@@ -1179,11 +1190,11 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
     if !heapfeed::on() {
         return original(material);
     }
-    let setting = Setting::new(material);
-    let result = original(material);
-    material_written(material, false, true);
-    drop(setting);
-    result
+    with_material_setting(material, || {
+        let result = original(material);
+        material_written(material, false, true);
+        result
+    })
 }
 
 /// In place of `gbuf_material_bind_instances_q(material, ctx, descriptor)`:

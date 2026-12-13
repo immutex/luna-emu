@@ -150,13 +150,13 @@ pub fn speech(blake3_hex: &str, base: usize) {
     for (name, f, hook, original) in hooks {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
-        {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
-            Err(e) => tracing::warn!(
-                "hook: {name} at title+{:#x} not placed: {e} (speech lines)",
-                f.rva
-            ),
-        }
+        place_one(
+            super::PlaceSev::Warn,
+            name,
+            f.rva,
+            "speech lines",
+            None,
+            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+        );
     }
 }

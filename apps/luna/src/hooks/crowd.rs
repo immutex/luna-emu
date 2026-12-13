@@ -133,5 +133,9 @@ pub fn population(blake3_hex: &str, base: usize) {
         );
     }
     luna_hle::population::mark_hooked(crowd_ok, traffic_ok);
-    luna_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    // The scaled-density hooks read these atomics; with neither group
+    // placed there is nothing for them to scale, and the targets stay unset.
+    if crowd_ok || traffic_ok {
+        luna_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    }
 }

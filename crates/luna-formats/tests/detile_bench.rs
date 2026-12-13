@@ -132,6 +132,24 @@ fn detile_tile_medians() {
             Mips::All,
             2000,
         ),
+        (
+            "4K BC7 256B_S mip0",
+            desc([4096, 4096], 1, 16, 4, Swizzle::SW_256B_S),
+            Mips::First,
+            8,
+        ),
+        (
+            "2K RGBA8 256B_S mip0",
+            desc([2048, 2048], 1, 4, 1, Swizzle::SW_256B_S),
+            Mips::First,
+            8,
+        ),
+        (
+            "256 RGBA8 256B_S all 9 mips",
+            desc([256, 256], 9, 4, 1, Swizzle::SW_256B_S),
+            Mips::All,
+            2000,
+        ),
     ];
     eprintln!(
         "{:<34} {:>28} {:>28}",

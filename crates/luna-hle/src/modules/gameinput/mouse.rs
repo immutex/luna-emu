@@ -58,7 +58,7 @@ mod vk;
 pub use boundkeys::bound_keys;
 pub(super) use flight::mnk_pad;
 pub(crate) use import::{ControlsImport, import_controls};
-pub(crate) use ini::{decode_controls, parse_ini_text};
+pub(crate) use ini::decode_controls;
 pub use messages::{handle_keyboard_message, handle_window_message};
 pub(crate) use meta::{CONTROLS, MAX_SENS, MIN_SENS};
 pub use mode::{ControlsMode, controls_mode, mnk_enabled};
@@ -80,5 +80,11 @@ pub(crate) use setters::{
     take_rebind_mouse_vk, wheel_invert,
 };
 pub use state::{AutoCenterMode, right_stick_mouse_active};
+/// Held by every test that touches this module's process-wide globals or
+/// its `controls.ini` file (in `tests`, and in `crate::settings::extra`'s
+/// live Controls test): the harness runs tests on parallel threads.
+#[cfg(test)]
+pub(crate) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests;

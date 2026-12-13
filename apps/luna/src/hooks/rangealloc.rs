@@ -57,14 +57,14 @@ pub(super) fn range_geometry_once() {
 /// array). The helpers take the same object and it is recursive (the lock at
 /// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
 unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
-    // SAFETY: all three are stored before the detour is placed and never change.
-    let (lock, unlock, original) = unsafe {
+    // SAFETY: the original as the detour stored it (an Acquire load pairing
+    // with the Release stores below); lock and unlock are stored with them
+    // before the detour is placed and never change.
+    let original: SlotEnsureFn = unsafe { luna_loader::original(&SLOT_ENSURE_ORIGINAL) };
+    let (lock, unlock) = unsafe {
         (
             std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
             std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
-            std::mem::transmute::<usize, SlotEnsureFn>(
-                SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
-            ),
         )
     };
     let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
@@ -102,15 +102,18 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
         return;
     };
+    // Release stores: the hook's Acquire load of the original (stored by
+    // the detour placement below) pairs with these, so all of it is in
+    // place before the detour can be reached.
     for (slot, rva) in RANGE_GLOBALS
         .iter()
         .zip([r.capacity, r.watermark, r.head_a, r.head_b])
     {
-        slot.store(base + rva, Ordering::Relaxed);
+        slot.store(base + rva, Ordering::Release);
     }
-    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
-    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
-    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Release);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Release);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Release);
     let f = &r.slot_ensure;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`;
     // the entry bytes are whole instructions with no rip-relative operand and

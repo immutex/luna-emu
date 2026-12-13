@@ -120,6 +120,54 @@ impl<P: Copy> Contour<P> {
             .last()
             .is_some_and(|edge| edge.points()[1] == self.start)
     }
+
+    /// The contour with its last edge's end forced to its start, so the
+    /// outline is closed even when it was not: a curve keeps its control
+    /// point, only the end moves. An edgeless contour is unchanged.
+    pub fn close(mut self) -> Contour<P> {
+        if let Some(last) = self.edges.last_mut() {
+            match last {
+                Edge::Line(to) | Edge::Curve { to, .. } => *to = self.start,
+            }
+        }
+        self
+    }
+
+    /// The same outline run the other way round (a filled outline becomes
+    /// a hole), force-closed by [`Contour::close`]: each reversed edge
+    /// keeps its kind and, for a curve, its control point, and ends where
+    /// the original edge began; the start is the original contour's last
+    /// point. On a closed contour this is an involution up to the forced
+    /// close, which changes nothing.
+    pub fn reversed(&self) -> Contour<P> {
+        let mut points = Vec::with_capacity(self.edges.len() + 1);
+        points.push(self.start);
+        points.extend(
+            self.edges
+                .iter()
+                .map(|edge| match *edge {
+                    Edge::Line(to) | Edge::Curve { to, .. } => to,
+                }),
+        );
+        let edges = self
+            .edges
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, edge)| match *edge {
+                Edge::Line(_) => Edge::Line(points[index]),
+                Edge::Curve { control, .. } => Edge::Curve {
+                    control,
+                    to: points[index],
+                },
+            })
+            .collect();
+        Contour {
+            start: *points.last().unwrap_or(&self.start),
+            edges,
+        }
+        .close()
+    }
 }
 
 /// The body of a `DefineShape3` tag, made by [`shape`]. It carries the id
@@ -1286,6 +1334,67 @@ mod tests {
             moved.points().collect::<Vec<_>>(),
             [[0.5, 2.0], [1.5, 4.0], [1.5, 4.0], [0.5, 2.0], [0.5, 2.0]]
         );
+    }
+
+    /// Corner pins for [`Contour::reversed`]/[`Contour::close`]: a closed
+    /// triangle reversed exactly (and reversing again is the identity), a
+    /// curve keeps its control point, and a contour that does not end
+    /// where it starts is force-closed: only the last end moves.
+    #[test]
+    fn reversed_and_close_pin_the_corners() {
+        let triangle = lines(
+            point(0, 0),
+            &[point(20, 0), point(0, 20), point(0, 0)],
+        );
+        let reversed = triangle.reversed();
+        assert_eq!(
+            reversed,
+            lines(point(0, 0), &[point(0, 20), point(20, 0), point(0, 0)])
+        );
+        assert_eq!(reversed.reversed(), triangle, "reversing twice is the identity");
+        assert!(reversed.closed());
+
+        let leaf = Contour {
+            start: point(10, 10),
+            edges: vec![
+                Edge::Curve {
+                    control: point(30, 10),
+                    to: point(30, 30),
+                },
+                Edge::Line(point(10, 10)),
+            ],
+        };
+        assert_eq!(
+            leaf.reversed(),
+            Contour {
+                start: point(10, 10),
+                edges: vec![
+                    Edge::Line(point(30, 30)),
+                    Edge::Curve {
+                        control: point(30, 10),
+                        to: point(10, 10),
+                    },
+                ],
+            },
+            "the curve keeps its control point"
+        );
+
+        // Not closed: `close` moves only the last end to the start, and
+        // `reversed` (which force-closes) ends at its own start, not at
+        // the original start.
+        let open = lines(point(0, 0), &[point(20, 0), point(0, 20)]);
+        assert_eq!(
+            open.clone().close(),
+            lines(point(0, 0), &[point(20, 0), point(0, 0)])
+        );
+        assert_eq!(
+            open.reversed(),
+            lines(point(0, 20), &[point(20, 0), point(0, 20)])
+        );
+        assert!(open.reversed().closed());
+        // An edgeless contour has no end to move.
+        assert_eq!(lines(point(1, 2), &[]).close(), lines(point(1, 2), &[]));
+        assert_eq!(lines(point(1, 2), &[]).reversed(), lines(point(1, 2), &[]));
     }
 
     #[test]

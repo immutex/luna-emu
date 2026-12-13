@@ -1220,7 +1220,7 @@ fn plain<'a>(
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
         }
         for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
-            *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
         }
         history[i % HISTORY] = v;
         pack(&v, block);

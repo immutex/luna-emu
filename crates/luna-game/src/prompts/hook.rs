@@ -33,7 +33,14 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
+/// The most redrawn copies kept in one run, counted as (`original`,
+/// style) pairs in [`Kept::drawn`] — the title has one icon movie, drawn
+/// in at most the styles [`styles`] gives — and likewise for refused
+/// redraws and for the title's own movies kept by [`own_movie`] (past
+/// which one overflow copy is kept). [`combined`] keeps up to three
+/// times as many, one base per look. Past a cap nothing new is kept:
+/// [`redrawn`] and [`combined`] say so once ([`warn_once`]) and serve
+/// what they already have.
 const MOST_DRAWN: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
@@ -451,6 +458,13 @@ fn redrawn(
             if let Some(redrawn) = drawn_before(&kept) {
                 return Ok(Some(redrawn));
             }
+            // Rechecked under the lock, before the leak: another thread
+            // may have filled the cache while this movie was redrawn.
+            if kept.drawn.len() >= MOST_DRAWN {
+                drop(kept);
+                warn_once(Warning::TooManyMovies);
+                return Ok(None);
+            }
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn {
                 original: original.into(),
@@ -518,6 +532,8 @@ fn combined(
             return movie;
         }
         if kept.combined.len() >= MOST_DRAWN * 3 {
+            drop(kept);
+            warn_once(Warning::TooManyMovies);
             return base_movie;
         }
     }
@@ -531,6 +547,12 @@ fn combined(
     let mut kept = kept();
     if let Some(movie) = made_before(&kept) {
         return movie;
+    }
+    // Rechecked under the lock, before the leak, as in `redrawn`.
+    if kept.combined.len() >= MOST_DRAWN * 3 {
+        drop(kept);
+        warn_once(Warning::TooManyMovies);
+        return base_movie;
     }
     let movie: &'static [u8] = Box::leak(movie.into_boxed_slice());
     kept.combined.push(Combined {
@@ -596,17 +618,39 @@ unsafe fn keep(memory: &InMemory) {
 }
 
 /// The title's own icon movie, kept for as long as it runs: once for each
-/// distinct movie.
+/// distinct movie, up to [`MOST_DRAWN`] of them, and one more in the
+/// overflow slot past that. Checked before anything is leaked, in both
+/// places; the slot's lock is taken only after the cache's is dropped, so
+/// the two are never held together. Past both, a new distinct movie
+/// replaces the overflow copy (the replaced copy was leaked and stays
+/// leaked, unreachable) and the caller is warned once, as [`redrawn`]
+/// warns at its cap: the alternative would leak a fresh copy on every
+/// call.
 fn own_movie(original: &[u8]) -> &'static [u8] {
     static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
-    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
+    /// The one copy kept past `OWN`'s cap.
+    static OVERFLOW: Mutex<Option<&'static [u8]>> = Mutex::new(None);
+    {
+        let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
+            return movie;
+        }
+        if own.len() < MOST_DRAWN {
+            let movie: &'static [u8] = Box::leak(original.into());
+            own.push(movie);
+            return movie;
+        }
+    }
+    let mut overflow = OVERFLOW.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(movie) = *overflow
+        && movie == original
+    {
         return movie;
     }
     let movie: &'static [u8] = Box::leak(original.into());
-    if own.len() < MOST_DRAWN {
-        own.push(movie);
-    }
+    *overflow = Some(movie);
+    drop(overflow);
+    warn_once(Warning::TooManyMovies);
     movie
 }
 
@@ -1212,6 +1256,24 @@ mod tests {
                 assert_eq!(names[1], asked, "then the title's own name");
             }
             assert_eq!(object(&out), expected, "answer {answer}");
+        }
+    }
+
+    /// Ten distinct movies past the cache's cap: each is answered with
+    /// its own content, and an immediate repeat is answered with the very
+    /// same copy (checked before leaking, in the cache and in the overflow
+    /// slot alike), never a fresh leak per call.
+    #[test]
+    fn own_movie_keeps_each_distinct_movie_once() {
+        let inputs: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i + 1; 24]).collect();
+        for input in &inputs {
+            let first = super::own_movie(input);
+            assert_eq!(first, input.as_slice(), "content of {input:?}");
+            let again = super::own_movie(input);
+            assert!(
+                std::ptr::eq(first, again),
+                "a repeat of {input:?} must reuse its copy, not leak another"
+            );
         }
     }
 

@@ -61,7 +61,7 @@ pub fn choose() {
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
-    let at = dll.windows(4).position(|w| w == signature)?;
+    let at = memchr::memmem::find(dll, &signature)?;
     let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
     let (major, minor) = (most >> 16, most & 0xffff);
     (major == 1 && minor >= 600).then_some(minor)

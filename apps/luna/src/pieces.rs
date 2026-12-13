@@ -41,10 +41,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use luna_game::hooks::{Function, Pieces};
 
-/// The table of the build and where the image is.
+/// The table of the build and where the image is: the image base is the
+/// embedded [`crate::TitleBase`], derefed to, so `at().base`/`at().f(..)`
+/// read as they did when the fields were its own.
 struct At {
+    title_base: crate::TitleBase,
     p: Pieces,
-    base: usize,
+}
+
+impl std::ops::Deref for At {
+    type Target = crate::TitleBase;
+
+    fn deref(&self) -> &crate::TitleBase {
+        &self.title_base
+    }
 }
 
 static AT: OnceLock<At> = OnceLock::new();
@@ -68,9 +78,6 @@ pub fn wcheap_hooked(creates: bool) {
 use crate::{get, put};
 
 impl At {
-    fn f(&self, rva: usize) -> usize {
-        self.base + rva
-    }
     /// A title global's value.
     fn global(&self, rva: usize) -> u64 {
         // SAFETY: a global of the title's image, eight bytes.
@@ -278,49 +285,73 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
     }
 }
 
+/// The root views' shared body: the address stored as given and its
+/// size (a dword) at the context's fields, the view marked dirty, the
+/// size learned. `page_at` is the graphics context's transient page
+/// field, whose reference is let go first (`None` for compute, which
+/// has none); `compute` is told to `rootsize::learned` as it was.
+fn root_view_body(
+    context: usize,
+    address: u64,
+    size: u64,
+    address_at: usize,
+    size_at: usize,
+    dirty_at: usize,
+    page_at: Option<usize>,
+    compute: bool,
+) -> u64 {
+    // SAFETY: the title's recording context, alive for this call.
+    unsafe {
+        if let Some(page_at) = page_at {
+            let a = at();
+            let page = get::<u64>(context + page_at);
+            put::<u64>(context + page_at, 0);
+            if page != 0 {
+                // SAFETY: the title's function, two arguments.
+                let release: extern "system" fn(usize, u64) -> u64 =
+                    std::mem::transmute(a.f(a.p.calls.transient_page_release));
+                release(context, page);
+            }
+        }
+        let size = u64::from(size as u32);
+        put::<u64>(context + address_at, address);
+        put::<u64>(context + size_at, size);
+        put::<u8>(context + dirty_at, get::<u8>(context + dirty_at) | 0x10);
+        luna_hle::rootsize::learned(compute, address, size);
+        size
+    }
+}
+
 /// In place of `gctx_set_root_srv(context, address, size) -> size`: the
 /// context's transient page reference let go, then the address stored as
 /// given and its size (a dword), the view marked dirty.
 extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -> u64 {
-    let a = at();
-    let p = &a.p;
-    // SAFETY: the title's recording context, alive for this call.
-    unsafe {
-        let page = get::<u64>(context + p.graphics_page_at);
-        put::<u64>(context + p.graphics_page_at, 0);
-        if page != 0 {
-            // SAFETY: the title's function, two arguments.
-            let release: extern "system" fn(usize, u64) -> u64 =
-                std::mem::transmute(a.f(p.calls.transient_page_release));
-            release(context, page);
-        }
-        let size = u64::from(size as u32);
-        put::<u64>(context + p.graphics_address_at, address);
-        put::<u64>(context + p.graphics_size_at, size);
-        put::<u8>(
-            context + p.graphics_dirty_at,
-            get::<u8>(context + p.graphics_dirty_at) | 0x10,
-        );
-        luna_hle::rootsize::learned(false, address, size);
-        size
-    }
+    let p = &at().p;
+    root_view_body(
+        context,
+        address,
+        size,
+        p.graphics_address_at,
+        p.graphics_size_at,
+        p.graphics_dirty_at,
+        Some(p.graphics_page_at),
+        false,
+    )
 }
 
 /// In place of `cctx_set_root_srv(context, address, size) -> size`.
 extern "system" fn compute_root_view(context: usize, address: u64, size: u64) -> u64 {
     let p = &at().p;
-    // SAFETY: the title's recording context, alive for this call.
-    unsafe {
-        let size = u64::from(size as u32);
-        put::<u64>(context + p.compute_address_at, address);
-        put::<u64>(context + p.compute_size_at, size);
-        put::<u8>(
-            context + p.compute_dirty_at,
-            get::<u8>(context + p.compute_dirty_at) | 0x10,
-        );
-        luna_hle::rootsize::learned(true, address, size);
-        size
-    }
+    root_view_body(
+        context,
+        address,
+        size,
+        p.compute_address_at,
+        p.compute_size_at,
+        p.compute_dirty_at,
+        None,
+        true,
+    )
 }
 
 /// In place of `xmem_bvh_title_geometry_from_drawable_q(out, geometry,
@@ -486,7 +517,9 @@ unsafe fn lock_resource(lock: usize) -> bool {
         // A texture: the subresource's range of its plane's layout, mapped.
         if kind == 0x980 {
             let sub = get::<u32>(lock + 0x38);
-            let mips = u32::from(get::<u8>(r + 0x42));
+            // A texture with no mips named cannot be divided by; max(1)
+            // keeps the mip/slice arithmetic below total.
+            let mips = u32::from(get::<u8>(r + 0x42)).max(1);
             let resource = get::<usize>(r + 0x20);
             let mip = sub % mips;
             let format = get::<u8>(r + 0x3F);
@@ -497,7 +530,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
             };
             let slice = sub / mips / planes;
             let arrays = if get::<u8>(r + 0x3E) != 3 {
-                u32::from(get::<u16>(r + 0x3C))
+                u32::from(get::<u16>(r + 0x3C)).max(1)
             } else {
                 1
             };
@@ -638,7 +671,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             l.rva
         ));
     }
-    let _ = AT.set(At { p, base });
+    let _ = AT.set(At {
+        title_base: crate::TitleBase { base },
+        p,
+    });
     luna_hle::pieces::classes(
         base + p.globals.placed_vtable,
         base + p.globals.vertex_vtable,
@@ -658,16 +694,16 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         "hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)",
         p.loads.len()
     );
-    for (name, f, hook) in replacements {
-        // SAFETY: as above, the entries compared above.
-        match unsafe { luna_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (pieces)", f.rva),
-            Err(e) => panic!(
-                "{name} at title+{:#x} not replaced after its entry was compared: {e}; the pieces would be half placed",
-                f.rva
-            ),
-        }
-    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, the entries compared above, and no title code runs yet.
+    unsafe {
+        crate::install_replacements(
+            base,
+            "pieces",
+            "the pieces would be half placed",
+            replacements,
+        )
+    };
     luna_hle::rootsize::hooked();
     Ok(())
 }

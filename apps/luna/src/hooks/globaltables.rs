@@ -32,7 +32,7 @@ thread_local! {
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`luna_gpu` `table_lists`), where a draw on one thread met another
 /// thread's rewrite and read that entry as null for one frame.
-pub(super) fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+pub(super) extern "system" fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { luna_loader::original(&GLOBAL_TABLE_BINDS[N]) };
@@ -71,13 +71,7 @@ pub(super) fn global_table_bound<const N: usize>(context: u64, block: u64) -> u6
     result
 }
 
-extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
-    global_table_bound::<0>(context, block)
-}
 
-extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
-    global_table_bound::<1>(context, block)
-}
 
 /// Detours the two functions that bind a global block's shared table in
 /// the image at `base`, if it is a build we have them for, so that one
@@ -95,11 +89,11 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     let binds = [
         (
             "desc_global_table_bind_gfx_q",
-            global_table_bound_gfx as *const () as usize,
+            global_table_bound::<0> as *const () as usize,
         ),
         (
             "desc_global_table_bind_compute_q",
-            global_table_bound_compute as *const () as usize,
+            global_table_bound::<1> as *const () as usize,
         ),
     ];
     for (((name, hook), f), original) in binds
@@ -109,14 +103,9 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
-        {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
-            Err(e) => tracing::warn!(
-                "hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)",
-                f.rva
-            ),
-        }
+        place_one(super::PlaceSev::Warn, name, f.rva, "global tables", Some(WITHOUT), || unsafe {
+            luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+        });
     }
 }
 
@@ -127,7 +116,7 @@ pub(super) static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread
 /// (`luna_gpu::tablefill`).
-pub(super) fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+pub(super) extern "system" fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -135,14 +124,6 @@ pub(super) fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) 
     let result = original(block, layout, table);
     luna_hle::tablefill::filled(table, layout);
     result
-}
-
-extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
-    table_filled::<0>(block, layout, table)
-}
-
-extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
-    table_filled::<1>(block, layout, table)
 }
 
 /// Detours the two functions that fill a transient descriptor table in the
@@ -168,23 +149,23 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     let fills = [
         (
             "descriptor_table_fill",
-            table_filled_gfx as *const () as usize,
+            table_filled::<0> as *const () as usize,
         ),
         (
             "cctx_descriptor_table_fill_impl",
-            table_filled_compute as *const () as usize,
+            table_filled::<1> as *const () as usize,
         ),
     ];
     for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
-        {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
-            Err(e) => tracing::error!(
-                "hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}",
-                f.rva
-            ),
-        }
+        place_one(
+            super::PlaceSev::Error,
+            name,
+            f.rva,
+            "descriptor tables",
+            Some(WITHOUT),
+            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+        );
     }
 }

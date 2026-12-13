@@ -1,5 +1,5 @@
 use luna_core::LockOrPoison as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -1050,6 +1050,176 @@ mod prompt_style_tests {
     }
 }
 
+/// The paths `menu_choices` reads and writes, derived purely from the
+/// executable's folder, the manifest text beside it and the data folder:
+/// the manifest itself, and the settings file in the title's storage
+/// folder under its id (`<data>/<id as 8 hex>/settings.ini`, the file
+/// `Config::data_subdir` makes the folder for).
+struct TitlePaths {
+    manifest: PathBuf,
+    settings: PathBuf,
+}
+
+fn title_paths(exe: &Path, manifest: &str, data_dir: &Path) -> TitlePaths {
+    let id = luna_hle::runtime::Title::from_manifest(manifest).id;
+    TitlePaths {
+        manifest: title_dir(exe).join("MicrosoftGame.config"),
+        settings: data_dir
+            .join(format!("{:08X}/storage", id))
+            .with_file_name("settings.ini"),
+    }
+}
+
+// Which menu values each variable takes: identity whitelists, plus
+// the two that rename (`perf_overlay`'s `1`, `advisor`'s `0`).
+#[derive(Clone, Copy)]
+enum Choice {
+    Allowed(&'static [&'static str]),
+    Mapped(&'static [(&'static str, &'static str)]),
+}
+impl Choice {
+    fn apply(&self, v: &str) -> Option<&'static str> {
+        match self {
+            Choice::Allowed(list) => list.iter().copied().find(|&a| a == v),
+            Choice::Mapped(pairs) => pairs
+                .iter()
+                .find(|&&(from, _)| from == v)
+                .map(|&(_, to)| to),
+        }
+    }
+}
+use Choice::{Allowed, Mapped};
+pub(super) const MENU_VARS: [(&str, &'static str, Choice); 18] = [
+    ("controls", "LARP_CONTROLS", Allowed(&["mnk", "pad"])),
+    (
+        "prompts",
+        "LARP_PROMPTS",
+        Allowed(&["xbox", "playstation", "keys"]),
+    ),
+    ("ds_triggers", "LARP_DS_TRIGGERS", Allowed(&["0", "1"])),
+    (
+        "ds_trigger_strength",
+        "LARP_DS_TRIGGER_STRENGTH",
+        Allowed(&["medium", "weak", "off"]),
+    ),
+    (
+        "ds_lightbar",
+        "LARP_DS_LIGHTBAR",
+        Allowed(&["off", "blue", "red", "amber", "magenta", "white"]),
+    ),
+    ("ds_haptics", "LARP_DS_HAPTICS", Allowed(&["0", "1"])),
+    (
+        "haptics_gain",
+        "LARP_HAPTICS_GAIN_DB",
+        Allowed(&["0", "4", "6", "8", "10", "12", "14"]),
+    ),
+    ("mfg_unlocker", "LARP_MFG_UNLOCKER", Mapped(&[("1", "1")])),
+    (
+        "fg_backend",
+        "LARP_FG_BACKEND",
+        Mapped(&[("streamline", "streamline")]),
+    ),
+    (
+        "perf_overlay",
+        "LARP_PERF_OVERLAY",
+        Mapped(&[("mini", "mini"), ("1", "medium"), ("medium", "medium")]),
+    ),
+    ("advisor", "LARP_NO_ADVISOR", Mapped(&[("0", "1")])),
+    ("stretch", "LARP_STRETCH", Mapped(&[("1", "1")])),
+    (
+        "display_mode",
+        "LARP_DISPLAY_MODE",
+        Mapped(&[("borderless", "borderless")]),
+    ),
+    (
+        "panel_corner",
+        "LARP_PANEL_CORNER",
+        Allowed(&["top-right", "bottom-left", "bottom-right"]),
+    ),
+    (
+        "panel_opacity",
+        "LARP_PANEL_OPACITY",
+        Allowed(&["0", "25", "75", "100"]),
+    ),
+    (
+        "panel_small_detail",
+        "LARP_PANEL_SMALL_DETAIL",
+        Mapped(&[("0", "0")]),
+    ),
+    (
+        "panel_scale",
+        "LARP_PANEL_SCALE",
+        Allowed(&[
+            "50", "60", "70", "80", "90", "110", "120", "130", "140", "150",
+        ]),
+    ),
+    (
+        "panel_color",
+        "LARP_PANEL_COLOR",
+        Allowed(&[
+            "plum", "graphite", "navy", "petrol", "forest", "wine", "violet", "brown",
+            "midnight",
+        ]),
+    ),
+];
+
+#[cfg(test)]
+mod menu_vars_tests {
+    use super::{MENU_VARS, title_paths};
+    use std::path::{Path, PathBuf};
+
+    /// All 18 rows, first listed value each: the menu value a row takes
+    /// and the variable value it sets, verbatim from the table.
+    #[test]
+    fn every_menu_var_maps_its_first_value() {
+        let expected: [(&str, &str, &str); 18] = [
+            ("controls", "mnk", "mnk"),
+            ("prompts", "xbox", "xbox"),
+            ("ds_triggers", "0", "0"),
+            ("ds_trigger_strength", "medium", "medium"),
+            ("ds_lightbar", "off", "off"),
+            ("ds_haptics", "0", "0"),
+            ("haptics_gain", "0", "0"),
+            ("mfg_unlocker", "1", "1"),
+            ("fg_backend", "streamline", "streamline"),
+            ("perf_overlay", "mini", "mini"),
+            ("advisor", "0", "1"),
+            ("stretch", "1", "1"),
+            ("display_mode", "borderless", "borderless"),
+            ("panel_corner", "top-right", "top-right"),
+            ("panel_opacity", "0", "0"),
+            ("panel_small_detail", "0", "0"),
+            ("panel_scale", "50", "50"),
+            ("panel_color", "plum", "plum"),
+        ];
+        assert_eq!(MENU_VARS.len(), 18);
+        for (row, (key, from, to)) in MENU_VARS.iter().zip(expected) {
+            assert_eq!(row.0, key, "row order");
+            assert_eq!(row.2.apply(from), Some(to), "{key} maps {from}");
+            assert_eq!(row.2.apply("no-such-value"), None, "{key} refuses junk");
+        }
+        // The two renames the comment names, past their first rows.
+        let perf = MENU_VARS.iter().find(|(k, _, _)| *k == "perf_overlay").unwrap();
+        assert_eq!(perf.2.apply("1"), Some("medium"));
+        assert_eq!(perf.2.apply("medium"), Some("medium"));
+    }
+
+    #[test]
+    fn title_paths_come_from_the_exe_manifest_and_data_folder() {
+        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
+        let paths = title_paths(
+            Path::new(r"D:\Games\Title\game.exe"),
+            manifest,
+            Path::new(r"D:\Data"),
+        );
+        assert_eq!(paths.manifest, PathBuf::from(r"D:\Games\Title\MicrosoftGame.config"));
+        assert_eq!(paths.settings, PathBuf::from(r"D:\Data\7952987A\settings.ini"));
+        // A bare executable name resolves against the working folder.
+        let bare = title_paths(Path::new("game.exe"), manifest, Path::new(r"D:\Data"));
+        assert_eq!(bare.manifest, PathBuf::from(r".\MicrosoftGame.config"));
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `luna_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1069,100 +1239,11 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else {
         return (stream, card);
     };
-    let settings = storage.with_file_name("settings.ini");
+    let settings = title_paths(exe, &manifest, &cfg.data_dir).settings;
+    debug_assert_eq!(settings, storage.with_file_name("settings.ini"));
+    let _ = storage;
     let value = |key: &str| luna_hle::settings::menu_value(&settings, key);
-    // Which menu values each variable takes: identity whitelists, plus
-    // the two that rename (`perf_overlay`'s `1`, `advisor`'s `0`).
-    enum Choice {
-        Allowed(&'static [&'static str]),
-        Mapped(&'static [(&'static str, &'static str)]),
-    }
-    impl Choice {
-        fn apply(&self, v: &str) -> Option<&'static str> {
-            match self {
-                Choice::Allowed(list) => list.iter().copied().find(|&a| a == v),
-                Choice::Mapped(pairs) => pairs
-                    .iter()
-                    .find(|&&(from, _)| from == v)
-                    .map(|&(_, to)| to),
-            }
-        }
-    }
-    use Choice::{Allowed, Mapped};
-    let vars: [(&str, &'static str, Choice); 18] = [
-        ("controls", "LARP_CONTROLS", Allowed(&["mnk", "pad"])),
-        (
-            "prompts",
-            "LARP_PROMPTS",
-            Allowed(&["xbox", "playstation", "keys"]),
-        ),
-        ("ds_triggers", "LARP_DS_TRIGGERS", Allowed(&["0", "1"])),
-        (
-            "ds_trigger_strength",
-            "LARP_DS_TRIGGER_STRENGTH",
-            Allowed(&["medium", "weak", "off"]),
-        ),
-        (
-            "ds_lightbar",
-            "LARP_DS_LIGHTBAR",
-            Allowed(&["off", "blue", "red", "amber", "magenta", "white"]),
-        ),
-        ("ds_haptics", "LARP_DS_HAPTICS", Allowed(&["0", "1"])),
-        (
-            "haptics_gain",
-            "LARP_HAPTICS_GAIN_DB",
-            Allowed(&["0", "4", "6", "8", "10", "12", "14"]),
-        ),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", Mapped(&[("1", "1")])),
-        (
-            "fg_backend",
-            "LARP_FG_BACKEND",
-            Mapped(&[("streamline", "streamline")]),
-        ),
-        (
-            "perf_overlay",
-            "LARP_PERF_OVERLAY",
-            Mapped(&[("mini", "mini"), ("1", "medium"), ("medium", "medium")]),
-        ),
-        ("advisor", "LARP_NO_ADVISOR", Mapped(&[("0", "1")])),
-        ("stretch", "LARP_STRETCH", Mapped(&[("1", "1")])),
-        (
-            "display_mode",
-            "LARP_DISPLAY_MODE",
-            Mapped(&[("borderless", "borderless")]),
-        ),
-        (
-            "panel_corner",
-            "LARP_PANEL_CORNER",
-            Allowed(&["top-right", "bottom-left", "bottom-right"]),
-        ),
-        (
-            "panel_opacity",
-            "LARP_PANEL_OPACITY",
-            Allowed(&["0", "25", "75", "100"]),
-        ),
-        (
-            "panel_small_detail",
-            "LARP_PANEL_SMALL_DETAIL",
-            Mapped(&[("0", "0")]),
-        ),
-        (
-            "panel_scale",
-            "LARP_PANEL_SCALE",
-            Allowed(&[
-                "50", "60", "70", "80", "90", "110", "120", "130", "140", "150",
-            ]),
-        ),
-        (
-            "panel_color",
-            "LARP_PANEL_COLOR",
-            Allowed(&[
-                "plum", "graphite", "navy", "petrol", "forest", "wine", "violet", "brown",
-                "midnight",
-            ]),
-        ),
-    ];
-    for (key, var, choice) in vars {
+    for (key, var, choice) in MENU_VARS {
         if luna_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }

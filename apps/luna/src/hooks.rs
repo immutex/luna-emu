@@ -6,6 +6,49 @@ use luna_core::LockOrPoison as _;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// How loudly a detour that could not be placed is said.
+#[derive(Clone, Copy)]
+pub(super) enum PlaceSev {
+    Debug,
+    Warn,
+    Error,
+}
+
+/// Places one detour through `place`, saying where it went (debug) or,
+/// at `sev`, that it was not placed and what that loses (`without`, when
+/// there is something to lose). Returns whether it was placed; it never
+/// returns from the caller, so aborting, continuing and any `println`/
+/// `not_used` surface stay outside, at the site.
+pub(super) fn place_one<E: std::fmt::Display>(
+    sev: PlaceSev,
+    name: &str,
+    rva: usize,
+    area: &str,
+    without: Option<&str>,
+    place: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    match place() {
+        Ok(()) => {
+            tracing::debug!("hook: {name} at title+{rva:#x} ({area})");
+            true
+        }
+        Err(e) => {
+            let message = match without {
+                Some(without) => format!(
+                    "hook: {name} at title+{rva:#x} not placed: {e}; {without} ({area})"
+                ),
+                None => format!("hook: {name} at title+{rva:#x} not placed: {e} ({area})"),
+            };
+            match sev {
+                PlaceSev::Debug => tracing::debug!("{message}"),
+                PlaceSev::Warn => tracing::warn!("{message}"),
+                PlaceSev::Error => tracing::error!("{message}"),
+            }
+            false
+        }
+    }
+}
+
 mod audio;
 mod bvh;
 mod caps;

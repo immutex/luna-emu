@@ -1045,6 +1045,12 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Set when a rumble was asked for since the rumble thread last woke:
+    /// `set_rumble` raises it and notifies `rumble_wake`, so the thread
+    /// sets the newest levels at once instead of at its next poll; the
+    /// poll timeout below still bounds the wait when nothing is asked.
+    rumble_ready: Mutex<bool>,
+    rumble_wake: Condvar,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1077,6 +1083,8 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_ready: Mutex::new(false),
+            rumble_wake: Condvar::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1115,7 +1123,24 @@ impl Hub {
         std::thread::spawn(move || {
             luna_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                // Wake at once when `set_rumble` asks (it notifies), and
+                // otherwise every `POLL` as before.
+                let mut ready = lock(&hub.rumble_ready);
+                loop {
+                    if *ready {
+                        *ready = false;
+                        break;
+                    }
+                    let (guard, timed_out) = hub
+                        .rumble_wake
+                        .wait_timeout(ready, POLL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ready = guard;
+                    if timed_out.timed_out() {
+                        break;
+                    }
+                }
+                drop(ready);
                 hub.rumble();
             }
         });
@@ -1787,7 +1812,11 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    hub.rumble[device.index].store(wanted, Ordering::Relaxed);
+    // Wake the rumble thread now (it also wakes every `POLL`).
+    *lock(&hub.rumble_ready) = true;
+    hub.rumble_wake.notify_one();
     stats::rumble(asked.elapsed());
 }
 

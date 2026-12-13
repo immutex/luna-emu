@@ -72,16 +72,25 @@ struct Totals {
     unnamed: BTreeMap<String, usize>,
     decode_errors: BTreeMap<&'static str, usize>,
     files_with_shaders: usize,
+    unreadable: usize,
 }
 
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    t.unreadable += 1;
+                    eprintln!(
+                        "skipping unreadable {}: {e}",
+                        e.path().map(|p| p.display().to_string()).unwrap_or_else(|| root.display().to_string())
+                    );
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -90,8 +99,13 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 eprintln!("skipping large file {}", path.display());
                 continue;
             }
-            let Ok(data) = std::fs::read(path) else {
-                continue;
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    t.unreadable += 1;
+                    eprintln!("skipping unreadable {}: {e}", path.display());
+                    continue;
+                }
             };
             let mut found_here = 0;
             for source in sources(&data) {
@@ -191,6 +205,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
         "containers found       {} (in {} files)",
         t.containers, t.files_with_shaders
     );
+    if t.unreadable > 0 {
+        println!("  unreadable files     {}", t.unreadable);
+    }
     println!("  with DXIL part       {}", t.with_dxil_part);
     println!("  with LLVM bitcode    {}", t.with_bitcode);
     println!("  PC-standard layout   {}", t.standard_layout);

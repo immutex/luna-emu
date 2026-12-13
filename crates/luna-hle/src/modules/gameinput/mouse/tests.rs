@@ -17,7 +17,7 @@ use super::state::*;
 use super::vk::*;
 use super::*;
 
-static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+// `MOUSE_TEST_LOCK` lives in `mouse.rs` (shared with `crate::settings` tests).
 
 #[test]
 #[cfg(windows)]
@@ -89,6 +89,61 @@ fn a_controls_ini_that_is_not_utf8_is_read() {
     }
     assert_eq!(read_controls(&dir.join("missing.ini")), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The substance of the settings menu's old `controls.ini` file tests,
+/// retargeted at the primitives that own the file now: a UTF-16 file
+/// decoded with [`decode_controls`] keeps its other lines when one key is
+/// upserted, and a UTF-8 BOM before the first key is dropped by the
+/// upsert (it trims it and never writes it back), while the key is still
+/// changed in place rather than written a second time.
+#[test]
+fn a_toggle_in_a_utf16_or_bom_controls_ini_changes_that_line() {
+    let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let decoded = decode_controls(&bytes);
+    assert_eq!(decoded, text);
+    let updated = upsert_ini_key(&decoded, "keyboard_driving", &[], "1");
+    assert_eq!(
+        updated,
+        "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
+    );
+
+    let bom = "\u{FEFF}sensitivity = 2\r\njump = E\r\n";
+    let updated = upsert_ini_key(bom, "sensitivity", &[], "3");
+    assert_eq!(updated, "sensitivity = 3\r\njump = E\r\n");
+    assert!(!updated.starts_with('\u{FEFF}'), "the BOM is dropped");
+
+    // Reading is likewise the game's: a key's last line counts, empty
+    // values and a byte order mark are skipped.
+    let read = parse_ini_text(
+        "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n",
+    );
+    assert_eq!(read.get("sensitivity").map(String::as_str), Some("2"));
+    assert_eq!(read.get("invert_y").map(String::as_str), Some("0"));
+    assert_eq!(read.get("wheel_invert").map(String::as_str), Some("1"));
+    assert!(!read.contains_key("vehicle_auto_center"));
+}
+
+/// A missing `controls.ini` is made by the save that writes one line; one
+/// that is there but cannot be read (here a folder by that name) is not
+/// written over: reading it gives `None`, and the rename onto it fails.
+#[test]
+fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
+    let dir = std::env::temp_dir().join(format!("larp-controls-unread-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
+    let missing = dir.join("missing.ini");
+    save_atomic(&missing, "keyboard_driving = 1\r\n").expect("made");
+    let made = std::fs::read_to_string(&missing).unwrap_or_default();
+    let refused = save_atomic(&dir.join("folder.ini"), "keyboard_driving = 1\r\n");
+    let still_a_folder = dir.join("folder.ini").is_dir();
+    let unreadable = read_controls(&dir.join("folder.ini"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(made, "keyboard_driving = 1\r\n");
+    assert!(refused.is_err(), "renaming a file over a folder must fail");
+    assert_eq!(unreadable, None);
+    assert!(still_a_folder);
 }
 
 #[test]
@@ -611,6 +666,9 @@ fn vk_name_round_trips_with_parse_vk() {
         b'W', b'E', b'0', b'9', 0x20, 0x10, 0x11, 0x12, 0x09, 0x0D, 0x1B, 0x08, 0x25, 0x26, 0x27,
         0x28, 0x14, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x70, 0x7B, 0x60, 0x69, 0x6A, 0x6B, 0x6D,
         0x6E, 0x6F, 0xBD, 0xBB, 0xBC, 0xBE, 0xBF, 0xBA, 0xDB, 0xDD, 0xDC, 0xC0, 0xDE,
+        // Mouse buttons, left/right modifiers, F2-F11 and Num1-Num8.
+        0x01, 0x02, 0x04, 0x05, 0x06, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x71, 0x72, 0x73, 0x74,
+        0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
     ] {
         let name = vk_name(vk);
         assert_eq!(
@@ -618,6 +676,80 @@ fn vk_name_round_trips_with_parse_vk() {
             Some(vk),
             "round-trip failed for {vk:#x} ({name})"
         );
+    }
+}
+
+/// Every alias string the key names have ever accepted stays pinned to
+/// its code, so the one named table cannot quietly drop a spelling a
+/// user's `controls.ini` may hold.
+#[test]
+fn parse_vk_aliases_pin_every_name() {
+    let aliases: &[(&str, u8)] = &[
+        ("Mouse1", 0x01), ("LMB", 0x01), ("LeftMouse", 0x01),
+        ("Mouse2", 0x02), ("RMB", 0x02), ("RightMouse", 0x02),
+        ("Mouse3", 0x04), ("MMB", 0x04),
+        ("Mouse4", 0x05), ("XButton1", 0x05),
+        ("Mouse5", 0x06), ("XButton2", 0x06),
+        ("Space", 0x20), ("Spacebar", 0x20),
+        ("Shift", 0x10),
+        ("LShift", 0xA0), ("Left_Shift", 0xA0), ("LeftShift", 0xA0),
+        ("RShift", 0xA1), ("Right_Shift", 0xA1), ("RightShift", 0xA1),
+        ("Ctrl", 0x11), ("Control", 0x11),
+        ("LCtrl", 0xA2), ("LControl", 0xA2), ("Left_Ctrl", 0xA2), ("LeftCtrl", 0xA2),
+        ("RCtrl", 0xA3), ("RControl", 0xA3), ("Right_Ctrl", 0xA3), ("RightCtrl", 0xA3),
+        ("Alt", 0x12), ("Menu", 0x12),
+        ("LAlt", 0xA4), ("LMenu", 0xA4), ("Left_Alt", 0xA4), ("LeftAlt", 0xA4),
+        ("RAlt", 0xA5), ("RMenu", 0xA5), ("Right_Alt", 0xA5), ("RightAlt", 0xA5),
+        ("Tab", 0x09),
+        ("Enter", 0x0D), ("Return", 0x0D),
+        ("Esc", 0x1B), ("Escape", 0x1B),
+        ("Backspace", 0x08), ("Back", 0x08),
+        ("Up", 0x26), ("Arrow_Up", 0x26),
+        ("Down", 0x28), ("Arrow_Down", 0x28),
+        ("Left", 0x25), ("Arrow_Left", 0x25),
+        ("Right", 0x27), ("Arrow_Right", 0x27),
+        ("CapsLock", 0x14), ("Caps", 0x14),
+        ("Insert", 0x2D), ("Ins", 0x2D),
+        ("Delete", 0x2E), ("Del", 0x2E),
+        ("Home", 0x24), ("End", 0x23),
+        ("PageUp", 0x21), ("PgUp", 0x21),
+        ("PageDown", 0x22), ("PgDn", 0x22),
+        ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73), ("F5", 0x74), ("F6", 0x75),
+        ("F7", 0x76), ("F8", 0x77), ("F9", 0x78), ("F10", 0x79), ("F11", 0x7A), ("F12", 0x7B),
+        ("Num0", 0x60), ("Numpad0", 0x60),
+        ("Num1", 0x61), ("Numpad1", 0x61),
+        ("Num2", 0x62), ("Numpad2", 0x62),
+        ("Num3", 0x63), ("Numpad3", 0x63),
+        ("Num4", 0x64), ("Numpad4", 0x64),
+        ("Num5", 0x65), ("Numpad5", 0x65),
+        ("Num6", 0x66), ("Numpad6", 0x66),
+        ("Num7", 0x67), ("Numpad7", 0x67),
+        ("Num8", 0x68), ("Numpad8", 0x68),
+        ("Num9", 0x69), ("Numpad9", 0x69),
+        ("NumMultiply", 0x6A), ("NumpadMultiply", 0x6A), ("Num*", 0x6A),
+        ("NumAdd", 0x6B), ("NumpadAdd", 0x6B), ("NumPlus", 0x6B), ("Num+", 0x6B),
+        ("NumSubtract", 0x6D), ("NumpadSubtract", 0x6D), ("NumMinus", 0x6D), ("Num-", 0x6D),
+        ("NumDecimal", 0x6E), ("NumpadDecimal", 0x6E), ("Num.", 0x6E),
+        ("NumDivide", 0x6F), ("NumpadDivide", 0x6F), ("Num/", 0x6F),
+        ("Minus", 0xBD), ("-", 0xBD),
+        ("Equals", 0xBB), ("Plus", 0xBB), ("=", 0xBB),
+        ("Comma", 0xBC), (",", 0xBC),
+        ("Period", 0xBE), ("Dot", 0xBE), (".", 0xBE),
+        ("Slash", 0xBF), ("/", 0xBF),
+        ("Semicolon", 0xBA), (";", 0xBA),
+        ("LBracket", 0xDB), ("[", 0xDB),
+        ("RBracket", 0xDD), ("]", 0xDD),
+        ("Backslash", 0xDC), ("\\", 0xDC),
+        ("Grave", 0xC0), ("Tilde", 0xC0), ("`", 0xC0),
+        ("Quote", 0xDE), ("'", 0xDE),
+    ];
+    for &(name, vk) in aliases {
+        assert_eq!(parse_vk(name), Some(vk), "{name}");
+        assert_eq!(parse_vk(&name.to_ascii_lowercase()), Some(vk), "{name} lower");
+    }
+    // The canonical name of each code is the table's, and parses back.
+    for &(name, vk) in aliases {
+        assert_eq!(parse_vk(&vk_name(vk)), Some(vk), "canonical of {name}");
     }
 }
 

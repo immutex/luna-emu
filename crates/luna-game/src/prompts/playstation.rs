@@ -327,38 +327,12 @@ fn touchpad_grown(middle: Twips, frame: f64, grow: f64) -> Contour<Twips> {
     }
 }
 
-/// `contour` run the other way round: a filled outline becomes a hole.
-fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
-    // The points the edges run through, the start first and last.
-    let mut points = vec![contour.start];
-    points.extend(contour.edges.iter().map(|edge| match *edge {
-        Edge::Line(to) | Edge::Curve { to, .. } => to,
-    }));
-    let edges = contour
-        .edges
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(index, edge)| match *edge {
-            Edge::Line(_) => Edge::Line(points[index]),
-            Edge::Curve { control, .. } => Edge::Curve {
-                control,
-                to: points[index],
-            },
-        })
-        .collect();
-    Contour {
-        start: *points.last().unwrap_or(&contour.start),
-        edges,
-    }
-}
-
 /// A band along the inside of a filled outline: the outline with `shrunk`
 /// (the outline drawn smaller by the band's width) as its hole. Drawn over
 /// the outline's own fill, it is that fill's edge in another colour, and
 /// nothing grows past the outline.
 fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
-    vec![outline, reversed(shrunk)]
+    vec![outline, shrunk.reversed()]
 }
 
 /// The width of the band along the edge of a tag or the touchpad, drawn in

@@ -468,15 +468,12 @@ impl Outcome {
 /// painting), and not live DualSense controls (`ds_trigger_strength`,
 /// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
-    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
+    extra::start_needs_restart(key)
 }
 
+#[cfg(test)]
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(
-        key,
-        "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
-    ) && !key.starts_with("panel_")
-        && !(key == "ds_haptics" && haptics_live)
+    extra::start_needs_restart_with_haptics(key, haptics_live)
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -510,20 +507,32 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
             restart = true;
         }
-        menu::change(s, i, pick);
+        // Deferred: the batch writes each file once, at the flush below.
+        menu::change_inner(s, i, pick, true);
         applied += 1;
     }
     for set in std::mem::take(&mut plan.menu) {
+        // Deferred, as the settings above: kept in the menu's values and
+        // written once by the flush below (the console's println still
+        // happens here, with its value).
         match set {
             MenuSet::Style { classic } => {
                 if menu::classic(s) != classic {
-                    menu::switch_style(s);
+                    menu::set_value_inner(
+                        s,
+                        "style",
+                        Some(if classic { "classic" } else { "new" }),
+                        true,
+                    );
                 }
             }
-            MenuSet::See(v) => menu::set_see(s, v),
-            MenuSet::Text(name) => {
-                menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name))
-            }
+            MenuSet::See(v) => menu::set_value_inner(s, "see", Some(&v.to_string()), true),
+            MenuSet::Text(name) => menu::set_value_inner(
+                s,
+                "text",
+                (name != look::text_names()[0]).then_some(name),
+                true,
+            ),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((
@@ -533,7 +542,16 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                     continue;
                 }
                 if menu::series_s(s) != series_s {
-                    menu::switch_console(s);
+                    menu::set_value_inner(
+                        s,
+                        "console",
+                        Some(if series_s { "series-s" } else { "series-x" }),
+                        true,
+                    );
+                    println!(
+                        "settings       menu: console at the next start -> {}",
+                        if series_s { "Series S" } else { "Series X" }
+                    );
                     restart = true;
                 }
             }
@@ -550,7 +568,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             continue;
         }
         if extra::current(s, i) != v {
-            extra::set(s, i, v);
+            extra::set_inner(s, i, v, true);
             restart |= start_needs_restart(key);
         }
         applied += 1;
@@ -587,6 +605,10 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             )),
         }
     }
+    // The batch's one write of each file. A failure is said in the log by
+    // the flush itself; it does not un-apply or skip anything here.
+    menu::flush_menu(s);
+    menu::flush_settings(s);
     for (key, why) in &plan.skipped {
         println!("settings       import: skipped {key}: {why}");
     }
@@ -1172,6 +1194,76 @@ mod tests {
         assert_eq!(s.opts[gamma].wanted, Some(0));
         assert!(saved.contains(&format!("gamma = {choice}")), "{saved}");
         assert_eq!(menu_file, "see = 50\n");
+    }
+
+    /// The deferred batch is the sequential one, file for file: applying
+    /// a plan (one flush of each file) lands byte-identical `settings.ini`
+    /// and `menu_style.ini` to changing the same values one at a time
+    /// through the menu, with the same outcome.
+    #[test]
+    fn a_deferred_import_lands_the_same_files_as_changing_values_one_by_one() {
+        fn scratch(dir: &Path) -> State {
+            State {
+                path: dir.join("settings.ini"),
+                file: super::super::file::File::parse(&super::super::file::default_text()),
+                opts: SETTINGS
+                    .iter()
+                    .map(|def| super::super::Opt {
+                        def,
+                        wanted: None,
+                        running: None,
+                        queued: None,
+                        title: None,
+                        env: None,
+                    })
+                    .collect(),
+                menu: Default::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            }
+        }
+        let base = std::env::temp_dir().join(format!("larp-share-batch-{}", std::process::id()));
+        let (dir_a, dir_b) = (base.join("one-by-one"), base.join("batch"));
+        std::fs::create_dir_all(&dir_a).expect("a scratch folder");
+        std::fs::create_dir_all(&dir_b).expect("a scratch folder");
+        let gamma = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
+        let choice = SETTINGS[gamma].choices[0].text;
+        let advisor = STARTS.iter().position(|s| s.key == "advisor").unwrap();
+        let advisor_off = STARTS[advisor]
+            .values
+            .iter()
+            .position(|(v, _)| *v == "0")
+            .unwrap();
+
+        // One by one, as the menu itself changes them.
+        let mut one = scratch(&dir_a);
+        menu::change(&mut one, gamma, Some(0));
+        menu::set_see(&mut one, 50);
+        extra::set(&mut one, advisor, advisor_off);
+
+        // The same values as one deferred import.
+        let mut batch = scratch(&dir_b);
+        let text = format!(
+            "[larp-settings]\nversion = 1\n[settings]\ngamma = {choice}\n[menu]\nsee = 50\nadvisor = 0\n"
+        );
+        let outcome = apply(&mut batch, plan(&parse(&text).unwrap()));
+
+        let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
+        let (settings_a, settings_b) = (read(&dir_a, "settings.ini"), read(&dir_b, "settings.ini"));
+        let (menu_a, menu_b) = (read(&dir_a, "menu_style.ini"), read(&dir_b, "menu_style.ini"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(settings_b, settings_a, "settings.ini differs");
+        assert_eq!(menu_b, menu_a, "menu_style.ini differs");
+        assert_eq!(
+            (
+                outcome.applied,
+                outcome.skipped.len(),
+                outcome.ignored,
+                outcome.restart
+            ),
+            (3, 0, 0, true)
+        );
     }
 
     #[test]

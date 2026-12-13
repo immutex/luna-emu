@@ -176,8 +176,31 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// The start options' values as they stood when the menu was loaded
+    /// (one index per `super::extra::STARTS` entry; empty until loaded):
+    /// a Menu-stored start row whose current value differs from this
+    /// baseline is pending until the next start.
+    pub(super) starts: Vec<usize>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+}
+
+impl Menu {
+    /// A menu loaded from the settings file at `settings`: its values are
+    /// the menu file beside it, and the start baseline is each start
+    /// option's current value against those values (the graphics preset
+    /// follows the performance-backup marker, as `extra::current` reads it).
+    pub(super) fn loaded(settings: &std::path::Path) -> Menu {
+        let values = super::menu_values(settings);
+        let starts = (0..super::extra::STARTS.len())
+            .map(|i| super::extra::current_with(|k| values.get(k).cloned(), i))
+            .collect();
+        Menu {
+            values: Some(values),
+            starts,
+            ..Menu::default()
+        }
+    }
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -198,15 +221,42 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_value_inner(s, key, to, false);
+}
+
+/// [`set_value`] with the file write deferred when `defer`: the value is
+/// kept in memory and [`flush_menu`] writes it (an import batch writes
+/// each file once, not per value).
+pub(super) fn set_value_inner(s: &mut State, key: &str, to: Option<&str>, defer: bool) {
     let mut v = values(s);
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
-    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
+    if !defer {
+        flush_menu(s);
+    }
+}
+
+/// Writes the menu's own file as it stands in memory. A failure is only
+/// said in the log.
+pub(super) fn flush_menu(s: &State) {
+    let Some(v) = &s.menu.values else { return };
+    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
+    }
+}
+
+/// Writes the settings file as it stands in memory. A failure is only
+/// said in the log.
+pub(super) fn flush_settings(s: &State) {
+    if let Err(e) = save(&s.path, &s.file.text()) {
+        println!(
+            "settings       menu: {} not written ({e})",
+            s.path.display()
+        );
     }
 }
 
@@ -893,6 +943,13 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    change_inner(s, o, to, false);
+}
+
+/// [`change`] with the settings-file write deferred when `defer`: the
+/// file's line is replaced in memory and [`flush_settings`] writes it
+/// (an import batch writes each file once, not per value).
+pub(super) fn change_inner(s: &mut State, o: usize, to: Pick, defer: bool) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -901,9 +958,13 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = if defer {
+        format!("to be written to {} when the batch is flushed", s.path.display())
+    } else {
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {

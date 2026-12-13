@@ -230,6 +230,79 @@ enum Console {
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
+/// Where the title's image is mapped: the base every `At` (the pieces'
+/// and the mips') embeds and derefs to, so `at().base`, `at().f(rva)` and
+/// `at().g(rva)` (a global's address) read the same at every call site.
+#[derive(Clone, Copy)]
+pub(crate) struct TitleBase {
+    pub(crate) base: usize,
+}
+
+impl TitleBase {
+    /// A title function's address.
+    pub(crate) fn f(&self, rva: usize) -> usize {
+        self.base + rva
+    }
+
+    /// A title global's address.
+    pub(crate) fn g(&self, rva: usize) -> usize {
+        self.base + rva
+    }
+}
+
+/// Replaces every entry in `replacements` whole in the image at `base`:
+/// the entries are compared by the caller first, and the first failure
+/// panics, naming it and what half-way would leave (`half`) — the
+/// semantics the all-or-none installers (pieces here, mips and the pager
+/// at their own loops) have always had, kept exactly. Call before the
+/// title runs.
+///
+/// # Safety
+/// The caller has compared each entry's bytes in the mapped image.
+pub(crate) unsafe fn install_replacements<'a>(
+    base: usize,
+    area: &str,
+    half: &str,
+    replacements: impl IntoIterator<Item = (&'a str, &'a luna_game::hooks::Function, usize)>,
+) {
+    for (name, f, hook) in replacements {
+        // SAFETY: by the caller's contract.
+        match unsafe { luna_loader::replace(base + f.rva, f.entry, hook) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced ({area})", f.rva),
+            Err(e) => panic!(
+                "{name} at title+{:#x} not replaced after its entry was compared: {e}; {half}",
+                f.rva
+            ),
+        }
+    }
+}
+
+/// Retargets one direct call site (the colour ramp's two) at `hook` in
+/// the image at `base`, with the ramp sites' panic semantics: compared
+/// by the caller first, a failure panics naming the site.
+///
+/// # Safety
+/// The caller has compared the site's bytes in the mapped image, and
+/// `hook` has the called function's signature.
+pub(crate) unsafe fn install_call_site(
+    base: usize,
+    name: &str,
+    site: &luna_game::mips::CallSite,
+    hook: usize,
+) {
+    // SAFETY: by the caller's contract.
+    match unsafe { luna_loader::call_site(base + site.rva, &site.bytes, hook) } {
+        Ok(()) => tracing::debug!(
+            "hook: the colour ramp's call of {name} at title+{:#x} calls the layer (mips)",
+            site.rva
+        ),
+        Err(e) => panic!(
+            "the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}",
+            site.rva
+        ),
+    }
+}
+
 /// A value of `T` at `at` (title memory, any alignment).
 ///
 /// # Safety
