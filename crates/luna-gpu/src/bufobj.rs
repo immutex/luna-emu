@@ -323,6 +323,11 @@ impl ObjectsTable {
     fn note_removed(&mut self, removed: &[Arc<Object>]) {
         let mut need_min = [false; 2];
         let mut need_max = [false; 2];
+        // The least start removed at a heap's min, and the start of the
+        // object removed at its max: a rescan starts from the removed
+        // extreme instead of from the map's ends.
+        let mut gone_min = [usize::MAX; 2];
+        let mut gone_max_start = [0usize; 2];
         for gone in removed {
             let hi = gone.heap as usize;
             let h = &mut self.heaps[hi];
@@ -331,12 +336,16 @@ impl ObjectsTable {
                 *h = HeapBounds::EMPTY;
                 need_min[hi] = false;
                 need_max[hi] = false;
+                gone_min[hi] = usize::MAX;
+                gone_max_start[hi] = 0;
             } else {
                 if gone.start == h.min {
                     need_min[hi] = true;
+                    gone_min[hi] = gone_min[hi].min(gone.start);
                 }
                 if gone.start.saturating_add(gone.len) == h.max {
                     need_max[hi] = true;
+                    gone_max_start[hi] = gone.start;
                 }
             }
         }
@@ -354,9 +363,9 @@ impl ObjectsTable {
                 }
                 self.heaps[hi].min = self
                     .map
-                    .values()
-                    .find(|o| o.heap == heap)
-                    .map_or(usize::MAX, |o| o.start);
+                    .range(gone_min[hi]..)
+                    .find(|(_, o)| o.heap == heap)
+                    .map_or(usize::MAX, |(_, o)| o.start);
             }
             if need_max[hi] {
                 #[cfg(test)]
@@ -365,10 +374,10 @@ impl ObjectsTable {
                 }
                 self.heaps[hi].max = self
                     .map
-                    .values()
+                    .range(..gone_max_start[hi])
                     .rev()
-                    .find(|o| o.heap == heap)
-                    .map_or(0, |o| o.start.saturating_add(o.len));
+                    .find(|(_, o)| o.heap == heap)
+                    .map_or(0, |(_, o)| o.start.saturating_add(o.len));
             }
         }
     }
@@ -1731,6 +1740,63 @@ mod tests {
         assert!(idx.remove_key(wc1.start, false).is_some());
         reference.remove(&wc1.start);
         check(&idx, &reference);
+
+        // 8. Interleaved heaps: removing one heap's min (and the other's
+        // max) leaves the other heap's bounds standing.
+        let wc_lo = make_obj(0x1_0000, 0x1000, Heap::WcHeap, false);
+        let coh_lo = make_obj(0x1_1000, 0x1000, Heap::Coherent, false);
+        let wc_mid = make_obj(0x1_2000, 0x1000, Heap::WcHeap, false);
+        let coh_mid = make_obj(0x1_3000, 0x1000, Heap::Coherent, false);
+        let wc_hi = make_obj(0x1_4000, 0x1000, Heap::WcHeap, false);
+        let coh_hi = make_obj(0x1_5000, 0x1000, Heap::Coherent, false);
+        for o in [&wc_lo, &coh_lo, &wc_mid, &coh_mid, &wc_hi, &coh_hi] {
+            assert!(idx.insert_replacing(o).is_empty());
+            reference.insert(o.start, (*o).clone());
+        }
+        check(&idx, &reference);
+        assert!(idx.remove_key(wc_lo.start, false).is_some());
+        reference.remove(&wc_lo.start);
+        check(&idx, &reference);
+        assert!(idx.remove_key(coh_hi.start, false).is_some());
+        reference.remove(&coh_hi.start);
+        check(&idx, &reference);
+
+        // 9. Both WC extremes in one batch: one allocated_over call takes
+        // the WC min and max together (with the coherent entry between
+        // them), and the WC bounds reset to empty over the survivor.
+        let gone = idx.allocated_over(wc_mid.start, wc_hi.start + wc_hi.len - wc_mid.start);
+        assert_eq!(gone.len(), 3);
+        for o in [&wc_mid, &coh_mid, &wc_hi] {
+            reference.remove(&o.start);
+        }
+        check(&idx, &reference);
+
+        // 10. An interior batch leaves both extremes unchanged; a batch
+        // taking the min (and the interior with it) moves only the min.
+        let wc_a = make_obj(0x1_2000, 0x800, Heap::WcHeap, false);
+        let wc_b = make_obj(0x1_2800, 0x800, Heap::WcHeap, false);
+        let wc_c = make_obj(0x1_3000, 0x800, Heap::WcHeap, false);
+        let wc_d = make_obj(0x1_3800, 0x800, Heap::WcHeap, false);
+        let wc_e = make_obj(0x1_4000, 0x800, Heap::WcHeap, false);
+        for o in [&wc_a, &wc_b, &wc_c, &wc_d, &wc_e] {
+            assert!(idx.insert_replacing(o).is_empty());
+            reference.insert(o.start, (*o).clone());
+        }
+        check(&idx, &reference);
+        let gone = idx.allocated_over(wc_b.start, wc_b.len);
+        assert_eq!(gone.len(), 1);
+        reference.remove(&wc_b.start);
+        check(&idx, &reference);
+        let before = idx.read().boundary_rescans;
+        let gone = idx.allocated_over(wc_a.start, wc_d.start + wc_d.len - wc_a.start);
+        assert_eq!(gone.len(), 3);
+        for o in [&wc_a, &wc_c, &wc_d] {
+            reference.remove(&o.start);
+        }
+        check(&idx, &reference);
+        // The min in the batch rescanned once; the interior batch none, and
+        // the max (wc_e, outside the batch) never rescanned.
+        assert_eq!(idx.read().boundary_rescans, before + 1);
     }
 
     #[test]

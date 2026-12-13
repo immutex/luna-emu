@@ -24,48 +24,46 @@ impl super::Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         busy.sort_unstable();
+        // The gaps around busy ranges, collected once and reused by every
+        // diagnostic and the finals path below — and collected only where
+        // one of them needs it: with nothing busy, nothing final there and
+        // no diagnostic asking, the range goes up whole with no allocation.
+        #[cfg(feature = "diagnostics")]
+        let askwhy = !busy.is_empty() && crate::askwhy::on();
+        #[cfg(feature = "diagnostics")]
+        let wc = crate::regions::meets_wc_heap(from, to - from);
+        let fin = crate::finals::touches(from, to);
+        #[cfg(feature = "diagnostics")]
+        let need_gaps = !busy.is_empty() || askwhy || wc || fin;
+        #[cfg(not(feature = "diagnostics"))]
+        let need_gaps = !busy.is_empty() || fin;
+        let gaps: Vec<(usize, usize)> = if need_gaps {
+            crate::regions::gaps(from, to, &busy).collect()
+        } else {
+            Vec::new()
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = crate::regions::gaps(from, to, &busy)
-                .map(|r| r.1 - r.0)
-                .sum();
+        if askwhy {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
-        if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(
-                &self.held,
-                &crate::regions::gaps(from, to, &busy).collect::<Vec<_>>(),
-            );
+        if wc {
+            crate::wcheap::refresh(&self.held, &gaps);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to)
-            && let Some(bytes) =
-                self.update_final(&crate::regions::gaps(from, to, &busy).collect::<Vec<_>>())
-        {
+        if fin && let Some(bytes) = self.update_final(&gaps) {
             return bytes;
         }
         if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
+            // Around ranges shaders are writing: the gaps above, each as
+            // below (in the world most submissions have such ranges;
+            // copying the gaps whole cost ~1 s per frame).
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
@@ -192,28 +190,47 @@ impl super::Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let first = pieces[0].0 / PAGE;
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
-        let mut copied = self.copied.lock_or_poison();
-        let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
-        // Per page of the pieces: stale, and why.
-        let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
-        for page in first..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        // Stage 1: decide stale pages and the pages to stamp under the
+        // lock (predicates verbatim), then copy with it let go and stamp
+        // after. Stage-2 hole, noted only: a write landing between the
+        // decide and the copy is copied here and stamped at `now`, which
+        // predates it — its next asking numbers it later, so it is copied
+        // again then; two askings racing here both copy, and the stamp's
+        // `max` never regresses either.
+        let mut stamp_pages: Vec<usize> = Vec::new();
+        let stale: Vec<Option<bool>> = {
+            let copied = self.copied.lock_or_poison();
+            let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
+            // Per page of the pieces: stale, and why.
+            let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
+            for page in first..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = copied[page - base];
+                if at == 0 || write > at {
+                    stale.push(Some(at == 0));
+                    if (page * PAGE).max(start) >= span.0
+                        && ((page + 1) * PAGE).min(end) <= span.1
+                    {
+                        stamp_pages.push(page);
+                    }
+                } else {
+                    stale.push(None);
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                stale.push(Some(*at == 0));
-                if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
-                    *at = now;
-                }
-            } else {
-                stale.push(None);
             }
-        }
+            stale
+        };
+        debug_assert!(
+            stamp_pages
+                .iter()
+                .all(|&p| stale[p - first].is_some()),
+            "only stale pages are stamped"
+        );
         let mut bytes = 0;
         for &(a, b) in pieces {
             let mut run: Option<usize> = None;
@@ -239,6 +256,15 @@ impl super::Shadow {
                 } else if let Some(r) = run.take() {
                     bytes += self.copy((r * PAGE).max(a), (page * PAGE).min(b));
                 }
+            }
+        }
+        // Stamp after the copies, never regressing a page another asking
+        // stamped meanwhile.
+        if !stamp_pages.is_empty() {
+            let mut copied = self.copied.lock_or_poison();
+            for page in stamp_pages {
+                let at = &mut copied[page - base];
+                *at = (*at).max(now);
             }
         }
         bytes
@@ -299,48 +325,72 @@ impl super::Shadow {
         written: &[(usize, u64)],
     ) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock_or_poison();
-        let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        // Stage 1, as in [`copy_stale_pieces`]: decide the stale runs and
+        // the pages to stamp under the lock, copy with it let go, stamp
+        // after. The stage-2 hole there applies here too.
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut stamp_pages: Vec<usize> = Vec::new();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        {
+            let copied = self.copied.lock_or_poison();
+            let mut writes = written.iter().peekable();
+            let mut run: Option<usize> = None;
+            for page in from / PAGE..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = copied[page - base];
+                if at == 0 || write > at {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                        crate::regions::why(
+                            x,
+                            y,
+                            if at == 0 {
+                                crate::regions::Why::First
+                            } else {
+                                crate::regions::Why::Written
+                            },
+                        );
+                        crate::askwhy::said(y - x);
+                    }
+                    // A page only partly in the range is copied in part: it
+                    // stays unstamped for the rest.
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        stamp_pages.push(page);
+                    }
+                    run.get_or_insert(page);
+                } else if let Some(first) = run.take() {
+                    runs.push((first, page));
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(
-                        x,
-                        y,
-                        if *at == 0 {
-                            crate::regions::Why::First
-                        } else {
-                            crate::regions::Why::Written
-                        },
-                    );
-                    crate::askwhy::said(y - x);
-                }
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+            }
+            // Cut to the range: next to it shaders may be writing the copy.
+            if let Some(first) = run {
+                runs.push((first, last + 1));
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        debug_assert!(
+            stamp_pages
+                .iter()
+                .all(|&p| runs.iter().any(|&(a, b)| a <= p && p < b)),
+            "only stale pages are stamped"
+        );
+        let mut bytes = 0;
+        for (first, page) in runs {
+            bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+        }
+        if !stamp_pages.is_empty() {
+            let mut copied = self.copied.lock_or_poison();
+            for page in stamp_pages {
+                let at = &mut copied[page - base];
+                *at = (*at).max(now);
+            }
         }
         bytes
     }

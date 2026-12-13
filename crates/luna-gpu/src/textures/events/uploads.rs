@@ -1,5 +1,6 @@
 #[cfg(feature = "diagnostics")]
 use super::check::{check, settle};
+use super::drawn::told;
 use super::hosted::*;
 use super::queue::*;
 use super::registry::*;
@@ -149,6 +150,9 @@ pub(crate) fn take() -> Option<Drained> {
     };
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
+    // Uploads that brought no copy: their entries leave below, where they
+    // are still the very texture that was uploaded.
+    let mut uncoppied: Vec<(u64, Arc<Hosted>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
     for p in pending {
@@ -167,9 +171,28 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
+        if from.is_none() {
+            uncoppied.push((late.address, late.hosted.clone()));
+        }
         uploads.push(Upload {
             hosted: late.hosted.clone(),
             from,
+        });
+    }
+    // What brought no copy leaves the registry where it is still the
+    // entry's texture — one pass over all of them: another texture there
+    // by now stands.
+    if !uncoppied.is_empty() {
+        with_registry(|r| {
+            for (address, hosted) in &uncoppied {
+                if r.entries
+                    .get(address)
+                    .is_some_and(|e| Arc::ptr_eq(&e.hosted, hosted))
+                {
+                    r.unplace(*address);
+                    told(*address);
+                }
+            }
         });
     }
     #[cfg(feature = "diagnostics")]

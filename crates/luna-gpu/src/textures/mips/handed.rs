@@ -47,16 +47,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // budget first, so one over-busy stretch falls back whole, and the
     // reserve is given back at every end of the job.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
-    let cap = staged_cap();
-    let staged = if detile_possible {
-        STAGED.fetch_add(bytes.len(), Relaxed)
-    } else {
-        0
-    };
-    let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
-    if detile_possible && !defer {
-        STAGED.fetch_sub(bytes.len(), Relaxed);
-    }
+    let defer = reserve_staged(bytes.len(), detile_possible);
     let land = defer.then(Land::fresh).map(Arc::new);
     let range = Range {
         kind: Kind::Whole,
@@ -86,6 +77,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             row_prefix,
             unsent: None,
             sent: false,
+            failed: false,
             landing: land.clone(),
         })),
     };
@@ -112,10 +104,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // Pre-create the D3D12 texture on this loader thread instead of
             // deferring `CreateHeap`/`CreatePlacedResource` to `mips_send`.
             let _ = hosted.texture(crate::texevents::Maker::Thread);
-            record.shown = Some((0, shape.clone(), hosted.clone()));
-            if job.is_none() {
+            if job.is_some() {
+                // The deferred detile's texture is shown at once; whether
+                // it brought its upload is the detile thread's to publish.
+                record.shown = Some((0, shape.clone(), hosted.clone()));
+            } else {
                 // The placing thread's own detile: the shape's whole level
-                // set, from the bytes where the layout puts them.
+                // set, from the bytes where the layout puts them. The
+                // record shows the texture only once the detile brought
+                // it whole with an upload; an incomplete one is marked
+                // failed, with its ops discarded and no Shows.
                 let mips = shape.layout().desc.mips;
                 let d = detile(
                     shape,
@@ -130,45 +128,33 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     false,
                     false,
                 );
-                let layout = shape.layout();
-                let slices = if layout.desc.dimension == luna_formats::texture::Dimension::Tex3d {
-                    1
+                if loaded_premise(shape, &d, mips, texture, l.size) {
+                    record.shown = Some((0, shape.clone(), hosted.clone()));
+                    if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+                        && let Some(loading) = record.loaded.as_mut()
+                    {
+                        loading.unsent = Some(Unsent {
+                            _buffer: buffer.clone(),
+                            base: d.base,
+                            copies: copies.clone(),
+                        });
+                    }
+                    ops.extend(d.upload);
+                    ops.push(Op::Shows {
+                        handle: 0,
+                        hosted: hosted.clone(),
+                    });
                 } else {
-                    layout.slices
-                };
-                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-                if d.misplaced || missing > 0 {
-                    premise(PLACE, || {
-                        format!(
-                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                             where the layout puts them (size {:#x}): not uploaded",
-                            l.size, layout.size
-                        )
-                    });
+                    if let Some(loading) = record.loaded.as_mut() {
+                        loading.failed = true;
+                    }
+                    let mut pending = Vec::new();
+                    if let Some(upload) = d.upload {
+                        pending.push(upload);
+                    }
+                    pending.extend(d.gpu);
+                    discard_ops(pending);
                 }
-                if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                    && let Some(loading) = record.loaded.as_mut()
-                {
-                    loading.unsent = Some(Unsent {
-                        _buffer: buffer.clone(),
-                        base: d.base,
-                        copies: copies.clone(),
-                    });
-                }
-                if d.upload.is_none()
-                    && let Some(loading) = record.loaded.as_mut()
-                {
-                    // No upload memory was cut: tell sent at once, the
-                    // same telling `publish_detiled` makes — a reader
-                    // before the first drain must not find neither
-                    // `unsent` nor `sent` (`level_image` takes the card).
-                    loading.sent = true;
-                }
-                ops.extend(d.upload);
-                ops.push(Op::Shows {
-                    handle: 0,
-                    hosted: hosted.clone(),
-                });
             }
         }
         _ => premise(PLACE, || {
@@ -181,11 +167,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
-            for op in ops {
-                if let Op::Upload { arena, .. } = op {
-                    crate::texevents::cancel_upload(arena);
-                }
-            }
+            discard_ops(ops);
             return handle;
         }
         if let (Some(shape), Some(hosted)) = (&shape, &hosted) {

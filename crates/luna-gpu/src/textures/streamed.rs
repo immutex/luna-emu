@@ -561,15 +561,18 @@ mod tests {
         ];
         let slot = Arc::new(WindowSlot::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(4));
 
         let readers: Vec<_> = (0..2)
             .map(|_| {
                 let slot = Arc::clone(&slot);
                 let stop = Arc::clone(&stop);
+                let observed = Arc::clone(&observed);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
+                    let mut seen = 0usize;
                     while !stop.load(Ordering::Relaxed) {
                         if let Some(got) = slot.windows() {
                             assert!(got.size != 0);
@@ -577,8 +580,11 @@ mod tests {
                                 valid[..3].contains(&got),
                                 "observed torn windows snapshot: {got:?}"
                             );
+                            seen += 1;
+                            observed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    seen
                 })
             })
             .collect();
@@ -586,12 +592,21 @@ mod tests {
         let writers: Vec<_> = (0..2)
             .map(|tid| {
                 let slot = Arc::clone(&slot);
+                let observed = Arc::clone(&observed);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
                     for i in 0..2_000 {
                         let idx = (i + tid * 2) % valid.len();
                         slot.note(valid[idx]);
+                        // Hold the first published window until a reader has
+                        // taken it: the positive count below is then certain,
+                        // not a scheduling hope.
+                        if i == 0 {
+                            while observed.load(Ordering::Relaxed) == 0 {
+                                std::hint::spin_loop();
+                            }
+                        }
                     }
                 })
             })
@@ -601,8 +616,8 @@ mod tests {
             w.join().unwrap();
         }
         stop.store(true, Ordering::Relaxed);
-        for r in readers {
-            r.join().unwrap();
-        }
+        let seen: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(seen > 0, "readers observed no window at all");
+        assert_eq!(seen, observed.load(Ordering::Relaxed));
     }
 }

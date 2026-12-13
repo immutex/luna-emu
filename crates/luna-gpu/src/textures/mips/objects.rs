@@ -37,6 +37,14 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             add(OBJECTS_ASKED, 1);
             return Err(AtHandle::Mip);
         }
+        if r.loaded.as_ref().is_some_and(|l| l.failed) {
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, whose detile failed: refused"
+                )
+            });
+            return Err(AtHandle::Refused);
+        }
         let texinfo = r.range.texinfo;
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named

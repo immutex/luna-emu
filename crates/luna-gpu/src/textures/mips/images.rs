@@ -68,6 +68,14 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             if let Some(land) = l.landing.clone() {
                 return Err(land);
             }
+            if l.failed {
+                premise(NOT_READ, || {
+                    format!(
+                        "level {level} of loaded handle {handle:#x} asked for: its detile failed"
+                    )
+                });
+                return Ok(None);
+            }
             match &l.unsent {
                 Some(u) => {
                     // Each piece where the detiling put it.

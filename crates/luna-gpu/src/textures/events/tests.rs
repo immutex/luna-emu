@@ -173,6 +173,35 @@ fn a_slot_freed_while_held_shows_nothing_and_ends_on_a_write() {
 }
 
 #[test]
+fn a_shown_slot_notes_the_found_hosted() {
+    const HANDLE: u64 = 0xE75_0002;
+    const AT: u64 = 0xE75_1000;
+    let hosted = fabricated_hosted();
+    let mut desc = [0u32; 16];
+    desc[10] = AT as u32;
+    desc[11] = (AT >> 32) as u32;
+    let view = View::Placed(false, [0; 14], desc);
+    let found = super::lookup::Found {
+        texture: Ok((hosted.clone(), [0; 10])),
+        miss: None,
+        clamped: false,
+    };
+    super::registry::with_registry(|r| {
+        r.show(HANDLE, &view, &found);
+        let shown = r.by_handle.get(&HANDLE).expect("the slot is noted");
+        assert!(Arc::ptr_eq(&shown.hosted, &hosted), "Shown holds the found hosted");
+        let by_address = r
+            .by_address
+            .get(&AT)
+            .and_then(|v| v.iter().find(|(h, _)| *h == HANDLE))
+            .map(|(_, h)| h)
+            .expect("the slot is noted by address");
+        assert!(Arc::ptr_eq(by_address, &shown.hosted), "both notes are one hosted");
+        r.forget_slot(HANDLE);
+    });
+}
+
+#[test]
 fn size_classes_bound_every_texture_size() {
     assert_eq!(size_class(0), 0);
     assert_eq!(size_class(16 << 10), 0);

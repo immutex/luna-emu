@@ -113,6 +113,21 @@ thread_local! {
 #[cfg(feature = "diagnostics")]
 pub(super) static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Bounded table scans stopped at their cap with more entries beyond it
+/// (diagnostics builds), by site: 0 `meets_registered`'s 256, 1-4 the four
+/// 256-scans of [`insert`], 5 `holding`'s 64 and 6 `holding_span`'s 64
+/// (`crate::shadow::nullpage`), 7 `extent`'s 64 (`crate::shadow::lookup1`),
+/// 8 the crossing check's 64 (`crate::shadow::fedlookup`).
+#[cfg(feature = "diagnostics")]
+pub(crate) static CAP_HITS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Counts a capped scan at `site` ([`CAP_HITS`]) that had an entry past its
+/// cap. Diagnostics builds only; release builds scan exactly as before.
+#[cfg(feature = "diagnostics")]
+pub(super) fn cap_hit(site: usize) {
+    CAP_HITS[site].fetch_add(1, Ordering::Relaxed);
+}
+
 /// [`OPENED`] at the last report.
 #[cfg(feature = "diagnostics")]
 pub(super) static OPENED_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -130,6 +145,16 @@ pub(crate) fn kept_report(frames: f64) {
         n(1),
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
+    );
+    let caps: Vec<String> = CAP_HITS
+        .iter()
+        .map(|c| format!("{:.1}", c.swap(0, Ordering::Relaxed) as f64 / frames))
+        .collect();
+    tracing::debug!(
+        "  title-buffer table scans stopped at their cap per frame (meets_registered 256 {}, insert bufobj 256 {}, \
+         insert over 256 {}, insert kept-over 256 {}, insert over-taken 256 {}, holding 64 {}, holding_span 64 {}, \
+         extent 64 {}, crossed 64 {})",
+        caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6], caps[7], caps[8]
     );
 }
 
@@ -202,8 +227,12 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers()
-        .range(..(end, 0))
+    let map = buffers();
+    #[cfg(feature = "diagnostics")]
+    if map.range(..(end, 0)).rev().nth(256).is_some() {
+        cap_hit(0);
+    }
+    map.range(..(end, 0))
         .rev()
         .take(256)
         .any(|(_, e)| e.end > start)
@@ -237,6 +266,10 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         let mut map = buffers_mut();
         // Another buffer registered over a buffer object in its class: its
         // entry is not the object's (counted, must be 0).
+        #[cfg(feature = "diagnostics")]
+        if map.range(..(end, 0)).rev().nth(256).is_some() {
+            cap_hit(1);
+        }
         if !uploaded
             && crate::bufobj::any()
             && map
@@ -255,6 +288,10 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             // evicting it would leave its views reading the taken copy's
             // never-refreshed bytes forever. Holder resolution prefers
             // non-taken entries (`holding_span`), so keeping both is safe.
+            #[cfg(feature = "diagnostics")]
+            if map.range(..(end, 0)).rev().nth(256).is_some() {
+                cap_hit(2);
+            }
             let over: Vec<(u64, usize)> = map
                 .range(..(end, 0))
                 .rev()
@@ -267,6 +304,10 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             if take.is_some() {
                 // Diagnostic (sampled): title buffers this taken
                 // registration overlaps but does not replace.
+                #[cfg(feature = "diagnostics")]
+                if map.range(..(end, 0)).rev().nth(256).is_some() {
+                    cap_hit(3);
+                }
                 let kept_over: Vec<(u64, u64)> = map
                     .range(..(end, 0))
                     .rev()
@@ -311,6 +352,10 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             // whose bytes are never refreshed from title memory: views
             // read recycled contents there (dispatch counts among them)
             // indefinitely. Let it go and untake its range.
+            #[cfg(feature = "diagnostics")]
+            if map.range(..(end, 0)).rev().nth(256).is_some() {
+                cap_hit(4);
+            }
             let over: Vec<(u64, usize)> = map
                 .range(..(end, 0))
                 .rev()
@@ -475,11 +520,33 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
     Some(true)
 }
 
+/// The readback copy an entry holds, ready to take a CPU write: `Some`
+/// (cloned) only where the entry is taken and its copy is a readback under
+/// `ready`. Pure decision, shared by the fast and slow paths of
+/// [`readback_written`]; it opens nothing.
+pub(super) fn readback_ready<S: Clone>(
+    taken: bool,
+    shadow: &Option<S>,
+    ready: impl Fn(&S) -> bool,
+) -> Option<S> {
+    taken.then(|| shadow.as_ref().filter(|s| ready(s)).cloned()).flatten()
+}
+
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
 /// found at a lock's close: the whole object goes up from title memory to
 /// its copy ahead of the next submission, or when the copy is made if it is
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
+    // Its copy made, as at most closes: found with the table left as it is.
+    let ready = buffers()
+        .range((start, 0)..=(start, usize::MAX))
+        .map(|(_, e)| e)
+        .find(|e| e.taken)
+        .and_then(|e| readback_ready(e.taken, &e.shadow, |s: &Arc<Shadow>| s.readback.is_some()));
+    if let Some(shadow) = ready {
+        owned_upload(&shadow, Upload::Readback);
+        return true;
+    }
     let shadow = {
         let mut map = buffers_mut();
         let Some(entry) = map
@@ -489,9 +556,9 @@ pub(crate) fn readback_written(start: u64) -> bool {
         else {
             return false;
         };
-        match &entry.shadow {
-            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
-            _ => {
+        match readback_ready(entry.taken, &entry.shadow, |s: &Arc<Shadow>| s.readback.is_some()) {
+            Some(shadow) => shadow,
+            None => {
                 entry.upload = true;
                 return false;
             }
@@ -526,4 +593,28 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         crate::host::retire(retired);
     }
     any
+}
+
+#[cfg(test)]
+mod readback_ready_tests {
+    use super::{OPENED, readback_ready};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn ready_only_for_a_taken_readback_copy_and_opens_nothing() {
+        let is_seven = |s: &u32| *s == 7;
+        // Concurrent tests open the table between loads; retry until a
+        // quiet window (the decision itself opens it never).
+        for _ in 0..100 {
+            let opened = OPENED.load(Ordering::Relaxed);
+            assert_eq!(readback_ready(true, &Some(7u32), is_seven), Some(7), "ready");
+            assert_eq!(readback_ready(true, &Some(3u32), is_seven), None, "not ready");
+            assert_eq!(readback_ready(true, &None, is_seven), None, "no copy");
+            assert_eq!(readback_ready(false, &Some(7u32), is_seven), None, "not taken");
+            if OPENED.load(Ordering::Relaxed) == opened {
+                return;
+            }
+        }
+        panic!("OPENED kept changing under the concurrent tests");
+    }
 }

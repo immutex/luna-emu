@@ -11,6 +11,31 @@ pub(super) const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 pub(super) const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Each group of sorted page ranges `pieces` ([`AHEAD_GAP`] and
+/// [`AHEAD_MAX`] grouping, conditions verbatim — including `last +
+/// AHEAD_GAP` as written): `each` gets the group slice and its first and
+/// last pages. Groups partition `pieces` in order.
+pub(super) fn each_ahead_group(
+    pieces: &[(usize, usize)],
+    mut each: impl FnMut(&[(usize, usize)], usize, usize),
+) {
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        each(&pieces[i..k], first, last);
+        i = k;
+    }
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -51,21 +76,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        ask_run(j, &pieces[i..k]);
-        i = k;
-    }
+    each_ahead_group(&pieces, |group, _, _| ask_run(j, group));
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
     normalize_ahead(&mut j.ahead);
@@ -155,19 +166,7 @@ pub(super) fn ask_once_uncovered(
     }
     candidates.sort_unstable();
     let mut added = Vec::new();
-    let mut i = 0;
-    while i < candidates.len() {
-        let first = candidates[i].0;
-        let mut last = candidates[i].1;
-        let mut k = i + 1;
-        while k < candidates.len()
-            && candidates[k].0 <= last + AHEAD_GAP
-            && last.max(candidates[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(candidates[k].1);
-            k += 1;
-        }
-        let run = &candidates[i..k];
+    each_ahead_group(&candidates, |run, first, last| {
         if is_known_view(first) {
             ask_ranges(ahead, run, &mut is_known_view, &mut ask, &mut added);
         } else if ask(first, last) {
@@ -176,8 +175,7 @@ pub(super) fn ask_once_uncovered(
         } else {
             ask_ranges(ahead, run, &mut is_known_view, &mut ask, &mut added);
         }
-        i = k;
-    }
+    });
     added
 }
 

@@ -39,8 +39,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
+    let map = buffers();
+    if map.range(..=(address, usize::MAX)).rev().nth(64).is_some() {
+        crate::shadow::registry::cap_hit(7);
+    }
+    map.range(..=(address, usize::MAX))
         .rev()
         .take(64)
         .find(|(_, e)| e.end > address)

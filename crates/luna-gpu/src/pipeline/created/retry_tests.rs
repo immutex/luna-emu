@@ -374,8 +374,8 @@ fn save_to_holds_creations_whose_shader_could_not_be_saved() {
     assert_eq!(noted.fresh_shaders[0].hash, bad.hash);
     assert_eq!(noted.fresh.len(), 1);
     assert_eq!(noted.fresh[0].0, bad_key);
-    assert_eq!(noted.fresh_quads, [bad_key.clone()]);
-    assert_eq!(noted.fresh_drawn, [bad_key]);
+    assert_eq!(noted.fresh_quads, [bad_key.as_str()]);
+    assert_eq!(noted.fresh_drawn, [bad_key.as_str()]);
 }
 
 #[test]

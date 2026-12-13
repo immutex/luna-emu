@@ -689,9 +689,7 @@ mod max_tex_dim_tests {
             issued(handle);
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                if let Some((shown_first, ..)) = &r.shown {
-                    assert_eq!(*shown_first, 2);
-                }
+                assert_eq!(r.shown.as_ref().map(|(f, ..)| *f), Some(2));
             });
 
             // Governor recovers (`1024 -> 2048` or `1024 -> 0`), title grows `1 -> 0`
@@ -714,9 +712,11 @@ mod max_tex_dim_tests {
             issued(handle);
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                if let Some((shown_first, ..)) = &r.shown {
-                    assert_eq!(*shown_first, 2, "must never install uninitialized mip 1");
-                }
+                assert_eq!(
+                    r.shown.as_ref().map(|(f, ..)| *f),
+                    Some(2),
+                    "must never install uninitialized mip 1"
+                );
             });
 
             // Title drops `0 -> 2` (zero reads), closing the unread gap (`requested_target == target == 2`).
@@ -748,9 +748,7 @@ mod max_tex_dim_tests {
             issued(handle);
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                if let Some((shown_first, ..)) = &r.shown {
-                    assert_eq!(*shown_first, expected_first);
-                }
+                assert_eq!(r.shown.as_ref().map(|(f, ..)| *f), Some(expected_first));
             });
 
             release(handle);
@@ -796,12 +794,11 @@ mod max_tex_dim_tests {
                 assert!(r.changes.is_empty());
                 assert_eq!(target_of(r), 2);
                 assert_eq!(r.requested_target, 1);
-                if let Some((shown_first, ..)) = &r.shown {
-                    assert_eq!(
-                        *shown_first, 2,
-                        "must not install 2048x2048 texture with blank mip 1"
-                    );
-                }
+                assert_eq!(
+                    r.shown.as_ref().map(|(f, ..)| *f),
+                    Some(2),
+                    "must not install 2048x2048 texture with blank mip 1"
+                );
             });
 
             // A subsequent `1 -> 0` growth while mip 1 is still unread also stays clamped at 2.
@@ -845,9 +842,7 @@ mod max_tex_dim_tests {
             issued(handle);
             with_mips(|m| {
                 let r = record_in(&mut m.slots, handle).expect("live record");
-                if let Some((shown_first, ..)) = &r.shown {
-                    assert_eq!(*shown_first, 1);
-                }
+                assert_eq!(r.shown.as_ref().map(|(f, ..)| *f), Some(1));
             });
 
             release(handle);
@@ -876,9 +871,7 @@ mod max_tex_dim_tests {
         issued(handle);
         with_mips(|m| {
             let r = record_in(&mut m.slots, handle).expect("live record");
-            if let Some((shown_first, ..)) = &r.shown {
-                assert_eq!(*shown_first, 2);
-            }
+            assert_eq!(r.shown.as_ref().map(|(f, ..)| *f), Some(2));
         });
 
         // Governor relaxes to 0, title grows `1 -> 0`: stays clamped at mip 2.
@@ -913,9 +906,7 @@ mod max_tex_dim_tests {
         issued(handle);
         with_mips(|m| {
             let r = record_in(&mut m.slots, handle).expect("live record");
-            if let Some((shown_first, ..)) = &r.shown {
-                assert_eq!(*shown_first, 0);
-            }
+            assert_eq!(r.shown.as_ref().map(|(f, ..)| *f), Some(0));
         });
 
         release(handle);

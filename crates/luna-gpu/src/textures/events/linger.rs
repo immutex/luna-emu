@@ -74,7 +74,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering
                 .get(handle)
-                .is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
+                .is_some_and(|s| Arc::ptr_eq(&s.hosted, hosted))
             {
                 r.lingering.remove(handle);
             }
@@ -188,14 +188,8 @@ pub(crate) fn slot_freed(handle: u64) {
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
         r.written.remove(&handle);
-        let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
-        let shows = r.by_handle.get(&handle).and_then(|s| {
-            let slots = r.by_address.get(&s.address)?;
-            slots
-                .iter()
-                .find(|(h, _)| *h == handle)
-                .map(|(_, hosted)| hosted.clone())
-        });
+        let lingering = r.lingering.get(&handle).map(|s| s.hosted.clone());
+        let shows = r.by_handle.get(&handle).map(|s| s.hosted.clone());
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
@@ -453,6 +447,61 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
+/// A loaded handle's detile failed (`crate::mips` publication): the entry
+/// its texture made — and any waiting behind it — leaves the registry, the
+/// slots showing it keep it as a released texture ([`linger`], made null at
+/// the drain), and staged views of it are told. Only where the entry (or a
+/// waiting one) is still this very `hosted`: another texture at the handle
+/// by now is not the failed one's to take out.
+pub(crate) fn handle_failed(handle: u64, hosted: &Arc<Hosted>) {
+    with_registry(|r| {
+        let its_entry = r
+            .entries
+            .get(&handle)
+            .is_some_and(|e| Arc::ptr_eq(&e.hosted, hosted));
+        let its_waiting = r
+            .waiting
+            .get(&handle)
+            .is_some_and(|v| v.iter().any(|e| Arc::ptr_eq(&e.hosted, hosted)));
+        if !its_entry && !its_waiting {
+            return;
+        }
+        if its_entry {
+            r.remove_entry(handle);
+        } else {
+            let mut empty = false;
+            let mut gone = Vec::new();
+            if let Some(waiting) = r.waiting.get_mut(&handle) {
+                waiting.retain(|e| {
+                    let its = Arc::ptr_eq(&e.hosted, hosted);
+                    if its {
+                        gone.push(e.hosted.clone());
+                    }
+                    !its
+                });
+                empty = waiting.is_empty();
+            }
+            for h in gone {
+                h.leave();
+            }
+            if empty {
+                r.waiting.remove(&handle);
+            }
+        }
+        told(handle);
+        let mut unbind = Vec::new();
+        if let Some(slots) = r.by_address.remove(&handle) {
+            for (slot, shown_hosted) in slots {
+                if let Some(shown) = r.by_handle.remove(&slot) {
+                    r.lingering.insert(slot, shown);
+                }
+                unbind.push((slot, shown_hosted));
+            }
+        }
+        with_queue(|q| q.unbind.extend(unbind));
+    });
+}
+
 /// Collects every distinct title slot showing a texture at any of
 /// `addresses`, preserving first-seen order without repeating duplicate
 /// addresses or slots.
@@ -578,7 +627,7 @@ pub(super) fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                    r.lingering.insert(handle, shown);
                 }
                 unbind.push((handle, hosted));
             }

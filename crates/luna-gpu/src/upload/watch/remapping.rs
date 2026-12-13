@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::guardops::*;
 use super::guards::*;
 #[cfg(feature = "diagnostics")]
@@ -116,6 +118,25 @@ pub fn title_memory_view_again(at: usize, len: usize) {
     unguarded(at, len);
 }
 
+/// Removes every key of `set` in `range`.
+fn remove_range_set(set: &mut BTreeSet<usize>, range: &std::ops::Range<usize>) {
+    let gone: Vec<usize> = set.range(range.clone()).copied().collect();
+    for block in gone {
+        set.remove(&block);
+    }
+}
+
+/// Drains every entry of `map` in `range`, in key order.
+fn drain_range<V>(
+    map: &mut BTreeMap<usize, V>,
+    range: std::ops::Range<usize>,
+) -> Vec<(usize, V)> {
+    let keys: Vec<usize> = map.range(range).map(|(&b, _)| b).collect();
+    keys.into_iter()
+        .filter_map(|b| map.remove(&b).map(|v| (b, v)))
+        .collect()
+}
+
 /// [`title_memory_remapped`] and [`title_memory_view_again`]: the views
 /// told of `[at, at + len)` are forgotten and its guards given up.
 pub(super) fn unguarded(at: usize, len: usize) {
@@ -165,28 +186,10 @@ pub(super) fn unguarded(at: usize, len: usize) {
         }
         return;
     }
-    if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
-    }
-    if !g.views.is_empty() {
-        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-        for block in views {
-            g.views.remove(&block);
-        }
-    }
-    if !g.hot.is_empty() || !g.guarded_at.is_empty() {
-        let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.hot.remove(&block);
-        }
-        let gone: Vec<usize> = g.guarded_at.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.guarded_at.remove(&block);
-        }
-    }
+    remove_range_set(&mut g.absent, &range);
+    remove_range_set(&mut g.views, &range);
+    drain_range(&mut g.hot, range.clone());
+    drain_range(&mut g.guarded_at, range.clone());
     if !g.protected.is_empty() {
         let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
         for block in blocks {
@@ -199,15 +202,12 @@ pub(super) fn unguarded(at: usize, len: usize) {
         }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
-    if !g.alias.is_empty() {
-        let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
-        for a in aliases {
-            for block in g.alias.remove(&a).unwrap_or_default() {
-                if let Some(set) = g.alias_of.get_mut(&block) {
-                    set.remove(&a);
-                    if set.is_empty() {
-                        g.alias_of.remove(&block);
-                    }
+    for (a, blocks) in drain_range(&mut g.alias, range) {
+        for block in blocks {
+            if let Some(set) = g.alias_of.get_mut(&block) {
+                set.remove(&a);
+                if set.is_empty() {
+                    g.alias_of.remove(&block);
                 }
             }
         }

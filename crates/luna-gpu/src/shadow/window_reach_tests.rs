@@ -176,3 +176,31 @@ fn a_taken_registration_over_a_mirrored_buffer_leaves_it_holding() {
     );
     assert!(untake((BASE + 0x1000) as usize));
 }
+
+/// Seventy buffers below the ask: `holding`'s 64-scan stops with entries
+/// past its cap, counted at CAP_HITS[5] (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+#[test]
+fn holding_past_sixty_four_buffers_counts_a_cap_hit() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const BASE: u64 = 0x7e00_0500_0000;
+    for i in 0..70u64 {
+        super::registry::insert(
+            0xE020 + i as usize,
+            BASE + i * 0x1000,
+            0x800,
+            super::registry::Registered::Mirrored,
+        );
+    }
+    let before = super::CAP_HITS[5].load(Relaxed);
+    let map = super::registry::buffers();
+    let at = BASE + 69 * 0x1000;
+    assert_eq!(
+        super::nullpage::holding(&map, at + 0x100, at + 0x200),
+        Some((at, 0xE020 + 69))
+    );
+    assert!(
+        super::CAP_HITS[5].load(Relaxed) > before,
+        "the 64-cap was hit and counted"
+    );
+}

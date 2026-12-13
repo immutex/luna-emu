@@ -90,11 +90,21 @@ fn texture_drain(
         // (Each with its texture, made here if neither the texture
         // thread nor a slot needed it yet; one the host had no memory
         // for has no copy and no state.)
+        // Only a texture a copy lands in is moved and marked sent here: one
+        // whose uploads all brought no copy keeps its state and its `sent`
+        // for the drain that does copy into it.
+        let copied: crate::host::FastSet<usize> = drained
+            .uploads
+            .iter()
+            .filter(|u| u.copies().is_some())
+            .map(|u| std::sync::Arc::as_ptr(&u.hosted) as usize)
+            .collect();
         let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
             .uploads
             .iter()
             .map(|u| &*u.hosted)
             .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+            .filter(|h| copied.contains(&(std::ptr::from_ref(*h) as usize)))
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
         let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -174,6 +184,17 @@ fn texture_drain(
     // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
     for handle in drained.remakes {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+    }
+}
+
+/// The copy destination naming `subresource` of `texture`: the `to` every
+/// wave copy in [`mips_send`] writes through.
+fn copy_placed(texture: &ID3D12Resource, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: same transmute the wave copies made inline.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
     }
 }
 
@@ -285,13 +306,7 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                                     continue;
                                 };
                                 for &(subresource, footprint) in copies {
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(seen[dst].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                                            SubresourceIndex: subresource,
-                                        },
-                                    };
+                                    let to = copy_placed(seen[dst].texture, subresource);
                                     let from = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(buffer),
                                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -312,13 +327,7 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                                     continue;
                                 };
                                 crate::detile_gpu::record(&list, prepared);
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(seen[dst].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                                        SubresourceIndex: *subresource,
-                                    },
-                                };
+                                let to = copy_placed(seen[dst].texture, *subresource);
                                 let from = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&prepared.output),
                                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -340,13 +349,7 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                                     continue;
                                 };
                                 for &(source, destination) in subresources {
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(seen[dst].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                                            SubresourceIndex: destination,
-                                        },
-                                    };
+                                    let to = copy_placed(seen[dst].texture, destination);
                                     let from = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(seen[src].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,

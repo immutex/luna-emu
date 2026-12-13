@@ -36,6 +36,9 @@ pub(super) struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     pub(super) unsent: Option<Unsent>,
     pub(super) sent: bool,
+    /// Its detile failed or was incomplete ([`publish_detiled`]): no texture
+    /// is read from it any more, and no object is made at it.
+    pub(super) failed: bool,
     /// Its detile is on the detile thread (`super::detile::send_detile`)
     /// and has not landed: [`level_image`] waits for that landing (outside
     /// the handles' lock) before it reads. None when the detile ran on the

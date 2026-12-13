@@ -205,6 +205,9 @@ pub(super) fn missed<M: std::ops::Deref<Target = Buffers>>(
     // registered buffer and ends beyond it.
     #[cfg(feature = "diagnostics")]
     let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
+        if map.range(..=(address, usize::MAX)).rev().nth(64).is_some() {
+            crate::shadow::registry::cap_hit(8);
+        }
         map.range(..=(address, usize::MAX))
             .rev()
             .take(64)

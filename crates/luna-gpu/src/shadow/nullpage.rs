@@ -89,6 +89,10 @@ pub(super) fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Loca
 /// re-registered either), and the taken copy's bytes are never refreshed
 /// from title memory — the title buffer's are.
 pub(super) fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
+    #[cfg(feature = "diagnostics")]
+    if map.range(..=(address, usize::MAX)).rev().nth(64).is_some() {
+        crate::shadow::registry::cap_hit(5);
+    }
     let mut taken = None;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         if e.end >= end {
@@ -144,6 +148,10 @@ pub(super) fn holding_span(
         .next()
         .map_or(u64::MAX, |(k, _)| k.0)
     };
+    #[cfg(feature = "diagnostics")]
+    if map.range(..=(address, usize::MAX)).rev().nth(64).is_some() {
+        crate::shadow::registry::cap_hit(6);
+    }
     let mut from = None;
     let mut passed = 0;
     let mut taken: Option<(u64, usize)> = None;

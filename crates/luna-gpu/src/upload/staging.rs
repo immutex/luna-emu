@@ -255,8 +255,12 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+        // A trimmed (or never-made) arena: nothing waits in it any more, so
+        // there is nothing to mark — and no slot to unwrap.
+        if let Some(i) = arena
+            && let Some(Some(arena)) = self.arenas.get_mut(i)
+        {
+            let usage = &mut arena.usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
         }
@@ -369,6 +373,20 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn taken_on_a_trimmed_or_missing_arena_is_a_no_op() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        // No arenas at all, and an index past the end: neither panics.
+        staging.taken(None, 1);
+        staging.taken(Some(0), 1);
+        staging.taken(Some(usize::MAX), 1);
+        assert!(staging.arenas.is_empty());
+        // A trimmed slot (arena gone, index kept): taken marks nothing.
+        staging.arenas.push(None);
+        staging.taken(Some(0), 1);
+        assert!(staging.arenas[0].is_none());
     }
 
     #[test]

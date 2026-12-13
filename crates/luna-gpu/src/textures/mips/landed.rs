@@ -309,7 +309,13 @@ pub fn landed(into: Destination, ok: bool) {
                 true,
                 false,
             );
-            // (Its upload is not queued: the found texture stays as it is.)
+            // (Its upload is not queued: the found texture stays as it is.
+            // What the detile cut for it is given back, not sent.)
+            let mut d = d;
+            if let Some(upload) = d.upload.take() {
+                discard_ops([upload]);
+            }
+            discard_ops(std::mem::take(&mut d.gpu));
             compare(&check, handle, &d.hashes);
             return;
         }
@@ -366,19 +372,28 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    // Hoisted out of the handles' lock: where the record or its change has
+    // gone, or the read failed, they are discarded (their arena pieces given
+    // back, never sent); otherwise they queue as one.
+    let mut pending = Vec::new();
+    if let Some(upload) = d.upload {
+        pending.push(upload);
+    }
+    pending.extend(d.gpu);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else {
+            discard_ops(pending);
             return;
         };
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else {
+            discard_ops(pending);
             return;
         };
         // Queued under the handles' lock, before a completion it allows.
-        if !c.read_failed {
-            if let Some(upload) = d.upload {
-                queue([upload]);
-            }
-            queue(d.gpu);
+        if c.read_failed {
+            discard_ops(pending);
+        } else {
+            queue(pending);
             c.cpu_slices.extend(d.cpu);
             c.done.extend(d.done);
             c.hashes.extend(

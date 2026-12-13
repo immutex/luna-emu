@@ -12,6 +12,9 @@ pub(super) struct Shown {
     pub(super) address: u64,
     pub(super) key: [u32; 14],
     pub(super) view: [u32; 10],
+    /// The texture the slot shows, as [`Registry::show`] noted it: the same
+    /// `Hosted` the slot's by-address entry holds.
+    pub(super) hosted: Arc<Hosted>,
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -318,14 +321,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
         let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (
-                r.by_address
-                    .get(&s.address)
-                    .and_then(|v| v.iter().find(|(h, _)| *h == handle))
-                    .map(|(_, old)| (s, old)),
-                false,
-            ),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+            Some(s) => (Some((s, &s.hosted)), false),
+            None => (r.lingering.get(&handle).map(|s| (s, &s.hosted)), true),
         };
         let Some(new) = r
             .entries

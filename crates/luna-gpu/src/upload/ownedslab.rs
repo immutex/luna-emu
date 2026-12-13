@@ -161,6 +161,10 @@ impl<H> SlabHeap<H> {
 struct SlabsState<H> {
     counts: &'static Counts,
     heaps: Vec<Option<SlabHeap<H>>>,
+    /// Installed heaps holding nothing (`live_bytes == 0`): kept exact at
+    /// every site that fills, installs, empties or trims a heap, so a
+    /// release reads it instead of recounting the heaps.
+    empty_count: usize,
 }
 
 impl<H> SlabsState<H> {
@@ -168,7 +172,20 @@ impl<H> SlabsState<H> {
         Self {
             counts,
             heaps: Vec::new(),
+            empty_count: 0,
         }
+    }
+
+    /// Test invariant: [`empty_count`](SlabsState::empty_count) is the
+    /// recount it replaces.
+    #[cfg(test)]
+    fn assert_empty_count(&self) {
+        let actual = self
+            .heaps
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(SlabHeap::empty))
+            .count();
+        assert_eq!(actual, self.empty_count, "empty_count drifted from the heaps");
     }
 
     /// Finds the fullest existing heap that can fit `bytes`, returning
@@ -190,6 +207,7 @@ impl<H> SlabsState<H> {
         }
         let (_, idx, at, needs_zero) = best?;
         let h = self.heaps[idx].as_mut()?;
+        let was_empty = h.empty();
         if needs_zero {
             let len = h.free.remove(&at)?;
             if len > bytes {
@@ -197,6 +215,9 @@ impl<H> SlabsState<H> {
             }
         } else {
             h.fresh += bytes;
+        }
+        if was_empty {
+            self.empty_count = self.empty_count.saturating_sub(1);
         }
         h.live_bytes += bytes;
         self.counts.live.fetch_add(bytes, Relaxed);
@@ -216,6 +237,10 @@ impl<H> SlabsState<H> {
             live_bytes: bytes,
             _book: book,
         };
+        // Defensive: a heap installed empty (no bytes placed) counts empty.
+        if made.empty() {
+            self.empty_count += 1;
+        }
         let idx = match self.heaps.iter().position(Option::is_none) {
             Some(i) => {
                 self.heaps[i] = Some(made);
@@ -248,14 +273,13 @@ impl<H> SlabsState<H> {
             len += next_len;
         }
         h.free.insert(start, len);
+        let was_empty = h.empty();
         h.live_bytes = h.live_bytes.saturating_sub(bytes);
+        if !was_empty && h.empty() {
+            self.empty_count += 1;
+        }
 
-        let empty_count = self
-            .heaps
-            .iter()
-            .filter(|slot| slot.as_ref().is_some_and(SlabHeap::empty))
-            .count() as u64;
-        let mut empty_bytes = empty_count * HEAP;
+        let mut empty_bytes = self.empty_count as u64 * HEAP;
         let over_bound = self.counts.kept.load(Relaxed)
             > self
                 .counts
@@ -272,21 +296,33 @@ impl<H> SlabsState<H> {
                 .is_some_and(SlabHeap::empty)
                 && let Some(h) = self.heaps[heap_id].take()
             {
+                self.empty_count = self.empty_count.saturating_sub(1);
                 empty_bytes -= HEAP;
                 trimmed.push(h);
             }
-            for slot in self.heaps.iter_mut().rev() {
+            for idx in (0..self.heaps.len()).rev() {
                 if empty_bytes <= max_empty {
                     break;
                 }
-                if slot.as_ref().is_some_and(SlabHeap::empty)
-                    && let Some(h) = slot.take()
+                if self.heaps[idx]
+                    .as_ref()
+                    .is_some_and(SlabHeap::empty)
+                    && let Some(h) = self.heaps[idx].take()
                 {
+                    self.empty_count = self.empty_count.saturating_sub(1);
                     empty_bytes -= HEAP;
                     trimmed.push(h);
                 }
             }
         }
+        debug_assert_eq!(
+            self.empty_count,
+            self.heaps
+                .iter()
+                .filter(|slot| slot.as_ref().is_some_and(SlabHeap::empty))
+                .count(),
+            "empty_count drifted in release_range"
+        );
         trimmed
     }
 }
@@ -658,7 +694,10 @@ mod tests {
         }
 
         fn clear_heaps(&self) {
-            self.state.lock().unwrap().heaps.clear();
+            let mut state = self.state.lock().unwrap();
+            state.heaps.clear();
+            state.empty_count = 0;
+            state.assert_empty_count();
         }
     }
 
@@ -778,6 +817,7 @@ mod tests {
                 }
                 None => committed += 1,
             }
+            slabs.state.lock().unwrap().assert_empty_count();
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
             assert!(

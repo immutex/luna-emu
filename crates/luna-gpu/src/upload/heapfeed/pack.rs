@@ -132,6 +132,16 @@ pub(super) fn group_sorted_spans(
 pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (mut direct, pending, slab, buffer, heap_start, mut cards_own, mut own_gen) = {
         let mut feed = feed();
+        // Heapless with work queued would lose that work below (the queued
+        // and pending spans are drained before the heap is asked for), so
+        // it is refused here consuming nothing, QUEUED standing for the
+        // next take. Unreachable today: work is announced only behind an
+        // installed heap (`fill` installs it first; `written` asks for it
+        // and announces nothing without it) — the check keeps a broken
+        // invariant from becoming lost copies.
+        if feed.heap.is_none() && !(feed.queued.is_empty() && feed.pending.is_empty()) {
+            return None;
+        }
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() && feed.pending.is_empty() {
             return None;
@@ -153,8 +163,10 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
         let mut slab = std::mem::take(&mut feed.spare_slab);
         slab.clear();
         std::mem::swap(&mut feed.slab, &mut slab);
+        // Proven above: nonempty work passed the heapless check, and the
+        // empty case returned already — a heap is installed here.
         let Some(heap) = &feed.heap else {
-            return None;
+            unreachable!("drain_and_pack: work queued with no heap installed");
         };
         (
             direct,

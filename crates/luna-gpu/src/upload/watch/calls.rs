@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use super::PAGE;
+use super::guards::journal_read;
 
 /// (site, first page, last page, failed) -> calls since the last report.
 static CALLS: Mutex<Option<HashMap<(u8, usize, usize, bool), u64>>> = Mutex::new(None);
@@ -70,6 +71,20 @@ fn span_words(start: usize, end: usize) -> String {
 /// The ranges asked most since the last report, with where they lie and
 /// the copies asked about in them.
 pub(crate) fn report(frames: f64) {
+    // The journal's sizes, read on their own (never nested under CALLS):
+    // how much the askings have left standing since the last line, written
+    // pages and found slots alike. Said even where no call came in.
+    let (journal_written, journal_found) = {
+        let j = journal_read();
+        (j.written.len(), j.found.len())
+    };
+    tracing::debug!(
+        "  write watch journal: {} written pages journalled, {} found slots in room ({:.1} and {:.1} a frame)",
+        journal_written,
+        journal_found,
+        journal_written as f64 / frames,
+        journal_found as f64 / frames
+    );
     let Some(map) = CALLS.lock_or_poison().take() else {
         return;
     };

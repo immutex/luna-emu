@@ -126,6 +126,9 @@ use paddedrep::{LOST, windows_in_heaps};
 #[cfg(feature = "diagnostics")]
 pub(crate) use pieces::{window_use, windows};
 #[cfg(feature = "diagnostics")]
+#[allow(unused_imports)]
+pub(crate) use registry::CAP_HITS;
+#[cfg(feature = "diagnostics")]
 use registry::KEPT_ASKS;
 #[cfg(feature = "diagnostics")]
 pub(crate) use registry::kept_report;

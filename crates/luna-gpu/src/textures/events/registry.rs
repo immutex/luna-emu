@@ -57,7 +57,7 @@ pub(super) struct Registry {
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    pub(super) lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    pub(super) lingering: BTreeMap<u64, Shown>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -78,12 +78,15 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
+        // The entry's texture, cloned for the slot's two notes of it.
+        let shown_hosted = hosted.clone();
         self.by_handle.insert(
             handle,
             Shown {
                 address: at,
                 key: crate::resource::placed_desc_key(resource),
                 view: words,
+                hosted: shown_hosted,
             },
         );
         self.by_address
@@ -257,6 +260,14 @@ impl Late {
     }
 }
 
+/// Whether an upload's bytes were dropped: its memory was released while
+/// it waited or was being read ([`release`] marks it before the memory
+/// goes). Pure over the state, so the truth table is testable without a
+/// read in flight.
+pub(super) fn dropped(state: &Bytes) -> bool {
+    matches!(state, Bytes::Dropped)
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -313,7 +324,16 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
             if gone {
                 told(late.address);
             }
+        } else {
+            // Released under the read: counted here as at the settle below.
+            add(READ_RELEASED, 1);
         }
+        return;
+    }
+    // Released while the texture was made: nothing was cut yet, and the
+    // settle that would publish the read must not be reached.
+    if dropped(&late.state()) {
+        add(READ_RELEASED, 1);
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
@@ -338,6 +358,16 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         });
         return;
     };
+    // Released while the upload memory was cut: give the piece and its
+    // counted bytes back, and do not reach the settle that publishes a read.
+    if dropped(&late.state()) {
+        cancel_upload(arena);
+        if !by_drain {
+            with_queue(|q| q.bytes = q.bytes.saturating_sub(f.total));
+        }
+        add(READ_RELEASED, 1);
+        return;
+    }
     let mut hash = None;
     let reader = if by_drain {
         Reader::Drain
@@ -361,8 +391,13 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         detiled.then_some((buffer, offset, arena)),
         counted,
     )) {
-        // Released while it was read: the bytes may be anything.
+        // Released while it was read: the bytes may be anything. Their
+        // counted bytes (none by the drain) come off the queue's total, as
+        // a release of a read upload does.
         cancel_upload(arena);
+        if counted > 0 {
+            with_queue(|q| q.bytes = q.bytes.saturating_sub(counted));
+        }
         add(READ_RELEASED, 1);
         return;
     }
@@ -511,6 +546,36 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+/// One rotating window of at most `most` addresses of `lacking`: those
+/// after `cursor` first (in order), then those at or before it, so a pass
+/// starts where the last stopped instead of starving all past the first
+/// window. The two ranges are taken bounded — as many as the window still
+/// has room for from the first, then the rest from the second — which is
+/// the concatenation of both ranges truncated to `most`, as collecting
+/// both whole and truncating gave.
+pub(super) fn window(lacking: &std::collections::BTreeSet<u64>, cursor: u64, most: usize) -> Vec<u64> {
+    let mut v: Vec<u64> = lacking
+        .range((
+            std::ops::Bound::Excluded(cursor),
+            std::ops::Bound::Unbounded,
+        ))
+        .take(most)
+        .copied()
+        .collect();
+    if v.len() < most {
+        v.extend(
+            lacking
+                .range((
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Included(cursor),
+                ))
+                .take(most - v.len())
+                .copied(),
+        );
+    }
+    v
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
@@ -530,26 +595,10 @@ pub(super) fn filled_watch() {
     // while the head of the set pends (never read, or a read queued).
     static CURSOR: AtomicU64 = AtomicU64::new(0);
     let cursor = CURSOR.load(Relaxed);
-    let mut addresses: Vec<u64> = {
+    let addresses: Vec<u64> = {
         let lacking = lacking();
-        let mut v: Vec<u64> = lacking
-            .range((
-                std::ops::Bound::Excluded(cursor),
-                std::ops::Bound::Unbounded,
-            ))
-            .copied()
-            .collect();
-        v.extend(
-            lacking
-                .range((
-                    std::ops::Bound::Unbounded,
-                    std::ops::Bound::Included(cursor),
-                ))
-                .copied(),
-        );
-        v
+        window(&lacking, cursor, WATCH_MOST)
     };
-    addresses.truncate(WATCH_MOST);
     if let Some(last) = addresses.last() {
         CURSOR.store(*last, Relaxed);
     }
@@ -664,7 +713,49 @@ pub(super) fn send_late(late: &Arc<Late>) {
 
 #[cfg(test)]
 mod filled_tests {
-    use super::{filled_asked, shown_from_levels};
+    use super::{Bytes, dropped, filled_asked, shown_from_levels, window};
+    use std::collections::BTreeSet;
+
+    fn lacking_of(values: &[u64]) -> BTreeSet<u64> {
+        values.iter().copied().collect()
+    }
+
+    #[test]
+    fn window_rotates_from_the_cursor_and_wraps() {
+        let lacking = lacking_of(&[10, 20, 30, 40, 50]);
+        // Cursor below all: from the smallest; above all: wraps to the smallest.
+        assert_eq!(window(&lacking, 0, 256), vec![10, 20, 30, 40, 50]);
+        assert_eq!(window(&lacking, 99, 256), vec![10, 20, 30, 40, 50]);
+        // Cursor at an element: it is not in the after part, and wraps last.
+        assert_eq!(window(&lacking, 20, 256), vec![30, 40, 50, 10, 20]);
+        // Cursor between elements: the wrap starts at the smallest.
+        assert_eq!(window(&lacking, 25, 256), vec![30, 40, 50, 10, 20]);
+        assert_eq!(window(&lacking, 50, 256), vec![10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn window_truncates_rotated_and_needs_no_wrap_when_full() {
+        let lacking = lacking_of(&[10, 20, 30, 40, 50]);
+        assert_eq!(window(&lacking, 20, 2), vec![30, 40]);
+        assert_eq!(window(&lacking, 20, 4), vec![30, 40, 50, 10]);
+        assert_eq!(window(&lacking, 20, 0), Vec::<u64>::new());
+        assert_eq!(window(&BTreeSet::new(), 20, 256), Vec::<u64>::new());
+        // Successive windows from each last element cover the set in order.
+        let mut covered = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let w = window(&lacking, cursor, 2);
+            if w.is_empty() || covered.len() >= lacking.len() {
+                break;
+            }
+            cursor = *w.last().expect("a window's last");
+            covered.extend(w);
+        }
+        // The first five rotated addresses are the set in order; the window
+        // after them wraps to the smallest again.
+        assert_eq!(covered[..5], [10, 20, 30, 40, 50]);
+        assert_eq!(covered[5], 10);
+    }
 
     #[test]
     fn filled_switch_accepts_only_its_on_values() {
@@ -674,6 +765,15 @@ mod filled_tests {
         for off in ["0", "off", "false", "", "2", "yes"] {
             assert!(!filled_asked(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn dropped_only_after_a_release() {
+        assert!(!dropped(&Bytes::Waiting));
+        assert!(!dropped(&Bytes::Reading));
+        assert!(!dropped(&Bytes::Read(None, 0)));
+        assert!(!dropped(&Bytes::Read(None, 512)));
+        assert!(dropped(&Bytes::Dropped));
     }
 
     #[test]

@@ -426,7 +426,7 @@ pub(super) fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> u
             break;
         }
         let end = (start + chunk).min(total);
-        let mut done = ChunkDone {
+        let _done = ChunkDone {
             batch,
             left: end - start,
         };
@@ -445,7 +445,8 @@ pub(super) fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> u
                 }
                 ran += 1;
             }
-            done.finish(1);
+            // The chunk is finished whole by `done`'s Drop at the loop's
+            // end, not per item.
         }
     }
     ran

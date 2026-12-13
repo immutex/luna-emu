@@ -127,6 +127,32 @@ fn normalize_ahead_and_ahead_covers_match_page_union() {
 }
 
 #[test]
+fn ahead_groups_join_at_the_gap_and_max_edges_and_split_past_them() {
+    let groups_of = |pieces: &[(usize, usize)]| {
+        let mut groups = Vec::new();
+        each_ahead_group(pieces, |group, first, last| {
+            groups.push((group.to_vec(), first, last));
+        });
+        groups
+    };
+    // Exactly AHEAD_GAP after the last page joins; one page further splits.
+    let joined = groups_of(&[(0, 10), (10 + AHEAD_GAP, 20 + AHEAD_GAP)]);
+    assert_eq!(joined.len(), 1, "gap exact joins: {joined:?}");
+    assert_eq!(joined[0].1, 0);
+    assert_eq!(joined[0].2, 20 + AHEAD_GAP);
+    let split = groups_of(&[(0, 10), (10 + AHEAD_GAP + 1, 20 + AHEAD_GAP + 1)]);
+    assert_eq!(split.len(), 2, "gap + 1 splits: {split:?}");
+    // A span of exactly AHEAD_MAX joins; one page more splits.
+    let joined = groups_of(&[(0, 10), (10, AHEAD_MAX)]);
+    assert_eq!(joined.len(), 1, "MAX exact joins: {joined:?}");
+    assert_eq!(joined[0].2, AHEAD_MAX);
+    let split = groups_of(&[(0, 10), (10, AHEAD_MAX + 1)]);
+    assert_eq!(split.len(), 2, "over MAX splits: {split:?}");
+    assert!(groups_of(&[]).is_empty());
+    assert_eq!(groups_of(&[(5, 9)]).len(), 1);
+}
+
+#[test]
 fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
     let p = |page: usize| page * PAGE;
 
