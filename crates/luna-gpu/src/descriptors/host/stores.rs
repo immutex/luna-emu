@@ -30,6 +30,9 @@ pub(crate) fn in_texture(
             3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
             // Texture3D: slices of the mip.
             8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            // Texture2DMSArray: slice range (also RTV dim 7 = Texture3D,
+            // whose mip/first-W-slice pass the same within()).
+            7 => within(words[at], words[at + 1], depth),
             _ => true,
         }
     } else {
@@ -40,6 +43,18 @@ pub(crate) fn in_texture(
             3 | 5 => {
                 within(words[at], words[at + 1], mips)
                     && within(words[at + 2], words[at + 3], depth)
+            }
+            // Texture2DMSArray: slice range.
+            7 => within(words[at], words[at + 1], depth),
+            // TextureCubeArray: mip range, then faces (6 per cube).
+            10 => {
+                within(words[at], words[at + 1], mips) && {
+                    let (first, num) = (words[at + 2], words[at + 3]);
+                    first < depth
+                        && (num == u32::MAX
+                            || (num > 0
+                                && u64::from(first) + 6 * u64::from(num) <= u64::from(depth)))
+                }
             }
             _ => true,
         }

@@ -187,15 +187,12 @@ impl Mine {
     }
 }
 
-impl Drop for Mine {
-    /// The thread is gone (its thread-local was the last strong reference;
-    /// [`MINES`] holds only a weak one): its unused staging slots go back
-    /// to the heap's free list (up to a block per dead thread, leaked for
-    /// the run before). They hold no view any record names — a slot is
-    /// popped only to make one, and a refused making pushes it back for
-    /// reuse as-is — so no live list can read them; the field drop after
-    /// this body ends the thread's set through [`retire`] as before.
-    fn drop(&mut self) {
+impl Mine {
+    /// Its unused cached slots go back to the heap's free list (zeroed
+    /// shifts/view-addresses): used at thread death ([`Mine::drop`]) and
+    /// by the sweep for idle threads' sets, whose hoarded slots would
+    /// otherwise starve other threads into `STAGED_FULL` fallbacks.
+    pub(super) fn give_back_slots(&mut self) {
         let slots = std::mem::take(&mut self.slots);
         if slots.is_empty() {
             return;
@@ -206,6 +203,19 @@ impl Drop for Mine {
             super::super::host::write_view_addr(heap.view_addrs.as_deref(), heap.base + slot, 0);
         }
         heap.free.lock_or_poison().extend(slots);
+    }
+}
+
+impl Drop for Mine {
+    /// The thread is gone (its thread-local was the last strong reference;
+    /// [`MINES`] holds only a weak one): its unused staging slots go back
+    /// to the heap's free list (up to a block per dead thread, leaked for
+    /// the run before). They hold no view any record names — a slot is
+    /// popped only to make one, and a refused making pushes it back for
+    /// reuse as-is — so no live list can read them; the field drop after
+    /// this body ends the thread's set through [`retire`] as before.
+    fn drop(&mut self) {
+        self.give_back_slots();
     }
 }
 

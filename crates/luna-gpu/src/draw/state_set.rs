@@ -413,11 +413,16 @@ impl State {
         // The title re-sets the same heap pair constantly: with the heaps
         // unchanged the cached tables stay valid (their key is the heaps
         // themselves), so only a change resets them.
-        let unchanged = heaps.len() == previous.len()
+        // `previous` is the fixed [view, sampler] pair: compare nonzero
+        // membership both ways, so a one-heap slice can be unchanged too.
+        let prev_live = previous.iter().filter(|&&p| p != 0).count();
+        let unchanged = heaps.iter().filter(|&&h| !h.is_null()).count() == prev_live
             && heaps
                 .iter()
-                .zip(previous.iter())
-                .all(|(&h, &p)| h as usize == p);
+                .all(|&h| h.is_null() || previous.contains(&(h as usize)))
+            && previous
+                .iter()
+                .all(|&p| p == 0 || heaps.iter().any(|&h| h as usize == p));
         if !unchanged {
             self.heap_tables = Default::default();
         }
@@ -527,7 +532,9 @@ impl State {
         let device = &crate::host::host()?.device;
         let (heap_key, host_heap) = if self.heaps[0] != 0 {
             let h = self.heaps[0];
-            self.sync_heaps(list);
+            if !self.sync_heaps(list) {
+                return None;
+            }
             let heap = crate::descriptor::heap(h as This);
             if heap.samplers() {
                 return None;
@@ -565,7 +572,9 @@ impl State {
         }
         host_heap.set_shift(index, 0);
         crate::shows::wrote(gpu_cpu, Some(resource), "as a clear UAV");
-        self.held.push(HeldResource(resource.clone()));
+        if !self.held.iter().any(|h| h.0.as_raw() == resource.as_raw()) {
+            self.held.push(HeldResource(resource.clone()));
+        }
         Some(host_heap.gpu_handle(index))
     }
 

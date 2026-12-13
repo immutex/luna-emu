@@ -44,19 +44,25 @@ pub(super) fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0
-                && (used + IDLE_FRAMES >= now
-                    || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err())
-            {
+            if key != 0 && used + IDLE_FRAMES >= now {
                 continue;
             }
-            if key != 0 {
-                moved_now();
-            }
-            // (Busy: a making; looked at again next time.)
+            // (Busy: a making; looked at again next time.) The idle
+            // re-read and the key clear happen under the lock: a maker
+            // between the loads above would pair stale `used` with its
+            // fresh key and evict the view it just made.
             let Ok(mut held) = e.kept.try_lock() else {
                 continue;
             };
+            let key = e.key.load(Acquire);
+            if key != 0 {
+                if e.used.load(Relaxed) + IDLE_FRAMES >= now
+                    || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()
+                {
+                    continue;
+                }
+                moved_now();
+            }
             if e.key.load(Acquire) != 0 {
                 continue;
             }
@@ -165,6 +171,7 @@ pub(crate) fn sweep() {
         };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
+            mine.give_back_slots();
         }
     }
 }
