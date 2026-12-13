@@ -70,21 +70,17 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     pub(super) fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
+        // Those whose submission has finished give their allocators back
+        // (offloaded to the reaper outside COPY_LISTS so allocator.Reset()
+        // does not stall the submit thread), and leave the pool.
+        let (kept, mut dropped_leases, dropped_held) = {
             let mut pool = COPY_LISTS.lock_or_poison();
-            // Those whose submission has finished give their allocators back
-            // (offloaded to the reaper outside COPY_LISTS so allocator.Reset()
-            // does not stall the submit thread).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter()
-                .position(|(n, ..)| *n <= finished)
-                .map(|i| pool.swap_remove(i).2)
+            take_finished_small(&mut pool, finished)
         };
+        if !dropped_held.is_empty() {
+            let held_bytes = held_shadow_bytes(&dropped_held, |s| s.span().1);
+            crate::host::reap_now(held_bytes, dropped_held);
+        }
         let Some(list) = (match kept {
             Some(list) => Some(list),
             None => self.closed_list(crate::allocators::COPY),
@@ -129,14 +125,14 @@ impl Host {
         }
         let info = |i: usize| {
             let c = &copies[i];
-            (
-                c.to.as_raw() as usize,
-                c.from.as_raw() as usize,
-                c.at,
-                c.offset,
-                c.len,
-                c.class as usize,
-            )
+            copy_stream::Info {
+                dst: c.to.as_raw() as usize,
+                src: c.from.as_raw() as usize,
+                at: c.at,
+                off: c.offset,
+                len: c.len,
+                class: c.class as usize,
+            }
         };
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
@@ -1659,7 +1655,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury(last, false);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }

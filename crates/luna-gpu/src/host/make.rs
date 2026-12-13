@@ -353,7 +353,12 @@ impl Host {
         } else {
             None
         };
-        keep_small(number, (lease, list), Vec::new());
+        // Pooled for reuse only where the Close above succeeded, on
+        // that alone: a list whose Close failed is let go with its
+        // lease rather than handed to the next opener to Reset.
+        if closed {
+            keep_small(number, (lease, list), Vec::new());
+        }
         out
     }
 

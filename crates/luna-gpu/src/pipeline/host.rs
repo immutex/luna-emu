@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use luna_core::{LockOrPoison as _, RwLockOrPoison as _};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
@@ -432,6 +432,7 @@ pub(crate) struct Stage {
 
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
+#[derive(Debug, PartialEq)]
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
@@ -456,6 +457,7 @@ pub(crate) struct Plan {
 }
 
 /// One table of a [`Plan`].
+#[derive(Debug, PartialEq)]
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
     /// Its used-resource entries.
@@ -487,6 +489,144 @@ pub(crate) struct TablePlan {
 
 impl Plan {
     fn of(t: &Translated) -> Plan {
+        use luna_shader::RootType;
+        use luna_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        let host = &t.host;
+        let mut biased = [0u64; 4];
+        for u in host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_VIEW_BIAS))
+        {
+            biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+        }
+        let mut structure_user = [None; sites::RTAS_VIEWS as usize];
+        for (k, user) in structure_user.iter_mut().enumerate() {
+            *user = host
+                .user_data
+                .iter()
+                .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
+                .map(|u| (u.slot, u.dword));
+        }
+        // (A constant view read through a root SRV of its own is no list's.)
+        let direct_set: HashSet<(u8, u32)> = host
+            .direct_constants
+            .iter()
+            .map(|d| (d.table_param, d.entry))
+            .collect();
+        let table_used: Vec<_> = t
+            .used
+            .iter()
+            .filter(|u| {
+                u.root == RootType::Table
+                    && !(u.kind == luna_shader::ResourceType::Cbv
+                        && direct_set.contains(&(u.slot, u.table_offset_dwords / 8)))
+            })
+            .copied()
+            .collect();
+        let mut slots: Vec<u8> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| u.slot)
+            .chain(table_used.iter().map(|u| u.slot))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        // One pass per source into per-slot groups (each in source order),
+        // so assembling a table touches only its own entries.
+        let mut used_by_slot: HashMap<u8, Vec<luna_shader::UsedResource>> = HashMap::new();
+        for u in &table_used {
+            used_by_slot.entry(u.slot).or_default().push(*u);
+        }
+        let mut half_by_slot: HashMap<u8, Vec<u32>> = HashMap::new();
+        for &(slot, dword) in &host.half_views {
+            half_by_slot.entry(slot).or_default().push(dword);
+        }
+        let mut indexed_by_slot: HashMap<u8, Vec<luna_shader::resource::RootIndexedView>> =
+            HashMap::new();
+        for v in &host.root_indexed_views {
+            indexed_by_slot.entry(v.table_slot).or_default().push(*v);
+        }
+        let mut views_by_slot: HashMap<u8, Vec<u32>> = HashMap::new();
+        for &(slot, entry) in &host.slot_views {
+            views_by_slot.entry(slot).or_default().push(entry);
+        }
+        #[cfg(feature = "diagnostics")]
+        let mut constant_by_slot: HashMap<u8, Vec<(u32, u32, u32)>> = HashMap::new();
+        #[cfg(feature = "diagnostics")]
+        for &(slot, dword, end, computed) in &host.constant_reads {
+            constant_by_slot
+                .entry(slot)
+                .or_default()
+                .push((dword, end, computed));
+        }
+        let tables = slots
+            .into_iter()
+            .map(|slot| {
+                let used: Vec<_> = used_by_slot.remove(&slot).unwrap_or_default();
+                let mut named = Vec::new();
+                for u in &used {
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    if named.len() <= k {
+                        named.resize(k + 1, None);
+                    }
+                    named[k].get_or_insert(u.kind);
+                }
+                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
+                for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
+                    named_bits[k / 64] |= 1 << (k % 64);
+                }
+                let half_dwords: Vec<u32> = half_by_slot.remove(&slot).unwrap_or_default();
+                let views = views_by_slot.remove(&slot).unwrap_or_default();
+                let every_slot = views.contains(&luna_shader::emit::EVERY_ENTRY);
+                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                halves.sort_unstable();
+                halves.dedup();
+                TablePlan {
+                    slot,
+                    used,
+                    named,
+                    named_bits,
+                    indexed: indexed_by_slot.remove(&slot).unwrap_or_default(),
+                    halves,
+                    half_dwords,
+                    slot_bits: {
+                        let mut bits = Vec::new();
+                        for &entry in views
+                            .iter()
+                            .filter(|&&entry| entry != luna_shader::emit::EVERY_ENTRY)
+                        {
+                            let at = entry as usize / 64;
+                            if bits.len() <= at {
+                                bits.resize(at + 1, 0u64);
+                            }
+                            bits[at] |= 1 << (entry % 64);
+                        }
+                        bits
+                    },
+                    every_slot,
+                    #[cfg(feature = "diagnostics")]
+                    constant_reads: constant_by_slot.remove(&slot).unwrap_or_default(),
+                }
+            })
+            .collect();
+        Plan {
+            lists: host.root_srvs.contains(&SLOT_TABLES),
+            memory: host.root_srvs.contains(&SLOT_MEMORY),
+            structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            biased,
+            structure_user,
+            table_used,
+            tables,
+            direct: host.direct_constants.clone(),
+        }
+    }
+
+    /// [`Plan::of`]'s former per-slot-filter body, kept as the reference
+    /// the single-pass grouping is tested against.
+    #[cfg(test)]
+    fn of_reference(t: &Translated) -> Plan {
         use luna_shader::RootType;
         use luna_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -671,6 +811,80 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+/// The parts of a [`HostPipeline`] being made, with the defaults every
+/// kind shares (then overridden per kind): `made` adds the fresh locks.
+struct PartsDraft {
+    compute: bool,
+    mesh: bool,
+    pso: ID3D12PipelineState,
+    root: ID3D12RootSignature,
+    stages: Vec<Stage>,
+    name: String,
+    slots: u32,
+    inputs: Arc<[Input]>,
+    input_ranges: [(u8, u8); 32],
+    rects: bool,
+    rts: (u32, [u32; 8]),
+    dsv_format: u32,
+    state: String,
+    samples: u32,
+    sample_mask: u32,
+    quad_stage: bool,
+}
+
+impl PartsDraft {
+    fn new(
+        compute: bool,
+        mesh: bool,
+        pso: ID3D12PipelineState,
+        root: ID3D12RootSignature,
+        stages: Vec<Stage>,
+        name: String,
+    ) -> PartsDraft {
+        PartsDraft {
+            compute,
+            mesh,
+            pso,
+            root,
+            stages,
+            name,
+            slots: 0,
+            inputs: Vec::new().into(),
+            input_ranges: [(0, 0); 32],
+            rects: false,
+            rts: (0, [0; 8]),
+            dsv_format: 0,
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+        }
+    }
+
+    fn made(self) -> HostPipeline {
+        HostPipeline {
+            compute: self.compute,
+            mesh: self.mesh,
+            pso: self.pso,
+            root: self.root,
+            stages: self.stages,
+            name: self.name,
+            slots: self.slots,
+            inputs: self.inputs,
+            input_ranges: self.input_ranges,
+            rects: self.rects,
+            rts: self.rts,
+            dsv_format: self.dsv_format,
+            state: self.state,
+            samples: self.samples,
+            sample_mask: self.sample_mask,
+            quad_stage: self.quad_stage,
+            split_signature: std::sync::OnceLock::new(),
+            card_name: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 /// How [`with_rect_fallback`] ended.
 #[derive(Debug)]
 enum Fallback<T> {
@@ -794,10 +1008,9 @@ impl HostPipeline {
             translation(s, quad, false)?;
         }
         let host = host()?;
-        // The adapter does not change for the process: ask DXGI once, not
-        // once per pipeline.
-        static IS_AMD: OnceLock<bool> = OnceLock::new();
-        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
+        // The adapter does not change for the process: `Host::is_amd`
+        // asks DXGI once for the run.
+        let is_amd = host.is_amd();
 
         let (params, _ranges, bound) = bindings(&stages, constants_first(is_amd))?;
         // The translation each stage runs.
@@ -946,26 +1159,9 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
-                compute: true,
-                mesh: false,
-                pso,
-                root,
-                stages: bound,
-                name: format!("{shaders:?}"),
-                slots: 0,
-                inputs: Vec::new().into(),
-                input_ranges: [(0, 0); 32],
-                rects: false,
-                rts: (0, [0; 8]),
-                dsv_format: 0,
-                state: String::new(),
-                samples: 1,
-                sample_mask: u32::MAX,
-                quad_stage: false,
-                split_signature: std::sync::OnceLock::new(),
-                card_name: std::sync::OnceLock::new(),
-            });
+            return Some(
+                PartsDraft::new(true, false, pso, root, bound, format!("{shaders:?}")).made(),
+            );
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -1020,29 +1216,18 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
-                compute: false,
-                mesh: true,
-                pso,
-                root,
-                stages: bound,
-                name: format!("{shaders:?}"),
-                slots: 0,
-                inputs: Vec::new().into(),
-                input_ranges: [(0, 0); 32],
-                rects: false,
-                rts: (
-                    g.targets.NumRenderTargets,
-                    std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
-                ),
-                dsv_format: g.depth_format.0 as u32,
-                state: String::new(),
-                samples: g.samples.Count.max(1),
-                sample_mask: g.sample_mask,
-                quad_stage: quad_stage.is_some(),
-                split_signature: std::sync::OnceLock::new(),
-                card_name: std::sync::OnceLock::new(),
-            });
+            let mut draft = PartsDraft::new(false, true, pso, root, bound, format!("{shaders:?}"));
+            draft.rts = (
+                g.targets.NumRenderTargets,
+                std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
+            );
+            draft.dsv_format = g.depth_format.0 as u32;
+            draft.samples = g.samples.Count.max(1);
+            // The title's mask, not the local `sample_mask` (the quad
+            // variant's, all enabled).
+            draft.sample_mask = g.sample_mask;
+            draft.quad_stage = quad_stage.is_some();
+            return Some(draft.made());
         }
 
         // A pipeline the title makes for rectangles gets a geometry stage
@@ -1053,10 +1238,17 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = picked.get(1);
             let vs = dxils[0].as_deref().unwrap_or(&[]);
-            // The rect geometry stage depends only on the vertex and pixel programs'
-            // exact content and the pixel's quad variant, so a non-replaced result is
-            // cached by those full hashes. Replaced stages are never cached or served
-            // from the cache: replacements vary by name.
+            // The rect geometry stage factorizes through signatures:
+            // `rect_list_gs` parses the translated VS/PS DXIL and builds
+            // only from the VS output signature (OSG1) and the PS input
+            // signature (ISG1, for a declared primitive id), so equal
+            // signatures give equal stages. The cache key need only be
+            // finer than that factorization, never coarser: the VS/PS
+            // full hashes (the same container gives the same signature)
+            // plus the pixel quad-variant bit (it selects a different
+            // translated PS, whose ISG1 may differ). Replaced stages are
+            // never cached or served from the cache: a replacement's DXIL
+            // varies by name, beyond those hashes.
             let replaced = picked[0].replaced || ps.is_some_and(|t| t.replaced);
             let key = (
                 stages[0].0.full_hash,
@@ -1193,59 +1385,50 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         let (inputs, input_ranges) = input_layout(g.elements());
-        Some(HostPipeline {
-            compute: false,
-            mesh: false,
-            pso,
-            root,
-            stages: bound,
-            name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs,
-            input_ranges,
-            rects: rect_gs.is_some(),
-            rts: (
-                g.targets.NumRenderTargets,
-                std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
-            ),
-            dsv_format: g.depth_format.0 as u32,
-            samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
-            quad_stage: quad_stage.is_some(),
-            split_signature: std::sync::OnceLock::new(),
-            card_name: std::sync::OnceLock::new(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0,
-                        f.StencilDepthFailOp.0,
-                        f.StencilPassOp.0,
-                        f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
+        let mut draft = PartsDraft::new(false, false, pso, root, bound, format!("{shaders:?}"));
+        draft.slots = g.slots();
+        draft.inputs = inputs;
+        draft.input_ranges = input_ranges;
+        draft.rects = rect_gs.is_some();
+        draft.rts = (
+            g.targets.NumRenderTargets,
+            std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
+        );
+        draft.dsv_format = g.depth_format.0 as u32;
+        draft.samples = g.samples.Count.max(1);
+        // The title's mask, not the local `sample_mask` (the quad
+        // variant's, all enabled).
+        draft.sample_mask = g.sample_mask;
+        draft.quad_stage = quad_stage.is_some();
+        draft.state = {
+            let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+            let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                 format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
+                    "fail {} depth-fail {} pass {} func {}",
+                    f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
                 )
-            },
-        })
+            };
+            let bounds = if depth_bounds { " bounds true" } else { "" };
+            format!(
+                "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                d.DepthEnable.as_bool(),
+                d.DepthWriteMask.0,
+                d.DepthFunc.0,
+                d.StencilEnable.as_bool(),
+                d.StencilReadMask,
+                d.StencilWriteMask,
+                face(&d.FrontFace),
+                face(&d.BackFace),
+                r.CullMode.0,
+                r.FrontCounterClockwise.as_bool(),
+                b.BlendEnable.as_bool(),
+                b.SrcBlend.0,
+                b.DestBlend.0,
+                b.BlendOp.0,
+                b.RenderTargetWriteMask
+            )
+        };
+        Some(draft.made())
     }
 }
 
@@ -1458,22 +1641,31 @@ fn mesh_pipeline(
     depth_bounds: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
-    #[repr(C)]
-    struct Stream<D> {
-        root: Sub<*mut std::ffi::c_void>,
-        ms: Sub<D3D12_SHADER_BYTECODE>,
-        ps: Sub<D3D12_SHADER_BYTECODE>,
-        blend: Sub<D3D12_BLEND_DESC>,
-        mask: Sub<u32>,
-        raster: Sub<D3D12_RASTERIZER_DESC>,
+    fn build<D>(
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        ms: D3D12_SHADER_BYTECODE,
+        ps: D3D12_SHADER_BYTECODE,
+        g: &GraphicsState,
+        sample_mask: u32,
         depth: Sub<D>,
-        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
-        dsv: Sub<DXGI_FORMAT>,
-        samples: Sub<DXGI_SAMPLE_DESC>,
-        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
-    }
-    let build = |depth: Sub<_>| {
+        name: &str,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        use windows::core::Interface;
+        #[repr(C)]
+        struct Stream<D> {
+            root: Sub<*mut std::ffi::c_void>,
+            ms: Sub<D3D12_SHADER_BYTECODE>,
+            ps: Sub<D3D12_SHADER_BYTECODE>,
+            blend: Sub<D3D12_BLEND_DESC>,
+            mask: Sub<u32>,
+            raster: Sub<D3D12_RASTERIZER_DESC>,
+            depth: Sub<D>,
+            targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+            dsv: Sub<DXGI_FORMAT>,
+            samples: Sub<DXGI_SAMPLE_DESC>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        }
         let mut stream = Stream {
             root: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
@@ -1503,45 +1695,32 @@ fn mesh_pipeline(
             ),
         };
         stream_pipeline(device, &mut stream, name, "mesh")
-    };
+    }
     if depth_bounds {
-        let mut stream = Stream {
-            root: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
-                root.as_raw(),
-            ),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
-                host_blend(&g.blend, &g.targets),
-            ),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(
+        build(
+            device,
+            root,
+            ms,
+            ps,
+            g,
+            sample_mask,
+            Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
                 g.depth1(),
             ),
-            targets: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
-                g.targets,
-            ),
-            dsv: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
-                g.depth_format,
-            ),
-            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
-            topology: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            ),
-        };
-        stream_pipeline(device, &mut stream, name, "mesh")
+            name,
+        )
     } else {
-        build(Sub(
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
-            g.depth,
-        ))
+        build(
+            device,
+            root,
+            ms,
+            ps,
+            g,
+            sample_mask,
+            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+            name,
+        )
     }
 }
 
@@ -1824,20 +2003,22 @@ fn bindings_as(
     Some((params, ranges, bound))
 }
 
-/// The dwords `params` take of a root signature (D3D12 allows 64): a table
+/// The dwords one root parameter takes (D3D12 allows 64 in all): a table
 /// one, a root view two, root constants their count.
+fn root_param_cost(p: &D3D12_ROOT_PARAMETER1) -> u32 {
+    match p.ParameterType {
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+        // SAFETY: the member of the union a parameter of that type has.
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe {
+            p.Anonymous.Constants.Num32BitValues
+        },
+        _ => 2,
+    }
+}
+
+/// The dwords `params` take of a root signature.
 fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
-    params
-        .iter()
-        .map(|p| match p.ParameterType {
-            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
-            // SAFETY: the member of the union a parameter of that type has.
-            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe {
-                p.Anonymous.Constants.Num32BitValues
-            },
-            _ => 2,
-        })
-        .sum()
+    params.iter().map(root_param_cost).sum()
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:
@@ -1939,14 +2120,7 @@ pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
     let mut ms = 0u32;
     let mut ps = 0u32;
     for p in params {
-        // SAFETY: `ParameterType` selects the active union field.
-        let cost = unsafe {
-            match p.ParameterType {
-                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
-                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
-                _ => 2,
-            }
-        };
+        let cost = root_param_cost(p);
         total += cost;
         match p.ShaderVisibility {
             D3D12_SHADER_VISIBILITY_ALL => all += cost,
@@ -2608,6 +2782,124 @@ mod direct_tests {
             param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         ];
         assert_eq!(root_dwords(&params), 8 + 1 + 2 + 2 + 2);
+        assert_eq!(root_cost(&params).0, root_dwords(&params));
+    }
+
+    /// The single-pass [`Plan::of`] grouping agrees with the former
+    /// per-slot-filter body ([`Plan::of_reference`]) on LCG fixtures.
+    #[test]
+    fn plan_of_matches_reference_on_lcg_fixtures() {
+        use luna_shader::RootType;
+        use luna_shader::emit::sites;
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        for case in 0..200 {
+            let mut host = luna_shader::emit::host::stub_ps();
+            host.user_data = (0..next() % 24)
+                .map(|_| {
+                    let pick = next() % 5;
+                    luna_shader::emit::UserData {
+                        index: next() % 64,
+                        slot: (next() % 6) as u8,
+                        root: match pick {
+                            0 => RootType::Table,
+                            1 => RootType::Constants,
+                            2 => RootType::Other(luna_shader::emit::USER_VIEW_BIAS),
+                            3 => RootType::Other(
+                                sites::USER_RTAS + next() % u32::from(sites::RTAS_VIEWS),
+                            ),
+                            _ => RootType::Other(9),
+                        },
+                        dword: next() % 8,
+                    }
+                })
+                .collect();
+            host.root_srvs = (0..next() % 5)
+                .map(|_| match next() % 4 {
+                    0 => luna_shader::emit::SLOT_TABLES,
+                    1 => luna_shader::emit::SLOT_MEMORY,
+                    2 => sites::SLOT_RTAS,
+                    _ => (next() % 250) as u8,
+                })
+                .collect();
+            host.direct_constants = (0..next() % 6)
+                .map(|_| DirectConstant {
+                    root_slot: SLOT_DIRECT_BASE + (next() % 4) as u8,
+                    table_param: (next() % 6) as u8,
+                    entry: next() % 5,
+                    end: 40,
+                })
+                .collect();
+            host.half_views = (0..next() % 10)
+                .map(|_| ((next() % 6) as u8, (next() % 8) * 8))
+                .collect();
+            host.root_indexed_views = (0..next() % 8)
+                .map(|_| luna_shader::resource::RootIndexedView {
+                    table_slot: (next() % 6) as u8,
+                    constant_slot: (next() % 4) as u8,
+                    constant_dword: next() % 32,
+                    byte_offset: (next() % 8) * 32,
+                    shift: (next() % 8) as u8,
+                })
+                .collect();
+            host.slot_views = (0..next() % 12)
+                .map(|_| {
+                    (
+                        (next() % 6) as u8,
+                        if next() % 7 == 0 {
+                            luna_shader::emit::EVERY_ENTRY
+                        } else {
+                            next() % 150
+                        },
+                    )
+                })
+                .collect();
+            host.constant_reads = (0..next() % 8)
+                .map(|_| ((next() % 6) as u8, next() % 256, next() % 64, next() % 4))
+                .collect();
+            let kinds = [
+                ResourceType::Srv,
+                ResourceType::Cbv,
+                ResourceType::Uav,
+                ResourceType::Sampler,
+                ResourceType::Other(3),
+            ];
+            let used = (0..next() % 30)
+                .map(|_| {
+                    let slot = (next() % 6) as u8;
+                    UsedResource {
+                        kind: kinds[(next() % 5) as usize],
+                        root: if next() % 4 == 0 {
+                            RootType::Constants
+                        } else {
+                            RootType::Table
+                        },
+                        table_offset_dwords: (next() % 6) * 8,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: (next() % 8) as u8,
+                        slot,
+                    }
+                })
+                .collect();
+            let t = Translated {
+                host,
+                used,
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: std::sync::Mutex::new(None),
+            };
+            assert_eq!(Plan::of(&t), Plan::of_reference(&t), "case {case}");
+        }
     }
 
     /// A stage's plan keeps its root SRVs of table constant views, and names
@@ -2692,6 +2984,7 @@ mod direct_tests {
                 hash: stage.to_owned(),
                 full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
                 stores_any: OnceLock::new(),
+                builder_shader: OnceLock::new(),
                 container: crate::pipeline::ContainerSlot::empty(),
                 translated: translated(host),
                 quad: OnceLock::new(),

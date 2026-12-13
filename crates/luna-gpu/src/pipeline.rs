@@ -77,6 +77,9 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Whether its code can store anything ([`Shader::stores_anything`]).
     stores_any: OnceLock<bool>,
+    /// Whether it is a stage of the ray-tracing structure builder
+    /// ([`Shader::builder_shader`]).
+    builder_shader: OnceLock<bool>,
     /// Part of the title's culling chain (`crate::cullfirst`): its pipelines
     /// are never skipped and are waited for however long they take.
     pub(crate) cull: bool,
@@ -179,7 +182,7 @@ pub(crate) fn shed_dxil() {
         let guard = SHADERS.lock_or_poison();
         guard
             .as_ref()
-            .map(|m| m.values().filter_map(Weak::upgrade).collect())
+            .map(|(map, _)| map.values().filter_map(Weak::upgrade).collect())
             .unwrap_or_default()
     };
     let mut count = 0u64;
@@ -208,8 +211,17 @@ pub(crate) fn shed_dxil() {
 /// where before the table kept every container and up to three
 /// translations of it for the whole run. Insertion prunes dead entries
 /// once the table grows past [`SHADERS_PRUNE_AT`].
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Weak<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<(HashMap<[u8; 32], Weak<Shader>>, usize)>> = Mutex::new(None);
 const SHADERS_PRUNE_AT: usize = 32_768;
+/// Growth past the last prune before the table is pruned again.
+const SHADERS_PRUNE_GROWTH: usize = 4096;
+
+/// Whether a table of `len` entries, last pruned at `last_prune_len`
+/// entries, is due a prune: past [`SHADERS_PRUNE_AT`] and grown by
+/// [`SHADERS_PRUNE_GROWTH`] since.
+fn prune_due(len: usize, last_prune_len: usize) -> bool {
+    len > SHADERS_PRUNE_AT && len >= last_prune_len.saturating_add(SHADERS_PRUNE_GROWTH)
+}
 
 /// For the memory lines: containers kept now and their bytes, translations
 /// kept now and the bytes of their host code (live counts: incremented at
@@ -237,25 +249,40 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    {
+        let mut shaders = SHADERS.lock_or_poison();
+        let (map, _) = shaders.get_or_insert_with(|| (HashMap::new(), 0));
+        if let Some(shader) = map.get(full.as_bytes()).and_then(Weak::upgrade) {
+            return shader;
+        }
+    }
+    // The cull scan walks the whole container: done outside the lock.
+    // Never construct a candidate `Arc<Shader>` out here: the loser of
+    // the recheck below would drop it, and `Drop` would subtract the
+    // `KEPT` counters it never incremented (wrapping them). Only the
+    // winner, constructed under the lock, increments them.
+    let cull = crate::cullfirst::of_container(stage, bytes);
     let mut shaders = SHADERS.lock_or_poison();
-    let map = shaders.get_or_insert_with(HashMap::new);
+    let (map, last_prune_len) = shaders.get_or_insert_with(|| (HashMap::new(), 0));
     if let Some(shader) = map.get(full.as_bytes()).and_then(Weak::upgrade) {
         return shader;
     }
-    if map.len() > SHADERS_PRUNE_AT {
+    if prune_due(map.len(), *last_prune_len) {
         map.retain(|_, weak| weak.upgrade().is_some());
+        *last_prune_len = map.len();
     }
     KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let shader = Arc::new(Shader {
         stage,
-        cull: crate::cullfirst::of_container(stage, bytes),
+        cull,
         hash: full.to_hex()[..16].to_owned(),
         full_hash: *full.as_bytes(),
         container: ContainerSlot::new(bytes),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
         stores_any: OnceLock::new(),
+        builder_shader: OnceLock::new(),
         translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
         prequeued: std::sync::atomic::AtomicBool::new(false),
         lists: OnceLock::new(),
@@ -471,6 +498,26 @@ impl Shader {
     /// ([`program_store_flags`]); true when its
     /// code is not known. From the translation when that is made, else from
     /// the console programs alone, so asking makes no translation.
+    /// Whether this shader is a stage of the ray-tracing structure
+    /// builder ([`of_builder`]): compute only, decided from its
+    /// container once and kept. Where the container's bytes cannot be
+    /// read back, `false` without keeping the answer, so a later ask
+    /// (the bytes stored by then) can still decide it.
+    pub(crate) fn builder_shader(&self) -> bool {
+        if self.stage != "compute" {
+            return false;
+        }
+        if let Some(&built) = self.builder_shader.get() {
+            return built;
+        }
+        let Some(bytes) = self.container_bytes() else {
+            return false;
+        };
+        *self
+            .builder_shader
+            .get_or_init(|| container_is_builder(&bytes))
+    }
+
     pub(crate) fn stores_anything(&self) -> bool {
         *self.stores_any.get_or_init(|| match self.translated.get() {
             Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
@@ -712,11 +759,13 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
-/// [`TRANSLATION_NS`] unless it was there already.
-fn timed(
-    cell: &OnceLock<Option<Translated>>,
+/// [`TRANSLATION_NS`] unless it was there already. `publish` runs outside
+/// the lock, only where the translation was made here.
+fn timed_core<'a>(
+    cell: &'a OnceLock<Option<Translated>>,
     init: impl FnOnce() -> Option<Translated>,
-) -> Option<&Translated> {
+    publish: impl FnOnce(),
+) -> Option<&'a Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -726,9 +775,20 @@ fn timed(
         made_here = true;
         init()
     });
+    if made_here {
+        publish();
+    }
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
+}
+
+/// [`timed_core`] without a publish.
+fn timed(
+    cell: &OnceLock<Option<Translated>>,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&Translated> {
+    timed_core(cell, init, || {})
 }
 
 fn timed_state<'a>(
@@ -737,9 +797,6 @@ fn timed_state<'a>(
     done_seq: &std::sync::atomic::AtomicU64,
     init: impl FnOnce() -> Option<Translated>,
 ) -> Option<&'a Translated> {
-    if let Some(t) = cell.get() {
-        return t.as_ref();
-    }
     struct ResetOnUnwind<'a>(&'a std::sync::atomic::AtomicU8, bool);
     impl Drop for ResetOnUnwind<'_> {
         fn drop(&mut self) {
@@ -751,26 +808,23 @@ fn timed_state<'a>(
             }
         }
     }
-    let began = std::time::Instant::now();
-    let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        state.store(
-            TRANSLATION_TRANSLATING,
-            std::sync::atomic::Ordering::Release,
-        );
-        let mut reset = ResetOnUnwind(state, false);
-        let result = init();
-        reset.1 = true;
-        result
-    });
-    if made_here {
-        state.store(TRANSLATION_DONE, std::sync::atomic::Ordering::Release);
-        done_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
+    timed_core(
+        cell,
+        move || {
+            state.store(
+                TRANSLATION_TRANSLATING,
+                std::sync::atomic::Ordering::Release,
+            );
+            let mut reset = ResetOnUnwind(state, false);
+            let result = init();
+            reset.1 = true;
+            result
+        },
+        move || {
+            state.store(TRANSLATION_DONE, std::sync::atomic::Ordering::Release);
+            done_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+        },
+    )
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -829,6 +883,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         stores_any: OnceLock::new(),
+        builder_shader: OnceLock::new(),
         translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_DONE),
         prequeued: std::sync::atomic::AtomicBool::new(true),
         lists: OnceLock::new(),
@@ -955,15 +1010,15 @@ fn native_half(
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use luna_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Some(bytes) = shader.container_bytes() else {
-        return false;
-    };
-    let Ok(c) = Container::parse(&bytes) else {
+    shader.builder_shader()
+}
+
+/// Whether `container` is a structure builder stage's: a compute
+/// program with a spilled user-data table ([`Shader::builder_shader`]).
+fn container_is_builder(container: &[u8]) -> bool {
+    use luna_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -2007,5 +2062,95 @@ mod shader_registry_tests {
             s.container_bytes().expect("bytes").len(),
             b"shed-slot-test-container".len()
         );
+    }
+
+    #[test]
+    fn prune_due_throttles_past_the_growth_boundary() {
+        assert!(!prune_due(SHADERS_PRUNE_AT, 0));
+        assert!(prune_due(SHADERS_PRUNE_AT + 1, 0));
+        let last = SHADERS_PRUNE_AT + 1;
+        assert!(!prune_due(last + SHADERS_PRUNE_GROWTH - 1, last));
+        assert!(prune_due(last + SHADERS_PRUNE_GROWTH, last));
+        assert!(
+            !prune_due(1_000_000, usize::MAX),
+            "saturating, never wraps due"
+        );
+    }
+
+    #[test]
+    fn builder_shader_gates_on_compute_and_never_caches_unreadable_bytes() {
+        // No spilled (structure-builder) container fixture exists in-tree,
+        // so the true case cannot be exercised here; the gate, the
+        // no-cache-on-unreadable rule and the cached parse are covered.
+        let make = |stage: &'static str| {
+            Arc::new(Shader {
+                stage,
+                cull: false,
+                hash: "0123456789abcdef".to_owned(),
+                full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
+                container: ContainerSlot {
+                    len: 9,
+                    bytes: Mutex::new(None),
+                    persisted: std::sync::atomic::AtomicBool::new(false),
+                },
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                stores_any: OnceLock::new(),
+                builder_shader: OnceLock::new(),
+                translation_state: std::sync::atomic::AtomicU8::new(TRANSLATION_UNTRANSLATED),
+                prequeued: std::sync::atomic::AtomicBool::new(false),
+                lists: OnceLock::new(),
+            })
+        };
+        // Not compute: false without touching the container or the cache.
+        let pixel = make("pixel");
+        assert!(!pixel.builder_shader());
+        assert!(pixel.builder_shader.get().is_none());
+        // Compute with unreadable bytes: false, and not cached.
+        let compute = make("compute");
+        assert!(!compute.builder_shader());
+        assert!(compute.builder_shader.get().is_none());
+        // Bytes readable (not a container): the parse decides false and
+        // the answer is kept.
+        *compute
+            .container
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(&b"nope-nope"[..]));
+        assert!(!compute.builder_shader());
+        assert_eq!(compute.builder_shader.get(), Some(&false));
+    }
+
+    #[test]
+    fn timed_state_publishes_done_and_resets_on_panic() {
+        use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+        // Success: init observes TRANSLATING; publish lands outside.
+        let cell: OnceLock<Option<Translated>> = OnceLock::new();
+        let state = AtomicU8::new(TRANSLATION_UNTRANSLATED);
+        let seq = AtomicU64::new(0);
+        assert!(
+            timed_state(&cell, &state, &seq, || {
+                assert_eq!(state.load(Ordering::Acquire), TRANSLATION_TRANSLATING);
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(state.load(Ordering::Acquire), TRANSLATION_DONE);
+        assert_eq!(seq.load(Ordering::Acquire), 1);
+
+        // Panic: the state resets to untranslated and nothing is kept.
+        let cell: OnceLock<Option<Translated>> = OnceLock::new();
+        let state = AtomicU8::new(TRANSLATION_UNTRANSLATED);
+        let seq = AtomicU64::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = timed_state(&cell, &state, &seq, || {
+                assert_eq!(state.load(Ordering::Acquire), TRANSLATION_TRANSLATING);
+                panic!("translation blew up");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(state.load(Ordering::Acquire), TRANSLATION_UNTRANSLATED);
+        assert_eq!(seq.load(Ordering::Acquire), 0);
+        assert!(cell.get().is_none());
     }
 }

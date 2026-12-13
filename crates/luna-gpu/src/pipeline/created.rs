@@ -563,19 +563,61 @@ fn write_records<'a>(
     Ok(whole)
 }
 
-fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    let bytes = shaders
-        .iter()
-        .map(|shader| {
-            shader.container_bytes().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("container bytes of {} not held nor stored", shader.hash),
-                )
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    append(path, whole, SHADERS_TAG, bytes.iter().map(|b| &b[..]))
+/// Appends the containers of `shaders` that can be resolved, at `whole`:
+/// the file's length then and the shaders actually saved. A shader whose
+/// container bytes are neither held nor stored is warned on and left out
+/// (its creations are held back by the caller, [`record_fits`]), rather
+/// than failing the whole batch; none resolvable appends nothing.
+fn append_shaders(
+    path: &Path,
+    whole: u64,
+    shaders: &[Arc<Shader>],
+) -> io::Result<(u64, Vec<Arc<Shader>>)> {
+    let mut saved = Vec::new();
+    let mut bytes = Vec::new();
+    for shader in shaders {
+        match shader.container_bytes() {
+            Some(held) => {
+                saved.push(Arc::clone(shader));
+                bytes.push(held);
+            }
+            None => {
+                tracing::warn!(
+                    stage = shader.stage,
+                    hash = %shader.hash,
+                    "created-shaders: container bytes of {} not held nor stored; its creations are held back",
+                    shader.hash
+                );
+            }
+        }
+    }
+    if bytes.is_empty() {
+        return Ok((whole, Vec::new()));
+    }
+    let end = append(path, whole, SHADERS_TAG, bytes.iter().map(|b| &b[..]))?;
+    Ok((end, saved))
+}
+
+/// Whether `body` (a [`Record`] body: its count, then per shader a
+/// stage byte and its hash as little-endian `u64`) names none of
+/// `held` (the hashes of shaders the append could not resolve, whose
+/// creations are held back). A body too short for its count holds (is
+/// not published). Shaders the append was never asked to save are not
+/// this filter's business: the caller only ever puts a creation aside
+/// with its shaders fresh or stored.
+fn record_fits(body: &[u8], held: &HashSet<String>) -> bool {
+    let Some(&count) = body.first() else {
+        return false;
+    };
+    let count = count as usize;
+    if body.len() < 1 + count * 9 {
+        return false;
+    }
+    (0..count).all(|i| {
+        let at = 1 + i * 9 + 1;
+        let hash = u64::from_le_bytes(body[at..at + 8].try_into().expect("9-byte shader entry"));
+        !held.contains(&format!("{hash:016x}"))
+    })
 }
 
 /// Where each container lies in [`SHADERS_FILE`] (offset of its bytes and
@@ -608,14 +650,21 @@ fn index_shaders_from(
     }
     let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
     let mut length = [0; 4];
-    let mut body = Vec::new();
     while read_complete(&mut reader, &mut length)? {
         let len = u32::from_le_bytes(length);
-        body.resize(len as usize, 0);
-        if !read_complete(&mut reader, &mut body)? {
-            break;
+        let mut left = len as usize;
+        let mut hash = blake3::Hasher::new();
+        while left > 0 {
+            let bytes = reader.fill_buf()?;
+            let count = left.min(bytes.len());
+            if count == 0 {
+                return Ok(whole);
+            }
+            hash.update(&bytes[..count]);
+            reader.consume(count);
+            left -= count;
         }
-        at.insert(short_hash(blake3::hash(&body)), (whole + 4, len));
+        at.insert(short_hash(hash.finalize()), (whole + 4, len));
         whole += 4 + u64::from(len);
     }
     Ok(whole)
@@ -693,7 +742,7 @@ fn save_to(
     dir: &Path,
     disk: &mut Option<Disk>,
     noted: &Mutex<Option<Noted>>,
-    append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+    append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<(u64, Vec<Arc<Shader>>)>,
 ) -> Option<io::Result<(usize, usize)>> {
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = noted.lock_or_poison();
@@ -757,16 +806,23 @@ fn save_to(
         .into_iter()
         .filter(|key| !disk.quads.contains(key))
         .collect();
-    let mut new_drawn = fresh_drawn;
+    let new_drawn = fresh_drawn;
+    // Shaders the append could not resolve (see `append_shaders`): put
+    // back, with the creations naming them (held below), never published.
+    let mut failed_shaders: Vec<Arc<Shader>> = Vec::new();
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
-            Ok(whole) => {
+            Ok((whole, saved)) => {
                 disk.shaders_whole = whole;
-                disk.shaders
-                    .extend(new_shaders.iter().map(|s| s.hash.clone()));
-                for shader in &new_shaders {
+                disk.shaders.extend(saved.iter().map(|s| s.hash.clone()));
+                for shader in &saved {
                     shader.mark_persisted();
                 }
+                let saved: HashSet<&str> = saved.iter().map(|s| s.hash.as_str()).collect();
+                failed_shaders = new_shaders
+                    .into_iter()
+                    .filter(|s| !saved.contains(s.hash.as_str()))
+                    .collect();
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
@@ -774,6 +830,20 @@ fn save_to(
             }
         }
     }
+    // Only creations naming a shader the append could not resolve are
+    // held (with their quad/drawn keys) for a later save.
+    let failed_hashes: HashSet<String> = failed_shaders.iter().map(|s| s.hash.clone()).collect();
+    let (new, held): (Vec<_>, Vec<_>) = new
+        .into_iter()
+        .partition(|(_, body)| record_fits(body, &failed_hashes));
+    let held_keys: HashSet<&str> = held.iter().map(|(key, _)| key.as_str()).collect();
+    let (held_quads, new_quads): (Vec<_>, Vec<_>) = new_quads
+        .into_iter()
+        .partition(|key| held_keys.contains(key.as_str()));
+    let (held_drawn, publish_drawn): (Vec<_>, Vec<_>) = new_drawn
+        .into_iter()
+        .partition(|key| held_keys.contains(key.as_str()));
+    let mut new_drawn = publish_drawn;
     if !new.is_empty() {
         match append(
             &dir.join(FILE),
@@ -783,7 +853,13 @@ fn save_to(
         ) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                let mut back = new;
+                back.extend(held);
+                let mut back_quads = new_quads;
+                back_quads.extend(held_quads);
+                let mut back_drawn = new_drawn;
+                back_drawn.extend(held_drawn);
+                put_back(failed_shaders, back, back_quads, back_drawn);
                 return Some(Err(e));
             }
         }
@@ -794,18 +870,25 @@ fn save_to(
         match append_quads(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                let mut back_quads = new_quads;
+                back_quads.extend(held_quads);
+                let mut back_drawn = new_drawn;
+                back_drawn.extend(held_drawn);
+                put_back(failed_shaders, held, back_quads, back_drawn);
                 return Some(Err(e));
             }
         }
     }
     if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
         if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
-            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+            let mut back_drawn = new_drawn;
+            back_drawn.extend(held_drawn);
+            put_back(failed_shaders, held, held_quads, back_drawn);
             return Some(Err(e));
         }
         disk.drawn.extend(new_drawn);
     }
+    put_back(failed_shaders, held, held_quads, held_drawn);
     Some(Ok((count, disk.keys.len())))
 }
 
@@ -2275,6 +2358,28 @@ mod seed_tests {
         }
         // An unknown short hash finds nothing (and indexes harmlessly).
         assert!(load_shader_bytes_in(&path, 0xdead_beef).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexing_a_torn_record_stops_at_the_last_whole_container() {
+        let dir = temp_dir("torn-index");
+        let path = dir.join(SHADERS_FILE);
+        let a = b"whole container".as_slice();
+        // One whole record, then a torn one: length 100, few bytes present.
+        let file = file_of(SHADERS_TAG, &[a], Some((100, b"partial")));
+        std::fs::write(&path, &file).unwrap();
+        let mut at = HashMap::new();
+        let whole = index_shaders_from(&path, 0, &mut at).unwrap();
+        assert_eq!(whole, (SHADERS_TAG.len() + 4 + a.len()) as u64);
+        assert_eq!(
+            at.get(&short_hash(blake3::hash(a))),
+            Some(&(12, a.len() as u32))
+        );
+        assert_eq!(at.len(), 1, "the torn record is not indexed");
+        // Resuming at the boundary finds no more whole records.
+        assert_eq!(index_shaders_from(&path, whole, &mut at).unwrap(), whole);
+        assert_eq!(at.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

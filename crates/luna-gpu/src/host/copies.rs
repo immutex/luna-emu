@@ -19,11 +19,7 @@ pub(super) static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// it went ahead of and the lease of the allocator it was recorded from:
 /// given back, and the list used again, once that submission has finished
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
-pub(super) type CopyList = (
-    u64,
-    Option<crate::allocators::Lease>,
-    ID3D12GraphicsCommandList,
-);
+pub(super) type CopyList = SmallList;
 pub(super) static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
@@ -45,7 +41,7 @@ pub(super) fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
     COPY_LISTS
         .lock_or_poison()
-        .push((number, Some(lease), list));
+        .push((number, Some(lease), list, Vec::new()));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -181,6 +177,12 @@ impl Spans {
         self.0.insert(start, to);
         true
     }
+
+    /// Emptied for the next use, let go past [`KEEP_BYTES`] of entries
+    /// (the map's guarded shrink, as `BTreeSet` reuse thresholds it).
+    pub(super) fn reuse(&mut self) {
+        self.0.reuse();
+    }
 }
 
 // Keep the straightforward, independent operations for the reference planner.
@@ -308,6 +310,10 @@ pub(super) fn copy_runs_core(
             items.push((to, at, at.saturating_add(len), i as u32));
         }
         if n >= 16 && ordered_copies(items) {
+            items.reuse();
+            state.reuse();
+            scratch.reuse();
+            cluster_spans.reuse();
             return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
@@ -401,6 +407,10 @@ pub(super) fn copy_runs_core(
         }
 
         if kept_count == 0 {
+            items.reuse();
+            state.reuse();
+            scratch.reuse();
+            cluster_spans.reuse();
             return Vec::new();
         }
         if !any_clustered {
@@ -410,6 +420,10 @@ pub(super) fn copy_runs_core(
                     only.push(i);
                 }
             }
+            items.reuse();
+            state.reuse();
+            scratch.reuse();
+            cluster_spans.reuse();
             return vec![only];
         }
 
@@ -458,6 +472,10 @@ pub(super) fn copy_runs_core(
             run_map.clear();
             run_map.shrink_to_fit();
         }
+        items.reuse();
+        state.reuse();
+        scratch.reuse();
+        cluster_spans.reuse();
         runs
     })
 }
@@ -713,31 +731,36 @@ pub(crate) fn copy_line(frames: f64) {
 }
 
 /// Collects leases and held shadows from every finished entry in `pool`
-/// (`submission <= finished`) and removes at most one finished list for
-/// immediate reuse. Draining finished `held` vectors out of `pool` avoids
-/// pinning retired shadows until their list slot happens to be popped; the
-/// caller offloads what it does not reuse to the reaper, off the submit path.
+/// (`submission <= finished`), removing every finished entry but the
+/// one list kept for immediate reuse (the first finished, in pool
+/// order); unfinished entries keep their order. Finished lists past
+/// the reused one are dropped here, not left in the pool as zombies
+/// with neither lease nor held shadows; the caller offloads leases
+/// and held shadows to the reaper, off the submit path.
 pub(super) fn take_finished_small<Le, Li, H>(
     pool: &mut Vec<(u64, Option<Le>, Li, Vec<H>)>,
     finished: u64,
 ) -> (Option<Li>, Vec<Le>, Vec<H>) {
     let mut dropped_leases = Vec::new();
     let mut dropped_held = Vec::new();
-    let mut reusable_idx = None;
-    for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
-        if *n <= finished {
-            if let Some(l) = lease.take() {
+    let mut kept = None;
+    let mut i = 0;
+    while i < pool.len() {
+        if pool[i].0 <= finished {
+            let (_, lease, list, held) = pool.remove(i);
+            if let Some(l) = lease {
                 dropped_leases.push(l);
             }
             if !held.is_empty() {
-                dropped_held.append(held);
+                dropped_held.extend(held);
             }
-            if reusable_idx.is_none() {
-                reusable_idx = Some(i);
+            if kept.is_none() {
+                kept = Some(list);
             }
+        } else {
+            i += 1;
         }
     }
-    let kept = reusable_idx.map(|i| pool.swap_remove(i).2);
     (kept, dropped_leases, dropped_held)
 }
 
@@ -779,21 +802,26 @@ mod tests {
         assert_eq!(leases, vec!["lease-10", "lease-12"]);
         assert_eq!(held, vec!["shadow-10a", "shadow-10b", "shadow-12"]);
 
-        // Entry 12 remains in pool for future list reuse, with lease and held already drained.
-        // In-flight entry 15 is untouched.
-        assert_eq!(pool.len(), 2);
-        let e12 = pool
-            .iter()
-            .find(|(n, ..)| *n == 12)
-            .expect("entry 12 kept for list reuse");
-        assert!(e12.1.is_none());
-        assert!(e12.3.is_empty());
+        // Finished entries leave the pool (no lease-less zombies):
+        // only in-flight entry 15 remains, untouched.
+        assert_eq!(pool.len(), 1);
+        assert!(
+            pool.iter().all(|(n, ..)| *n != 12),
+            "finished entry 12 is drained, not kept as a zombie"
+        );
         let e15 = pool
             .iter()
             .find(|(n, ..)| *n == 15)
             .expect("in-flight entry 15 untouched");
         assert_eq!(e15.1, Some("lease-15"));
         assert_eq!(e15.3, vec!["shadow-15"]);
+
+        // Once 15 finishes, it too drains (its list is the reused one).
+        let (kept, leases, held) = take_finished_small(&mut pool, 15);
+        assert_eq!(kept, Some("list-15"));
+        assert_eq!(leases, vec!["lease-15"]);
+        assert_eq!(held, vec!["shadow-15"]);
+        assert!(pool.is_empty());
     }
 
     #[test]

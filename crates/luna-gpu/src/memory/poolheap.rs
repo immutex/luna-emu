@@ -91,9 +91,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TILE_MAPPING_FLAG_NONE,
+    D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2,
+    D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -230,7 +231,10 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(
+        address,
+        &buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+    );
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -261,12 +265,10 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     }
 }
 
-/// The description of a host buffer of `size` bytes, as
-/// `Host::uav_buffer_from` makes it.
-pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    };
+/// The description of a host buffer of `size` bytes with `flags`, as
+/// `Host::uav_buffer_from` makes it (with unordered access).
+pub(crate) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -279,7 +281,7 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
             Quality: 0,
         },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        Flags: flags,
         ..Default::default()
     }
 }
@@ -1241,7 +1243,7 @@ mod tests {
             D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
         );
         assert_eq!(reserved_desc(&texture).Alignment, 0);
-        let buffer = buffer_desc(1 << 16);
+        let buffer = buffer_desc(1 << 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
     }
 }

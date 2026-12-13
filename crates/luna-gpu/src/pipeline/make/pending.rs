@@ -53,6 +53,10 @@ pub(crate) struct Pending {
     /// New to the cache, its draws were not skipped because a program of
     /// it can store ([`super::budget::may_skip`]); said once ([`super::budget::note_kept_for_stores`]).
     pub(super) kept_for_stores: AtomicBool,
+    /// The frame a [`ready`] miss last asked for it (`u64::MAX` before
+    /// that): eviction's least-recently-asked order ([`evict_sort_key`]),
+    /// kept apart from [`asked`](Pending::asked)'s first-ask meaning.
+    pub(super) last_asked: AtomicU64,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
@@ -94,7 +98,9 @@ pub(crate) fn heap_budget() -> u64 {
     })
 }
 
-/// Registers `p` for eviction (`evict_idle_to`).
+/// Registers `p` for eviction (`evict_idle_to`). Callers track only a
+/// freshly inserted pending (the insert-guarded sites in `shared`), so
+/// each pending is registered once.
 pub(crate) fn track(p: &Arc<Pending>) {
     REGISTRY.lock_or_poison().push(Arc::downgrade(p));
 }
@@ -110,6 +116,16 @@ pub(crate) fn track(p: &Arc<Pending>) {
 /// growth of 16 MiB or 250 ms.
 static LAST_EVICT_SCAN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_EVICT_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Eviction order for one last-asked frame: never asked (`u64::MAX`)
+/// first, then the least recently asked; saturating, so no frame wraps.
+pub(super) fn evict_sort_key(last_asked: u64) -> u64 {
+    if last_asked == u64::MAX {
+        0
+    } else {
+        last_asked.saturating_add(1)
+    }
+}
 
 pub(crate) fn evict_idle_to(target: u64) -> u64 {
     let live = LIVE_BYTES.load(Ordering::Relaxed);
@@ -129,10 +145,7 @@ pub(crate) fn evict_idle_to(target: u64) -> u64 {
         registry.retain(|w| w.upgrade().is_some());
         registry.iter().filter_map(|w| w.upgrade()).collect()
     };
-    candidates.sort_by_key(|p| {
-        let asked = p.asked.load(Ordering::Relaxed);
-        if asked == u64::MAX { 0 } else { asked + 1 }
-    });
+    candidates.sort_by_key(|p| evict_sort_key(p.last_asked.load(Ordering::Relaxed)));
     let mut freed = 0u64;
     for p in &candidates {
         if LIVE_BYTES.load(Ordering::Relaxed) <= target {
@@ -180,6 +193,17 @@ impl Pending {
             shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             described,
         );
+        Pending::bare(shaders, graphics, key, None)
+    }
+
+    /// A pending with every field at its start, for `shaders` of `key`
+    /// (a quad mask variant's, over `base`, where it has one).
+    fn bare(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        key: String,
+        base: Option<Arc<Pending>>,
+    ) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -191,6 +215,7 @@ impl Pending {
             made_failed: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
+            last_asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -200,7 +225,7 @@ impl Pending {
             kept_for_stores: AtomicBool::new(false),
             done: AtomicBool::new(false),
             translation_defers: AtomicU8::new(0),
-            base: None,
+            base,
         }
     }
 
@@ -208,28 +233,12 @@ impl Pending {
     /// (`super::super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
-        Pending {
-            shaders: base.shaders.clone(),
-            graphics: None,
-            queue_state: AtomicU8::new(NOT_QUEUED),
-            maker: AtomicU32::new(0),
-            made: Mutex::new(None),
-            generation: AtomicU64::new(0),
-            resident: AtomicU64::new(0),
-            made_failed: AtomicBool::new(false),
-            key: quad_key(&base.key),
-            asked: AtomicU64::new(u64::MAX),
-            warmed: AtomicBool::new(false),
-            world: AtomicBool::new(false),
-            #[cfg(feature = "diagnostics")]
-            dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
-            skipped_since: AtomicU64::new(u64::MAX),
-            kept_for_stores: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            translation_defers: AtomicU8::new(0),
-            base: Some(base.clone()),
-        }
+        Pending::bare(
+            base.shaders.clone(),
+            None,
+            quad_key(&base.key),
+            Some(base.clone()),
+        )
     }
 
     /// What identifies it across runs ([`key_of`]).

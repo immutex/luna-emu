@@ -1,7 +1,17 @@
 //! Stream a single run directly when the input already proves its order and disjointness.
 
 /// Destination and source identity, byte offsets, length and accounting class.
-pub(super) type Info = (usize, usize, u64, u64, u64, usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Info {
+    pub(super) dst: usize,
+    pub(super) src: usize,
+    /// Offset in the destination.
+    pub(super) at: u64,
+    /// Offset in the source.
+    pub(super) off: u64,
+    pub(super) len: u64,
+    pub(super) class: usize,
+}
 
 pub(super) enum Runs {
     Direct(usize),
@@ -13,7 +23,8 @@ pub(super) enum Runs {
 fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
     let mut prev = None;
     for i in 0..n {
-        let (dst, src, at, _, len, _) = info(i);
+        let c = info(i);
+        let (dst, src, at, len) = (c.dst, c.src, c.at, c.len);
         let Some(end) = at.checked_add(len) else {
             return false;
         };
@@ -67,7 +78,7 @@ fn emit(
     if batch && run.len() > 2 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
-            (c.0, c.1, c.2)
+            (c.dst, c.src, c.at)
         });
     }
     send(run.iter().copied(), info, batch, copy);
@@ -83,7 +94,7 @@ fn send(
 ) {
     if !batch {
         for i in indices {
-            copy(i, info(i).4)
+            copy(i, info(i).len)
         }
         return;
     }
@@ -92,28 +103,47 @@ fn send(
     let mut current = info(first);
     for i in it {
         let next = info(i);
-        let (dst, src, at, off, len, class) = current;
-        if (dst, src, class) == (next.0, next.1, next.5)
-            && at.checked_add(len) == Some(next.2)
-            && off.checked_add(len) == Some(next.3)
-            && let Some(total) = len.checked_add(next.4)
+        let (dst, src, at, off, len, class) = (
+            current.dst,
+            current.src,
+            current.at,
+            current.off,
+            current.len,
+            current.class,
+        );
+        if (dst, src, class) == (next.dst, next.src, next.class)
+            && at.checked_add(len) == Some(next.at)
+            && off.checked_add(len) == Some(next.off)
+            && let Some(total) = len.checked_add(next.len)
         {
-            current.4 = total;
+            current.len = total;
         } else {
             copy(first, len);
             first = i;
             current = next;
         }
     }
-    copy(first, current.4);
+    copy(first, current.len);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(dst: usize, src: usize, at: u64, off: u64, len: u64, class: usize) -> Info {
+        Info {
+            dst,
+            src,
+            at,
+            off,
+            len,
+            class,
+        }
+    }
+
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback =
-            || super::super::copies::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
+            || super::super::copies::copy_runs_core(v.len(), |i| (v[i].dst, v[i].at, v[i].len));
         let mut p = if fast {
             prepare(v.len(), |i| v[i], fallback)
         } else {
@@ -131,20 +161,20 @@ mod tests {
     #[test]
     fn direct_only_for_disjoint_writes_in_emission_order() {
         let mut v = vec![
-            (1, 1, 0, 0, 4, 0),
-            (1, 1, 4, 4, 4, 0),
-            (1, 1, 8, 8, 4, 1),
-            (2, 1, 0, 0, 4, 0),
+            info(1, 1, 0, 0, 4, 0),
+            info(1, 1, 4, 4, 4, 0),
+            info(1, 1, 8, 8, 4, 1),
+            info(2, 1, 0, 0, 4, 0),
         ];
         assert!(linear(v.len(), &|i| v[i]));
         assert_eq!(sequence(&v, true, true), [vec![(0, 8), (2, 4), (3, 4)]]);
         assert_eq!(sequence(&v, true, false), sequence(&v, false, false));
         for bad in [
-            (1, 1, 3, 4, 4, 0),
-            (1, 0, 4, 4, 4, 0),
-            (0, 1, 4, 4, 4, 0),
-            (1, 1, 4, 4, 0, 0),
-            (1, 1, u64::MAX, 4, 4, 0),
+            info(1, 1, 3, 4, 4, 0),
+            info(1, 0, 4, 4, 4, 0),
+            info(0, 1, 4, 4, 4, 0),
+            info(1, 1, 4, 4, 0, 0),
+            info(1, 1, u64::MAX, 4, 4, 0),
         ] {
             v[1] = bad;
             assert!(!linear(v.len(), &|i| v[i]));
@@ -167,7 +197,7 @@ mod tests {
                     _ => (seed >> 31) % 48,
                 };
                 let len = if trial % 4 == 3 { 1 + seed % 20 } else { 7 };
-                v.push((d, 2, pos, i * 32, len, i as usize % 2));
+                v.push(info(d, 2, pos, i * 32, len, i as usize % 2));
             }
             for batch in [false, true] {
                 assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
@@ -179,7 +209,7 @@ mod tests {
     fn direct_emission_preserves_order_and_source_gaps() {
         let mut v = Vec::new();
         for i in 0..512u64 {
-            v.push((
+            v.push(info(
                 (i / 128) as usize,
                 (i / 32) as usize,
                 i * 4,
@@ -193,7 +223,7 @@ mod tests {
             assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
         }
         // A source change does not allow overlap in the same destination.
-        v[32].2 = v[31].2;
+        v[32].at = v[31].at;
         assert!(!linear(v.len(), &|i| v[i]));
     }
 }

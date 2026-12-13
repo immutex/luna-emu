@@ -37,7 +37,7 @@ pub(crate) fn settle_for_suspend() {
 pub(crate) fn reclaim_for_frame_reset() {
     crate::sharpen::clear_copy();
     if HOST.get().is_none() {
-        bury_inline(finished());
+        bury(finished(), true);
         return;
     }
     settle_for_suspend();
@@ -51,7 +51,7 @@ pub(crate) fn reclaim_for_frame_reset() {
         crate::list::recycle(lists, &order);
     }
     let fin = finished();
-    bury_inline(fin);
+    bury(fin, true);
     let dropped_mips = crate::mips::drop_kept_for_reset();
     crate::descriptor::stage::sweep();
     crate::descriptor::sweep_stale_kept();
@@ -70,7 +70,7 @@ pub(crate) fn reclaim_for_frame_reset() {
     crate::allocators::trim_idle(u64::MAX);
     // Drop everything retired by the sweeps above synchronously before the
     // title allocates its new render targets.
-    bury_inline(finished());
+    bury(finished(), true);
     let mem = crate::cardmem::figures();
     tracing::info!(
         dropped_mips_mb = dropped_mips >> 20,

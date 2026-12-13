@@ -214,9 +214,65 @@ impl<T> Reuse for std::collections::BTreeSet<T> {
     }
 }
 
+impl<T> Reuse for std::collections::VecDeque<T> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+            *self = Self::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<K, V> Reuse for std::collections::BTreeMap<K, V> {
+    fn reuse(&mut self) {
+        let limit = KEEP_BYTES / std::mem::size_of::<(K, V)>().max(1);
+        if self.len() > limit {
+            *self = Self::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
 impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEEP_BYTES, Reuse};
+    use std::collections::{BTreeMap, VecDeque};
+
+    /// VecDeque reuse mirrors Vec's: capacity kept up to [`KEEP_BYTES`]
+    /// of element bytes, let go past it.
+    #[test]
+    fn vecdeque_reuse_mirrors_vec_threshold() {
+        let mut small: VecDeque<u64> = [1, 2, 3].into();
+        let capacity = small.capacity();
+        small.reuse();
+        assert!(small.is_empty());
+        assert_eq!(small.capacity(), capacity, "small capacity is kept");
+
+        let elems = (KEEP_BYTES / std::mem::size_of::<u64>() + 1) as u64;
+        let mut big: VecDeque<u64> = (0..elems).collect();
+        assert!(big.capacity() * std::mem::size_of::<u64>() > KEEP_BYTES);
+        big.reuse();
+        assert!(big.is_empty());
+        assert_eq!(big.capacity(), 0, "oversized capacity is let go");
+    }
+
+    #[test]
+    fn btreemap_reuse_clears_and_lets_go_past_the_entry_limit() {
+        let mut small: BTreeMap<u64, u64> = [(1, 2)].into();
+        small.reuse();
+        assert!(small.is_empty());
+        let limit = KEEP_BYTES / std::mem::size_of::<(u64, u64)>();
+        let mut big: BTreeMap<u64, u64> = (0..limit as u64 + 1).map(|k| (k, k)).collect();
+        big.reuse();
+        assert!(big.is_empty());
     }
 }

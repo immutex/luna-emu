@@ -359,6 +359,9 @@ fn sleeps(frames: f64) {
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     sleeps(frames);
+    if let Some(line) = crate::frame::overlap_line() {
+        tracing::info!("{line}");
+    }
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {
         let mut counts: Vec<u64> = AFTER_PRESENT[what as usize]

@@ -6,18 +6,7 @@ impl super::Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
-        let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
+        let [own, shared] = self.video_memory_groups()?;
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -26,26 +15,21 @@ impl super::Host {
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] =
             [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let now = [own[0], own[1], shared[1]];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
-        if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
+        if last[0] != 0 && last[0].abs_diff(own[0]) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
                  the card's and {} MB of the PC's shared memory were in use",
                 last[0] >> 20,
-                own.Budget >> 20,
+                own[0] >> 20,
                 crate::frame::current(),
                 last[1] >> 20,
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
         }
-        Some([
-            own.Budget,
-            own.CurrentUsage,
-            shared.Budget,
-            shared.CurrentUsage,
-        ])
+        Some([own[0], own[1], shared[0], shared[1]])
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -58,19 +42,23 @@ impl super::Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
+    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]),
+    /// asked of the adapter once for the run.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| {
-                let end = d
-                    .Description
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(d.Description.len());
-                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
-            })
+        static AMD: OnceLock<bool> = OnceLock::new();
+        *AMD.get_or_init(|| {
+            self.adapter
+                .as_ref()
+                .and_then(|a| unsafe { a.GetDesc1() }.ok())
+                .is_some_and(|d| {
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
+                    amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+                })
+        })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

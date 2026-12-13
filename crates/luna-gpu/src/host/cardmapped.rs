@@ -108,24 +108,14 @@ impl super::Host {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: if uav {
+        let desc = crate::poolheap::buffer_desc(
+            size,
+            if uav {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
             } else {
                 D3D12_RESOURCE_FLAG_NONE
             },
-            ..Default::default()
-        };
+        );
         // Keep `placed_heap` declared before `buffer` so on any error path `buffer` drops first.
         let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;

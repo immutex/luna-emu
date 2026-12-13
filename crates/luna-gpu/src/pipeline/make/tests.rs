@@ -224,6 +224,7 @@ fn graphics(stores: [bool; 2]) -> Pending {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             stores_any: OnceLock::from(stores),
+            builder_shader: OnceLock::new(),
             translation_state: std::sync::atomic::AtomicU8::new(2),
             prequeued: std::sync::atomic::AtomicBool::new(false),
             lists: OnceLock::new(),
@@ -244,6 +245,7 @@ fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             stores_any: OnceLock::from(stores),
+            builder_shader: OnceLock::new(),
             translation_state: std::sync::atomic::AtomicU8::new(2),
             prequeued: std::sync::atomic::AtomicBool::new(false),
             lists: OnceLock::new(),
@@ -290,6 +292,7 @@ fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pendi
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
+        builder_shader: OnceLock::new(),
         container: crate::pipeline::ContainerSlot::new(&vec![0xab; bytes]),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -352,6 +355,7 @@ fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         hash: name.to_owned(),
         full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
         stores_any: OnceLock::new(),
+        builder_shader: OnceLock::new(),
         container: crate::pipeline::ContainerSlot::empty(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -989,6 +993,43 @@ fn shared_evicts_only_completed_unheld_pipelines() {
     assert_eq!(evict_completed(&mut map).len(), 1);
     assert!(!map.contains_key("held"));
     assert!(map.contains_key("making"));
+}
+
+#[test]
+fn shared_eviction_is_bounded_and_never_takes_compute() {
+    let mut map: HashMap<String, Arc<Pending>> = HashMap::new();
+    for i in 0..600 {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.finish_with(None);
+        map.insert(format!("done-{i}"), p);
+    }
+    assert_eq!(evict_completed(&mut map).len(), SHARED_EVICT_BATCH);
+    assert_eq!(map.len(), 88);
+    assert_eq!(evict_completed(&mut map).len(), 88);
+    assert!(map.is_empty());
+    assert_eq!(evict_completed(&mut map).len(), 0);
+
+    let compute = pending_with_size("compute", "evict-compute", 4096);
+    compute.finish_with(None);
+    map.insert("compute".into(), compute);
+    assert_eq!(
+        evict_completed(&mut map).len(),
+        0,
+        "compute is never let go here"
+    );
+    assert!(map.contains_key("compute"));
+}
+
+#[test]
+fn evict_sort_key_puts_never_asked_first_and_saturates() {
+    assert_eq!(super::pending::evict_sort_key(u64::MAX), 0);
+    assert_eq!(super::pending::evict_sort_key(0), 1);
+    assert_eq!(super::pending::evict_sort_key(41), 42);
+    assert_eq!(super::pending::evict_sort_key(u64::MAX - 1), u64::MAX);
+    // `bare` starts every pending never-asked on both clocks.
+    let p = Pending::new(Vec::new(), None);
+    assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(p.last_asked.load(Ordering::Relaxed), u64::MAX);
 }
 
 #[test]
@@ -1912,6 +1953,64 @@ fn queue_orders_requested_capped_lpt_compute_resident_and_cold_graphics() {
 }
 
 #[test]
+fn pop_graphics_skips_a_shader_still_compiling_until_its_worker_is_done() {
+    let shared = shader("vertex", "shared-vs");
+    let first = Arc::new(Pending::new(vec![Arc::clone(&shared)], None));
+    let second = Arc::new(Pending::new(vec![Arc::clone(&shared)], None));
+    let third = pending("vertex", "other-vs");
+    let mut queue = Queue::new();
+    for p in [&first, &second, &third] {
+        queue.push_classified(p, QUEUED, false);
+    }
+    let popped = queue.pop_with_cap(0, 2).unwrap();
+    assert!(Arc::ptr_eq(&popped.pending, &first));
+    let shared_key = Arc::as_ptr(&shared) as usize;
+    assert!(queue.compiling_keys.contains(&shared_key));
+
+    // Worker 0 is still making `first`: the other pipeline sharing its
+    // shader is skipped for the one with a fresh shader.
+    let popped = queue.pop_with_cap(1, 2).unwrap();
+    assert!(Arc::ptr_eq(&popped.pending, &third));
+
+    // Done releases the key (started stays: sequencing is not redone).
+    queue.done(0);
+    assert!(!queue.compiling_keys.contains(&shared_key));
+    assert!(queue.started.contains(&shared_key));
+    let popped = queue.pop_with_cap(1, 2).unwrap();
+    assert!(Arc::ptr_eq(&popped.pending, &second));
+}
+
+#[test]
+fn promote_ready_deferred_moves_a_bounded_batch_per_pop() {
+    let mut queue = Queue::new();
+    for i in 0..100 {
+        let name = format!("promo-{i}");
+        let p = pending_with_size("pixel", &name, 1024);
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        queue.deferred.push_back(DeferredItem {
+            pending: p,
+            heavy_compute: false,
+            resident: false,
+        });
+    }
+    let seq = super::super::TRANSLATION_DONE_SEQ.load(Ordering::Acquire);
+    queue.last_deferred_seq = seq.wrapping_sub(1);
+
+    queue.promote_ready_deferred();
+    assert_eq!(queue.deferred.len(), 100 - PROMOTE_PER_POP);
+    assert_eq!(queue.queued.len(), PROMOTE_PER_POP);
+    assert_ne!(
+        queue.last_deferred_seq, seq,
+        "the sequence is spent only once deferred is empty"
+    );
+
+    queue.promote_ready_deferred();
+    assert_eq!(queue.deferred.len(), 0);
+    assert_eq!(queue.queued.len(), 100);
+    assert_eq!(queue.last_deferred_seq, seq);
+}
+
+#[test]
 fn queue_defers_non_requested_translating_psos_with_bounded_retries_and_promotes_on_done() {
     let mut queue = Queue::new();
     let slow = pending_with_size("pixel", "slow", 1024);
@@ -1971,6 +2070,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             stores_any: OnceLock::new(),
+            builder_shader: OnceLock::new(),
             container: crate::pipeline::ContainerSlot::new(&vec![1u8; bytes]),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1994,7 +2094,7 @@ fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
 
     let mut tq = TranslationQueue::new();
     tq.push_batch(fed);
-    let order: Vec<String> = std::iter::from_fn(|| tq.heap.pop().map(|i| i.shader))
+    let order: Vec<String> = std::iter::from_fn(|| tq.heap.pop().map(|i| i.payload))
         .map(|s| s.hash.clone())
         .collect();
     assert_eq!(order, ["big-a", "big-b", "mid", "small"]);
@@ -2014,6 +2114,7 @@ fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
         hash: "shared-vs".to_owned(),
         full_hash: *blake3::hash(b"shared-vs").as_bytes(),
         stores_any: OnceLock::new(),
+        builder_shader: OnceLock::new(),
         container: crate::pipeline::ContainerSlot::new(&vec![0xcd; 2048]),
         translated: OnceLock::new(),
         quad: OnceLock::new(),

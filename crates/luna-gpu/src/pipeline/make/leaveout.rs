@@ -99,8 +99,9 @@ pub(super) fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     }) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
+    // `host()` is asked per call (it may not exist yet); the AMD answer
+    // itself is cached inside `Host::is_amd`.
+    let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
     is_amd
         && shaders
             .iter()

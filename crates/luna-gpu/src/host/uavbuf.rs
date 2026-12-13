@@ -13,20 +13,7 @@ impl super::Host {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let desc = crate::poolheap::buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
@@ -140,7 +127,10 @@ impl super::Host {
     /// before any list that uses it runs.
     pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
-        let desc = crate::poolheap::reserved_desc(&crate::poolheap::buffer_desc(size.max(1)));
+        let desc = crate::poolheap::reserved_desc(&crate::poolheap::buffer_desc(
+            size.max(1),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ));
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a reserved buffer in 64 KiB tiles, mapped before use.
         let made = unsafe {
@@ -255,20 +245,7 @@ impl super::Host {
         from: u64,
         size: u64,
     ) -> Option<ID3D12Resource> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let desc = crate::poolheap::buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation in a live heap.
         let made = unsafe {

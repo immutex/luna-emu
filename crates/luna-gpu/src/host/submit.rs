@@ -75,6 +75,25 @@ fn window_runs(starts: &[usize], firsts: &[usize]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// Sends `lists` by `send` (execute and signal behind them) and, only
+/// on success, stores the fence value signalled behind them: the value
+/// after `submitted[queue]`. The submission value is burned before
+/// `send` runs, so a failed send still consumes it (fence values are
+/// never reused) while `signalled[queue]` keeps its old value.
+fn send_range<T>(
+    submitted: &mut [u64; 2],
+    queue: usize,
+    signalled: &[std::sync::atomic::AtomicU64; 2],
+    lists: &[T],
+    send: impl FnOnce(&[T], u64) -> windows::core::Result<()>,
+) -> windows::core::Result<u64> {
+    let value = submitted[queue] + 1;
+    submitted[queue] = value;
+    send(lists, value)?;
+    signalled[queue].store(value, Ordering::Release);
+    Ok(value)
+}
+
 impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
@@ -218,12 +237,11 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
     ) -> windows::core::Result<u64> {
-        submitted[queue] += 1;
-        let value = submitted[queue];
-        // SAFETY: our queue and its fence.
-        self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
-        self.signalled[queue].store(value, Ordering::Release);
-        Ok(value)
+        let empty: &[Option<ID3D12CommandList>] = &[];
+        send_range(submitted, queue, &self.signalled, empty, |_, value| {
+            // SAFETY: our queue and its fence.
+            self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })
+        })
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
@@ -243,17 +261,15 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
         }
-        let value = submitted[queue] + 1;
         // SAFETY: closed lists and our queue.
-        let sent = self.with_queue(queue, |q| unsafe {
-            if !lists.is_empty() {
-                q.ExecuteCommandLists(lists);
-            }
-            q.Signal(&self.fences[queue], value)
-        });
-        submitted[queue] = value;
-        sent?;
-        self.signalled[queue].store(value, Ordering::Release);
+        let value = send_range(submitted, queue, &self.signalled, lists, |lists, value| {
+            self.with_queue(queue, |q| unsafe {
+                if !lists.is_empty() {
+                    q.ExecuteCommandLists(lists);
+                }
+                q.Signal(&self.fences[queue], value)
+            })
+        })?;
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -294,16 +310,15 @@ impl Host {
             // boundaries at one place) signals without executing. Execute
             // and its Signal under one graphics-queue hold, as in
             // `send_lists`.
-            let mark = submitted[queue] + 1;
-            let sent = self.with_queue(queue, |q| unsafe {
-                if end > start {
-                    q.ExecuteCommandLists(&lists[start..end]);
-                }
-                q.Signal(&self.fences[queue], mark)
-            });
-            submitted[queue] = mark;
-            sent?;
-            self.signalled[queue].store(mark, Ordering::Release);
+            let group = &lists[start..end];
+            let mark = send_range(submitted, queue, &self.signalled, group, |group, mark| {
+                self.with_queue(queue, |q| unsafe {
+                    if !group.is_empty() {
+                        q.ExecuteCommandLists(group);
+                    }
+                    q.Signal(&self.fences[queue], mark)
+                })
+            })?;
             marks.push(mark);
             if end > start {
                 crate::host::trail_group(queue, start, end, mark);
@@ -1758,7 +1773,7 @@ impl Host {
         // need wait for them), and still before the caller hears that the
         // submission is done.
         drop(submitted);
-        bury(this_submission);
+        bury(this_submission, false);
         working(was_working);
         None
     }
@@ -2375,6 +2390,72 @@ mod group_ends_tests {
         );
         assert_eq!(window_runs(&[], &[0]), [] as [Option<usize>; 0]);
         assert_eq!(window_runs(&[2], &[]), [None]);
+    }
+}
+
+#[cfg(test)]
+mod send_range_tests {
+    use super::send_range;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn injected() -> windows::core::Error {
+        windows::core::Error::new(
+            windows::core::HRESULT(0x8000_4005u32 as i32),
+            "injected send failure",
+        )
+    }
+
+    #[test]
+    fn send_range_burns_submitted_before_sending_and_stores_only_on_success() {
+        let signalled = [AtomicU64::new(0), AtomicU64::new(7)];
+        let mut submitted = [0u64, 0];
+        let lists = [10u8, 20];
+
+        // Ok: the lists and the next value go to `send`; signalled stores it.
+        let value = send_range(&mut submitted, 0, &signalled, &lists, |got, value| {
+            assert_eq!(got, &lists);
+            assert_eq!(value, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(value, 1);
+        assert_eq!(submitted, [1, 0]);
+        assert_eq!(signalled[0].load(Ordering::Relaxed), 1);
+
+        // Err: the value is burned, `signalled` is unchanged.
+        assert!(
+            send_range(
+                &mut submitted,
+                0,
+                &signalled,
+                &lists,
+                |_, _| Err(injected())
+            )
+            .is_err()
+        );
+        assert_eq!(submitted, [2, 0]);
+        assert_eq!(signalled[0].load(Ordering::Relaxed), 1);
+
+        // Err then ok: the burned value is skipped, never reused.
+        let value = send_range(&mut submitted, 0, &signalled, &lists, |_, _| Ok(())).unwrap();
+        assert_eq!(value, 3);
+        assert_eq!(submitted, [3, 0]);
+        assert_eq!(signalled[0].load(Ordering::Relaxed), 3);
+
+        // Empty lists still send (the closure signals behind nothing).
+        let value = send_range(&mut submitted, 0, &signalled, &[] as &[u8], |got, _| {
+            assert!(got.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(value, 4);
+        assert_eq!(submitted, [4, 0]);
+        assert_eq!(signalled[0].load(Ordering::Relaxed), 4);
+        assert_eq!(
+            signalled[1].load(Ordering::Relaxed),
+            7,
+            "other queue untouched"
+        );
     }
 }
 

@@ -1322,14 +1322,16 @@ fn take_settled<T>(
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
-pub(super) fn bury(finished: u64) {
+/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise —
+/// or dropped inline at once where `inline` (a frame reset / upscaler
+/// switch, returning VRAM to WDDM before new render targets allocate).
+pub(super) fn bury(finished: u64, inline: bool) {
     if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
         return;
     }
     drop(take_settled(&RETIRED, finished));
     let ready = take_settled(&RETIRED_RELEASE, finished);
-    if ready.is_empty() {
+    if ready.is_empty() || inline {
         return;
     }
     let release_done: Vec<ReleaseEntry> = ready.into_values().flatten().collect();
@@ -1362,18 +1364,6 @@ fn send_or_drop_reaper(batch_bytes: usize, batch: Vec<ReleaseEntry>) {
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
     drop(batch);
-}
-
-/// Synchronously drops all settled objects in BOTH `RETIRED` and
-/// `RETIRED_RELEASE` inline (bypassing the async `larp-reaper` worker), used
-/// during frame resets / upscaler switches so VRAM is returned to WDDM before
-/// new render targets are allocated.
-pub(super) fn bury_inline(finished: u64) {
-    if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
-        return;
-    }
-    drop(take_settled(&RETIRED, finished));
-    drop(take_settled(&RETIRED_RELEASE, finished));
 }
 
 /// Immediately offloads an already-settled release-only object to the async
@@ -1544,7 +1534,9 @@ mod execute_own_retirement_tests {
     }
 
     fn wait_for_flag(flag: &AtomicBool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: the flag is set by the below-normal-priority reaper
+        // thread, which a loaded machine can starve for seconds.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !flag.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
                 return false;
@@ -1587,13 +1579,13 @@ mod execute_own_retirement_tests {
         );
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
 
-        // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
-        bury(10);
+        // `bury(10, ..)` must keep items stamped for submission 11; `bury(11, ..)` drops them.
+        bury(10, false);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
 
         FINISHED.store(11, Ordering::SeqCst);
-        bury(11);
+        bury(11, false);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
         assert!(
@@ -1645,12 +1637,12 @@ mod execute_own_retirement_tests {
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
         assert_eq!(STARTED.load(Ordering::SeqCst), 21);
 
-        bury(20);
+        bury(20, false);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
 
         FINISHED.store(21, Ordering::SeqCst);
-        bury(21);
+        bury(21, false);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
     }
@@ -1697,7 +1689,7 @@ mod execute_own_retirement_tests {
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 3);
         assert_eq!(barger.advance_started(), 31);
         FINISHED.store(31, Ordering::SeqCst);
-        bury(31);
+        bury(31, false);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
 
@@ -1706,7 +1698,7 @@ mod execute_own_retirement_tests {
         t1.join().unwrap();
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
         FINISHED.store(32, Ordering::SeqCst);
-        bury(32);
+        bury(32, false);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
 
@@ -1715,12 +1707,12 @@ mod execute_own_retirement_tests {
         t2.join().unwrap();
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
         assert_eq!(STARTED.load(Ordering::SeqCst), 33);
-        bury(32);
+        bury(32, false);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
 
         FINISHED.store(33, Ordering::SeqCst);
-        bury(33);
+        bury(33, false);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
     }
@@ -1788,11 +1780,11 @@ mod execute_own_retirement_tests {
 
             assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
             assert_eq!(STARTED.load(Ordering::SeqCst), base + 1);
-            bury(base);
+            bury(base, false);
             assert!(!dropped.load(Ordering::SeqCst));
 
             FINISHED.store(base + 1, Ordering::SeqCst);
-            bury(base + 1);
+            bury(base + 1, false);
             assert!(wait_for_flag(&dropped));
             assert_eq!(retired_waiting(), 0);
         }
@@ -1888,7 +1880,7 @@ mod execute_own_retirement_tests {
         win_holder.join().unwrap();
 
         FINISHED.store(121, Ordering::SeqCst);
-        bury(121);
+        bury(121, false);
         assert!(queued.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 0);
     }
@@ -1995,7 +1987,7 @@ mod execute_own_retirement_tests {
                             }
                             *settled = next;
                             FINISHED.store(next, Ordering::SeqCst);
-                            bury(next);
+                            bury(next, false);
                         }
                     }
 
@@ -2061,7 +2053,7 @@ mod execute_own_retirement_tests {
 
         let final_started = STARTED.load(Ordering::SeqCst);
         FINISHED.store(final_started, Ordering::SeqCst);
-        bury(final_started);
+        bury(final_started, false);
 
         let retired_total = current_slot.load(Ordering::SeqCst);
         assert!(retired_total >= 400);
@@ -2145,12 +2137,12 @@ mod execute_own_retirement_tests {
             assert_eq!(retire_gate_depth(), 0);
             assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
 
-            bury(base);
+            bury(base, false);
             assert!(!dropped.load(Ordering::SeqCst));
             assert_eq!(retired_waiting(), 1);
 
             FINISHED.store(base + 1, Ordering::SeqCst);
-            bury(base + 1);
+            bury(base + 1, false);
             assert!(wait_for_flag(&dropped));
             assert_eq!(retired_waiting(), 0);
         }
@@ -2203,11 +2195,11 @@ mod execute_own_retirement_tests {
             assert_eq!(registering_count(), 0);
             assert_eq!(retired_waiting(), 1);
 
-            bury(base);
+            bury(base, false);
             assert!(!dropped.load(Ordering::SeqCst));
 
             FINISHED.store(base + 1, Ordering::SeqCst);
-            bury(base + 1);
+            bury(base + 1, false);
             assert!(wait_for_flag(&dropped));
             assert_eq!(retired_waiting(), 0);
         }
@@ -2324,7 +2316,7 @@ mod execute_own_retirement_tests {
             assert_eq!(retire_gate_depth(), 0);
 
             FINISHED.store(base + 1, Ordering::SeqCst);
-            bury(base + 1);
+            bury(base + 1, false);
             assert_eq!(retired_waiting(), 0);
         }
 
@@ -2452,13 +2444,15 @@ mod execute_own_retirement_tests {
         let guard = enter_submit_guard();
         assert_eq!(guard.advance_started(), 341);
         FINISHED.store(341, Ordering::SeqCst);
-        bury(341);
+        bury(341, false);
         assert_eq!(retire_gate_depth(), 0);
         assert_eq!(registering_count(), 0);
     }
 
     fn wait_for_cleared(flag: &AtomicBool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous, as in `wait_for_flag`: the below-normal-priority
+        // reaper thread can be starved for seconds on a loaded machine.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while flag.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
                 return false;

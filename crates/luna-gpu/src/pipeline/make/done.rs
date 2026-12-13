@@ -78,6 +78,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     if let Some(made) = p.made_arc() {
         return Some(made);
     }
+    // A miss only: the LRU stamp eviction sorts by ([`evict_sort_key`]).
+    p.last_asked.store(frame, Ordering::Relaxed);
     start(p, REQUESTED);
     if crate::cullfirst::on() && p.shaders.iter().any(|s| s.cull) {
         // The culling chain waits for its pipelines however long they

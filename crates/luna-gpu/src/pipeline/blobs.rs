@@ -200,6 +200,12 @@ impl BlobIndex {
             return;
         }
         let mut appending = self.appending.lock_or_poison();
+        // Sticky: once an append has failed this run, never retry it
+        // (later names would land in the file after the lost one, whose
+        // entry the next start's scan still finds).
+        if self.append_failed.load(Relaxed) {
+            return;
+        }
         if appending.is_none() {
             match std::fs::OpenOptions::new()
                 .create(true)
@@ -219,16 +225,23 @@ impl BlobIndex {
                 }
             }
         }
+        // One line in one write: a name and its newline cannot tear apart.
+        let mut line = Vec::with_capacity(name.len() + 1);
+        line.extend_from_slice(name.as_bytes());
+        line.push(b'\n');
         if let Some(file) = appending.as_mut()
-            && let Err(e) = std::io::Write::write_all(file, name.as_bytes())
-                .and_then(|()| std::io::Write::write_all(file, b"\n"))
-            && !self.append_failed.swap(true, Relaxed)
+            && let Err(e) = std::io::Write::write_all(file, &line)
         {
-            tracing::warn!(
-                error = %e,
-                path = %self.file.display(),
-                "pipeline blobs: an entry is not added to the names' index"
-            );
+            // Drop the handle: a failed append's file position is not
+            // trusted, and the sticky flag above ends appends for good.
+            *appending = None;
+            if !self.append_failed.swap(true, Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    path = %self.file.display(),
+                    "pipeline blobs: an entry is not added to the names' index"
+                );
+            }
         }
     }
 

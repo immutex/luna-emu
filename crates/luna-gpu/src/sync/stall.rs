@@ -16,6 +16,7 @@
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
+use luna_core::LockOrPoison as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// What a thread is doing, as noted in its slot.
@@ -85,6 +86,9 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// Reuses of this slot: bumped as its owner gives it back, so a
+    /// report ([`say`]) can tell a slot recycled under it from its own.
+    generation: AtomicU32,
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
@@ -97,6 +101,7 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
+        generation: AtomicU32::new(0),
         #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; 2],
     }
@@ -118,9 +123,36 @@ fn coarse() -> u64 {
 }
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 
+/// Slots given back by threads that ended, for reuse: a run's threads
+/// come and go, and slots taken for good ran out at [`SLOTS`] threads
+/// ever, after which later threads noted nothing.
+static FREE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// This thread's slot, given back when the thread ends ([`Mine`]).
+struct Mine(u32);
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        let s = &SLOT[self.0 as usize];
+        // Cleared and generation-bumped before the slot is offered for
+        // reuse, so no stale note of this thread's can be read as the
+        // next owner's (and a report mid-recycle skips the slot).
+        s.since.store(0, Relaxed);
+        s.arg.store(0, Relaxed);
+        s.what.store(Doing::Nothing as u32, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        for count in &s.counts {
+            count.store(0, Relaxed);
+        }
+        s.thread.store(0, Relaxed);
+        s.generation.fetch_add(1, Relaxed);
+        FREE.lock_or_poison().push(self.0);
+    }
+}
+
 thread_local! {
-    /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
-    static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// This thread's slot guard (`None`: none taken yet).
+    static MINE: std::cell::RefCell<Option<Mine>> = const { std::cell::RefCell::new(None) };
 }
 
 fn now_ms() -> u64 {
@@ -136,18 +168,35 @@ fn thread_id() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+/// A slot index: a freed one if there is one, else the next fresh one,
+/// else `None` (every slot in use: later threads note nothing, as
+/// [`SLOTS`] has always said — a note must never block the work it
+/// only observes). The fresh counter is restored on a miss, so it
+/// never passes [`SLOTS`].
+fn acquire_slot() -> Option<u32> {
+    if let Some(i) = FREE.lock_or_poison().pop() {
+        return Some(i);
+    }
+    let i = TAKEN.fetch_add(1, Relaxed);
+    if (i as usize) < SLOTS {
+        return Some(i);
+    }
+    TAKEN.fetch_sub(1, Relaxed);
+    None
+}
+
 fn slot() -> Option<&'static Slot> {
-    let i = MINE.try_with(|m| {
-        if m.get() == u32::MAX {
-            let i = TAKEN.fetch_add(1, Relaxed).min(SLOTS as u32);
-            if (i as usize) < SLOTS {
-                SLOT[i as usize].thread.store(thread_id(), Relaxed);
-            }
-            m.set(i);
+    let i = MINE.try_with(|mine| {
+        let mut mine = mine.borrow_mut();
+        if mine.is_none()
+            && let Some(i) = acquire_slot()
+        {
+            SLOT[i as usize].thread.store(thread_id(), Relaxed);
+            *mine = Some(Mine(i));
         }
-        m.get()
+        mine.as_ref().map(|m| m.0)
     });
-    i.ok().and_then(|i| SLOT.get(i as usize))
+    i.ok().flatten().map(|i| &SLOT[i as usize])
 }
 
 /// What [`doing`] returns: puts the slot back as it was when dropped.
@@ -381,6 +430,7 @@ pub(crate) fn say(why: &str) {
     let mut lines = Vec::new();
     let mut idle = 0;
     for s in &SLOT[..taken] {
+        let generation = s.generation.load(Relaxed);
         let what = Doing::from(s.what.load(Relaxed));
         match what {
             Doing::Nothing => continue,
@@ -393,11 +443,15 @@ pub(crate) fn say(why: &str) {
         let thread = s.thread.load(Relaxed);
         let arg = s.arg.load(Relaxed);
         let at = format!("at {arg:#x}");
-        lines.push(format!(
+        let line = format!(
             "thread {thread} \"{}\": {what:?} {at} for {} ms",
             name_of(thread),
             now.saturating_sub(s.since.load(Relaxed))
-        ));
+        );
+        // Recycled under this report: not this thread's wait any more.
+        if s.generation.load(Relaxed) == generation {
+            lines.push(line);
+        }
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
@@ -445,7 +499,7 @@ pub(crate) fn say(why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stall_s, start_watcher};
+    use super::*;
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -470,5 +524,89 @@ mod tests {
     #[test]
     fn watcher_reports_spawn_success() {
         assert!(start_watcher(|| std::thread::Builder::new().spawn(|| {})));
+    }
+
+    #[test]
+    fn slots_are_reclaimed_by_short_lived_threads() {
+        // More threads than slots, one after another: each ending
+        // thread gives its slot back for the next. (A spawn that finds
+        // every slot held by long-lived threads of the running suite
+        // is retried: exhaustion notes nothing, it never blocks.)
+        for _ in 0..300 {
+            let mut noted = false;
+            for _ in 0..100 {
+                noted = std::thread::spawn(|| doing(Doing::Idle, 0).before.is_some())
+                    .join()
+                    .unwrap();
+                if noted {
+                    break;
+                }
+            }
+            assert!(noted, "every short-lived thread got a slot");
+        }
+        assert!((TAKEN.load(Relaxed) as usize) <= SLOTS);
+    }
+
+    #[test]
+    fn slot_reuse_caps_at_slots_under_a_barrier_of_threads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant};
+        let acquired = AtomicUsize::new(0);
+        let missed = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let indices: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..260 {
+                scope.spawn(|| {
+                    let Some(slot) = slot() else {
+                        missed.fetch_add(1, Relaxed);
+                        return;
+                    };
+                    let index = ((slot as *const Slot) as usize - (SLOT.as_ptr() as usize))
+                        / std::mem::size_of::<Slot>();
+                    indices.lock().unwrap().push(index);
+                    acquired.fetch_add(1, Relaxed);
+                    while !release.load(Relaxed) {
+                        std::thread::yield_now();
+                    }
+                    // Give the slot back explicitly (thread end would).
+                    MINE.with(|mine| *mine.borrow_mut() = None);
+                });
+            }
+            // Every thread has been answered (a slot held, or none
+            // left). Holders keep theirs until `release`, so at most
+            // SLOTS of the 260 hold one and the rest missed — however
+            // many slots threads of the running suite hold besides.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while acquired.load(Relaxed) + missed.load(Relaxed) < 260 {
+                if Instant::now() >= deadline {
+                    release.store(true, Relaxed);
+                    panic!(
+                        "only {} of 260 threads answered",
+                        acquired.load(Relaxed) + missed.load(Relaxed)
+                    );
+                }
+                std::thread::yield_now();
+            }
+            release.store(true, Relaxed);
+        });
+        let indices = indices.lock().unwrap();
+        assert_eq!(
+            indices.len() + missed.load(Relaxed),
+            260,
+            "every thread was answered"
+        );
+        assert!(
+            missed.load(Relaxed) >= 260 - SLOTS,
+            "at most SLOTS threads held a slot at once"
+        );
+        assert!(indices.iter().all(|&i| i < SLOTS));
+        let distinct: std::collections::HashSet<usize> = indices.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            indices.len(),
+            "no two holders shared a slot"
+        );
+        assert!((TAKEN.load(Relaxed) as usize) <= SLOTS, "the counter caps");
     }
 }

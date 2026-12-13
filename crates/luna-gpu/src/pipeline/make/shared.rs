@@ -23,6 +23,10 @@ pub(super) static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::
 /// flight holds clones and is never evicted. Without a bound the map (and
 /// every resident pipeline in it) grew for the whole run.
 pub(super) const SHARED_CAP: usize = 16_384;
+/// Completed pipelines one eviction pass lets go at most.
+pub(super) const SHARED_EVICT_BATCH: usize = 512;
+/// Entries one eviction pass scans at most for completed pipelines.
+pub(super) const SHARED_EVICT_SCAN: usize = 4096;
 /// Completed pipelines let go by [`evict_completed`], in all.
 pub(super) static SHARED_EVICTED: AtomicU64 = AtomicU64::new(0);
 /// New-key insertions into [`SHARED`] since the last eviction scan:
@@ -35,12 +39,30 @@ pub(super) static SHARED_SINCE_SCAN: AtomicU64 = AtomicU64::new(0);
 /// returning the evicted so the caller drops them after releasing
 /// [`SHARED`] (their drops take other locks).
 pub(super) fn evict_completed(map: &mut HashMap<String, Arc<Pending>>) -> Vec<Arc<Pending>> {
-    let evicted: Vec<Arc<Pending>> = map
-        .extract_if(|_, p| {
-            Arc::strong_count(p) == 1 && (p.is_done() || p.warmed.load(Ordering::Relaxed))
+    // Bounded: scan at most [`SHARED_EVICT_SCAN`] entries, take at most
+    // [`SHARED_EVICT_BATCH`] of them, then remove those keys. Compute
+    // pipelines are never let go here: `Pending::make` always keeps a
+    // compute's host pipeline, so a completed compute in the map is the
+    // retained answer dispatches expect, and its remake (the heavy
+    // RT/volumetric compiles) is no millisecond blob load. A warmed
+    // graphics pipeline's blob remakes it in milliseconds.
+    let keys: Vec<String> = map
+        .iter()
+        .take(SHARED_EVICT_SCAN)
+        .filter(|(_, p)| {
+            Arc::strong_count(p) == 1
+                && (p.is_done() || p.warmed.load(Ordering::Relaxed))
+                && !p.computes()
         })
-        .map(|(_, p)| p)
+        .take(SHARED_EVICT_BATCH)
+        .map(|(key, _)| key.clone())
         .collect();
+    let mut evicted: Vec<Arc<Pending>> = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(p) = map.remove(&key) {
+            evicted.push(p);
+        }
+    }
     if !evicted.is_empty() {
         SHARED_EVICTED.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         tracing::debug!(
@@ -63,7 +85,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
         }
         if map.len() >= SHARED_CAP {
             let since = SHARED_SINCE_SCAN.load(Ordering::Relaxed);
-            if since >= 4096 || map.len() >= 2 * SHARED_CAP {
+            if since >= SHARED_EVICT_SCAN as u64 {
                 SHARED_SINCE_SCAN.store(0, Ordering::Relaxed);
                 evicted = evict_completed(map);
             }

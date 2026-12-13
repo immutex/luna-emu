@@ -550,6 +550,48 @@ fn a_torn_or_foreign_line_in_the_blob_index_is_ignored() {
 }
 
 #[test]
+fn a_failed_blob_index_append_is_sticky_and_never_retried() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join(INDEX_FILE);
+    // A folder where the index belongs: opening it for append fails.
+    fs::create_dir(&file).unwrap();
+    let index = BlobIndex {
+        file: file.clone(),
+        names: Mutex::new(HashSet::new()),
+        appending: Mutex::new(None),
+        append_failed: std::sync::atomic::AtomicBool::new(false),
+    };
+    index.note(PSO);
+    assert!(
+        index
+            .append_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+
+    // The folder goes and the path is writable again: the old code
+    // reopened and appended the next name (self-heal); sticky does not.
+    fs::remove_dir(&file).unwrap();
+    let another = "fedcba9876543210fedcba9876543210";
+    index.note(another);
+    assert!(
+        index.contains(another),
+        "the name is still indexed in memory"
+    );
+    assert!(!file.exists(), "a failed append is never retried this run");
+    drop(index);
+
+    // A fresh index appends one whole line in one write.
+    let index = BlobIndex {
+        file: file.clone(),
+        names: Mutex::new(HashSet::new()),
+        appending: Mutex::new(None),
+        append_failed: std::sync::atomic::AtomicBool::new(false),
+    };
+    index.note(another);
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{another}\n"));
+}
+
+#[test]
 fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
     assert_eq!(

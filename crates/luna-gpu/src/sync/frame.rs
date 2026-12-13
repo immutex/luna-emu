@@ -97,6 +97,59 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+/// Frame waits in flight now, began while another was, the most at once,
+/// and in all since the last report (`LARP_CARD_TIMES` only, through
+/// [`InflightGuard`]): overlapping waits steal each other's ticks.
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static OVERLAP: AtomicU64 = AtomicU64::new(0);
+static MAX: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// A frame wait in flight ([`InflightGuard::start`]), counted until dropped.
+pub(crate) struct InflightGuard {
+    active: bool,
+}
+
+impl InflightGuard {
+    /// Counts this wait from `active` (the caller passes
+    /// `crate::cardzones::times()`); `kind` is the seam the wait passes
+    /// its event kind through. Inactive guards count nothing.
+    pub(crate) fn start(kind: u32, active: bool) -> InflightGuard {
+        let _ = kind;
+        if !active {
+            return InflightGuard { active: false };
+        }
+        let now = INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        MAX.fetch_max(now, Ordering::Relaxed);
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        if now > 1 {
+            OVERLAP.fetch_add(1, Ordering::Relaxed);
+        }
+        InflightGuard { active: true }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The overlap counts since the last line, resetting them; `None` where
+/// no wait was counted.
+pub(crate) fn overlap_line() -> Option<String> {
+    let waits = WAITS.swap(0, Ordering::Relaxed);
+    let overlap = OVERLAP.swap(0, Ordering::Relaxed);
+    let max = MAX.swap(0, Ordering::Relaxed);
+    (waits > 0).then(|| {
+        format!(
+            "frame waits (LARP_CARD_TIMES): {waits} since the last line, {overlap} of them began while another wait was in flight, at most {max} in flight at once"
+        )
+    })
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
@@ -133,6 +186,7 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     luna_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
+    let _inflight = InflightGuard::start(kind, crate::cardzones::times());
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
@@ -257,5 +311,30 @@ mod tests {
             S_OK
         );
         assert_eq!(current(), before + 4);
+    }
+
+    #[test]
+    fn inflight_guard_counts_overlap_max_and_inactive_waits() {
+        let (inflight0, waits0, overlap0) = (
+            INFLIGHT.load(Ordering::Relaxed),
+            WAITS.load(Ordering::Relaxed),
+            OVERLAP.load(Ordering::Relaxed),
+        );
+        let first = InflightGuard::start(ORIGIN, true);
+        let second = InflightGuard::start(2, true);
+        assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0 + 2);
+        assert_eq!(WAITS.load(Ordering::Relaxed), waits0 + 2);
+        assert_eq!(OVERLAP.load(Ordering::Relaxed), overlap0 + 1);
+        assert!(MAX.load(Ordering::Relaxed) >= 2);
+
+        let inactive = InflightGuard::start(1, false);
+        assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0 + 2);
+        assert_eq!(WAITS.load(Ordering::Relaxed), waits0 + 2);
+
+        drop(second);
+        assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0 + 1);
+        drop(inactive);
+        drop(first);
+        assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0);
     }
 }

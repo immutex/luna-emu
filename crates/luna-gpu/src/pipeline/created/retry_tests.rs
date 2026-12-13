@@ -97,7 +97,7 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             .collect();
         let whole = write_records(&mut out, whole, SHADERS_TAG, owned.iter().map(|b| &b[..]))?;
         out.flush()?;
-        Ok(whole)
+        Ok((whole, shaders.to_vec()))
     });
     assert_eq!(failed.unwrap().unwrap_err().to_string(), INJECTED_ERROR);
     let partial = fs::read(&shaders_path).unwrap();
@@ -273,6 +273,131 @@ fn quad_retry_after_a_partial_line_keeps_the_next_batch_readable() {
         .unwrap()
         .unwrap();
     assert!(read_key_file(dir, QUADS_FILE).contains(key));
+}
+
+/// A shader whose container bytes are neither held nor stored.
+fn bad_shader() -> Arc<Shader> {
+    Arc::new(Shader {
+        stage: "compute",
+        cull: false,
+        hash: blake3::hash(b"bad shader container").to_hex()[..16].to_owned(),
+        full_hash: *blake3::hash(b"bad shader container").as_bytes(),
+        container: super::super::ContainerSlot {
+            len: 20,
+            bytes: Mutex::new(None),
+            persisted: std::sync::atomic::AtomicBool::new(false),
+        },
+        translated: std::sync::OnceLock::new(),
+        quad: std::sync::OnceLock::new(),
+        stores_any: std::sync::OnceLock::new(),
+        builder_shader: std::sync::OnceLock::new(),
+        translation_state: std::sync::atomic::AtomicU8::new(0),
+        prequeued: std::sync::atomic::AtomicBool::new(false),
+        lists: std::sync::OnceLock::new(),
+    })
+}
+
+#[test]
+fn append_shaders_saves_only_resolvable_containers() {
+    let scratch = TestDir::new();
+    let good = super::super::shader("compute", b"resolvable container");
+    let bad = bad_shader();
+    let path = scratch.0.join(SHADERS_FILE);
+    let (whole, saved) = append_shaders(&path, 0, &[Arc::clone(&good), Arc::clone(&bad)]).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(Arc::ptr_eq(&saved[0], &good));
+    let stored = fs::read(&path).unwrap();
+    assert_eq!(whole, stored.len() as u64);
+    assert_eq!(check_containers(&stored, &[&good]), whole);
+
+    // None resolvable: nothing appended, no file made, boundary kept.
+    let only_bad = scratch.0.join("only-bad.bin");
+    let (whole, saved) = append_shaders(&only_bad, 41, &[bad]).unwrap();
+    assert_eq!((whole, saved.len()), (41, 0));
+    assert!(!only_bad.exists());
+}
+
+#[test]
+fn save_to_holds_creations_whose_shader_could_not_be_saved() {
+    let scratch = TestDir::new();
+    let dir = scratch.0.as_path();
+    let good = super::super::shader("compute", b"held-back test good");
+    let bad = bad_shader();
+    let key_of = |s: &Arc<Shader>| {
+        super::super::make::key_of_described(std::iter::once((s.stage, s.hash.as_str())), "")
+    };
+    let body_of = |s: &Arc<Shader>| {
+        let mut record = Record::new(false);
+        record.shader(s);
+        record.body()
+    };
+    let good_key = key_of(&good);
+    let bad_key = key_of(&bad);
+    let noted = Mutex::new(Some(Noted {
+        fresh: vec![
+            (good_key.clone(), body_of(&good)),
+            (bad_key.clone(), body_of(&bad)),
+        ],
+        fresh_shaders: vec![Arc::clone(&good), Arc::clone(&bad)],
+        fresh_quads: vec![good_key.clone(), bad_key.clone()],
+        fresh_drawn: vec![good_key.clone(), bad_key.clone()],
+        ..Noted::default()
+    }));
+    let mut disk = None;
+    assert_eq!(
+        save_to(dir, &mut disk, &noted, append_shaders)
+            .unwrap()
+            .unwrap(),
+        (1, 1),
+        "only the resolvable creation is published"
+    );
+    let recipes = fs::read(dir.join(FILE)).unwrap();
+    let (listed, whole) = parse(&recipes);
+    assert_eq!(whole, recipes.len() as u64);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].shaders(),
+        &[(good.stage, u64::from_str_radix(&good.hash, 16).unwrap())]
+    );
+    assert_eq!(
+        read_key_file(dir, QUADS_FILE),
+        HashSet::from([good_key.clone()])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(),
+        format!("{good_key}\n")
+    );
+    // The bad shader, its creation and its quad/drawn keys are put back.
+    let noted = noted.lock().unwrap();
+    let noted = noted.as_ref().unwrap();
+    assert_eq!(noted.fresh_shaders.len(), 1);
+    assert_eq!(noted.fresh_shaders[0].hash, bad.hash);
+    assert_eq!(noted.fresh.len(), 1);
+    assert_eq!(noted.fresh[0].0, bad_key);
+    assert_eq!(noted.fresh_quads, [bad_key.clone()]);
+    assert_eq!(noted.fresh_drawn, [bad_key]);
+}
+
+#[test]
+fn record_fits_holds_short_and_failed_bodies() {
+    let mut body = vec![2u8];
+    body.push(0);
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.push(1);
+    body.extend_from_slice(&9u64.to_le_bytes());
+    body.push(0);
+    let mut held: HashSet<String> = HashSet::new();
+    assert!(record_fits(&body, &held), "nothing held, nothing held back");
+    assert!(!record_fits(&body[..5], &held), "short body holds");
+    assert!(!record_fits(&[], &held), "empty body holds");
+    held.insert(format!("{:016x}", 9u64));
+    assert!(
+        !record_fits(&body, &held),
+        "a body naming a held shader holds"
+    );
+    held.remove(&format!("{:016x}", 9u64));
+    held.insert(format!("{:016x}", 7u64));
+    assert!(!record_fits(&body, &held), "either named shader holds it");
 }
 
 #[test]

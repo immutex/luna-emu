@@ -130,6 +130,6 @@ fn frame_reset_reclaim_synchronously_drops_retired_release_entries() {
     assert_eq!(crate::mips::drop_kept_for_reset(), 0);
 
     // Clean up the future sentinel entry so no other test sees it.
-    super::bury_inline(u64::MAX);
+    super::bury(u64::MAX, true);
     assert!(kept_future.load(Ordering::SeqCst));
 }

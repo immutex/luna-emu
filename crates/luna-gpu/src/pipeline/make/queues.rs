@@ -18,33 +18,36 @@ pub(super) fn heavy_compute_cap(workers: usize) -> usize {
     (workers / 3).max(2)
 }
 
-pub(super) struct HeavyComputeItem {
+/// A heap item sized by its payload: largest first, then earliest seq.
+pub(super) struct SizedItem<T> {
     pub(super) len: usize,
     pub(super) seq: u64,
-    pub(super) pending: Arc<Pending>,
+    pub(super) payload: T,
 }
 
-impl PartialEq for HeavyComputeItem {
+impl<T> PartialEq for SizedItem<T> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.seq == other.seq
     }
 }
 
-impl Eq for HeavyComputeItem {}
+impl<T> Eq for SizedItem<T> {}
 
-impl PartialOrd for HeavyComputeItem {
+impl<T> PartialOrd for SizedItem<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for HeavyComputeItem {
+impl<T> Ord for SizedItem<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.len
             .cmp(&other.len)
             .then_with(|| other.seq.cmp(&self.seq))
     }
 }
+
+pub(super) type HeavyComputeItem = SizedItem<Arc<Pending>>;
 
 pub(super) struct DeferredItem {
     pub(super) pending: Arc<Pending>,
@@ -64,6 +67,10 @@ pub(super) struct Popped {
 /// run to more than 64 in the world's load (a model of the queue over its
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 pub(super) const GRAPHICS_SCAN: usize = 256;
+
+/// Deferred pipelines one [`Queue::promote_ready_deferred`] pass moves
+/// at most, however many are ready.
+pub(super) const PROMOTE_PER_POP: usize = 64;
 
 pub(super) struct Queue {
     /// Heavy compute pipelines (`container.len() >= 16 KiB`), ordered LPT
@@ -87,6 +94,9 @@ pub(super) struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     pub(super) compiling: Vec<(usize, usize)>,
+    /// The keys of [`compiling`](Queue::compiling), as a set:
+    /// [`pop_graphics`](Queue::pop_graphics) tests membership in it.
+    pub(super) compiling_keys: BTreeSet<usize>,
 }
 
 impl Queue {
@@ -103,12 +113,83 @@ impl Queue {
             last_deferred_seq: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            compiling_keys: BTreeSet::new(),
         }
     }
 
     /// Worker `worker` made what it popped last (or leaves).
     pub(super) fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
+        let mut released = Vec::new();
+        self.compiling.retain(|&(w, key)| {
+            if w == worker {
+                released.push(key);
+                false
+            } else {
+                true
+            }
+        });
+        for key in released {
+            self.compiling_keys.remove(&key);
+        }
+    }
+
+    /// Puts `pending` in its lane: heavy compute to the heap, other
+    /// compute always to the back of its lane (`front` never fronts it),
+    /// resident/cold graphics to the front or back of theirs as `front`.
+    fn push_lane(
+        &mut self,
+        pending: Arc<Pending>,
+        heavy_compute: bool,
+        resident: bool,
+        front: bool,
+    ) {
+        if heavy_compute {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.heavy_compute.push(SizedItem {
+                len: pending.compute_size(),
+                seq,
+                payload: pending,
+            });
+        } else if pending.computes() {
+            self.normal_compute.push_back(pending);
+        } else if resident {
+            if front {
+                self.resident_queued.push_front(pending);
+            } else {
+                self.resident_queued.push_back(pending);
+            }
+        } else if front {
+            self.queued.push_front(pending);
+        } else {
+            self.queued.push_back(pending);
+        }
+    }
+
+    /// Marks `pending` being made by `worker` under the queue's lock,
+    /// counting it in flight where it is heavy compute. The `heavy` and
+    /// `resident` flags are the caller's: dynamic for a requested pop
+    /// (`is_heavy_compute`, a base), the snapshot a deferred item took
+    /// for the deferred fallback.
+    fn take_marked(
+        &mut self,
+        pending: Arc<Pending>,
+        worker: usize,
+        requested: bool,
+        heavy_compute: bool,
+        resident: bool,
+    ) -> Popped {
+        if heavy_compute {
+            self.heavy_in_flight += 1;
+        }
+        pending.queue_state.store(MAKING, Ordering::Relaxed);
+        pending.maker.store(worker_id(worker), Ordering::Release);
+        Popped {
+            pending,
+            requested,
+            heavy_compute,
+            resident,
+        }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -126,23 +207,9 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
-        } else if p.computes() {
-            let len = p.compute_size();
-            if len >= HEAVY_COMPUTE_MIN_BYTES {
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
-                self.heavy_compute.push(HeavyComputeItem {
-                    len,
-                    seq,
-                    pending: p.clone(),
-                });
-            } else {
-                self.normal_compute.push_back(p.clone());
-            }
-        } else if resident {
-            self.resident_queued.push_back(p.clone());
         } else {
-            self.queued.push_back(p.clone());
+            let heavy = p.computes() && p.compute_size() >= HEAVY_COMPUTE_MIN_BYTES;
+            self.push_lane(p.clone(), heavy, resident, false);
         }
         Some(prev == NOT_QUEUED)
     }
@@ -152,8 +219,7 @@ impl Queue {
         if self.deferred.is_empty() || cur_seq == self.last_deferred_seq {
             return;
         }
-        self.last_deferred_seq = cur_seq;
-        let count = self.deferred.len();
+        let count = self.deferred.len().min(PROMOTE_PER_POP);
         for _ in 0..count {
             let Some(item) = self.deferred.pop_front() else {
                 break;
@@ -165,21 +231,12 @@ impl Queue {
                 self.deferred.push_back(item);
                 continue;
             }
-            if item.heavy_compute {
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
-                self.heavy_compute.push(HeavyComputeItem {
-                    len: item.pending.compute_size(),
-                    seq,
-                    pending: item.pending,
-                });
-            } else if item.pending.computes() {
-                self.normal_compute.push_back(item.pending);
-            } else if item.resident {
-                self.resident_queued.push_front(item.pending);
-            } else {
-                self.queued.push_front(item.pending);
-            }
+            self.push_lane(item.pending, item.heavy_compute, item.resident, true);
+        }
+        // The sequence is spent only once nothing is left deferred:
+        // a still-translating remainder is reexamined on the next pop.
+        if self.deferred.is_empty() {
+            self.last_deferred_seq = cur_seq;
         }
     }
 
@@ -201,6 +258,7 @@ impl Queue {
         for key in popped.pending.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
+                self.compiling_keys.insert(key);
             }
         }
         Some(popped)
@@ -217,73 +275,33 @@ impl Queue {
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         {
+            // Dynamic flags: asked-for right now.
             let heavy = p.is_heavy_compute();
-            if heavy {
-                self.heavy_in_flight += 1;
-            }
             let resident = p.base.is_some();
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.maker.store(worker_id(worker), Ordering::Release);
-            return Some(Popped {
-                pending: p,
-                requested: true,
-                heavy_compute: heavy,
-                resident,
-            });
+            return Some(self.take_marked(p, worker, true, heavy, resident));
         }
         if !allow_background {
             return None;
         }
         if self.heavy_in_flight < heavy_cap {
             while let Some(item) = self.heavy_compute.pop() {
-                if item.pending.queue_state.load(Ordering::Relaxed) == QUEUED {
-                    self.heavy_in_flight += 1;
-                    item.pending.queue_state.store(MAKING, Ordering::Relaxed);
-                    item.pending
-                        .maker
-                        .store(worker_id(worker), Ordering::Release);
-                    return Some(Popped {
-                        pending: item.pending,
-                        requested: false,
-                        heavy_compute: true,
-                        resident: false,
-                    });
+                if item.payload.queue_state.load(Ordering::Relaxed) == QUEUED {
+                    return Some(self.take_marked(item.payload, worker, false, true, false));
                 }
             }
         }
         if let Some(p) = std::iter::from_fn(|| self.normal_compute.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.maker.store(worker_id(worker), Ordering::Release);
-            return Some(Popped {
-                pending: p,
-                requested: false,
-                heavy_compute: false,
-                resident: false,
-            });
+            return Some(self.take_marked(p, worker, false, false, false));
         }
         if let Some(p) = std::iter::from_fn(|| self.resident_queued.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.maker.store(worker_id(worker), Ordering::Release);
-            return Some(Popped {
-                pending: p,
-                requested: false,
-                heavy_compute: false,
-                resident: true,
-            });
+            return Some(self.take_marked(p, worker, false, false, true));
         }
         if let Some(p) = self.pop_graphics() {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.maker.store(worker_id(worker), Ordering::Release);
-            return Some(Popped {
-                pending: p,
-                requested: false,
-                heavy_compute: false,
-                resident: false,
-            });
+            return Some(self.take_marked(p, worker, false, false, false));
         }
         // Fallback: drain deferred items when all non-deferred lanes have no work.
         let count = self.deferred.len();
@@ -298,19 +316,10 @@ impl Queue {
                 self.deferred.push_back(item);
                 continue;
             }
-            if item.heavy_compute {
-                self.heavy_in_flight += 1;
-            }
-            item.pending.queue_state.store(MAKING, Ordering::Relaxed);
-            item.pending
-                .maker
-                .store(worker_id(worker), Ordering::Release);
-            return Some(Popped {
-                pending: item.pending,
-                requested: false,
-                heavy_compute: item.heavy_compute,
-                resident: item.resident,
-            });
+            // Snapshot flags: those the deferred item was queued with.
+            let heavy = item.heavy_compute;
+            let resident = item.resident;
+            return Some(self.take_marked(item.pending, worker, false, heavy, resident));
         }
         None
     }
@@ -334,8 +343,7 @@ impl Queue {
         {
             self.queued.pop_front();
         }
-        let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
+        let at = if self.compiling_keys.is_empty() {
             0
         } else {
             self.queued
@@ -343,9 +351,7 @@ impl Queue {
                 .take(GRAPHICS_SCAN)
                 .position(|p| {
                     p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p
-                            .stage_keys()
-                            .any(|k| compiling.iter().any(|&(_, c)| c == k))
+                        && !p.stage_keys().any(|k| self.compiling_keys.contains(&k))
                 })
                 .unwrap_or(0)
         };
@@ -383,33 +389,7 @@ impl Queue {
 pub(super) static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 pub(super) static AVAILABLE: Condvar = Condvar::new();
 
-pub(super) struct TranslationItem {
-    pub(super) len: usize,
-    pub(super) seq: u64,
-    pub(super) shader: Arc<Shader>,
-}
-
-impl PartialEq for TranslationItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.seq == other.seq
-    }
-}
-
-impl Eq for TranslationItem {}
-
-impl PartialOrd for TranslationItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TranslationItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.len
-            .cmp(&other.len)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
+pub(super) type TranslationItem = SizedItem<Arc<Shader>>;
 
 pub(super) struct TranslationQueue {
     pub(super) heap: BinaryHeap<TranslationItem>,
@@ -429,7 +409,11 @@ impl TranslationQueue {
             let len = shader.container.len();
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
-            self.heap.push(TranslationItem { len, seq, shader });
+            self.heap.push(SizedItem {
+                len,
+                seq,
+                payload: shader,
+            });
         }
     }
 }
@@ -485,7 +469,7 @@ pub(super) fn translation_workers() -> bool {
                             let mut q = TRANSLATION_QUEUE.lock_or_poison();
                             loop {
                                 if let Some(item) = q.heap.pop() {
-                                    break item.shader;
+                                    break item.payload;
                                 }
                                 q = TRANSLATION_AVAILABLE.wait(q).unwrap_or_else(|e| e.into_inner());
                             }

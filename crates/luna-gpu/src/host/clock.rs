@@ -454,6 +454,11 @@ pub(super) fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 /// chain's `Present` took, and how long after that call the present's own
 /// flight landed (the card had copied the frame to the back buffer). For
 /// the question of how far the title's frames run ahead of the picture.
+/// Presents tracked in flight at most: past it the oldest are let go
+/// (their landings then go uncounted) rather than growing without bound
+/// while landings lag.
+pub(super) const PRESENTS_AHEAD_CAP: usize = 1024;
+
 #[derive(Default)]
 pub(super) struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
@@ -484,6 +489,9 @@ pub(super) fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
+    while p.flying.len() >= PRESENTS_AHEAD_CAP {
+        p.flying.pop_front();
+    }
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
@@ -527,6 +535,7 @@ pub(super) fn presents_ahead_line() {
         p.land.0,
     );
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
+    p.flying.reuse();
 }
 
 /// Whether the clock's thread for each host queue watches it
