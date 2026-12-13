@@ -33,6 +33,11 @@ fn root_changes_and_list_reset_invalidate_cached_words() {
 
     // Reset and reuse the same list, signatures and values.
     state.reset(std::ptr::null());
+    // Clear alone (no root rebind/`Sent::begin`) must invalidate both bind
+    // points: kinds are zeroed, so no stale span survives the recycle.
+    assert!(state.sent.had.iter().flatten().all(|h| h.kind == 0));
+    assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
+    assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
     state.bind_root_if_changed(false, 2, || {});
     state.bind_root_if_changed(true, 1, || {});
     assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);

@@ -203,6 +203,7 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
+        let host_ptr = std::ptr::from_ref(host) as usize;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
         self.heap_tables[0] = asked;
@@ -211,9 +212,17 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
+        // One key per (list, heap), as textures have: no title resource is
+        // there. The high bits keep it clear of real pointer keys.
+        // Limitation: the frame claim (`CLAIMED`/`DESCRIPTORS_DONE`) is
+        // process-global — one stamp per frame for every heap. A second
+        // heap first swept mid-frame loses the claim and returns after
+        // `mark_heap_stamp`: it executes once the winner's descriptors are
+        // done, but the winner swept only its own heap; this heap's views
+        // mirror on a later frame's pass. Per-heap `first_use` fixes sweep
+        // eligibility per list, not the shared claim.
         const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        if !list.first_use(ONCE ^ host_ptr) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -273,7 +282,6 @@ impl State {
         befores.clear();
         results.clear();
         spans.clear();
-        let host_ptr = std::ptr::from_ref(host) as usize;
         let mut kept = HEAP_PICKS.lock_or_poison();
         let picks = kept
             .get_or_insert_with(Default::default)
@@ -857,6 +865,7 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            self.dropped_here += 1;
             return;
         }
         if !self.bind(list, &p, true) {

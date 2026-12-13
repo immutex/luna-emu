@@ -307,6 +307,23 @@ fn declared_rt_without_real_slot_is_unbound() {
         ),
         "unknown second target may be unbound"
     );
+    // The placeholder shape for a target whose handle named no recorded
+    // view: bound (format 0) but not real, so a declared draw drops.
+    assert!(
+        rt_unbound(two, 2, real0, [28, 0, 0, 0, 0, 0, 0, 0]),
+        "placeholder second slot is unbound"
+    );
+}
+
+#[test]
+fn heap_table_hit_matches_only_the_asked_list_and_heaps() {
+    use super::state_bind::heap_table_hit;
+    let entry = (7, [0x1000, 0x2000], 0xA000);
+    assert_eq!(heap_table_hit(&entry, 7, [0x1000, 0x2000]), Some(0xA000));
+    assert_eq!(heap_table_hit(&entry, 8, [0x1000, 0x2000]), None);
+    assert_eq!(heap_table_hit(&entry, 7, [0x1000, 0x3000]), None);
+    let zero = (7, [0x1000, 0x2000], 0);
+    assert_eq!(heap_table_hit(&zero, 7, [0x1000, 0x2000]), None);
 }
 
 /// The depth analogue: a pipeline declaring a depth format drawing

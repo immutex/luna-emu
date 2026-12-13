@@ -1,7 +1,25 @@
 use super::*;
 
-/// A root SRV's dynamic slot in a list, and the host copy it shows.
-pub(super) type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+/// A root SRV's dynamic slot in a list, the host copy it shows (none: a
+/// null UAV was written), and the stage sequence at that writing: a
+/// sticky-none slot retries its find once the sequence moves, so a copy
+/// appearing later in the same list is picked up instead of staying null.
+pub(super) struct RootSlot {
+    pub(super) index: u32,
+    pub(super) shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    pub(super) seq: u64,
+}
+
+/// Whether a cached none slot should be recreated: it showed nothing, the
+/// stage sequence moved since, and the retry find now has a copy.
+pub(super) fn root_uav_retry(
+    cached_present: bool,
+    seq_now: u64,
+    slot_seq: u64,
+    found_present: bool,
+) -> bool {
+    !cached_present && seq_now != slot_seq && found_present
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -179,7 +197,7 @@ pub(super) fn resolve_stale_taken_skip(
 
 #[cfg(test)]
 mod stale_taken_slot_tests {
-    use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
+    use super::{resolve_stale_taken_skip, root_uav_retry, should_skip_stale_taken_slot};
     use std::collections::HashSet;
 
     #[test]
@@ -190,6 +208,14 @@ mod stale_taken_slot_tests {
             || true,
             || false
         ));
+    }
+
+    #[test]
+    fn root_uav_retry_only_for_none_slot_after_seq_move_with_a_find() {
+        assert!(!root_uav_retry(true, 2, 1, true));
+        assert!(!root_uav_retry(false, 1, 1, true));
+        assert!(root_uav_retry(false, 2, 1, true));
+        assert!(!root_uav_retry(false, 2, 1, false));
     }
 
     #[test]

@@ -67,7 +67,7 @@ impl State {
             kept_list_id,
             kept_psos,
             host_roots,
-            sent: _,
+            sent,
             host_heaps,
             heap_tables,
             dynamic,
@@ -168,7 +168,11 @@ impl State {
         kept_psos.reuse();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, [0; 2], 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 3];
+        // Kinds only: word buffers keep their capacity, but kind 0 makes
+        // them unread, so a recycled state shows no stale spans before its
+        // first bind re-sets the root signature (`Sent::begin`).
+        sent.had.iter_mut().flatten().for_each(|h| h.kind = 0);
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -196,7 +200,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
-        direct.list = (0, 0);
+        direct.list = (0, 0, 0, 0);
         direct.at.clear();
         *input_vertex = None;
         *input_index = None;
@@ -505,7 +509,7 @@ impl State {
         }
         // Discriminator poll: removal flipping across the resolution loop
         // above (the lazy host-heap make) names it, vs `SetDescriptorHeaps`.
-        if self.removed_at("heaps-make", list) {
+        if self.removed_at(RemovedStage::HeapsMake, list) {
             return false;
         }
         if whole {
@@ -707,13 +711,14 @@ impl State {
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
+            let record = crate::descriptor::rtv_record(h);
+            if record.is_none() {
+                once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
-                ),
+                );
             }
+            self.target_views.push(record);
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
         if self
@@ -736,7 +741,7 @@ impl State {
             self.bound_dsv_format = 0;
             return;
         };
-        if self.removed_at("targets-set", list) {
+        if self.removed_at(RemovedStage::TargetsSet, list) {
             self.bound_rtvs = 0;
             self.bound_real = [false; 8];
             self.bound_formats = [0; 8];
@@ -758,28 +763,33 @@ impl State {
             if rtvs.len() >= 8 {
                 break;
             }
+            let slot = rtvs.len() as u32;
+            let Some(record) = record else {
+                // No recorded view for this handle: bind a null placeholder
+                // in its slot, so later targets stay in their slots.
+                let (handle, real, format) = host.rtv(slot, None, None);
+                debug_assert!(!real);
+                bound_formats[rtvs.len()] = format;
+                rtvs.push(handle);
+                continue;
+            };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
-                // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
-                let null = record
-                    .desc()
-                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    let (handle, _real, _) = host.rtv(rtvs.len() as u32, None, Some(&desc));
-                    bound_formats[rtvs.len()] = desc.Format.0 as u32;
-                    rtvs.push(handle);
-                }
+                // targets. Without a description the placeholder is untyped
+                // (format 0), which `prepare_for` drops draws against.
+                let desc = record.desc();
+                let (handle, _real, format) = host.rtv(slot, None, desc.as_ref());
+                bound_formats[rtvs.len()] = format;
+                rtvs.push(handle);
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             let desc = record.desc();
-            let (handle, real, format) = host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref());
+            let (handle, real, format) = host.rtv(slot, Some(texture), desc.as_ref());
             bound_real[rtvs.len()] = real;
             bound_formats[rtvs.len()] = format;
             rtvs.push(handle);

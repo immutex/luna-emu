@@ -32,6 +32,34 @@ pub(super) fn dsv_unbound(declared: u32, bound_real: bool, bound_format: u32) ->
                 && bound_format != crate::resource::target_format(declared)))
 }
 
+/// Whether a `heap_tables` entry answers this `(list, heaps)` ask with a
+/// nonzero GPU address.
+pub(super) fn heap_table_hit(
+    entry: &(u64, [usize; 2], u64),
+    id: u64,
+    heaps: [usize; 2],
+) -> Option<u64> {
+    (entry.0 == id && entry.1 == heaps && entry.2 != 0).then_some(entry.2)
+}
+
+/// The bind stages that poll for device removal ([`State::removed_at`]).
+#[derive(Clone, Copy)]
+pub(super) enum RemovedStage {
+    BindEntry = 0,
+    HeapsMake = 1,
+    TargetsSet = 2,
+}
+
+impl RemovedStage {
+    fn name(self) -> &'static str {
+        match self {
+            RemovedStage::BindEntry => "bind-entry",
+            RemovedStage::HeapsMake => "heaps-make",
+            RemovedStage::TargetsSet => "targets-set",
+        }
+    }
+}
+
 impl State {
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
@@ -548,31 +576,20 @@ impl State {
     /// Whether the device is already gone, said once at `stage` with the
     /// trail and the debug queue drained: the poll that localises a
     /// removal discovered at bind time to the stage recording then.
-    pub(super) fn removed_at(&self, stage: &'static str, list: &HostList) -> bool {
+
+    pub(super) fn removed_at(&self, stage: RemovedStage, list: &HostList) -> bool {
         let Some(why) = crate::descriptor::host::device_removed() else {
             return false;
         };
-        // Latched per stage (by hash): one stage's first victim must not
-        // silence the culprit stage's own poll on another thread.
-        static SAID: [std::sync::atomic::AtomicBool; 16] =
-            [const { std::sync::atomic::AtomicBool::new(false) }; 16];
-        // One slot per known stage, no hash collisions: a victim stage's
-        // poll must never silence the culprit stage's discriminator.
-        let slot = match stage {
-            "bind-entry" => 0,
-            "heaps-make" => 1,
-            "heaps" => 2,
-            "pipeline" => 3,
-            "tables" => 4,
-            "targets-set" => 5,
-            "after-draw" => 6,
-            "after-dispatch" => 7,
-            _ => 8,
-        };
+        // Latched per stage: one stage's first victim must not silence the
+        // culprit stage's own poll on another thread.
+        static SAID: [std::sync::atomic::AtomicBool; 3] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        let slot = stage as usize;
         if !SAID[slot].swap(true, Ordering::Relaxed) {
             tracing::error!(
                 why,
-                stage,
+                stage = stage.name(),
                 list = list.id(),
                 "draw bind: device already removed"
             );
@@ -595,7 +612,7 @@ impl State {
         let _zone = luna_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Discriminator poll at entry: removal already visible here names
         // the previous draw/dispatch (or another thread), not this bind.
-        if self.removed_at("bind-entry", list) {
+        if self.removed_at(RemovedStage::BindEntry, list) {
             return false;
         }
         // The pass that gave a depth plane what shaders wrote to its twin
@@ -1031,51 +1048,81 @@ impl State {
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
         // The hit path re-looks-up its cached shadow for `ready` below
         // (scoped borrow) instead of cloning its Arc per bind.
-        let hit = self.root_uav_slots.get(&key).map(|(index, _)| *index);
+        let hit = self.root_uav_slots.get(&key).map(|s| s.index);
+        // A slot that found no copy stays null until the stage sequence
+        // moves; then one retry find may recreate it (cached-present slots
+        // are never recreated: their cast/tails were recorded that way).
+        let seq_now = crate::descriptor::stage::seq();
+        let stale_none = address.is_some()
+            && self
+                .root_uav_slots
+                .get(&key)
+                .is_some_and(|s| s.shadow.is_none() && s.seq != seq_now);
         let (index, shadow) = match hit {
-            Some(index) => (index, None),
-            None => {
+            Some(index) if !stale_none => (index, None),
+            _ => {
+                let seq_before = seq_now;
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
-                #[cfg(feature = "diagnostics")]
-                crate::descriptor::host::drawstat::add(
-                    crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS,
-                    1,
-                );
-                self.dynamic.push((key.0, index, 1));
-                if let Some((a, s)) = &shadow {
-                    let offset = s.gpu_offset(*a);
-                    // Raw views start on 16 bytes: from the 16 bytes
-                    // below, and the shader adds the rest to its offsets
-                    // (`luna_shader::emit::USER_VIEW_BIAS`).
-                    let bias = offset & 15;
-                    let len = s.left(*a);
-                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
-                }
-                if shadow.is_none() {
-                    host.null_raw_uav_at(index);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(a) = address {
-                        use crate::descriptor::host::buffer_null as w;
-                        crate::nullviews::path(crate::nullviews::PATH_ROOT);
-                        crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() {
-                            w::NOT_WRITABLE
-                        } else {
-                            w::NO_COPY
-                        });
+                if let Some(index) = hit
+                    && !root_uav_retry(false, seq_now, seq_before, shadow.is_some())
+                {
+                    // Still no copy: remember this sequence on the cached
+                    // slot so the retry does not run again until it moves.
+                    if let Some(slot) = self.root_uav_slots.get_mut(&key) {
+                        slot.seq = seq_before;
                     }
+                    (index, None)
+                } else {
+                    let Some(index) = host.dynamic(1) else {
+                        return false;
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::host::drawstat::add(
+                        crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS,
+                        1,
+                    );
+                    self.dynamic.push((key.0, index, 1));
+                    if let Some((a, s)) = &shadow {
+                        let offset = s.gpu_offset(*a);
+                        // Raw views start on 16 bytes: from the 16 bytes
+                        // below, and the shader adds the rest to its offsets
+                        // (`luna_shader::emit::USER_VIEW_BIAS`).
+                        let bias = offset & 15;
+                        let len = s.left(*a);
+                        host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
+                    }
+                    if shadow.is_none() {
+                        host.null_raw_uav_at(index);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(a) = address {
+                            use crate::descriptor::host::buffer_null as w;
+                            crate::nullviews::path(crate::nullviews::PATH_ROOT);
+                            crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() {
+                                w::NOT_WRITABLE
+                            } else {
+                                w::NO_COPY
+                            });
+                        }
+                    }
+                    self.root_uav_slots.insert(
+                        key,
+                        RootSlot {
+                            index,
+                            shadow: shadow.as_ref().map(|(_, s)| s.clone()),
+                            seq: seq_before,
+                        },
+                    );
+                    (index, shadow)
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
             }
         };
         if let Some((a, s)) = shadow.as_ref().map(|(a, s)| (*a, s)) {
             ready(a, s);
         } else if let Some(a) = address
-            && let Some((_, Some(s))) = self.root_uav_slots.get(&key)
+            && let Some(s) = self
+                .root_uav_slots
+                .get(&key)
+                .and_then(|s| s.shadow.as_ref())
         {
             ready(a, s);
         }
@@ -1133,7 +1180,11 @@ impl State {
             return None;
         }
         let key = (address, size, d.end);
-        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
+        // Captured before resolution: a heap swap or copy during the find
+        // moves the epoch after capture, so `get` clears and `put` drops.
+        let rk = list.refresh_key();
+        let epoch = (rk.0, rk.1, crate::descriptor::stage::seq(), self.heaps[0]);
+        if let Some(gpu) = self.direct.get(epoch, key) {
             return gpu;
         }
         let at = table_constants(list, host, &mut self.memo, address, size);
@@ -1145,7 +1196,7 @@ impl State {
             once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
         }
         if keep {
-            self.direct.put(key, gpu);
+            self.direct.put(epoch, key, gpu);
         }
         gpu
     }
@@ -1304,11 +1355,8 @@ impl State {
     /// by `list`.
     pub(super) fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
         let id = list.id();
-        if self.heap_tables[1].0 == id
-            && self.heap_tables[1].1 == self.heaps
-            && self.heap_tables[1].2 != 0
-        {
-            return Some(self.heap_tables[1].2);
+        if let Some(gpu) = heap_table_hit(&self.heap_tables[1], id, self.heaps) {
+            return Some(gpu);
         }
         let heap = self
             .heaps
@@ -1318,11 +1366,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (id, self.heaps, gpu);
-        if self.heap_tables[1] == asked {
-            return Some(gpu);
-        }
-        self.heap_tables[1] = asked;
+        debug_assert!(
+            self.heap_tables[1].1 != self.heaps || self.heap_tables[1].2 == gpu,
+            "view heap shifts table moved for the same heaps"
+        );
+        self.heap_tables[1] = (id, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -1335,9 +1383,12 @@ impl State {
     /// For a shader that reads buffer descriptors' address dwords
     /// (`luna_shader::emit::SLOT_VIEW_ADDR`): the GPU address of the
     /// bound view heap's table of view title addresses by host slot,
-    /// held by `list`. Resolved per bind (such shaders are rare);
-    /// [`Self::view_shifts`] caches its answer for the common case.
+    /// held by `list`. Cached like [`Self::view_shifts`].
     pub(super) fn view_addrs(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if let Some(gpu) = heap_table_hit(&self.heap_tables[2], id, self.heaps) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -1346,6 +1397,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.view_addrs_gpu()?;
+        debug_assert!(
+            self.heap_tables[2].1 != self.heaps || self.heap_tables[2].2 == gpu,
+            "view heap addrs table moved for the same heaps"
+        );
+        self.heap_tables[2] = (id, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.view_addrs_buffer()
             && list.first_use(buffer.as_raw() as usize)

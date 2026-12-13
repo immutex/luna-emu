@@ -426,8 +426,10 @@ pub(crate) struct State {
     /// The views those handles named when the title set the targets: what
     /// the host list is given when the targets are set on it again
     /// ([`State::set_again`]), whatever the title wrote into the
-    /// descriptors since.
-    target_views: Vec<crate::descriptor::RtvRecord>,
+    /// descriptors since. `None`: the handle named no recorded view; the
+    /// slot is kept (a null placeholder is bound there) so later targets
+    /// stay in their slots.
+    target_views: Vec<Option<crate::descriptor::RtvRecord>>,
     /// Slots actually bound by the last [`State::targets_viewed`] (typed
     /// null views included), per slot whether the bound view is real (a
     /// texture, not a typed null) and its format: a draw whose pipeline
@@ -503,8 +505,9 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
-    heap_tables: [(u64, [usize; 2], u64); 2],
+    /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]), `view_shifts`
+    /// ([1]) and `view_addrs` ([2]).
+    heap_tables: [(u64, [usize; 2], u64); 3],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -782,7 +785,7 @@ mod tail;
 #[cfg(test)]
 use picks::WATCH_LARGE;
 pub(crate) use picks::{HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES, HEAP_PASS_VIEWS, HEAP_PASS_WHY};
-use picks::{HEAP_PICKS, Picked, RootSlot, forget_heap_at, joined};
+use picks::{HEAP_PICKS, Picked, RootSlot, forget_heap_at, joined, root_uav_retry};
 #[cfg(feature = "diagnostics")]
 pub(crate) use picks::{HEAP_SWEEP_FOUND, HEAP_VIEWS_ELSEWHERE, input_report};
 #[cfg(feature = "diagnostics")]
@@ -795,6 +798,7 @@ use roots::{
     Arg, DirectMemo, Sent, constants_in_place, direct_bytes, refresh_root_srv, root_at,
     root_srv_at, root_view, view_bias,
 };
+use state_bind::RemovedStage;
 pub(crate) use state_heap::{order_compute_output, wait_heap_stamp};
 #[cfg(feature = "diagnostics")]
 use tail::split_report;
@@ -2081,9 +2085,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            self.dropped_here += 1;
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            self.dropped_here += 1;
             return false;
         }
         const DRAW: u32 = 0;
@@ -2101,6 +2107,7 @@ impl State {
         let Some(p) = self.cached_host_pipeline() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            self.dropped_here += 1;
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -2131,11 +2138,13 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            self.dropped_here += 1;
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
+            self.dropped_here += 1;
             return false;
         };
         // Diagnostic (sampled): an indirect record asking for an absurd
@@ -2166,18 +2175,15 @@ impl State {
                     };
                     let asked = asked_of(&w);
                     let mut copy_words = [0u8; 16];
-                    let copy = crate::shadow::find(arguments, 16).map(|s| {
-                        let ok = s.peek(arguments, &mut copy_words);
-                        (
-                            ok,
-                            s.window(),
-                            s.owned(),
-                            s.fed(),
-                            s.uploaded(),
-                            s.taken(),
-                            s.span(),
-                        )
-                    });
+                    let copy = Some((
+                        args.peek(arguments, &mut copy_words),
+                        args.window(),
+                        args.owned(),
+                        args.fed(),
+                        args.uploaded(),
+                        args.taken(),
+                        args.span(),
+                    ));
                     let cw: [u32; 4] = std::array::from_fn(|i| {
                         u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
                     });
@@ -2215,6 +2221,7 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
+                    self.dropped_here += 1;
                     return false;
                 }
             },
@@ -2225,6 +2232,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
+            self.dropped_here += 1;
             return false;
         };
         let offset = args.offset(arguments);
@@ -2263,6 +2271,7 @@ impl State {
         let fallback_signature = if parts.is_some() && split_signature.is_none() {
             let Some(signature) = host_signature(DISPATCH, 12) else {
                 why("no host split dispatch signature");
+                self.dropped_here += 1;
                 return false;
             };
             Some(signature)
@@ -2294,6 +2303,7 @@ impl State {
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                self.dropped_here += 1;
                 return false;
             };
             #[cfg(feature = "diagnostics")]
@@ -2327,6 +2337,7 @@ impl State {
         };
         if !ran {
             why("prepare failed");
+            self.dropped_here += 1;
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -2428,9 +2439,9 @@ impl State {
             }),
         );
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.dispatched_here += 1;
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.drawn_here += 1;
         }
         true
     }

@@ -12,6 +12,12 @@ impl super::State {
         if self.depth != 0 {
             return;
         }
+        // One *bound* target, not one real one: with a placeholder second
+        // target the draw is dropped by `rt_unbound`, so nothing may be
+        // copied for it here.
+        if self.bound_rtvs != 1 {
+            return;
+        }
         let &[target] = self.targets.as_slice() else {
             return;
         };

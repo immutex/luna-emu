@@ -358,28 +358,34 @@ pub(super) fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
 
 /// Where a host list's root SRVs of table constant views read
 /// ([`State::direct_constants`]), by (address, size, end): resolved once per
-/// list refresh epoch (`HostList::refresh_key`, as `Seen` is); emptied at
-/// another list, the list's reset (its fresh id) or its refreshes emptied (a
-/// title copy, deferred work). A copy on the card is never kept
-/// ([`Constants::Copied`]).
+/// epoch (list id, refresh epoch, stage sequence, first title view heap);
+/// emptied when any component moves (another list, its reset/refreshes, a
+/// title copy changing what the stage find answers, or a heap swap). A copy
+/// on the card is never kept ([`Constants::Copied`]).
+pub(super) type DirectEpoch = (u64, u64, u64, usize);
+
 #[derive(Default)]
 pub(super) struct DirectMemo {
-    pub(super) list: (u64, u64),
+    pub(super) list: DirectEpoch,
     pub(super) at: crate::host::FastMap<(u64, u32, u32), Option<u64>>,
 }
 
 impl DirectMemo {
-    /// What `list` (its refresh key) resolved `key` to, if it did.
-    pub(super) fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
-        if self.list != list {
-            self.list = list;
+    /// What `epoch` resolved `key` to, if it did.
+    pub(super) fn get(&mut self, epoch: DirectEpoch, key: (u64, u32, u32)) -> Option<Option<u64>> {
+        if self.list != epoch {
+            self.list = epoch;
             self.at.clear();
         }
         self.at.get(&key).copied()
     }
 
-    pub(super) fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>) {
-        self.at.insert(key, gpu);
+    /// Records `gpu` for `key` only if `epoch` is still current: a resolution
+    /// begun before a heap/copy change must not poison the newer epoch.
+    pub(super) fn put(&mut self, epoch: DirectEpoch, key: (u64, u32, u32), gpu: Option<u64>) {
+        if self.list == epoch {
+            self.at.insert(key, gpu);
+        }
     }
 }
 
@@ -429,17 +435,27 @@ pub(super) fn direct_constants_read_a_buffer_view_at_a_constant_entry_raw() {
 pub(super) fn direct_constants_resolve_once_per_host_list() {
     let mut memo = DirectMemo::default();
     let key = (0x2000, 512, 48);
-    assert_eq!(memo.get((7, 0), key), None);
-    memo.put(key, Some(0xA000));
-    assert_eq!(memo.get((7, 0), key), Some(Some(0xA000)));
-    assert_eq!(memo.get((7, 0), (0x2000, 512, 64)), None);
-    memo.put((0x3000, 16, 16), None);
-    assert_eq!(memo.get((7, 0), (0x3000, 16, 16)), Some(None));
-    assert_eq!(memo.get((8, 0), key), None);
-    assert_eq!(memo.get((7, 0), key), None);
+    let epoch = (7, 0, 0, 0);
+    assert_eq!(memo.get(epoch, key), None);
+    memo.put(epoch, key, Some(0xA000));
+    assert_eq!(memo.get(epoch, key), Some(Some(0xA000)));
+    assert_eq!(memo.get(epoch, (0x2000, 512, 64)), None);
+    memo.put(epoch, (0x3000, 16, 16), None);
+    assert_eq!(memo.get(epoch, (0x3000, 16, 16)), Some(None));
+    assert_eq!(memo.get((8, 0, 0, 0), key), None);
+    assert_eq!(memo.get(epoch, key), None);
     // The same list at a new refresh epoch resolves again.
-    memo.put(key, Some(0xA000));
-    assert_eq!(memo.get((7, 1), key), None);
-    memo.put(key, Some(0xB000));
-    assert_eq!(memo.get((7, 1), key), Some(Some(0xB000)));
+    memo.put(epoch, key, Some(0xA000));
+    assert_eq!(memo.get((7, 1, 0, 0), key), None);
+    memo.put((7, 1, 0, 0), key, Some(0xB000));
+    assert_eq!(memo.get((7, 1, 0, 0), key), Some(Some(0xB000)));
+    // A stage-sequence or heap change also clears.
+    assert_eq!(memo.get((7, 1, 1, 0), key), None);
+    memo.put((7, 1, 1, 0), key, Some(0xC000));
+    assert_eq!(memo.get((7, 1, 1, 9), key), None);
+    // A put begun under an old epoch is dropped, never poisons the new one.
+    memo.put((7, 1, 1, 0), key, Some(0xD000));
+    assert_eq!(memo.get((7, 1, 1, 9), key), None);
+    memo.put((7, 1, 1, 9), key, Some(0xD000));
+    assert_eq!(memo.get((7, 1, 1, 9), key), Some(Some(0xD000)));
 }
