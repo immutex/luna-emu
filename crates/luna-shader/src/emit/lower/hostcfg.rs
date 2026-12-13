@@ -173,11 +173,15 @@ pub fn ps_keep_waterfall_enabled() -> bool {
     if let Some(v) = TEST_PS_KEEP_WATERFALL.get() {
         return v;
     }
+    // The env override is parsed once (like the sibling flags): this is
+    // read per heap handle. The device-startup default stays live.
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let override_val = OVERRIDE.get_or_init(|| {
+        crate::env_var_os("PS_KEEP_WATERFALL").and_then(|v| v.to_str().map(str::to_owned))
+    });
     ps_keep_waterfall_for(
         PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
-        crate::env_var_os("PS_KEEP_WATERFALL")
-            .and_then(|v| v.to_str().map(str::to_owned))
-            .as_deref(),
+        override_val.as_deref(),
     )
 }
 

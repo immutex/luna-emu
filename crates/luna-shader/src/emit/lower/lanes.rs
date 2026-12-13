@@ -273,7 +273,13 @@ impl<'a> Lower<'a> {
                 .sections
                 .get(&b)
                 .is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
-            if q.name() != "v_readlane_b32" || in_section {
+            // A DPP read picks its lane by the modifier, which the
+            // collection's raw operands (src0 taken away above) skip:
+            // leave it to the unbatched path, as for readfirstlane.
+            if q.name() != "v_readlane_b32"
+                || in_section
+                || matches!(&q.fields, Fields::Valu(v) if v.dpp.is_some())
+            {
                 continue;
             }
             // (a value written between here and the read does not stand yet)

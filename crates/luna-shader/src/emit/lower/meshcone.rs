@@ -1121,6 +1121,16 @@ impl<'a> MeshConeBuilder<'a> {
                 if self.bad.contains_key(&lv) {
                     return None;
                 }
+                // A DPP compare cannot be answered by `atom()` either
+                // (the `lane_fail` it records): refuse the cone here so
+                // the static prologue fallback runs instead of a fatal.
+                if let Some((_, _, inst)) = self.def_inst(lv)
+                    && let Fields::Valu(valu) = &inst.fields
+                    && inst.name().starts_with("v_cmp_")
+                    && valu.dpp.is_some()
+                {
+                    return None;
+                }
                 let mut expanded = None;
                 if depth < MAX_MESH_CONE_DEPTH
                     && self.ops < MAX_MESH_CONE_OPS
@@ -1175,7 +1185,10 @@ impl<'a> MeshConeBuilder<'a> {
                 }
                 self.push_bool(MeshBoolNode::AtomLeaf(atom))
             }
-            Atom::Constant(_) => self.push_bool(MeshBoolNode::AtomLeaf(atom)),
+            // `atom()` cannot answer a constant lane mask without
+            // console lanes (mesh has none): refuse the cone instead of
+            // failing the whole shader at emit.
+            Atom::Constant(_) => return None,
             Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) => return None,
         };
         self.atom_memo.insert(atom, id);
@@ -1568,7 +1581,7 @@ pub(super) fn find_mesh_alloc(
     let bool_available = |b: Bool| -> bool {
         st.bools.support(b).iter().all(|atom| match *atom {
             Atom::Uniform(v) | Atom::Lane(v) | Atom::Phi(v) => val_available(v),
-            Atom::Constant(_) => true,
+            Atom::Constant(_) => false,
             Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) => false,
         })
     };

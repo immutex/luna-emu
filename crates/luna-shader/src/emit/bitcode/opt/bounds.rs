@@ -416,7 +416,12 @@ impl Module {
                     self.known_u32_max_inner(*x, next, visiting).min(type_max) >> (s as u32)
                 }
                 Some(_) => type_max,
-                None => self.known_u32_max_inner(*x, next, visiting),
+                // Shift by ≥ width is poison unless the shift provably
+                // stays below it (masked dynamic shifts prove ≤31/63).
+                None if self.known_u32_max_inner(*y, next, visiting) < bits => {
+                    self.known_u32_max_inner(*x, next, visiting)
+                }
+                None => type_max,
             },
             Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
                 Some((_, s)) if s < u64::from(bits) => {

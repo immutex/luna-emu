@@ -557,6 +557,11 @@ pub(crate) enum Effect {
 pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
+        // Wave/quad ops read other lanes whatever they are declared:
+        // never Pure (first declaration of a name wins in `function()`).
+        Some(Attr::ReadNone) if name.starts_with("wave") || name.starts_with("quad") => {
+            Effect::Lanes
+        }
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)

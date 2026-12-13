@@ -5853,7 +5853,9 @@ mod fold_tests {
         assert_eq!(k.m.known_u32_max(v_umin, 8), 4);
         // Critical soundness check: max(a)=4, max(b)=4 -> a|b can be 3|4 = 7, NOT 4!
         assert_eq!(k.m.known_u32_max(v_or44, 8), 7);
-        assert_eq!(k.m.known_u32_max(v_lshr_dyn, 8), 127);
+        // Unmasked dynamic shift: the shift operand (x) is unbounded, so
+        // no bound below the type max is provable (poison otherwise).
+        assert_eq!(k.m.known_u32_max(v_lshr_dyn, 8), u32::MAX);
         assert_eq!(k.m.known_u32_max(v_mul_ok, 8), 1023 * 4);
         assert_eq!(k.m.known_u32_max(v_mul_ovf, 8), u32::MAX);
         assert_eq!(k.m.known_u32_max(v_urem, 8), 4);
