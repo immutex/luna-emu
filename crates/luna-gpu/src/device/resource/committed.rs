@@ -401,7 +401,10 @@ pub(crate) extern "system" fn create_at_address(
                 object,
                 address as usize,
                 (address + desc.width) as usize,
-                crate::poolheap::buffer_desc(size),
+                crate::poolheap::buffer_desc(
+                    size,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ),
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
