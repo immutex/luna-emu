@@ -97,11 +97,10 @@ mod imp {
             return;
         }
         let ptr = lparam as *const u16;
-        let mut len = 0usize;
         unsafe {
-            while len < 64 && *ptr.add(len) != 0 {
-                len += 1;
-            }
+            // Capped at 64 as before: a truncated (unterminated) name
+            // simply does not match.
+            let len = crate::wide_len_upto(ptr, 64).unwrap_or(64);
             let slice = std::slice::from_raw_parts(ptr, len);
             if slice.iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
                 apply(hwnd);

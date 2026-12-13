@@ -153,7 +153,7 @@ mod device_type {
 
     use luna_gpu::console::{self, Console};
 
-    use crate::modules::files::host;
+    use crate::modules::files::host_opt;
     use crate::{HleModule, hle_export};
 
     type Key = *mut c_void;
@@ -165,6 +165,15 @@ mod device_type {
     const INVALID_PARAMETER: u32 = 87;
     const MORE_DATA: u32 = 234;
     const DWORD: u32 = 4;
+    /// `ERROR_PROC_NOT_FOUND` (127): what a missing host registry
+    /// function answers, in the error code and the last error.
+    const PROC_NOT_FOUND: u32 = 127;
+
+    fn proc_not_found() -> u32 {
+        // SAFETY: no pointers.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(PROC_NOT_FOUND) };
+        PROC_NOT_FOUND
+    }
 
     /// Stands for the key; never a host handle value.
     static OEM: u8 = 0;
@@ -184,9 +193,13 @@ mod device_type {
         if text.is_null() {
             return false;
         }
-        // SAFETY: the title passes a NUL-terminated string.
+        // SAFETY: the title passes a NUL-terminated string; reading
+        // stops at `expected.len() + 1` (a longer string cannot match,
+        // and is not read past the cap).
         let text = unsafe {
-            let len = crate::wide_len(text);
+            let Some(len) = crate::wide_len_upto(text, expected.len() + 1) else {
+                return false;
+            };
             String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
         };
         text.eq_ignore_ascii_case(expected)
@@ -209,10 +222,9 @@ mod device_type {
     // Our titles import only these registry functions (and `RegOpenKeyExW`
     // below), so no other call can reach the host with our key.
     pub extern "system" fn RegOpenKeyW(root: Key, sub: *const u16, out: *mut Key) -> u32 {
-        open(root, sub, out).unwrap_or_else(|| {
-            host!("advapi32.dll", "RegOpenKeyW": extern "system" fn(Key, *const u16, *mut Key) -> u32)(
-                root, sub, out,
-            )
+        open(root, sub, out).unwrap_or_else(|| match host_opt!("advapi32.dll", "RegOpenKeyW": extern "system" fn(Key, *const u16, *mut Key) -> u32) {
+            Some(open_key) => open_key(root, sub, out),
+            None => proc_not_found(),
         })
     }
 
@@ -223,10 +235,11 @@ mod device_type {
         access: u32,
         out: *mut Key,
     ) -> u32 {
-        open(root, sub, out).unwrap_or_else(|| {
-            host!("advapi32.dll", "RegOpenKeyExW": extern "system" fn(
-                Key, *const u16, u32, u32, *mut Key,
-            ) -> u32)(root, sub, options, access, out)
+        open(root, sub, out).unwrap_or_else(|| match host_opt!("advapi32.dll", "RegOpenKeyExW": extern "system" fn(
+            Key, *const u16, u32, u32, *mut Key,
+        ) -> u32) {
+            Some(open_key) => open_key(root, sub, options, access, out),
+            None => proc_not_found(),
         })
     }
 
@@ -239,9 +252,12 @@ mod device_type {
         size: *mut u32,
     ) -> u32 {
         if key != oem() {
-            return host!("advapi32.dll", "RegQueryValueExW": extern "system" fn(
+            return match host_opt!("advapi32.dll", "RegQueryValueExW": extern "system" fn(
                 Key, *const u16, *mut u32, *mut u32, *mut u8, *mut u32,
-            ) -> u32)(key, name, reserved, kind, data, size);
+            ) -> u32) {
+                Some(query) => query(key, name, reserved, kind, data, size),
+                None => proc_not_found(),
+            };
         }
         if !reserved.is_null() {
             return INVALID_PARAMETER;
@@ -279,7 +295,10 @@ mod device_type {
         if key == oem() {
             return SUCCESS;
         }
-        host!("advapi32.dll", "RegCloseKey": extern "system" fn(Key) -> u32)(key)
+        match host_opt!("advapi32.dll", "RegCloseKey": extern "system" fn(Key) -> u32) {
+            Some(close) => close(key),
+            None => proc_not_found(),
+        }
     }
 
     pub(crate) fn module() -> HleModule {

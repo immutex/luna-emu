@@ -162,8 +162,11 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     if url.is_null() {
         return Err(E_POINTER);
     }
-    // SAFETY: a NUL-terminated wide string from the title.
-    let len = unsafe { crate::wide_len(url) };
+    // SAFETY: a NUL-terminated wide string from the title, capped at
+    // 32,767 elements; an unterminated one is a bad pointer.
+    let Some(len) = (unsafe { crate::wide_len_upto(url, 32_767) }) else {
+        return Err(E_POINTER);
+    };
     // SAFETY: as above, `len` characters before the NUL.
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
     local(wide).map_err(|(scheme, host)| {
@@ -463,6 +466,19 @@ extern "system" fn cancel(this: *mut Resolver, cookie: Unknown) -> HRESULT {
     f(host, cookie)
 }
 
+/// The result of asking the host for its resolver: its failure stands,
+/// a success with no resolver is `E_POINTER` (not a silent `S_OK` with
+/// nothing written), and a success with one is `S_OK`.
+fn create_result(hr: HRESULT, host: *mut Host) -> HRESULT {
+    if hr < 0 {
+        return hr;
+    }
+    if host.is_null() {
+        return E_POINTER;
+    }
+    S_OK
+}
+
 /// The host's resolver behind our proxy.
 pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESULT {
     if out.is_null() {
@@ -479,7 +495,8 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
         unsafe { std::mem::transmute(create) };
     let mut host = std::ptr::null_mut();
     let hr = create(&mut host);
-    if hr < 0 || host.is_null() {
+    let hr = create_result(hr, host);
+    if hr != S_OK {
         return hr;
     }
     let proxy = Box::new(Resolver {
@@ -502,7 +519,18 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{local, with_nul};
+    use super::{E_POINTER, Host, S_OK, create_result, local, with_nul};
+
+    #[test]
+    fn create_result_rejects_success_with_a_null_host() {
+        let live = std::ptr::dangling_mut::<Host>();
+        assert_eq!(create_result(S_OK, live), S_OK);
+        assert_eq!(create_result(S_OK, std::ptr::null_mut()), E_POINTER);
+        assert_eq!(create_result(UNSUPPORTED, std::ptr::null_mut()), UNSUPPORTED);
+        assert_eq!(create_result(UNSUPPORTED, live), UNSUPPORTED);
+    }
+
+    const UNSUPPORTED: super::HRESULT = 0x8000_4001_u32 as i32;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()

@@ -55,6 +55,65 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock_or_poison()
 }
 
+/// `LARP_AUDIO_ASYNC` (default on): audio work on our own threads,
+/// off the title's. One switch for the decoder, the converter and
+/// the DSP; off in tests (they switch per connection/stream).
+pub(crate) fn asynchronous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !cfg!(test) && luna_core::switch::on_unless_zero("AUDIO_ASYNC"))
+}
+
+/// This thread's own priority, raised: our audio threads run above
+/// the title's helpers so a burst does not starve them.
+pub(crate) fn raise_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    // SAFETY: this thread's own pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// `count` worker threads named `{prefix}-{i}`, each raising its
+/// priority and running `run` for every job sent to it. The senders
+/// are in thread order; a caller picks one per stream so a stream's
+/// jobs keep their order on one thread.
+pub(crate) fn spawn_workers<T: Send + 'static>(
+    count: usize,
+    prefix: &str,
+    run: Arc<dyn Fn(T) + Send + Sync>,
+) -> Vec<std::sync::mpsc::Sender<T>> {
+    (0..count)
+        .map(|i| {
+            let (tx, rx) = std::sync::mpsc::channel::<T>();
+            let run = Arc::clone(&run);
+            std::thread::Builder::new()
+                .name(format!("{prefix}-{i}"))
+                .spawn(move || {
+                    raise_priority();
+                    while let Ok(job) = rx.recv() {
+                        run(job);
+                    }
+                })
+                .expect("audio worker thread");
+            tx
+        })
+        .collect()
+}
+
+/// Waits until nothing is in flight, at most 5 s; false (warned)
+/// when the wait ran out, so the caller keeps its memory/stream.
+pub(crate) fn wait_in_flight(in_flight: &AtomicU32, what: &str) -> bool {
+    let started = Instant::now();
+    while in_flight.load(Ordering::Acquire) != 0 {
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            tracing::warn!(what, "audio work still running after 5 s; kept in place");
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
 // The APU heap.
 
 /// Reference-counted ownership of a heap-allocated APU buffer so concurrent
@@ -91,6 +150,7 @@ struct Block {
     non_cached: bool,
 }
 
+#[derive(Default)]
 struct Heap {
     /// By host address.
     blocks: BTreeMap<usize, Block>,
@@ -117,16 +177,26 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
-    /// First fit in the free ranges.
-    fn take(&mut self, size: u32, align: u32) -> Option<u32> {
-        if self.free.is_empty() && !self.created {
-            self.free.insert(APU_BASE, u32::MAX);
-        }
-        self.created = true;
-        let (start, end, apu) = self.free.iter().find_map(|(&start, &end)| {
+    /// First fit in the free ranges, reserved without allocating: the
+    /// range is taken out of `free` (remainders kept), but `created`
+    /// is set only on a fit, so a failed reserve leaves a bare heap
+    /// bare. Roll back with [`Heap::rollback`] (via `give_back`) when
+    /// the host allocation then fails; insert the block with
+    /// [`Heap::commit`] when it succeeds.
+    fn reserve(&mut self, size: u32, align: u32) -> Option<u32> {
+        let fits = |start: u32, end: u32| {
             let apu = start.checked_next_multiple_of(align)?;
             (apu.checked_add(size)? <= end).then_some((start, end, apu))
-        })?;
+        };
+        // A heap nobody created yet has the one virtual range from
+        // `APU_BASE`; seeding it only on a fit keeps a failed reserve
+        // from creating the heap.
+        let (start, end, apu) = if self.free.is_empty() && !self.created {
+            fits(APU_BASE, u32::MAX)?
+        } else {
+            self.free.iter().find_map(|(&s, &e)| fits(s, e))?
+        };
+        self.created = true;
         self.free.remove(&start);
         if start < apu {
             self.free.insert(start, apu);
@@ -135,6 +205,19 @@ impl Heap {
             self.free.insert(apu + size, end);
         }
         Some(apu)
+    }
+
+    /// Gives a reserved range back, merging with its neighbours.
+    fn rollback(&mut self, apu: u32, size: u32) {
+        let end = apu.saturating_add(size);
+        self.give_back(apu, end);
+    }
+
+    /// Inserts a successfully allocated block at its reserved address.
+    fn commit(&mut self, block: Block) {
+        let host = block.backing.ptr as usize;
+        self.by_apu.insert(block.apu, host);
+        self.blocks.insert(host, block);
     }
 
     fn give_back(&mut self, mut start: u32, mut end: u32) {
@@ -180,39 +263,43 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = HEAP.lock_or_poison();
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
-    let Some((layout, apu)) = fit else {
+    // Drive-by: the device alignment is `layout.align()` (the >= 16
+    // floor applied here), not the raw `align` argument.
+    let Some(layout) = Layout::from_size_align(size.max(1), align.max(16)).ok() else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    let apu = {
+        let mut heap = HEAP.lock_or_poison();
+        u32::try_from(layout.size())
+            .ok()
+            .and_then(|len| heap.reserve(len, u32::try_from(layout.align()).ok()?))
+    };
+    let Some(apu) = apu else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    // Unlocked from here: `alloc_zeroed` and `lock_audio_pages` can
+    // be slow, and the reservation alone keeps the range ours.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        HEAP.lock_or_poison()
+            .rollback(apu, layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks.insert(
-        ptr as usize,
-        Block {
-            size,
-            apu,
-            backing: Arc::new(Backing {
-                ptr,
-                layout,
-                locked,
-            }),
-            non_cached,
-        },
-    );
-    heap.by_apu.insert(apu, ptr as usize);
+    let mut heap = HEAP.lock_or_poison();
+    heap.commit(Block {
+        size,
+        apu,
+        backing: Arc::new(Backing {
+            ptr,
+            layout,
+            locked,
+        }),
+        non_cached,
+    });
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -242,9 +329,12 @@ fn heap_free(ptr: *mut u8) {
 /// a burst of new voices (a camera move) waits on those pages and the mixer
 /// misses its deadline, which is heard as crackle. Locking the heap keeps
 /// those pages resident. Off until asked; at most 1 GiB is locked.
+/// The `LARP_AUDIO_LOCK` switch's name, so its test names what it reads.
+const AUDIO_LOCK_ENV: &str = "AUDIO_LOCK";
+
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| luna_core::switch::on("AUDIO_LOCK"))
+    *ON.get_or_init(|| luna_core::switch::on(AUDIO_LOCK_ENV))
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
@@ -352,13 +442,19 @@ fn heap_map(ptr: usize) -> u32 {
     }
 }
 
+/// The block at or before `apu` (by device address), with its host
+/// address and the offset of `apu` in the block.
+fn block_before(heap: &Heap, apu: u32) -> Option<(usize, usize, &Block)> {
+    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = &heap.blocks[&host];
+    Some((host, (apu - start) as usize, block))
+}
+
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
     let heap = HEAP.lock_or_poison();
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
-    (apu < start.saturating_add(block.size.max(1) as u32))
-        .then(|| (host + (apu - start) as usize) as *mut u8)
+    let (host, offset, block) = block_before(&heap, apu)?;
+    (offset < block.size.max(1)).then(|| (host + offset) as *mut u8)
 }
 
 fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
@@ -400,9 +496,7 @@ impl HeapSlice {
 /// them all, keeping the backing allocation alive until the returned handle drops.
 fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
     let heap = HEAP.lock_or_poison();
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
-    let offset = (apu - start) as usize;
+    let (_host, offset, block) = block_before(&heap, apu)?;
     heap_range_fits(block.size, offset, len).then(|| HeapSlice {
         _backing: Arc::clone(&block.backing),
         // SAFETY: `heap_range_fits` guarantees `offset <= block.size <= layout.size()`.
@@ -527,6 +621,13 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     }
     // SAFETY: the title passes its request; packed fields are copied out.
     let counts = unsafe { std::ptr::addr_of!((*contexts).counts).read_unaligned() };
+    // Reserve the XMA slots before any allocation: a count the host
+    // cannot hold fails here, before heap blocks are taken (and the
+    // slots are also before the loop, ready to publish after it).
+    let mut slots: Vec<Slot> = Vec::new();
+    if slots.try_reserve_exact(counts[4] as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
     let mut arrays: [*mut c_void; 6] = [std::ptr::null_mut(); 6];
     let mut addresses = [0u32; 6];
     for i in 0..6 {
@@ -550,9 +651,10 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
     *allocated = Some(arrays.map(|p| p as usize));
+    slots.resize_with(counts[4] as usize, Slot::default);
     let mut xma = XMA.write_or_poison();
     xma.array = arrays[4] as usize;
-    xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    xma.slots = slots;
     S_OK
 }
 
@@ -771,29 +873,42 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read_or_poison()
 }
 
+/// A context's words, however they are held: live in the title's
+/// memory ([`Context`]), a private snapshot ([`ContextWords`]), or a
+/// decoder's snapshot merged back field by field ([`DecoderContext`]).
+/// `field` has the one default reading of `get`; each holder says
+/// what `set_field` means.
+trait WordAccess {
+    fn get(&self, word: usize) -> u32;
+
+    fn field(&self, word: usize, shift: u32, bits: u32) -> u32 {
+        (self.get(word) >> shift) & ((1 << bits) - 1)
+    }
+
+    fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32);
+}
+
 /// A context's words in title memory.
 #[derive(Clone, Copy)]
 struct Context(*mut u32);
 
-impl Context {
-    fn get(self, word: usize) -> u32 {
+impl WordAccess for Context {
+    fn get(&self, word: usize) -> u32 {
         // SAFETY: inside the context array; the title reads and writes it
         // concurrently, like the hardware's.
         unsafe { self.0.add(word).read_volatile() }
     }
 
+    fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
+        let mask = ((1u32 << bits) - 1) << shift;
+        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+    }
+}
+
+impl Context {
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }
-    }
-
-    fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
-        (self.get(word) >> shift) & ((1 << bits) - 1)
-    }
-
-    fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
-        let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -809,20 +924,18 @@ impl Context {
 #[derive(Clone, Copy)]
 struct ContextWords([u32; 16]);
 
-impl ContextWords {
+impl WordAccess for ContextWords {
     fn get(&self, word: usize) -> u32 {
         self.0[word]
-    }
-
-    fn field(&self, word: usize, shift: u32, bits: u32) -> u32 {
-        (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
     fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
         self.0[word] = (self.get(word) & !mask) | ((value << shift) & mask);
     }
+}
 
+impl ContextWords {
     fn channels(&self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
@@ -843,18 +956,28 @@ struct DecoderContext<'a> {
     ring: &'a Mutex<Taken>,
 }
 
-impl<'a> DecoderContext<'a> {
-    fn new(live: Context, ring: &'a Mutex<Taken>) -> Self {
-        let words = live.snapshot(&lock(ring));
-        Self { live, words, ring }
-    }
-
+impl<'a> WordAccess for DecoderContext<'a> {
+    /// Snapshot-only: reads never touch the live words (the mixer
+    /// may be writing them; see the type's comment).
     fn get(&self, word: usize) -> u32 {
         self.words.get(word)
     }
 
-    fn field(&self, word: usize, shift: u32, bits: u32) -> u32 {
-        self.words.field(word, shift, bits)
+    /// Applies the change to the snapshot at once and merges just
+    /// this field into the live words, under the ring lock.
+    fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
+        self.words.set_field(word, shift, bits, value);
+        let _ring = lock(self.ring);
+        // Word 0 is shared too: the mixer reads its ring-size field while
+        // decoding changes its input-valid bits or loop count.
+        self.live.set_field(word, shift, bits, value);
+    }
+}
+
+impl<'a> DecoderContext<'a> {
+    fn new(live: Context, ring: &'a Mutex<Taken>) -> Self {
+        let words = live.snapshot(&lock(ring));
+        Self { live, words, ring }
     }
 
     fn channels(&self) -> usize {
@@ -863,14 +986,6 @@ impl<'a> DecoderContext<'a> {
 
     fn rate(&self) -> u32 {
         self.words.rate()
-    }
-
-    fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
-        self.words.set_field(word, shift, bits, value);
-        let _ring = lock(self.ring);
-        // Word 0 is shared too: the mixer reads its ring-size field while
-        // decoding changes its input-valid bits or loop count.
-        self.live.set_field(word, shift, bits, value);
     }
 }
 
@@ -881,7 +996,7 @@ impl Xma {
     }
 
     fn enable(&self, index: u32) {
-        let Some(context) = self.context(index) else {
+        let Some(mut context) = self.context(index) else {
             return;
         };
         let slot = &self.slots[index as usize];
@@ -960,7 +1075,7 @@ impl Xma {
 
     /// Moves the title's read block on, which frees output space.
     fn advance_read(&self, index: u32, blocks: u32) {
-        let Some(context) = self.context(index) else {
+        let Some(mut context) = self.context(index) else {
             return;
         };
         // Only short context snapshots/updates share this lock. The
@@ -983,6 +1098,17 @@ impl Xma {
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_with(busy, &|context, voice, ring| step(context, voice, ring));
+    }
+
+    /// [`Xma::pump`] with the step supplied: the seam a test drives
+    /// with a panicking step. A step that panics drops only its own
+    /// voice (warned, inactive); the pass and its other voices go on.
+    fn pump_with(
+        &self,
+        busy: &mut Vec<u32>,
+        step_fn: &dyn Fn(Context, &mut Voice, &Mutex<Taken>) -> bool,
+    ) {
         if self.array == 0 {
             return;
         }
@@ -1011,19 +1137,35 @@ impl Xma {
                     }
                     drop(ring);
                 }
-                let mut voice = slot.voice.lock_or_poison();
-                let Some(voice) = &mut *voice else {
+                let mut guard = slot.voice.lock_or_poison();
+                if guard.is_none() {
                     return false;
-                };
+                }
                 active += u32::from(first);
-                let more = step(context, voice, &slot.ring);
-                let next_state = if voice.ended && voice.pcm.is_empty() {
-                    SLOT_DRAINED
-                } else {
-                    SLOT_ACTIVE
+                let stepped = {
+                    let voice = guard.as_mut().expect("checked above");
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        step_fn(context, voice, &slot.ring)
+                    }))
                 };
-                slot.state.store(next_state, Ordering::Release);
-                more
+                match stepped {
+                    Ok(more) => {
+                        let voice = guard.as_ref().expect("step keeps the voice");
+                        let next_state = if voice.ended && voice.pcm.is_empty() {
+                            SLOT_DRAINED
+                        } else {
+                            SLOT_ACTIVE
+                        };
+                        slot.state.store(next_state, Ordering::Release);
+                        more
+                    }
+                    Err(_panic) => {
+                        tracing::warn!(index, "XMA step panicked; the voice is dropped");
+                        *guard = None;
+                        slot.state.store(SLOT_INACTIVE, Ordering::Release);
+                        false
+                    }
+                }
             });
             first = false;
         }
@@ -1075,11 +1217,10 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let n1 = take - n0;
     let dst = pcm_bytes.as_chunks_mut::<2>().0;
     let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+    for (dst_pair, &sample) in dst[..take]
+        .iter_mut()
+        .zip(s0[..n0].iter().chain(&s1[..n1]))
+    {
         peak = peak.max(sample.saturating_abs());
         *dst_pair = sample.to_le_bytes();
     }
@@ -1093,7 +1234,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
 
 /// Recheck the live read position. A mixer read during decoding may have
 /// freed room, so using the snapshot here could lose that update.
-fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
+fn publish(mut context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
     let _ring = lock(ring);
     context.set_field(0, 27, 5, write);
     // Keep our read-offset wrap fix too: an out-of-range read block must
@@ -1578,14 +1719,19 @@ extern "system" fn submit(
             tracing::info!(command, "first coprocessor command of this kind");
         }
     }
-    let mut state = state(this);
+    // The completion frame is captured before any lock is dropped:
+    // `xma_command` below runs unlocked (enabling a voice waits on
+    // its voice lock, and `pop_message` must not wait behind it), and
+    // the state lock is re-acquired only to post the completion.
+    // `LOAD_FLOWGRAPH` stays locked: its post is under the lock.
+    let frame = state(this).frame();
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
     match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+        REGISTER_MESSAGES => state(this).mask |= word(0).unwrap_or(0),
+        UNREGISTER_MESSAGES => state(this).mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
             if should_report_flowgraph(&mut SEEN_FLOWGRAPHS.lock_or_poison(), flowgraph) {
@@ -1594,20 +1740,21 @@ extern "system" fn submit(
                     "audio flowgraph acknowledged without processing (SHAPE graph execution is not emulated)"
                 );
             }
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            state(this).post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
         }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
+        _ => {
+            // Unlocked: see above. A command this does not know is
+            // acknowledged but not carried out (each kind logged once
+            // above), as the other SHAPE units' commands are.
+            let _ = xma_command(command, word);
+        }
     }
     if id != 0 {
         let mut done = [0u8; 16];
         done[..4].copy_from_slice(&command.to_le_bytes());
         done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+        done[12..].copy_from_slice(&frame.to_le_bytes());
+        state(this).post(COMMAND_COMPLETED, &done);
     }
     write_notification(notification);
     S_OK

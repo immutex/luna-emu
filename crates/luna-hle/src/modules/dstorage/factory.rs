@@ -96,7 +96,7 @@ pub(super) extern "system" fn open_file(
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -139,6 +139,9 @@ pub(super) extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::debug!(
         capacity,
         name = text(name),
@@ -174,6 +177,9 @@ pub(super) extern "system" fn create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     let name = text(desc.name);
     tracing::debug!(
         source = desc.source_type,

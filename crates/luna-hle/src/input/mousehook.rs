@@ -113,6 +113,55 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
+/// Copies `out.len()` bytes at title address `at` into `out`; false (and
+/// nothing read) when `at` is null, not a canonical aligned address, or
+/// the copy would wrap the address space. The one checked copy every
+/// snapshot read goes through: after it, predicates run pure over the
+/// copy, so a title structure freed or reused mid-check cannot be
+/// half-read through dangling pointers.
+fn copy_from_title(at: usize, out: &mut [u8]) -> bool {
+    if !ptr_ok(at as u64) {
+        return false;
+    }
+    let Some(end) = at.checked_add(out.len()) else {
+        return false;
+    };
+    if (end >> 47) != 0 {
+        return false;
+    }
+    // SAFETY: checked above; `at .. at+out.len()` is canonical user space
+    // the caller names as title memory.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
+    true
+}
+
+thread_local! {
+    /// Reused snapshot scratch (the HUD table is the largest: 4096
+    /// entries of 16 bytes): grown once per thread, never allocated per
+    /// check after that.
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Snapshots `len` bytes at title address `at` into the thread-local
+/// scratch and runs `f` over the copy; `None` when the copy cannot be
+/// made. Not reentrant: `f` must not snapshot again.
+fn with_snapshot<R>(at: usize, len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    SCRATCH.with(|scratch| {
+        let mut buf = scratch.borrow_mut();
+        buf.resize(len, 0);
+        copy_from_title(at, &mut buf).then(|| f(&buf[..len]))
+    })
+}
+
+/// One word at a title address, through [`copy_from_title`].
+fn title_word<T: Copy>(at: usize) -> Option<T> {
+    let mut bytes = vec![0u8; size_of::<T>()];
+    copy_from_title(at, &mut bytes).then(|| {
+        // SAFETY: `bytes` holds a `T` just copied from the title.
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
+    })
+}
+
 /// The mapped image's size, from its headers.
 fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
@@ -235,17 +284,20 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
+        // The block's head is read from a snapshot (its zooms and current
+        // deltas): a block that cannot be copied is left alone, where the
+        // direct reads would have faulted. The writes below stay direct:
+        // the title reads the deltas out of its own block.
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
-            let zoom_x = (block as *const u8)
-                .add(0x30)
-                .cast::<f32>()
-                .read_unaligned();
-            let zoom_y = (block as *const u8)
-                .add(0x34)
-                .cast::<f32>()
-                .read_unaligned();
+            let mut head = [0u8; 0x38];
+            if !copy_from_title(block as usize, &mut head) {
+                return;
+            }
+            let at_f32 = |off: usize| f32::from_le_bytes(head[off..off + 4].try_into().unwrap());
+            let zoom_x = at_f32(0x30);
+            let zoom_y = at_f32(0x34);
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
                 zoom_x
             } else {
@@ -262,12 +314,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
+            let cur_h = at_f32(0x00);
+            let cur_p = at_f32(0x04);
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+            let now_ms = title_word::<u32>(base + ENGINE_TIME_MS).unwrap_or(0);
             (block as *mut u8)
                 .add(0x8c)
                 .cast::<f32>()
@@ -281,59 +333,88 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
-/// Whether the HUD component `hash` is shown, from the HUD manager's sorted
-/// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+/// The HUD manager's table from its snapshot bytes: `(entries, count)`
+/// when the count is sane and the entries pointer canonical.
+fn hud_table_from(mgr: &[u8]) -> Option<(u64, usize)> {
+    if mgr.len() < 0x2a {
+        return None;
+    }
+    let entries = u64::from_le_bytes(mgr[0x20..0x28].try_into().ok()?);
+    let count = usize::from(u16::from_le_bytes([mgr[0x28], mgr[0x29]]));
+    ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
+}
+
+/// The HUD manager's table address and count, snapshotted: the manager
+/// pointer, then its first 0x30 bytes.
+fn hud_table(base: usize) -> Option<(u64, usize)> {
+    let mgr = title_word::<u64>(base + UI_HUD_MGR)?;
+    if !ptr_ok(mgr) {
+        return None;
+    }
+    with_snapshot(mgr as usize, 0x30, hud_table_from)?
+}
+
+/// The component pointer of `hash` in a snapshot of the HUD manager's
+/// sorted table (`count` 16-byte entries: hash at +0, pointer at +8),
+/// by binary search over the copy; `None` when the hash is absent.
+fn hud_comp_ptr(table: &[u8], hash: u32) -> Option<u64> {
+    let count = table.len() / 16;
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let entry = entries + (mid * 16) as u64;
-        // SAFETY: the caller checked `entries` points at a table of `count` entries.
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
+        let entry = &table[mid * 16..mid * 16 + 16];
+        let entry_hash = u32::from_le_bytes(entry[..4].try_into().ok()?);
         match entry_hash.cmp(&hash) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                // SAFETY: each pointer is checked before it is read through.
-                unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return false;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return false;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
-                }
+                return Some(u64::from_le_bytes(entry[8..16].try_into().ok()?));
             }
         }
     }
-    false
+    None
 }
 
-/// The HUD table, when it is there: `(entries, count)`.
-unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
-    // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`; the
-    // manager is checked before it is read through.
-    unsafe {
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return None;
-        }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-        ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
+/// Whether a HUD component is shown, from snapshots of the component
+/// (0x40 bytes: vtable at +0, state byte at +0x3a, word at +0x38,
+/// visibility flags at +0x34) and of its vtable (0x30 bytes, the state
+/// function pointer at +0x28): the pure predicate over the copies.
+fn comp_visible_from(base: usize, comp: &[u8], vtbl: &[u8]) -> bool {
+    if comp.len() < 0x3b || vtbl.len() < 0x30 {
+        return false;
     }
+    u64::from_le_bytes(vtbl[0x28..0x30].try_into().unwrap()) == (base + HUD_STD_STATE_VFN) as u64
+        && comp[0x3a] == 2
+        && u16::from_le_bytes([comp[0x38], comp[0x39]]) == 0
+        && {
+            let vis = u32::from_le_bytes(comp[0x34..0x38].try_into().unwrap());
+            (vis & 2) != 0 || (vis & 1) == 0
+        }
+}
+
+/// Whether the HUD component `hash` is shown: its pointer from a
+/// snapshot of the manager's table, then its state from snapshots of
+/// the component and its vtable (each pointer checked before its copy).
+fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    let Some(comp) = with_snapshot(entries as usize, count * 16, |table| hud_comp_ptr(table, hash))
+        .flatten()
+    else {
+        return false;
+    };
+    if !ptr_ok(comp) {
+        return false;
+    }
+    let mut comp_bytes = [0u8; 0x40];
+    if !copy_from_title(comp as usize, &mut comp_bytes) {
+        return false;
+    }
+    let vtbl = u64::from_le_bytes(comp_bytes[..8].try_into().unwrap());
+    if !ptr_ok(vtbl) {
+        return false;
+    }
+    let mut vtbl_bytes = [0u8; 0x30];
+    copy_from_title(vtbl as usize, &mut vtbl_bytes)
+        && comp_visible_from(base, &comp_bytes, &vtbl_bytes)
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel
@@ -343,24 +424,24 @@ pub fn is_radial_wheel_active() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
-    unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+    // Every title byte below is read through `copy_from_title` snapshots:
+    // a missing or moved structure reads as "not shown", never a fault.
+    let flag = |rva: usize| title_word::<u8>(base + rva).unwrap_or(1);
+    if flag(UI_FRONTEND_ACTIVE) != 0
+        || flag(USER_PAUSE) != 0
+        || flag(MENU_PAUSE) != 0
+        || flag(SYS_PAUSE) != 0
+        || title_word::<u64>(base + LOCAL_PLAYER).unwrap_or(0) == 0
+    {
+        return false;
+    }
+    if let Some((entries, count)) = hud_table(base) {
+        if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+            || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
         {
             return false;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-        }
+        return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
     }
     false
 }
@@ -407,7 +488,62 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{
+        HUD_STD_STATE_VFN, comp_visible_from, copy_from_title, hud_comp_ptr, hud_table_from,
+        parse_direct_camera,
+    };
+
+    /// A null address and a wrapping or non-canonical copy read nothing.
+    #[test]
+    fn copy_from_title_refuses_null_overflow_and_noncanonical() {
+        assert!(!copy_from_title(0, &mut [0u8; 8]));
+        assert!(!copy_from_title(usize::MAX - 1, &mut [0u8; 64]));
+        assert!(!copy_from_title(0x0000_8000_0000_0000, &mut [0u8; 8]));
+    }
+
+    /// The pure snapshot predicates, over synthetic bytes: the manager
+    /// table's bounds, the binary search, and the component state.
+    #[test]
+    fn snapshot_predicates_over_synthetic_bytes() {
+        let mut mgr = vec![0u8; 0x30];
+        mgr[0x20..0x28].copy_from_slice(&0x0001_0000_u64.to_le_bytes());
+        mgr[0x28..0x2a].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(hud_table_from(&mgr), Some((0x1_0000, 3)));
+        mgr[0x28..0x2a].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(hud_table_from(&mgr), None, "zero entries");
+        mgr[0x28..0x2a].copy_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(hud_table_from(&mgr), None, "too many entries");
+        assert_eq!(hud_table_from(&mgr[..16]), None, "short snapshot");
+
+        let mut table = Vec::new();
+        for (hash, ptr) in [(10u32, 0x1111u64), (20, 0x2222), (30, 0x3333)] {
+            table.extend_from_slice(&hash.to_le_bytes());
+            table.extend_from_slice(&[0u8; 4]);
+            table.extend_from_slice(&ptr.to_le_bytes());
+        }
+        assert_eq!(hud_comp_ptr(&table, 20), Some(0x2222));
+        assert_eq!(hud_comp_ptr(&table, 10), Some(0x1111));
+        assert_eq!(hud_comp_ptr(&table, 30), Some(0x3333));
+        assert_eq!(hud_comp_ptr(&table, 15), None);
+        assert_eq!(hud_comp_ptr(&table, 99), None);
+        assert_eq!(hud_comp_ptr(&[], 10), None);
+
+        let base = 0x1_4000_0000usize;
+        let mut comp = vec![0u8; 0x40];
+        comp[..8].copy_from_slice(&0x0002_0000_u64.to_le_bytes());
+        comp[0x34..0x38].copy_from_slice(&2u32.to_le_bytes());
+        comp[0x3a] = 2;
+        let mut vtbl = vec![0u8; 0x30];
+        vtbl[0x28..0x30].copy_from_slice(&((base + HUD_STD_STATE_VFN) as u64).to_le_bytes());
+        assert!(comp_visible_from(base, &comp, &vtbl), "shown component");
+        comp[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!comp_visible_from(base, &comp, &vtbl), "bit 0 alone: hidden");
+        comp[0x34..0x38].copy_from_slice(&0u32.to_le_bytes());
+        assert!(comp_visible_from(base, &comp, &vtbl), "neither bit: shown");
+        comp[0x3a] = 1;
+        assert!(!comp_visible_from(base, &comp, &vtbl), "not the std state");
+        assert!(!comp_visible_from(base, &comp[..8], &vtbl), "short snapshot");
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

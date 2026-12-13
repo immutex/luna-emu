@@ -23,7 +23,7 @@ use luna_core::LockOrPoison as _;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 
 mod convolution;
@@ -45,13 +45,16 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
 
+/// The `LARP_DSP_REVERB` switch's name, so its test names what it reads.
+const DSP_REVERB_ENV: &str = "DSP_REVERB";
+
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let enabled = luna_core::config::parse_bool_default_on(
-            luna_core::config::env_var_result("DSP_REVERB")
+            luna_core::config::env_var_result(DSP_REVERB_ENV)
                 .ok()
                 .as_deref(),
         );
@@ -62,16 +65,33 @@ fn reverb_enabled() -> bool {
     })
 }
 
+/// The per-sample gain step of a block's ramp from `gains[0]` to
+/// `gains[1]`, computed once per block by each caller.
+pub(super) fn gain_step(gains: [f32; 2]) -> f32 {
+    (gains[1] - gains[0]) / (BLOCK_SIZE as f32)
+}
+
+/// The gain at sample `i` of a ramp: `start + step * i`.
+pub(super) fn gain_at(start: f32, step: f32, i: usize) -> f32 {
+    start + step * i as f32
+}
+
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
 fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    let step = gain_step(gains);
     for i in 0..BLOCK_SIZE {
-        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+        output[i] = input[i] * gain_at(gains[0], step, i);
     }
 }
 
 pub struct Dsp {
     max_streams: u32,
+    /// The limits `XDspConnectWithMaximumStreamLimit` was given:
+    /// seconds of impulse response, channels a stream may have, and
+    /// the title memory's length.
+    ir_seconds: u32,
+    max_channels: u32,
+    base_length: u32,
     active: Mutex<u32>,
 }
 
@@ -115,19 +135,9 @@ pub struct Stream {
 /// Blocks submitted while the stream's block before was still running.
 static LATE: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_AUDIO_ASYNC` (default on): convolution on our own threads, off the
-/// title's mixer thread.
+/// `LARP_AUDIO_ASYNC` (default on), as the one switch in `audio` reads it.
 fn asynchronous() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !cfg!(test) && luna_core::switch::on_unless_zero("AUDIO_ASYNC");
-        tracing::info!(
-            on,
-            threads = threads(),
-            "audio DSP: convolution on our own threads (LARP_AUDIO_ASYNC)"
-        );
-        on
-    })
+    super::audio::asynchronous()
 }
 
 /// Threads of ours for it (2).
@@ -152,25 +162,7 @@ unsafe impl Send for Job {}
 fn workers() -> &'static [Sender<Job>] {
     static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        (0..threads())
-            .map(|i| {
-                let (tx, rx) = channel::<Job>();
-                std::thread::Builder::new()
-                    .name(format!("larp-dsp-{i}"))
-                    .spawn(move || {
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-                        };
-                        // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-                        while let Ok(job) = rx.recv() {
-                            run(job);
-                        }
-                    })
-                    .expect("audio DSP thread");
-                tx
-            })
-            .collect()
+        super::audio::spawn_workers(threads(), "larp-dsp", std::sync::Arc::new(run) as _)
     })
 }
 
@@ -202,17 +194,20 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
-    tracing::debug!(
-        base_length,
-        ir_seconds,
-        max_streams,
-        max_channels,
-        "audio DSP: connected"
-    );
     let dsp = Box::new(Dsp {
         max_streams,
+        ir_seconds,
+        max_channels,
+        base_length,
         active: Mutex::new(0),
     });
+    tracing::debug!(
+        base_length = dsp.base_length,
+        ir_seconds = dsp.ir_seconds,
+        max_streams = dsp.max_streams,
+        max_channels = dsp.max_channels,
+        "audio DSP: connected"
+    );
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
     S_OK
@@ -258,6 +253,11 @@ pub extern "system" fn XDspActivate(
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
+    // The connection's channel limit, stored at connect, binds here.
+    // SAFETY: checked non-null above; a connection we made.
+    if channels > unsafe { &*dsp }.max_channels {
+        return E_INVALIDARG;
+    }
     tracing::trace!(
         kind,
         options,
@@ -307,15 +307,11 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     // Blocks still running use the stream: wait for them.
     // SAFETY: made by `XDspActivate`, not yet deactivated.
     let in_flight = unsafe { &(*stream).in_flight };
-    let since = std::time::Instant::now();
-    while in_flight.load(Ordering::Acquire) != 0 {
-        if since.elapsed() > std::time::Duration::from_secs(5) {
-            tracing::warn!(
-                "audio DSP: a stream's blocks still running after 5 s; the stream is left in place"
-            );
-            return S_OK;
-        }
-        std::thread::yield_now();
+    if !super::audio::wait_in_flight(
+        in_flight,
+        "audio DSP: a stream's blocks still running after 5 s; the stream is left in place",
+    ) {
+        return S_OK;
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
@@ -377,8 +373,10 @@ pub extern "system" fn XDspSubmitCommand(
             }
         }
         let workers = workers();
-        let sent = workers[s.id as usize % workers.len()].send(job);
-        if let Err(back) = sent {
+        if workers.is_empty() {
+            // No pool: run here, in this stream's order, as a send would.
+            run(job);
+        } else if let Err(back) = workers[s.id as usize % workers.len()].send(job) {
             run(back.0);
         }
     } else {
@@ -475,11 +473,12 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::fft::{FFT_SIZE, IFFT_SCALE};
+    use super::fft::FFT_SIZE;
     use super::*;
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert_eq!(DSP_REVERB_ENV, "DSP_REVERB");
         assert!(luna_core::config::parse_bool_default_on(None));
         assert!(luna_core::config::parse_bool_default_on(Some("1")));
         assert!(luna_core::config::parse_bool_default_on(Some("true")));
@@ -600,7 +599,7 @@ mod tests {
             let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
             let expected = 2.0
                 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                * IFFT_SCALE
+                * 0.0009765625
                 * gain;
             assert!(
                 (sample - expected).abs() < 1e-5,
@@ -682,6 +681,96 @@ mod tests {
                 .eq(outputs[1].iter().map(|v| v.to_bits())),
             "differs on our threads"
         );
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Depth > 1 on our threads: three blocks submitted back to back
+    /// (the title reuses its input buffer at once, mutating it after
+    /// each submit) complete in order, bit-equal to the synchronous
+    /// reference, with `completed == 3`.
+    #[test]
+    fn back_to_back_blocks_complete_in_order_bit_equal_to_sync() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 8, 2, &mut dsp),
+            S_OK
+        );
+        let ir: Vec<f32> = (0..4 * FFT_SIZE)
+            .map(|i| ((i * 53 % 89) as f32 / 89.0 - 0.5) * (-(i as f32) / 3000.0).exp())
+            .collect();
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let gains = [[0.2, 0.4], [0.9, 0.3], [0.0, 1.0]];
+        let inputs: Vec<Vec<f32>> = (0..3)
+            .map(|b| {
+                (0..BLOCK_SIZE)
+                    .map(|i| ((i + 31 * b) * 104729 % 197) as f32 / 197.0 - 0.5)
+                    .collect()
+            })
+            .collect();
+
+        // The synchronous reference, on its own stream.
+        let (mut ref_status, mut ref_stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut ref_status, &mut ref_stream), S_OK);
+        let mut reference = Vec::new();
+        for (b, input) in inputs.iter().enumerate() {
+            let mut output = vec![0.0f32; BLOCK_SIZE];
+            let command = Command {
+                gains: gains[b],
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(ref_stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, b as u32 + 1);
+            reference.push(output);
+        }
+        assert_eq!(XDspDeactivate(ref_stream), S_OK);
+
+        // Three blocks back to back on our threads, no waiting
+        // between submits; the shared input buffer is overwritten
+        // after each submit, as a title reusing it would.
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: just activated, nothing submitted.
+        unsafe { (*stream).asynchronous = true };
+        let mut reused = vec![0.0f32; BLOCK_SIZE];
+        let mut outputs: Vec<Vec<f32>> = (0..3).map(|_| vec![0.0f32; BLOCK_SIZE]).collect();
+        for b in 0..3 {
+            reused.copy_from_slice(&inputs[b]);
+            let command = Command {
+                gains: gains[b],
+                input: reused.as_ptr(),
+                output: outputs[b].as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, b as u32 + 1);
+            reused.fill(123.0); // the title's next use of the buffer
+        }
+        let since = std::time::Instant::now();
+        loop {
+            // SAFETY: the stream's live status block.
+            let completed = unsafe { std::ptr::read_volatile(&raw const (*status).completed) };
+            if completed == 3 {
+                break;
+            }
+            assert!(since.elapsed().as_secs() < 10, "completed stalled at {completed}");
+            std::thread::yield_now();
+        }
+        fence(Ordering::Acquire);
+        // SAFETY: the stream's live status block.
+        let status = unsafe { &*status };
+        assert_eq!((status.submitted, status.completed, status.result), (3, 3, S_OK));
+        for b in 0..3 {
+            assert!(
+                outputs[b].iter().map(|v| v.to_bits()).eq(reference[b].iter().map(|v| v.to_bits())),
+                "block {b} differs from the synchronous reference or ran out of order"
+            );
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

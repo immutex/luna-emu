@@ -42,6 +42,22 @@ macro_rules! host {
 }
 pub(crate) use host;
 
+/// The host's own function if it has one, else `None`: what a call
+/// site that can answer for a missing host function uses (a refusal
+/// in its own signature) instead of [`host!`]'s panic, which stays
+/// for the sites where the host function cannot be absent.
+macro_rules! host_opt {
+    ($dll:literal, $name:literal: $ty:ty) => {{
+        static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| crate::host::function($dll, $name));
+        address.map(|address| {
+            // SAFETY: the host exports this function with this signature.
+            unsafe { std::mem::transmute::<usize, $ty>(address) }
+        })
+    }};
+}
+pub(crate) use host_opt;
+
 /// Mounted drives indexed by `letter - b'A'` (`0..26`): host root (UTF-16,
 /// no trailing separator except for a bare drive root, no NUL).
 static DRIVES: RwLock<[Option<Vec<u16>>; 26]> = RwLock::new([const { None }; 26]);
@@ -309,6 +325,19 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+/// `INVALID_HANDLE_VALUE`: a handle-returning host function's
+/// failure answer, also the stub when it is missing altogether.
+const INVALID_HANDLE: Handle = !0usize as Handle;
+
+/// Sets `ERROR_PROC_NOT_FOUND` (127) and yields `stub`: the answer
+/// of a [`host_opt!`] site whose host function is absent, in that
+/// signature's own failure value (see each call site).
+fn proc_not_found<T>(stub: T) -> T {
+    // SAFETY: no pointers.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+    stub
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -323,7 +352,10 @@ pub extern "system" fn CreateFileW(
     let p = wide(path);
     let given = opens::flags_for(access, flags, opens::buffered());
     opens::note(access, flags, given);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let Some(create) = host_opt!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle) else {
+        return proc_not_found(INVALID_HANDLE);
+    };
+    create(
         p.ptr(),
         access,
         share,
@@ -346,8 +378,8 @@ pub extern "system" fn CreateFileA(
     let given = opens::flags_for(access, flags, opens::buffered());
     opens::note(access, flags, given);
     match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+        Some(p) => match host_opt!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle) {
+            Some(create) => create(
                 p.as_ptr(),
                 access,
                 share,
@@ -355,10 +387,11 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 given,
                 template,
-            )
-        }
-        None => {
-            host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            ),
+            None => proc_not_found(INVALID_HANDLE),
+        },
+        None => match host_opt!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle) {
+            Some(create) => create(
                 path,
                 access,
                 share,
@@ -366,8 +399,9 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 given,
                 template,
-            )
-        }
+            ),
+            None => proc_not_found(INVALID_HANDLE),
+        },
     }
 }
 
@@ -380,65 +414,69 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        disposition,
-        params,
-    )
+    let Some(create) = host_opt!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle) else {
+        return proc_not_found(INVALID_HANDLE);
+    };
+    create(p.ptr(), access, share, disposition, params)
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
-        }
-        None => {
-            host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
-        }
+        Some(p) => match host_opt!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32) {
+            Some(delete) => delete(p.as_ptr()),
+            None => proc_not_found(0),
+        },
+        None => match host_opt!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32) {
+            Some(delete) => delete(path),
+            None => proc_not_found(0),
+        },
     }
 }
 
 pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
+    let Some(delete) = host_opt!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32) else {
+        return proc_not_found(0);
+    };
+    delete(p.ptr())
 }
 
 pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
+    let Some(remove) = host_opt!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32) else {
+        return proc_not_found(0);
+    };
+    remove(p.ptr())
 }
 
 pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
-        p.ptr(),
-        attributes,
-    )
+    let Some(set) = host_opt!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32) else {
+        return proc_not_found(0);
+    };
+    set(p.ptr(), attributes)
 }
 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
     match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
-                p.as_ptr(),
-            )
-        }
-        None => {
-            host!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32)(
-                path,
-            )
-        }
+        Some(p) => match host_opt!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32) {
+            Some(get) => get(p.as_ptr()),
+            // `INVALID_FILE_ATTRIBUTES`, this function's failure value.
+            None => proc_not_found(u32::MAX),
+        },
+        None => match host_opt!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32) {
+            Some(get) => get(path),
+            None => proc_not_found(u32::MAX),
+        },
     }
 }
 
 pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
-        p.ptr(),
-        security,
-    )
+    let Some(create) = host_opt!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32) else {
+        return proc_not_found(0);
+    };
+    create(p.ptr(), security)
 }
 
 pub extern "system" fn GetFileAttributesExW(
@@ -447,16 +485,18 @@ pub extern "system" fn GetFileAttributesExW(
     info: *mut c_void,
 ) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
-        p.ptr(),
-        level,
-        info,
-    )
+    let Some(get) = host_opt!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32) else {
+        return proc_not_found(0);
+    };
+    get(p.ptr(), level, info)
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
+    let Some(get) = host_opt!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32) else {
+        return proc_not_found(u32::MAX);
+    };
+    get(p.ptr())
 }
 
 pub extern "system" fn GetDiskFreeSpaceExW(
@@ -466,12 +506,10 @@ pub extern "system" fn GetDiskFreeSpaceExW(
     free: *mut u64,
 ) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
-        p.ptr(),
-        available,
-        total,
-        free,
-    )
+    let Some(get) = host_opt!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32) else {
+        return proc_not_found(0);
+    };
+    get(p.ptr(), available, total, free)
 }
 
 /// Wants a volume root: a virtual drive answers for the host volume its
@@ -493,7 +531,10 @@ pub extern "system" fn GetDiskFreeSpaceW(
             *host = vec![letter, colon, sep, 0];
         }
     }
-    host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+    let Some(get) = host_opt!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32) else {
+        return proc_not_found(0);
+    };
+    get(
         p.ptr(),
         sectors_per_cluster,
         bytes_per_sector,
@@ -504,10 +545,10 @@ pub extern "system" fn GetDiskFreeSpaceW(
 
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
-        p.ptr(),
-        data,
-    )
+    let Some(find) = host_opt!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle) else {
+        return proc_not_found(INVALID_HANDLE);
+    };
+    find(p.ptr(), data)
 }
 
 pub extern "system" fn FindFirstFileExW(
@@ -519,37 +560,30 @@ pub extern "system" fn FindFirstFileExW(
     flags: u32,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
-        p.ptr(),
-        level,
-        data,
-        search,
-        filter,
-        flags,
-    )
+    let Some(find) = host_opt!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle) else {
+        return proc_not_found(INVALID_HANDLE);
+    };
+    find(p.ptr(), level, data, search, filter, flags)
 }
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let (from, to) = (wide(from), wide(to));
-    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
-        from.ptr(),
-        to.ptr(),
-        flags,
-    )
+    let Some(move_file) = host_opt!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32) else {
+        return proc_not_found(0);
+    };
+    move_file(from.ptr(), to.ptr(), flags)
 }
 
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(
-                p.as_ptr(),
-            )
-        }
-        None => {
-            host!("kernel32.dll", "SetCurrentDirectoryA": extern "system" fn(*const c_char) -> i32)(
-                path,
-            )
-        }
+        Some(p) => match host_opt!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32) {
+            Some(set) => set(p.as_ptr()),
+            None => proc_not_found(0),
+        },
+        None => match host_opt!("kernel32.dll", "SetCurrentDirectoryA": extern "system" fn(*const c_char) -> i32) {
+            Some(set) => set(path),
+            None => proc_not_found(0),
+        },
     }
 }
 
@@ -557,25 +591,30 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+    let Some(open) = host_opt!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File) else {
+        return proc_not_found(std::ptr::null_mut());
+    };
+    open(p.ptr(), mode)
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-        out,
-        p.ptr(),
-        mode,
-    )
+    let Some(open) = host_opt!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32) else {
+        if !out.is_null() {
+            // SAFETY: the caller's out slot, as the CRT's failure sets it.
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        return proc_not_found(127);
+    };
+    open(out, p.ptr(), mode)
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
-        p.ptr(),
-        mode,
-        share,
-    )
+    let Some(open) = host_opt!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File) else {
+        return proc_not_found(std::ptr::null_mut());
+    };
+    open(p.ptr(), mode, share)
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -606,9 +645,10 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = luna_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let done = match host_opt!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32) {
+            Some(read_file) => read_file(file, buffer, len, read, overlapped),
+            None => proc_not_found(0),
+        };
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
@@ -649,7 +689,9 @@ fn fread_total(size: usize, count: usize) -> Option<usize> {
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let Some(read) = host_opt!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize) else {
+        return 0;
+    };
     // An overflowing request goes to the CRT as-is, like the null-buffer
     // case below, never through the chunked copy with a saturated total:
     // saturating to `usize::MAX` would stream the whole file past the
@@ -708,32 +750,39 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
-            p.as_ptr(),
-            widen(mode).as_ptr(),
-        ),
-        None => {
-            host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
-                path, mode,
-            )
-        }
+        Some(p) => match host_opt!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File) {
+            Some(open) => open(p.as_ptr(), widen(mode).as_ptr()),
+            None => proc_not_found(std::ptr::null_mut()),
+        },
+        None => match host_opt!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File) {
+            Some(open) => open(path, mode),
+            None => proc_not_found(std::ptr::null_mut()),
+        },
     }
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-                out,
-                p.as_ptr(),
-                widen(mode).as_ptr(),
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
-                out, path, mode,
-            )
-        }
+        Some(p) => match host_opt!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32) {
+            Some(open) => open(out, p.as_ptr(), widen(mode).as_ptr()),
+            None => {
+                if !out.is_null() {
+                    // SAFETY: the caller's out slot, as the CRT's failure sets it.
+                    unsafe { out.write(std::ptr::null_mut()) };
+                }
+                proc_not_found(127)
+            }
+        },
+        None => match host_opt!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32) {
+            Some(open) => open(out, path, mode),
+            None => {
+                if !out.is_null() {
+                    // SAFETY: as above.
+                    unsafe { out.write(std::ptr::null_mut()) };
+                }
+                proc_not_found(127)
+            }
+        },
     }
 }
 
@@ -741,66 +790,74 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-            p.as_ptr(),
-            flags,
-            mode,
-        ),
-        None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
-            path, flags, mode,
-        ),
+        Some(p) => match host_opt!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32) {
+            Some(open) => open(p.as_ptr(), flags, mode),
+            None => proc_not_found(-1),
+        },
+        None => match host_opt!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32) {
+            Some(open) => open(path, flags, mode),
+            None => proc_not_found(-1),
+        },
     }
 }
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-        p.ptr(),
-        flags,
-        mode,
-    )
+    let Some(open) = host_opt!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32) else {
+        return proc_not_found(-1);
+    };
+    open(p.ptr(), flags, mode)
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
+    let Some(stat_fn) = host_opt!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32) else {
+        return proc_not_found(-1);
+    };
+    stat_fn(p.ptr(), stat)
 }
 
 pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
     match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
-                p.as_ptr(),
-                stat,
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "_stat64i32": extern "C" fn(*const c_char, *mut c_void) -> i32)(
-                path, stat,
-            )
-        }
+        Some(p) => match host_opt!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32) {
+            Some(stat_fn) => stat_fn(p.as_ptr(), stat),
+            None => proc_not_found(-1),
+        },
+        None => match host_opt!("ucrtbase.dll", "_stat64i32": extern "C" fn(*const c_char, *mut c_void) -> i32) {
+            Some(stat_fn) => stat_fn(path, stat),
+            None => proc_not_found(-1),
+        },
     }
 }
 
 pub extern "C" fn remove(path: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
-        None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
+        Some(p) => match host_opt!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32) {
+            Some(remove) => remove(p.as_ptr()),
+            None => proc_not_found(-1),
+        },
+        None => match host_opt!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32) {
+            Some(remove) => remove(path),
+            None => proc_not_found(-1),
+        },
     }
 }
 
 pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
+    let Some(chmod) = host_opt!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32) else {
+        return proc_not_found(-1);
+    };
+    chmod(p.ptr(), mode)
 }
 
 pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32)(
-        p.ptr(),
-        times,
-    )
+    let Some(utime) = host_opt!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32) else {
+        return proc_not_found(-1);
+    };
+    utime(p.ptr(), times)
 }
 
 // The C++ library: `std::basic_filebuf::open` goes through `_Fiopen`.
@@ -811,28 +868,23 @@ const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
     let p = wide(path);
-    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
-        p.ptr(),
-        mode,
-        protection,
-    )
+    let Some(open) = host_opt!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File) else {
+        return proc_not_found(std::ptr::null_mut());
+    };
+    open(p.ptr(), mode, protection)
 }
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
     match narrow(path) {
-        Some(p) => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
-                p.as_ptr(),
-                mode,
-                protection,
-            )
-        }
-        None => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File)(
-                path, mode, protection,
-            )
-        }
+        Some(p) => match host_opt!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File) {
+            Some(open) => open(p.as_ptr(), mode, protection),
+            None => proc_not_found(std::ptr::null_mut()),
+        },
+        None => match host_opt!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File) {
+            Some(open) => open(path, mode, protection),
+            None => proc_not_found(std::ptr::null_mut()),
+        },
     }
 }
 

@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use luna_core::LockOrPoison as _;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -102,25 +103,77 @@ impl Task {
     }
 }
 
-/// A termination callback and its context.
+/// A termination callback and its context, bound to the queue
+/// (`QueueAccounting` address) whose termination it belongs to.
 struct TermCallback {
     context: usize,
     callback: usize,
+    queue: usize,
 }
 
 impl TermCallback {
-    fn new(context: *mut c_void, callback: TerminatedCallback) -> Self {
+    fn new(context: *mut c_void, callback: TerminatedCallback, queue: usize) -> Self {
         Self {
             context: context as usize,
             callback: callback as usize,
+            queue,
         }
     }
 
     fn run(self) {
+        push_term_frame(self.queue, TermFrame::TermCallback);
         // SAFETY: built from a `TerminatedCallback` in `new`.
         let callback: TerminatedCallback = unsafe { std::mem::transmute(self.callback) };
         callback(self.context as *mut c_void);
+        pop_term_frame(self.queue, TermFrame::TermCallback);
     }
+}
+
+/// One frame of this thread's queue-callback nesting: a queued
+/// work callback, or a termination callback, of one queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermFrame {
+    Work,
+    TermCallback,
+}
+
+thread_local! {
+    /// This thread's [`TermFrame`] stack, outermost first:
+    /// `Terminate` called from inside a callback sees its own
+    /// frames here and does not wait on them (it would wait on
+    /// itself), and defers its callbacks to the outermost frame's
+    /// guard drop.
+    static TERMINATE_STACK: RefCell<Vec<(usize, TermFrame)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn push_term_frame(queue: usize, frame: TermFrame) {
+    TERMINATE_STACK.with(|stack| stack.borrow_mut().push((queue, frame)));
+}
+
+fn pop_term_frame(queue: usize, frame: TermFrame) {
+    TERMINATE_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        debug_assert_eq!(stack.last(), Some(&(queue, frame)));
+        stack.pop();
+    });
+}
+
+/// This thread's `(work, termination)` frames for `queue`.
+fn own_frames(queue: usize) -> (usize, usize) {
+    TERMINATE_STACK.with(|stack| {
+        let stack = stack.borrow();
+        (
+            stack
+                .iter()
+                .filter(|&&(q, f)| q == queue && f == TermFrame::Work)
+                .count(),
+            stack
+                .iter()
+                .filter(|&&(q, f)| q == queue && f == TermFrame::TermCallback)
+                .count(),
+        )
+    })
 }
 
 /// Per-queue termination and outstanding-work state owned independently of
@@ -175,11 +228,28 @@ impl QueueAccounting {
         true
     }
 
+    /// Takes the pending callbacks when none is outstanding. With
+    /// `effective`, this thread's own work frames for the queue are
+    /// subtracted from `outstanding` (a reentrant `Terminate` waits
+    /// for everyone but itself); without it, the raw count stands
+    /// and any frame of this queue on this thread defers the
+    /// dispatch to the outermost frame's guard drop (guard drops
+    /// themselves only call this at that outermost frame).
     fn take_ready_termination_callbacks(
         self: &Arc<Self>,
         term: &mut TermState,
+        effective: bool,
     ) -> Option<(Vec<TermCallback>, RunningCallbackGuard)> {
-        if !term.terminated || term.outstanding != 0 || term.pending_callbacks.is_empty() {
+        let own = own_frames(Arc::as_ptr(self) as usize);
+        if !effective && own != (0, 0) {
+            return None;
+        }
+        let outstanding = if effective {
+            term.outstanding.saturating_sub(own.0)
+        } else {
+            term.outstanding
+        };
+        if !term.terminated || outstanding != 0 || term.pending_callbacks.is_empty() {
             return None;
         }
         let callbacks = std::mem::take(&mut term.pending_callbacks);
@@ -187,10 +257,10 @@ impl QueueAccounting {
         Some((callbacks, RunningCallbackGuard(Arc::clone(self))))
     }
 
-    fn dispatch_pending_termination_callbacks(self: &Arc<Self>) {
+    fn dispatch_pending_termination_callbacks(self: &Arc<Self>, effective: bool) {
         let dispatch = {
             let mut term = lock(&self.term);
-            self.take_ready_termination_callbacks(&mut term)
+            self.take_ready_termination_callbacks(&mut term, effective)
         };
         if let Some((callbacks, guard)) = dispatch {
             Self::spawn_termination_callbacks(callbacks, guard);
@@ -217,12 +287,20 @@ struct WorkGuard(Arc<QueueAccounting>);
 
 impl Drop for WorkGuard {
     fn drop(&mut self) {
+        let queue = Arc::as_ptr(&self.0) as usize;
         let dispatch = {
             let mut term = lock(&self.0.term);
             term.outstanding -= 1;
-            if term.outstanding == 0 {
+            if term.terminated {
+                // Wake a reentrant waiter too: it re-checks against
+                // its own frames, which this drop may have satisfied.
                 self.0.term_cv.notify_all();
-                self.0.take_ready_termination_callbacks(&mut term)
+            }
+            // Only the outermost frame dispatches: a frame of this
+            // queue still on this thread (below this work) defers
+            // the callbacks to its own guard's drop.
+            if term.outstanding == 0 && own_frames(queue) == (0, 0) {
+                self.0.take_ready_termination_callbacks(&mut term, false)
             } else {
                 None
             }
@@ -239,10 +317,22 @@ struct RunningCallbackGuard(Arc<QueueAccounting>);
 
 impl Drop for RunningCallbackGuard {
     fn drop(&mut self) {
-        let mut term = lock(&self.0.term);
-        term.running_callbacks -= 1;
-        if term.running_callbacks == 0 {
+        let queue = Arc::as_ptr(&self.0) as usize;
+        let dispatch = {
+            let mut term = lock(&self.0.term);
+            term.running_callbacks -= 1;
+            // Wake every waiter to re-check against its own frames,
+            // then dispatch here only at the outermost frame: none
+            // of this queue's frames left on this thread.
             self.0.term_cv.notify_all();
+            if term.running_callbacks == 0 && own_frames(queue) == (0, 0) {
+                self.0.take_ready_termination_callbacks(&mut term, false)
+            } else {
+                None
+            }
+        };
+        if let Some((callbacks, guard)) = dispatch {
+            QueueAccounting::spawn_termination_callbacks(callbacks, guard);
         }
     }
 }
@@ -265,7 +355,10 @@ impl ScheduledTask {
 
     fn run(self, canceled: bool) {
         let Self { task, work } = self;
+        let queue = Arc::as_ptr(&work.0) as usize;
+        push_term_frame(queue, TermFrame::Work);
         task.run(canceled);
+        pop_term_frame(queue, TermFrame::Work);
         drop(work);
     }
 }
@@ -674,6 +767,10 @@ pub fn XTaskQueueSubmitDelayedCallback(
 /// completed and `callback` (plus any previously registered termination
 /// callbacks) has returned. With `wait == false`, returns promptly and runs
 /// cancellation/termination callbacks asynchronously.
+///
+/// Either may be called from inside one of the queue's own callbacks:
+/// the wait discounts this thread's own frames, and a deferred
+/// callback (`wait == false`) runs when the outermost of them drops.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
     wait: bool,
@@ -683,8 +780,9 @@ pub fn XTaskQueueTerminate(
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    let mut term_cb = callback.map(|cb| TermCallback::new(context, cb));
     let accounting = Arc::clone(&queue.accounting);
+    let queue_id = Arc::as_ptr(&accounting) as usize;
+    let mut term_cb = callback.map(|cb| TermCallback::new(context, cb, queue_id));
     {
         let mut term = lock(&accounting.term);
         term.terminated = true;
@@ -705,22 +803,41 @@ pub fn XTaskQueueTerminate(
                 }
             });
         }
-        accounting.dispatch_pending_termination_callbacks();
+        // Raw counts: with a frame of this queue on this thread the
+        // callbacks stay pending until that frame's guard drops.
+        accounting.dispatch_pending_termination_callbacks(false);
         return S_OK;
     }
 
     for task in pending {
         task.run(true);
     }
-    accounting.dispatch_pending_termination_callbacks();
+    accounting.dispatch_pending_termination_callbacks(true);
     let sync_cb = {
-        let term = lock(&accounting.term);
-        let mut term = accounting
-            .term_cv
-            .wait_while(term, |t| {
-                t.outstanding > 0 || t.running_callbacks > 0 || !t.pending_callbacks.is_empty()
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let mut term = lock(&accounting.term);
+        loop {
+            // Dispatch what only this thread's own frames held back,
+            // then wait for everyone but those frames.
+            if let Some((callbacks, guard)) =
+                accounting.take_ready_termination_callbacks(&mut term, true)
+            {
+                drop(term);
+                QueueAccounting::spawn_termination_callbacks(callbacks, guard);
+                term = lock(&accounting.term);
+                continue;
+            }
+            let (work_frames, term_frames) = own_frames(queue_id);
+            if term.outstanding <= work_frames
+                && term.running_callbacks <= term_frames
+                && term.pending_callbacks.is_empty()
+            {
+                break;
+            }
+            term = accounting
+                .term_cv
+                .wait(term)
+                .unwrap_or_else(|e| e.into_inner());
+        }
         term_cb.map(|cb| {
             term.running_callbacks += 1;
             (cb, RunningCallbackGuard(Arc::clone(&accounting)))

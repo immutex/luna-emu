@@ -52,6 +52,13 @@ impl Status {
     }
 }
 
+/// Writes `E_ABORT` to a status entry that will never be flushed
+/// (its queue closed, or never started): a poller must see the
+/// abort, not wait on `E_PENDING` forever.
+pub(super) fn abort_status(status: &Status) {
+    status.entry().store(E_ABORT, Ordering::Release);
+}
+
 pub(super) extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {

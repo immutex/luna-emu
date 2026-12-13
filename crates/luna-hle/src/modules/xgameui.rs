@@ -97,9 +97,10 @@ extern "system" fn text_entry_result(
     let mut written = 0;
     let identity = (&raw const TEXT).cast();
     let hr = xasync::XAsyncGetResult(block, identity, size as usize, buffer.cast(), &mut written);
-    if hr < 0 || used.is_null() {
+    if hr < 0 {
         return hr;
     }
+    // `put` handles a null `used` (E_INVALIDARG) itself.
     put(used, written as u32)
 }
 
@@ -288,7 +289,69 @@ static VTABLE: Methods<20> = Methods([
 #[cfg(test)]
 mod tests {
     use super::dialog::{decode_dialog_text, entry_ptr, text_buffer_len};
-    use super::limit;
+    use super::{TEXT, limit, text_entry_result};
+    use crate::modules::xasync::{self, AsyncBlock, E_INVALIDARG};
+    use crate::modules::xgameruntime::S_OK;
+
+    #[test]
+    fn text_entry_result_put_handles_a_null_used() {
+        // A completed text-entry call with two bytes of result.
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            xasync::finished_with(
+                &mut block,
+                (&raw const TEXT).cast(),
+                Ok(vec![b'a', 0])
+            ),
+            S_OK
+        );
+        let mut buffer = [0u8; 8];
+        let mut used = 0u32;
+        // Null `used` is `put`'s E_INVALIDARG, not a silent S_OK.
+        assert_eq!(
+            text_entry_result(
+                std::ptr::null(),
+                &mut block,
+                buffer.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        // The result remains for a caller with a real `used` slot. (The
+        // failed call above consumed the result into its own buffer, as
+        // XAsyncGetResult does; a fresh completed call proves the path.)
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            xasync::finished_with(
+                &mut block,
+                (&raw const TEXT).cast(),
+                Ok(vec![b'a', 0])
+            ),
+            S_OK
+        );
+        assert_eq!(
+            text_entry_result(
+                std::ptr::null(),
+                &mut block,
+                buffer.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(used, 2);
+    }
 
     #[test]
     fn text_buffer_len_handles_negative_zero_and_positive_lengths() {

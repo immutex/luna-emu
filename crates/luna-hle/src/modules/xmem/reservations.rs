@@ -1,3 +1,4 @@
+use super::physical1::physical;
 use super::*;
 
 pub(super) const MIB: usize = 1 << 20;
@@ -202,11 +203,21 @@ pub(super) extern "system" fn title_virtual_free(
     if kind & MEM_RELEASE == 0 {
         return free();
     }
+    let base = address as usize;
+    // Captured before the release, like `release_reservation`'s
+    // entry: only this reservation (this base, this size) is
+    // forgotten afterwards, never one recorded since at the base.
+    let recorded = physical().reservations.get(&base).copied();
     let mut freed = 0;
-    release_reservation(address as usize, || {
+    release_reservation(base, || {
         freed = free();
         freed != 0
     });
+    if freed != 0
+        && let Some(len) = recorded
+    {
+        physical().forget_reservation(base, len);
+    }
     freed
 }
 

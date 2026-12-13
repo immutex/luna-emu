@@ -11,7 +11,7 @@ use luna_core::LockOrPoison as _;
 use std::ffi::{CStr, c_void};
 use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 
-use crate::modules::files::host;
+use crate::modules::files::host_opt;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -41,9 +41,12 @@ fn narrow(text: *const u8) -> String {
 
 /// See [`narrow`].
 fn wide(text: *const u16) -> String {
-    // SAFETY: the title passes a NUL-terminated string.
+    // SAFETY: the title passes a NUL-terminated string; one with no
+    // NUL in 32,767 elements reads as empty rather than running on.
     unsafe {
-        let len = crate::wide_len(text);
+        let Some(len) = crate::wide_len_upto(text, 32_767) else {
+            return String::new();
+        };
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     }
 }
@@ -487,7 +490,10 @@ pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
 pub extern "C" fn __p___argc() -> *mut i32 {
     match TITLE_ARGS.get() {
         Some(args) => args.argc as *mut i32,
-        None => host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)(),
+        // No title arguments and no host accessor: a null pointer,
+        // where `host!` would have ended the process.
+        None => host_opt!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)
+            .map_or(std::ptr::null_mut(), |argc| argc()),
     }
 }
 
@@ -495,10 +501,8 @@ pub extern "C" fn __p___argc() -> *mut i32 {
 pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
-        None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)(
-            )
-        }
+        None => host_opt!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)
+            .map_or(std::ptr::null_mut(), |argv| argv()),
     }
 }
 

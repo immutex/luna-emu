@@ -5,7 +5,7 @@ use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
     fft1024, pack_zero_padded_input, r2c_unpack,
 };
-use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc, gain_at, gain_step};
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
@@ -139,12 +139,69 @@ fn has_avx2_fma() -> bool {
     }
 }
 
+/// One complex-multiply operation on a spectrum: the initial
+/// multiply, and the multiply-accumulate onto an accumulator.
+type SpectrumOp = unsafe fn(&mut Spectrum, &Spectrum, &Spectrum);
+
+/// The operation tables, by [`Ops`] discriminant.
+///
+/// FMA contraction: the AVX2 entries fuse each multiply with its
+/// add/subtract into a single rounding (`fmadd`/`fmsub`/`fnmadd`),
+/// while the scalar entries round every multiply separately before
+/// adding. The two therefore differ in the last ulp or so per bin;
+/// the tests' 1e-5 tolerances are sized for exactly that.
+#[cfg(target_arch = "x86_64")]
+const INIT_OPS: [SpectrumOp; 2] = [cmul_init_scalar, cmul_init_avx2];
+#[cfg(not(target_arch = "x86_64"))]
+const INIT_OPS: [SpectrumOp; 1] = [cmul_init_scalar];
+#[cfg(target_arch = "x86_64")]
+const MAC_OPS: [SpectrumOp; 2] = [cmac_accumulate_scalar, cmac_accumulate_avx2];
+#[cfg(not(target_arch = "x86_64"))]
+const MAC_OPS: [SpectrumOp; 1] = [cmac_accumulate_scalar];
+
+/// Which operation table a state uses, detected once at
+/// construction ([`ConvolutionState::from_desc`]) instead of per block.
+#[derive(Clone, Copy)]
+enum Ops {
+    Scalar = 0,
+    #[cfg(target_arch = "x86_64")]
+    Avx2Fma = 1,
+}
+
+impl Ops {
+    fn detect() -> Ops {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx2_fma() {
+                Ops::Avx2Fma
+            } else {
+                Ops::Scalar
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Ops::Scalar
+        }
+    }
+
+    fn init(self, dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+        // SAFETY: the AVX2 entry runs only when detected above.
+        unsafe { INIT_OPS[self as usize](dst, x, h) }
+    }
+
+    fn mac(self, dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+        // SAFETY: as `init`.
+        unsafe { MAC_OPS[self as usize](dst, x, h) }
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
+    ops: Ops,
 }
 
 impl ConvolutionState {
@@ -174,7 +231,12 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let mut ir_partitions = Vec::with_capacity(num_partitions);
+        // Fallible reserve: a partition count the host cannot hold
+        // is no convolution (`None`), not an allocation panic.
+        let mut ir_partitions: Vec<Spectrum> = Vec::new();
+        if ir_partitions.try_reserve_exact(num_partitions).is_err() {
+            return None;
+        }
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
@@ -184,12 +246,18 @@ impl ConvolutionState {
             }
             ir_partitions.push(spec);
         }
+        let mut ring: Vec<Spectrum> = Vec::new();
+        if ring.try_reserve_exact(num_partitions).is_err() {
+            return None;
+        }
+        ring.resize_with(num_partitions, || Spectrum::ZERO);
         Some(Self {
             ir_partitions,
             num_partitions,
-            ring: vec![Spectrum::ZERO; num_partitions],
+            ring,
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
+            ops: Ops::detect(),
         })
     }
 
@@ -211,33 +279,12 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
-            unsafe {
-                cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_avx2(&mut self.fft_buf, x_part, ir_part);
-                }
-            }
-        } else {
-            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-            for k in 1..n {
-                let x_part = &self.ring[ring_slot(head, n, k)];
-                let ir_part = &self.ir_partitions[k];
-                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-            for k in 1..n {
-                let x_part = &self.ring[ring_slot(head, n, k)];
-                let ir_part = &self.ir_partitions[k];
-                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
-            }
+        self.ops
+            .init(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
+        for k in 1..n {
+            let x_part = &self.ring[ring_slot(head, n, k)];
+            let ir_part = &self.ir_partitions[k];
+            self.ops.mac(&mut self.fft_buf, x_part, ir_part);
         }
         self.ring_head = ring_next(head, n);
 
@@ -245,13 +292,12 @@ impl ConvolutionState {
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024::<true, false>(&mut self.fft_buf, plan);
 
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+        let step = gain_step(gains);
         for j in 0..CFFT_HALF {
             let i0 = 2 * j;
             let i1 = i0 + 1;
-            let g0 = gain_start + gain_step * (i0 as f32);
-            let g1 = gain_start + gain_step * (i1 as f32);
+            let g0 = gain_at(gains[0], step, i0);
+            let g1 = gain_at(gains[0], step, i1);
             output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
             output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
         }
@@ -284,13 +330,20 @@ mod tests {
             let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
             let expected = 2.0
                 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                * IFFT_SCALE
+                * 0.0009765625
                 * gain;
             assert!(
                 (sample - expected).abs() < 1e-5,
                 "sample {i}: got {sample}, expected {expected}"
             );
         }
+        // Sample 0: cos is 1 there, so it is the scale, twice, at the
+        // starting gain of a quarter.
+        assert!(
+            (output[0] - 0.0009765625 * 2.0 * 0.25).abs() < 1e-6,
+            "sample 0: {}",
+            output[0]
+        );
     }
 
     #[test]
@@ -374,7 +427,7 @@ mod tests {
         for (i, &sample) in output.iter().enumerate() {
             let n = (BLOCK_SIZE + i) as f32;
             let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
+                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * 0.0009765625;
             assert!(
                 (sample - expected).abs() < 1e-5,
                 "delayed sample {i}: got {sample}, expected {expected}"
@@ -487,29 +540,23 @@ mod tests {
         wr: &[f32],
         wi: &[f32],
     ) {
-        let len = are
-            .len()
-            .min(aim.len())
-            .min(bre.len())
-            .min(bim.len())
-            .min(wr.len())
-            .min(wi.len());
-        let are = &mut are[..len];
-        let aim = &mut aim[..len];
-        let bre = &mut bre[..len];
-        let bim = &mut bim[..len];
-        let wr = &wr[..len];
-        let wi = &wi[..len];
-        for k in 0..len {
-            let (ar, ai) = (are[k], aim[k]);
-            let (br, bi) = (bre[k], bim[k]);
-            let (cr, ci) = (wr[k], wi[k]);
+        for (((((are, aim), bre), bim), wr), wi) in are
+            .iter_mut()
+            .zip(aim.iter_mut())
+            .zip(bre.iter_mut())
+            .zip(bim.iter_mut())
+            .zip(wr.iter())
+            .zip(wi.iter())
+        {
+            let (ar, ai) = (*are, *aim);
+            let (br, bi) = (*bre, *bim);
+            let (cr, ci) = (*wr, *wi);
             let tr = br * cr - bi * ci;
             let ti = br * ci + bi * cr;
-            are[k] = ar + tr;
-            aim[k] = ai + ti;
-            bre[k] = ar - tr;
-            bim[k] = ai - ti;
+            *are = ar + tr;
+            *aim = ai + ti;
+            *bre = ar - tr;
+            *bim = ai - ti;
         }
     }
 
@@ -832,7 +879,7 @@ mod tests {
             ref_fft(&mut x_re, &mut x_im, true);
             for (i, &sample) in got.iter().enumerate() {
                 let gain = 0.5 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-                let expected = x_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
+                let expected = x_re[BLOCK_SIZE + i] * 0.0009765625 * gain;
                 assert!(
                     (sample - expected).abs() < 1e-4,
                     "step {step} sample {i}: got {sample}, expected {expected}"

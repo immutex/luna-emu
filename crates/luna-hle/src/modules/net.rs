@@ -26,7 +26,7 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
 
-use crate::modules::files::host;
+use crate::modules::files::host_opt;
 use crate::{HleExport, HleModule, hle_export};
 
 const SOCKET_ERROR: i32 = -1;
@@ -78,7 +78,9 @@ fn once(what: &'static str, destination: String) {
 }
 
 fn wsa_error(code: i32) {
-    host!("ws2_32.dll", "WSASetLastError": extern "system" fn(i32))(code);
+    if let Some(set) = host_opt!("ws2_32.dll", "WSASetLastError": extern "system" fn(i32)) {
+        set(code);
+    }
 }
 
 fn narrow(text: *const c_char) -> Option<String> {
@@ -91,11 +93,16 @@ fn narrow(text: *const c_char) -> Option<String> {
 }
 
 fn wide(text: *const u16) -> Option<String> {
-    // SAFETY: the title passes a NUL-terminated string or null.
-    (!text.is_null()).then(|| unsafe {
-        let len = crate::wide_len(text);
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
-    })
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a NUL-terminated string; a name with
+    // no NUL in 255 elements is treated as absent (`None`).
+    let len = unsafe { crate::wide_len_upto(text, 255) }?;
+    // SAFETY: `len` characters before the NUL.
+    Some(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text, len)
+    }))
 }
 
 /// An IPv4 or IPv6 `sockaddr` of `len` bytes.
@@ -226,7 +233,11 @@ pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
     if !reachable("connect blocked", name, len) {
         return SOCKET_ERROR;
     }
-    host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32)(s, name, len)
+    let Some(connect_host) = host_opt!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    connect_host(s, name, len)
 }
 
 pub extern "system" fn WSAConnect(
@@ -241,15 +252,11 @@ pub extern "system" fn WSAConnect(
     if !reachable("connect blocked", name, len) {
         return SOCKET_ERROR;
     }
-    host!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32)(
-        s,
-        name,
-        len,
-        caller_data,
-        callee_data,
-        sqos,
-        gqos,
-    )
+    let Some(connect_host) = host_opt!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    connect_host(s, name, len, caller_data, callee_data, sqos, gqos)
 }
 
 pub extern "system" fn WSAConnectByNameA(
@@ -266,9 +273,11 @@ pub extern "system" fn WSAConnectByNameA(
     if !reachable_name(narrow(node)) {
         return 0;
     }
-    host!("ws2_32.dll", "WSAConnectByNameA": extern "system" fn(Socket, *const c_char, *const c_char, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, node, service, local_len, local, remote_len, remote, timeout, reserved,
-    )
+    let Some(connect_host) = host_opt!("ws2_32.dll", "WSAConnectByNameA": extern "system" fn(Socket, *const c_char, *const c_char, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32) else {
+        wsa_error(127);
+        return 0;
+    };
+    connect_host(s, node, service, local_len, local, remote_len, remote, timeout, reserved)
 }
 
 pub extern "system" fn WSAConnectByNameW(
@@ -285,9 +294,11 @@ pub extern "system" fn WSAConnectByNameW(
     if !reachable_name(wide(node)) {
         return 0;
     }
-    host!("ws2_32.dll", "WSAConnectByNameW": extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, node, service, local_len, local, remote_len, remote, timeout, reserved,
-    )
+    let Some(connect_host) = host_opt!("ws2_32.dll", "WSAConnectByNameW": extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32) else {
+        wsa_error(127);
+        return 0;
+    };
+    connect_host(s, node, service, local_len, local, remote_len, remote, timeout, reserved)
 }
 
 /// `SOCKET_ADDRESS`; a `SOCKET_ADDRESS_LIST` is an `i32` count, then these
@@ -324,9 +335,11 @@ pub extern "system" fn WSAConnectByList(
             return 0;
         }
     }
-    host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, list, local_len, local, remote_len, remote, timeout, reserved,
-    )
+    let Some(connect_host) = host_opt!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32) else {
+        wsa_error(127);
+        return 0;
+    };
+    connect_host(s, list, local_len, local, remote_len, remote, timeout, reserved)
 }
 
 pub extern "system" fn WSAJoinLeaf(
@@ -342,16 +355,11 @@ pub extern "system" fn WSAJoinLeaf(
     if !reachable("connect blocked", name, len) {
         return INVALID_SOCKET;
     }
-    host!("ws2_32.dll", "WSAJoinLeaf": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void, u32) -> Socket)(
-        s,
-        name,
-        len,
-        caller_data,
-        callee_data,
-        sqos,
-        gqos,
-        flags,
-    )
+    let Some(join_host) = host_opt!("ws2_32.dll", "WSAJoinLeaf": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void, u32) -> Socket) else {
+        wsa_error(127);
+        return INVALID_SOCKET;
+    };
+    join_host(s, name, len, caller_data, callee_data, sqos, gqos, flags)
 }
 
 /// `ConnectEx` as `WSAIoctl` hands it out: vetted, then the socket's own.
@@ -368,7 +376,9 @@ extern "system" fn connect_ex(
         return 0;
     }
     let (mut real, mut size) = (0usize, 0u32);
-    let ioctl = host!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32);
+    let Some(ioctl) = host_opt!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32) else {
+        return 0;
+    };
     let guid = WSAID_CONNECTEX;
     let found = ioctl(
         s,
@@ -420,7 +430,11 @@ pub extern "system" fn WSAIoctl(
         wsa_error(WSAEINVAL);
         return SOCKET_ERROR;
     }
-    let result = host!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
+    let Some(ioctl_host) = host_opt!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    let result = ioctl_host(
         s, code, input, input_len, output, output_len, returned, overlapped, completion,
     );
     if result == 0
@@ -457,9 +471,11 @@ pub extern "system" fn sendto(
     if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
-    host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
-        s, buf, len, flags, to, to_len,
-    )
+    let Some(send_host) = host_opt!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    send_host(s, buf, len, flags, to, to_len)
 }
 
 pub extern "system" fn WSASendTo(
@@ -476,9 +492,11 @@ pub extern "system" fn WSASendTo(
     if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
-    host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
-        s, buffers, count, sent, flags, to, to_len, overlapped, completion,
-    )
+    let Some(send_host) = host_opt!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    send_host(s, buffers, count, sent, flags, to, to_len, overlapped, completion)
 }
 
 /// A connection-oriented socket, whose sends go to the peer `connect` vetted.
@@ -487,7 +505,9 @@ fn stream(s: Socket) -> bool {
     const SO_TYPE: i32 = 0x1008;
     const SOCK_STREAM: i32 = 1;
     let (mut kind, mut len) = (0i32, 4i32);
-    let getsockopt = host!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut i32, *mut i32) -> i32);
+    let Some(getsockopt) = host_opt!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut i32, *mut i32) -> i32) else {
+        return false;
+    };
     getsockopt(s, SOL_SOCKET, SO_TYPE, &mut kind, &mut len) == 0 && kind == SOCK_STREAM
 }
 
@@ -513,9 +533,11 @@ pub extern "system" fn WSASendMsg(
     {
         return SOCKET_ERROR;
     }
-    host!("ws2_32.dll", "WSASendMsg": extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
-        s, message, flags, sent, overlapped, completion,
-    )
+    let Some(send_host) = host_opt!("ws2_32.dll", "WSASendMsg": extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
+    send_host(s, message, flags, sent, overlapped, completion)
 }
 
 /// All interfaces become loopback, the only one an unplugged console has;
@@ -523,7 +545,10 @@ pub extern "system" fn WSASendMsg(
 // shortcut: `[::]` becomes `[::1]`, so a dual-stack listener no longer hears
 // 127.0.0.1; bind both families if a title relies on that.
 pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
-    let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
+    let Some(host_bind) = host_opt!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32) else {
+        wsa_error(127);
+        return SOCKET_ERROR;
+    };
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
@@ -565,9 +590,10 @@ pub extern "system" fn getaddrinfo(
     if !resolvable(narrow(node)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
-        node, service, hints, result,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32) else {
+        return blocked_lookup(result);
+    };
+    lookup_host(node, service, hints, result)
 }
 
 pub extern "system" fn GetAddrInfoW(
@@ -579,9 +605,10 @@ pub extern "system" fn GetAddrInfoW(
     if !resolvable(wide(node)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
-        node, service, hints, result,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32) else {
+        return blocked_lookup(result);
+    };
+    lookup_host(node, service, hints, result)
 }
 
 pub extern "system" fn GetAddrInfoExA(
@@ -599,9 +626,10 @@ pub extern "system" fn GetAddrInfoExA(
     if !resolvable(narrow(name)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
-        name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32) else {
+        return blocked_lookup(result);
+    };
+    lookup_host(name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle)
 }
 
 pub extern "system" fn GetAddrInfoExW(
@@ -619,16 +647,20 @@ pub extern "system" fn GetAddrInfoExW(
     if !resolvable(wide(name)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
-        name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32) else {
+        return blocked_lookup(result);
+    };
+    lookup_host(name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle)
 }
 
 pub extern "system" fn gethostbyname(name: *const c_char) -> *mut c_void {
     if !resolvable(narrow(name)) {
         return std::ptr::null_mut();
     }
-    host!("ws2_32.dll", "gethostbyname": extern "system" fn(*const c_char) -> *mut c_void)(name)
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "gethostbyname": extern "system" fn(*const c_char) -> *mut c_void) else {
+        return std::ptr::null_mut();
+    };
+    lookup_host(name)
 }
 
 pub extern "system" fn WSAAsyncGetHostByName(
@@ -641,9 +673,10 @@ pub extern "system" fn WSAAsyncGetHostByName(
     if !resolvable(narrow(name)) {
         return std::ptr::null_mut();
     }
-    host!("ws2_32.dll", "WSAAsyncGetHostByName": extern "system" fn(Handle, u32, *const c_char, *mut c_char, i32) -> Handle)(
-        window, message, name, buf, buf_len,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "WSAAsyncGetHostByName": extern "system" fn(Handle, u32, *const c_char, *mut c_char, i32) -> Handle) else {
+        return std::ptr::null_mut();
+    };
+    lookup_host(window, message, name, buf, buf_len)
 }
 
 /// Name-space queries (DNS, also network lists and Bluetooth) are refused
@@ -683,9 +716,10 @@ pub extern "system" fn gethostbyaddr(addr: *const c_char, len: i32, kind: i32) -
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
     }
-    host!("ws2_32.dll", "gethostbyaddr": extern "system" fn(*const c_char, i32, i32) -> *mut c_void)(
-        addr, len, kind,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "gethostbyaddr": extern "system" fn(*const c_char, i32, i32) -> *mut c_void) else {
+        return std::ptr::null_mut();
+    };
+    lookup_host(addr, len, kind)
 }
 
 pub extern "system" fn WSAAsyncGetHostByAddr(
@@ -701,9 +735,10 @@ pub extern "system" fn WSAAsyncGetHostByAddr(
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
     }
-    host!("ws2_32.dll", "WSAAsyncGetHostByAddr": extern "system" fn(Handle, u32, *const c_char, i32, i32, *mut c_char, i32) -> Handle)(
-        window, message, addr, len, kind, buf, buf_len,
-    )
+    let Some(lookup_host) = host_opt!("ws2_32.dll", "WSAAsyncGetHostByAddr": extern "system" fn(Handle, u32, *const c_char, i32, i32, *mut c_char, i32) -> Handle) else {
+        return std::ptr::null_mut();
+    };
+    lookup_host(window, message, addr, len, kind, buf, buf_len)
 }
 
 pub extern "system" fn getnameinfo(
@@ -718,9 +753,10 @@ pub extern "system" fn getnameinfo(
     let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
-    host!("ws2_32.dll", "getnameinfo": extern "system" fn(*const u8, i32, *mut c_char, u32, *mut c_char, u32, i32) -> i32)(
-        sa, sa_len, host, host_len, serv, serv_len, flags,
-    )
+    let Some(info_host) = host_opt!("ws2_32.dll", "getnameinfo": extern "system" fn(*const u8, i32, *mut c_char, u32, *mut c_char, u32, i32) -> i32) else {
+        return WSAHOST_NOT_FOUND;
+    };
+    info_host(sa, sa_len, host, host_len, serv, serv_len, flags)
 }
 
 pub extern "system" fn GetNameInfoW(
@@ -735,9 +771,10 @@ pub extern "system" fn GetNameInfoW(
     let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
-    host!("ws2_32.dll", "GetNameInfoW": extern "system" fn(*const u8, i32, *mut u16, u32, *mut u16, u32, i32) -> i32)(
-        sa, sa_len, host, host_len, serv, serv_len, flags,
-    )
+    let Some(info_host) = host_opt!("ws2_32.dll", "GetNameInfoW": extern "system" fn(*const u8, i32, *mut u16, u32, *mut u16, u32, i32) -> i32) else {
+        return WSAHOST_NOT_FOUND;
+    };
+    info_host(sa, sa_len, host, host_len, serv, serv_len, flags)
 }
 
 // WinHTTP.
@@ -758,9 +795,12 @@ pub extern "system" fn WinHttpConnect(
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
     }
-    host!("winhttp.dll", "WinHttpConnect": extern "system" fn(Handle, *const u16, u16, u32) -> Handle)(
-        session, server, port, reserved,
-    )
+    let Some(connect_host) = host_opt!("winhttp.dll", "WinHttpConnect": extern "system" fn(Handle, *const u16, u16, u32) -> Handle) else {
+        // SAFETY: no pointers; 127 is ERROR_PROC_NOT_FOUND.
+        unsafe { SetLastError(127) };
+        return std::ptr::null_mut();
+    };
+    connect_host(session, server, port, reserved)
 }
 
 /// Sessions never use a proxy: only loopback is reachable, and a proxy
@@ -775,7 +815,12 @@ pub extern "system" fn WinHttpOpen(
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         once("HTTP proxy ignored", format!("access type {access}"));
     }
-    host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
+    let Some(open_host) = host_opt!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle) else {
+        // SAFETY: as above.
+        unsafe { SetLastError(127) };
+        return std::ptr::null_mut();
+    };
+    open_host(
         agent,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         std::ptr::null(),
@@ -795,9 +840,12 @@ pub extern "system" fn WinHttpSetOption(
         once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
     }
-    host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
-        handle, option, buffer, len,
-    )
+    let Some(option_host) = host_opt!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32) else {
+        // SAFETY: as above; a BOOL failure is 0.
+        unsafe { SetLastError(127) };
+        return 0;
+    };
+    option_host(handle, option, buffer, len)
 }
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).

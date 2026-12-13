@@ -140,29 +140,25 @@ fn butterfly_block(
     wr: &[f32],
     wi: &[f32],
 ) {
-    let len = ur
-        .len()
-        .min(ui.len())
-        .min(vr.len())
-        .min(vi.len())
-        .min(wr.len())
-        .min(wi.len());
-    let ur = &mut ur[..len];
-    let ui = &mut ui[..len];
-    let vr = &mut vr[..len];
-    let vi = &mut vi[..len];
-    let wr = &wr[..len];
-    let wi = &wi[..len];
-    for k in 0..len {
-        let (ar, ai) = (ur[k], ui[k]);
-        let (br, bi) = (vr[k], vi[k]);
-        let (cr, ci) = (wr[k], wi[k]);
+    // Every slice is one half-stage wide (the caller splits so), so
+    // a six-way zip is the whole block; no length truncation needed.
+    for (((((ur, ui), vr), vi), wr), wi) in ur
+        .iter_mut()
+        .zip(ui.iter_mut())
+        .zip(vr.iter_mut())
+        .zip(vi.iter_mut())
+        .zip(wr.iter())
+        .zip(wi.iter())
+    {
+        let (ar, ai) = (*ur, *ui);
+        let (br, bi) = (*vr, *vi);
+        let (cr, ci) = (*wr, *wi);
         let tr = br * cr - bi * ci;
         let ti = br * ci + bi * cr;
-        ur[k] = ar + tr;
-        ui[k] = ai + ti;
-        vr[k] = ar - tr;
-        vi[k] = ai - ti;
+        *ur = ar + tr;
+        *ui = ai + ti;
+        *vr = ar - tr;
+        *vi = ai - ti;
     }
 }
 
@@ -281,6 +277,9 @@ mod tests {
 
     #[test]
     fn fft1024_roundtrip_and_skip_stage0_packing_match() {
+        // 2/2048, hard-coded: the scale every test formula below
+        // (and the DSP tests) writes as a literal.
+        assert_eq!(IFFT_SCALE.to_bits(), 0.0009765625f32.to_bits());
         let plan = fft_plan();
         let orig_re: [f32; CFFT_SIZE] = std::array::from_fn(|i| ((i * 17) as f32 * 0.031).sin());
         let orig_im: [f32; CFFT_SIZE] =

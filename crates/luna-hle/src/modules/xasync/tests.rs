@@ -561,6 +561,161 @@ fn terminate_wait_false_returns_promptly_and_runs_callback_asynchronously() {
     XTaskQueueCloseHandle(q2);
 }
 
+/// Reentrant `Terminate`: called from the queue's own work or
+/// termination callbacks (the contexts below), under channel
+/// timeouts so a wait on itself fails the test instead of hanging.
+struct ReenterCtx {
+    queue: AtomicUsize,
+    events: Mutex<Vec<&'static str>>,
+    done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    inner_ran: AtomicBool,
+    term_hr: std::sync::atomic::AtomicI32,
+}
+
+fn reenter_ctx() -> Box<ReenterCtx> {
+    Box::new(ReenterCtx {
+        queue: AtomicUsize::new(0),
+        events: Mutex::new(Vec::new()),
+        done: Mutex::new(None),
+        inner_ran: AtomicBool::new(false),
+        term_hr: std::sync::atomic::AtomicI32::new(0),
+    })
+}
+
+fn reenter_signal(ctx: &ReenterCtx) {
+    if let Some(tx) = lock(&ctx.done).as_ref() {
+        let _ = tx.send(());
+    }
+}
+
+extern "system" fn reenter_work_cb(ctx: *mut c_void, _canceled: bool) {
+    // SAFETY: `ReenterCtx` lives until the test joins the submitter.
+    let ctx = unsafe { &*ctx.cast::<ReenterCtx>() };
+    let q = ctx.queue.load(Ordering::Acquire) as *const Queue;
+    let hr = XTaskQueueTerminate(q, true, std::ptr::null_mut(), None);
+    ctx.term_hr.store(hr, Ordering::Release);
+    lock(&ctx.events).push("terminate_returned");
+    reenter_signal(ctx);
+}
+
+extern "system" fn reenter_outer_term_cb(ctx: *mut c_void) {
+    // SAFETY: `ReenterCtx` lives until `done` receives.
+    let ctx = unsafe { &*ctx.cast::<ReenterCtx>() };
+    lock(&ctx.events).push("outer_enter");
+    let q = ctx.queue.load(Ordering::Acquire) as *const Queue;
+    extern "system" fn inner(ctx_ptr: *mut c_void) {
+        // SAFETY: as above.
+        let ctx = unsafe { &*ctx_ptr.cast::<ReenterCtx>() };
+        lock(&ctx.events).push("inner");
+    }
+    let hr = XTaskQueueTerminate(q, true, ctx as *const ReenterCtx as *mut c_void, Some(inner));
+    ctx.term_hr.store(hr, Ordering::Release);
+    lock(&ctx.events).push("outer_exit");
+    reenter_signal(ctx);
+}
+
+extern "system" fn reenter_outer_defer_cb(ctx: *mut c_void) {
+    // SAFETY: `ReenterCtx` lives until `done` receives.
+    let ctx = unsafe { &*ctx.cast::<ReenterCtx>() };
+    extern "system" fn inner(ctx: *mut c_void) {
+        // SAFETY: as above.
+        let ctx = unsafe { &*ctx.cast::<ReenterCtx>() };
+        ctx.inner_ran.store(true, Ordering::Release);
+        lock(&ctx.events).push("inner");
+        reenter_signal(ctx);
+    }
+    lock(&ctx.events).push("outer_enter");
+    let q = ctx.queue.load(Ordering::Acquire) as *const Queue;
+    let hr = XTaskQueueTerminate(q, false, ctx as *const ReenterCtx as *mut c_void, Some(inner));
+    ctx.term_hr.store(hr, Ordering::Release);
+    lock(&ctx.events).push(if ctx.inner_ran.load(Ordering::Acquire) {
+        "inner_ran_early"
+    } else {
+        "deferred"
+    });
+    lock(&ctx.events).push("outer_exit");
+}
+
+#[test]
+fn terminate_wait_true_inside_an_immediate_work_callback_returns() {
+    // Work port 3 is Immediate: the callback runs on the submitting
+    // thread, which is the thread `Terminate` would wait on.
+    let mut q = std::ptr::null();
+    assert_eq!(XTaskQueueCreate(3, 0, &mut q), S_OK);
+    let ctx = reenter_ctx();
+    ctx.queue.store(q as usize, Ordering::Release);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    *lock(&ctx.done) = Some(done_tx);
+    let raw: *mut c_void = (&*ctx as *const ReenterCtx).cast_mut().cast();
+    let (q_addr, ctx_addr) = (q as usize, raw as usize);
+    let submitter = std::thread::spawn(move || {
+        XTaskQueueSubmitDelayedCallback(
+            q_addr as *const Queue,
+            WORK,
+            0,
+            ctx_addr as *mut c_void,
+            Some(reenter_work_cb),
+        )
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "Terminate(true) inside the work callback did not return"
+    );
+    assert_eq!(submitter.join().unwrap(), S_OK);
+    assert_eq!(ctx.term_hr.load(Ordering::Acquire), S_OK);
+    assert_eq!(*lock(&ctx.events), vec!["terminate_returned"]);
+    XTaskQueueCloseHandle(q);
+}
+
+#[test]
+fn terminate_wait_true_inside_a_termination_callback_runs_inner_first() {
+    let q = manual_queue();
+    let ctx = reenter_ctx();
+    ctx.queue.store(q as usize, Ordering::Release);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    *lock(&ctx.done) = Some(done_tx);
+    let raw = (&*ctx as *const ReenterCtx).cast_mut().cast();
+    // `wait=false` parks the outer callback; it runs on its own thread.
+    assert_eq!(
+        XTaskQueueTerminate(q, false, raw, Some(reenter_outer_term_cb)),
+        S_OK
+    );
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "nested Terminate(true) in a termination callback did not return"
+    );
+    assert_eq!(ctx.term_hr.load(Ordering::Acquire), S_OK);
+    assert_eq!(
+        *lock(&ctx.events),
+        vec!["outer_enter", "inner", "outer_exit"]
+    );
+    XTaskQueueCloseHandle(q);
+}
+
+#[test]
+fn terminate_wait_false_inside_a_termination_callback_defers_until_outer_exit() {
+    let q = manual_queue();
+    let ctx = reenter_ctx();
+    ctx.queue.store(q as usize, Ordering::Release);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    *lock(&ctx.done) = Some(done_tx);
+    let raw = (&*ctx as *const ReenterCtx).cast_mut().cast();
+    assert_eq!(
+        XTaskQueueTerminate(q, false, raw, Some(reenter_outer_defer_cb)),
+        S_OK
+    );
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the deferred inner callback did not run after the outer exit"
+    );
+    assert_eq!(ctx.term_hr.load(Ordering::Acquire), S_OK);
+    assert_eq!(
+        *lock(&ctx.events),
+        vec!["outer_enter", "deferred", "outer_exit", "inner"]
+    );
+    XTaskQueueCloseHandle(q);
+}
+
 #[test]
 fn terminate_composite_queue_only_cancels_terminating_queues_tasks() {
     struct Record {

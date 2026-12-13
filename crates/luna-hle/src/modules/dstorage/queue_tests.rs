@@ -631,13 +631,57 @@ fn repeated_submit_preserves_status_boundaries_and_releases_status_ownership() {
 }
 
 #[test]
-fn closing_unsubmitted_status_releases_ownership_without_completing_it() {
+fn closing_unsubmitted_status_releases_ownership_and_aborts_it() {
     let queue = queue_for_test();
     let array = status_array_for_test(1);
     enqueue_status(queue, array, 0);
     assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 2);
     close(queue);
-    assert_eq!(status_result(array, 0), E_PENDING);
+    assert_eq!(status_result(array, 0), E_ABORT);
+    assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+    release(queue);
+    release(array);
+}
+
+#[test]
+fn closing_submitted_unstarted_status_aborts_it() {
+    let queue = queue_for_test();
+    let array = status_array_for_test(1);
+    let scheduler = scheduler().unwrap();
+    // A read ahead of the status, kept unstarted by reserving staging
+    // (as in `close_lane_releases_submitted_unstarted_mip_destinations`:
+    // 1 byte staged + a read needing all of it cannot start), so the
+    // submitted status stays pending in `lane.statuses` — a lone
+    // status would flush `S_OK` at submit, there being no read
+    // ahead of it to wait for.
+    let source_size = {
+        let mut lanes = scheduler.lock();
+        lanes.staged += 1;
+        u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+    };
+    let req = Request {
+        options: 0,
+        destination: std::ptr::null_mut(),
+        _page_offset: 0,
+        destination_size: 64,
+        source: std::ptr::null(),
+        offset: 0,
+        source_size,
+        intermediate_size: 0,
+        tag: 0,
+        name: std::ptr::null(),
+    };
+    enqueue_request(queue, &req);
+    enqueue_status(queue, array, 0);
+    submit(queue);
+    assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 2);
+    close(queue);
+    {
+        let mut lanes = scheduler.lock();
+        lanes.staged -= 1;
+        scheduler.work.notify_all();
+    }
+    assert_eq!(status_result(array, 0), E_ABORT);
     assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
     release(queue);
     release(array);

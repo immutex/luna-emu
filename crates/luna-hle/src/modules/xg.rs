@@ -351,15 +351,23 @@ fn copy_args(
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
+    // Checked in the layout's own u32 arithmetic: a row or depth at
+    // `u32::MAX` overflows here and refuses (`None`), instead of
+    // wrapping into a copy a title buffer cannot hold. A mip of no
+    // height, or a subresource of no depth, refuses the same way.
+    let bytes = m.width.checked_mul(l.desc.element_bytes)?;
+    let depths = l.subresource_depth(mip);
+    let linear = depths
+        .checked_sub(1)?
+        .checked_mul(depth)?
+        .checked_add(m.height.checked_sub(1)?.checked_mul(row)?)?
+        .checked_add(bytes)?;
     Some(CopyArgs {
         layout: l,
         mip,
         slice,
-        tiled: (p.offset + l.size) as usize,
-        linear,
+        tiled: usize::try_from(p.offset.checked_add(l.size)?).ok()?,
+        linear: linear as usize,
     })
 }
 
@@ -612,5 +620,63 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `R8G8B8A8_UNORM`, row-major (linear), one mip, one sample.
+    fn desc(dimension: u32, depth_or_array: u16) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: ROW_MAJOR,
+            flags: 0,
+        }
+    }
+
+    fn computer(desc: &ResourceDesc) -> *mut Computer {
+        let mut out = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(desc, &mut out), S_OK);
+        assert!(!out.is_null());
+        out
+    }
+
+    #[test]
+    fn copy_args_row_and_depth_at_max_refuse_and_normal_matches_the_formula() {
+        // 2D linear 64x64: row at MAX overflows the checked u32 span.
+        let two_d = computer(&desc(3, 1));
+        // SAFETY: just created by `XGCreateTextureComputer`.
+        let c = unsafe { &*two_d };
+        assert!(copy_args(c, 0, 0, u32::MAX, 0).is_none(), "row at MAX");
+        let layout = &c.texture.planes[0].layout;
+        let (mip, depths) = (&layout.mips[0], layout.subresource_depth(0));
+        let expected = (depths - 1) * 3
+            + (mip.height - 1) * 2
+            + mip.width * layout.desc.element_bytes;
+        let args = copy_args(c, 0, 0, 2, 3).expect("a normal row/depth");
+        assert_eq!(args.linear, expected as usize);
+        assert_eq!(args.tiled, (c.texture.planes[0].offset + layout.size) as usize);
+        assert_eq!(release(two_d), 0);
+
+        // 3D: more than one depth slice, so depth at MAX overflows too.
+        let three_d = computer(&desc(TEXTURE_3D, 4));
+        // SAFETY: just created by `XGCreateTextureComputer`.
+        let c = unsafe { &*three_d };
+        let depths = c.texture.planes[0].layout.subresource_depth(0);
+        assert!(depths > 1, "the 3D fixture needs depths to overflow on");
+        assert!(copy_args(c, 0, 0, 0, u32::MAX).is_none(), "depth at MAX");
+        assert!(copy_args(c, 0, 0, u32::MAX, 0).is_none(), "row at MAX");
+        assert!(copy_args(c, 0, 0, 2, 3).is_some(), "a normal row/depth");
+        assert_eq!(release(three_d), 0);
     }
 }

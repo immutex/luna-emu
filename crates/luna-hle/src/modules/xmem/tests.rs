@@ -11,6 +11,20 @@ fn physical_mapping_size_rejects_overflow() {
     assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
 }
 
+#[test]
+fn forget_reservation_removes_only_an_unchanged_reservation() {
+    let mut physical = Physical::default();
+    physical.reservations.insert(0x1_0000, 0x2_0000);
+    assert_eq!(physical.wanted(0x1_0000), Some(0));
+    // A different size was captured: not this reservation, kept.
+    physical.forget_reservation(0x1_0000, 0x9999);
+    assert_eq!(physical.wanted(0x1_0000), Some(0));
+    // The recorded size: released, empty, and no longer wanted.
+    physical.forget_reservation(0x1_0000, 0x2_0000);
+    assert!(physical.reservations.is_empty());
+    assert_eq!(physical.wanted(0x1_0000), None);
+}
+
 /// A complete walk's total.
 fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
     committed_private(reservations).expect("a complete walk")

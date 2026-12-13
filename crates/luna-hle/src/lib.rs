@@ -147,11 +147,46 @@ pub(crate) unsafe fn wide_len(ptr: *const u16) -> usize {
     (0..).take_while(|&i| unsafe { *ptr.add(i) } != 0).count()
 }
 
+/// Length of the NUL-terminated wide string at `ptr`, reading at most
+/// `max` elements: `Some(len)` only when a NUL is found within `max`
+/// elements, so a string of exactly `max` characters (no room seen for
+/// its NUL) is truncated (`None`), as is a null `ptr`.
+///
+/// # Safety
+/// `ptr` must point to at least `max` readable `u16` elements, or to a
+/// NUL-terminated wide string shorter than `max`.
+pub(crate) unsafe fn wide_len_upto(ptr: *const u16, max: usize) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    (0..max).find(|&i| unsafe { *ptr.add(i) } == 0)
+}
+
 fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
     format!(
         "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
         thread.unwrap_or("?")
     )
+}
+
+#[cfg(test)]
+mod wide_len_tests {
+    #[test]
+    fn wide_len_upto_finds_nul_and_treats_cap_as_truncated() {
+        let text: Vec<u16> = "abc\0def".encode_utf16().collect();
+        // SAFETY: `text` holds the characters and the NUL.
+        unsafe {
+            assert_eq!(crate::wide_len_upto(text.as_ptr(), 16), Some(3));
+            assert_eq!(crate::wide_len_upto(text.as_ptr(), 4), Some(3));
+            // Cap == length: no NUL seen within the cap, so truncated.
+            assert_eq!(crate::wide_len_upto(text.as_ptr(), 3), None);
+            assert_eq!(crate::wide_len_upto(text.as_ptr(), 0), None);
+            assert_eq!(crate::wide_len_upto(std::ptr::null(), 16), None);
+        }
+        let empty = [0u16];
+        // SAFETY: one NUL element.
+        unsafe { assert_eq!(crate::wide_len_upto(empty.as_ptr(), 1), Some(0)) };
+    }
 }
 
 #[cfg(test)]

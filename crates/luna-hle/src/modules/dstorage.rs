@@ -53,7 +53,7 @@ mod workfn;
 
 use stats::{Phase, Served, Stamp};
 
-use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
+use super::xasync::{E_ABORT, E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 

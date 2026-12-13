@@ -313,6 +313,16 @@ impl Physical {
         let (&base, &len) = self.reservations.range(..=address).next_back()?;
         (address < base + len).then(|| (address - base) / PAGE)
     }
+
+    /// Forgets the reservation at `base` of exactly `size` bytes: a
+    /// release captured the size before freeing, so a different
+    /// reservation since recorded at the same base (another size)
+    /// stays mapped into by [`Physical::wanted`].
+    pub(super) fn forget_reservation(&mut self, base: usize, size: usize) {
+        if self.reservations.get(&base) == Some(&size) {
+            self.reservations.remove(&base);
+        }
+    }
 }
 
 pub(super) static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {

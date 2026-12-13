@@ -61,7 +61,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
-use crate::modules::files::host;
+use crate::modules::files::{host, host_opt};
 use crate::{HleModule, hle_export};
 
 /// `GROUP_AFFINITY`.
@@ -125,7 +125,7 @@ const CACHE: u32 = 2;
 /// The host's description of itself by `relation`
 /// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
 fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
-    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
+    let describe = host_opt!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32)?;
     let mut len = 0u32;
     describe(relation, std::ptr::null_mut(), &mut len);
     // (In 8-byte words: the entries hold 8-byte masks.)
@@ -308,8 +308,15 @@ fn should_bind_better(wanted: u64, allowed: u64, explicit_fast: bool) -> bool {
 }
 
 fn chosen() -> Option<usize> {
+    // `GetCurrentProcess` stays `host!`: the pseudo-handle cannot be
+    // absent where kernel32 resolved at all, and nothing binds without it.
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let Some(get) = host_opt!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32) else {
+        tracing::warn!(
+            "thread placement: the host would not say the process's processors; nothing is bound"
+        );
+        return None;
+    };
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!(
@@ -366,7 +373,9 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let Some(set) = host_opt!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize) else {
+        return;
+    };
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
@@ -380,6 +389,9 @@ fn bind(thread: *mut c_void, side: Side) {
 }
 
 fn current_thread() -> *mut c_void {
+    // `host!` by design, as `GetCurrentProcess` above: the current
+    // thread's pseudo-handle cannot be absent, and a null stub
+    // would silently unbind every title thread.
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
@@ -428,7 +440,11 @@ pub extern "system" fn CreateThread(
     flags: u32,
     id: *mut u32,
 ) -> *mut c_void {
-    let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let Some(create) = host_opt!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void) else {
+        // SAFETY: no pointers; 127 is ERROR_PROC_NOT_FOUND.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+        return std::ptr::null_mut();
+    };
     if bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
@@ -444,8 +460,10 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if flags & CREATE_SUSPENDED == 0
+        && let Some(resume) = host_opt!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)
+    {
+        resume(thread);
     }
     thread
 }
@@ -491,7 +509,9 @@ fn decide_affinity_mask(
 /// The mask `thread` currently runs on, as `SetThreadAffinityMask` would have returned had it
 /// changed it (`0` if `thread` is not a valid thread handle).
 fn current_thread_mask(thread: *mut c_void) -> usize {
-    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let Some(get) = host_opt!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32) else {
+        return 0;
+    };
     let mut previous = GroupAffinity {
         mask: 0,
         group: 0,
@@ -510,7 +530,7 @@ fn current_thread_mask(thread: *mut c_void) -> usize {
 /// just like [`SetThreadGroupAffinity`].
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let set = host_opt!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     let log_dropped = || {
         SAID.call_once(|| {
             tracing::debug!(
@@ -533,11 +553,23 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             current_thread_mask(thread)
         }
         AffinityAction::Translate(host_mask) => {
+            let Some(set) = set else {
+                // SAFETY: no pointers; 127 is ERROR_PROC_NOT_FOUND.
+                unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+                return 0;
+            };
             let previous = set(thread, host_mask as usize);
             said(mask as u64, Some(host_mask), previous != 0);
             previous
         }
-        AffinityAction::PassThrough => set(thread, mask),
+        AffinityAction::PassThrough => match set {
+            Some(set) => set(thread, mask),
+            None => {
+                // SAFETY: as above.
+                unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+                0
+            }
+        },
     }
 }
 
@@ -642,7 +674,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     affinity: *const GroupAffinity,
     previous: *mut GroupAffinity,
 ) -> i32 {
-    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    let Some(set) = host_opt!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32) else {
+        // SAFETY: no pointers; 127 is ERROR_PROC_NOT_FOUND.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+        return 0;
+    };
     if affinity.is_null() {
         return set(thread, affinity, previous);
     }
@@ -672,7 +708,11 @@ pub extern "system" fn SetThreadGroupAffinity(
                 return 1;
             }
             // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+            let Some(get) = host_opt!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32) else {
+                // SAFETY: as above.
+                unsafe { windows_sys::Win32::Foundation::SetLastError(127) };
+                return 0;
+            };
             get(thread, previous)
         }
     }

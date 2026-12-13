@@ -328,12 +328,11 @@ fn controls_value(key: &str) -> Option<String> {
     use crate::modules::gameinput::mouse;
     match key {
         "sensitivity" => Some(mouse::look_sensitivity().to_string()),
-        "invert_y" => Some(mouse::look_invert_y().then_some("1").unwrap_or("0").to_owned()),
+        "invert_y" => Some(
+            (if mouse::look_invert_y() { "1" } else { "0" }).to_owned(),
+        ),
         "wheel_invert" => Some(
-            mouse::wheel_invert()
-                .then_some("1")
-                .unwrap_or("0")
-                .to_owned(),
+            (if mouse::wheel_invert() { "1" } else { "0" }).to_owned(),
         ),
         "vehicle_auto_center" => Some(
             mouse::vehicle_auto_center_mode()
@@ -570,7 +569,7 @@ pub(super) fn set_inner(s: &mut State, i: usize, to: usize, defer: bool) {
                 "sensitivity" => value
                     .parse::<f32>()
                     .map_err(|e| e.to_string())
-                    .and_then(|sens| mouse::set_sensitivity(sens)),
+                    .and_then(mouse::set_sensitivity),
                 "invert_y" => mouse::set_invert_y(value == "1"),
                 "wheel_invert" => mouse::set_wheel_invert(value == "1"),
                 "vehicle_auto_center" => AutoCenterMode::parse(value)

@@ -84,18 +84,35 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
+/// Bytes under `dir`, walked iteratively (no recursion limit) and
+/// never through a link: `file_type` does not follow symlinks, a
+/// link counts 0 and is not recursed into, so a link loop ends.
+pub(crate) fn tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            } else if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                let len = entry.metadata().map_or(0, |m| m.len());
+                total = total.saturating_add(len);
+            }
+        }
+    }
+    total
+}
+
 fn used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+    tree_bytes(dir)
 }
 
 /// Interprets `GetDiskFreeSpaceExW`: a failed query is unknown, not unlimited.
@@ -170,11 +187,65 @@ static VTABLE: Methods<8> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use super::disk_free_result;
+    use super::{disk_free_result, tree_bytes, used_bytes};
 
     #[test]
     fn failed_disk_space_query_is_not_reported_as_unlimited() {
         assert_eq!(disk_free_result(0, u64::MAX), None);
         assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-tree-{tag}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tree_bytes_sums_nested_files() {
+        let dir = temp_dir("nested");
+        std::fs::write(dir.join("a.txt"), b"123").unwrap();
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), [0u8; 4]).unwrap();
+        std::fs::write(dir.join("sub/deep/c"), [0u8; 5]).unwrap();
+        assert_eq!(tree_bytes(&dir), 12);
+        assert_eq!(used_bytes(&dir), 12);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Links are not followed and count 0: a link to a populated
+    /// directory adds nothing, and a link to the scanned tree
+    /// itself does not loop (this test returning is the proof).
+    /// Link creation is best-effort (Windows may refuse it).
+    #[test]
+    fn tree_bytes_does_not_recurse_into_symlinked_dirs() {
+        let dir = temp_dir("links");
+        std::fs::write(dir.join("own"), [0u8; 3]).unwrap();
+        let outside = temp_dir("outside");
+        std::fs::write(outside.join("big"), [0u8; 100]).unwrap();
+        let link = |from: &std::path::Path, to: &std::path::Path| -> bool {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(to, from).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(to, from).is_ok()
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let _ = (from, to);
+                false
+            }
+        };
+        let linked_out = link(&dir.join("linked"), &outside);
+        let linked_loop = link(&dir.join("loop"), &dir);
+        assert_eq!(tree_bytes(&dir), 3, "linked_out={linked_out} loop={linked_loop}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

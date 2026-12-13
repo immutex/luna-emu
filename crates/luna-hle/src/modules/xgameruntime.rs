@@ -229,6 +229,9 @@ pub extern "system" fn QueryApiImpl(
     else {
         return NOT_SUPPORTED;
     };
+    if out.is_null() {
+        return xasync::E_INVALIDARG;
+    }
     #[cfg(feature = "diagnostics")]
     if tracing::enabled!(tracing::Level::DEBUG) {
         // Each runtime call site once: which title code uses which area, when.
@@ -267,6 +270,32 @@ pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
     tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport: the title reports an error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::xasync;
+
+    #[test]
+    fn query_api_impl_rejects_a_null_out_after_the_guid_check() {
+        // Null GUIDs are tolerated first: NOT_SUPPORTED, before `out`.
+        assert_eq!(
+            QueryApiImpl(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+            NOT_SUPPORTED
+        );
+        // Valid GUIDs with a null `out`: E_INVALIDARG. (`PROVIDER` is
+        // a `const`: bind it so its address is a place, not a temporary.)
+        let provider = xasync::PROVIDER;
+        assert_eq!(
+            QueryApiImpl(&provider, &provider, std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+        // And a found interface with a real `out` still succeeds.
+        let mut out = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(&provider, &provider, &mut out), S_OK);
+        assert!(!out.is_null());
+    }
 }
 
 pub(crate) fn module() -> HleModule {

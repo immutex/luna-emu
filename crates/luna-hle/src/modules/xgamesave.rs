@@ -296,6 +296,56 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Flushes a directory's own entry (a creation or rename in it) to
+/// disk, so a crash cannot lose the name while keeping its contents.
+/// Windows: a plain `File::open(dir).sync_all()` is refused there
+/// (directories need `FILE_FLAG_BACKUP_SEMANTICS`, and the flush
+/// needs a read/write handle), so open and flush directly.
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007; // read | write | delete
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is the NUL-terminated path; no access is taken
+    // through the handle beyond flushing and closing it.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a live handle from the open above.
+    let flushed = unsafe { FlushFileBuffers(handle) };
+    let error = (flushed == 0).then(std::io::Error::last_os_error);
+    // SAFETY: as above; closed once here.
+    unsafe { CloseHandle(handle) };
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Flushes a directory's own entry (a creation or rename in it) to
+/// disk, so a crash cannot lose the name while keeping its contents.
+#[cfg(not(windows))]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -320,7 +370,14 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| std::fs::copy(from, &path).map(drop))?
+                if std::fs::hard_link(from, &path).is_err() {
+                    // The copy fallback is a new file: flush it like
+                    // a written one, and let a failure fail the commit.
+                    std::fs::copy(from, &path)?;
+                    // Write access: flushing a read-only handle is
+                    // refused on Windows.
+                    std::fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+                }
             }
         }
         step();
@@ -329,7 +386,9 @@ fn commit(
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
+    sync_dir(&staged)?;
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    sync_dir(dir)?;
     step();
     Ok(())
 }
@@ -432,8 +491,42 @@ struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
+    /// Blob writes (`Some`) and deletions (`None`), one per name
+    /// (see [`Update::set_change`]).
     changes: Vec<(String, Option<Vec<u8>>)>,
+    /// Cumulative bytes of the writes in `changes`: what the update
+    /// would write, kept as changes are coalesced so `write_blob`
+    /// can refuse a copy that would pass `MAX_UPDATE` before copying.
+    written: usize,
+}
+
+impl Update {
+    /// Records one blob change, replacing any earlier change for
+    /// the same name and adjusting the cumulative `written` bytes.
+    fn set_change(&mut self, name: String, data: Option<Vec<u8>>) {
+        if let Some(pos) = self.changes.iter().position(|(n, _)| *n == name) {
+            let (_, old) = self.changes.remove(pos);
+            if let Some(old) = old {
+                self.written = self.written.saturating_sub(old.len());
+            }
+        }
+        if let Some(data) = &data {
+            self.written = self.written.saturating_add(data.len());
+        }
+        self.changes.push((name, data));
+    }
+
+    /// The bytes `size` for `name` would bring the cumulative
+    /// written total to, counting a same-name write it replaces.
+    fn written_with(&self, name: &str, size: usize) -> usize {
+        let replaced = self
+            .changes
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, d)| d.as_ref().map(|d| d.len()))
+            .unwrap_or(0);
+        self.written.saturating_sub(replaced).saturating_add(size)
+    }
 }
 
 /// A handle we gave out.
@@ -539,6 +632,8 @@ impl Update {
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
+        // Recomputed from the blobs as applied (not `self.written`):
+        // `submit` stays the authority even for a hand-built update.
         let written: usize = blobs
             .iter()
             .map(|(_, s)| match s {
@@ -623,6 +718,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
         name: "test".into(),
         display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))],
+        written: b"next".len(),
     };
     assert_eq!(update.submit(), S_OK);
     assert!(dir.join("v5/manifest").is_file());
@@ -819,12 +915,126 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
 }
 
+#[cfg(test)]
+#[test]
+fn sync_dir_syncs_an_existing_dir_and_errors_on_a_missing_one() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-syncdir-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(sync_dir(&dir).is_ok(), "an existing temp dir syncs");
+    let missing = dir.join("no-such-subdir");
+    assert!(sync_dir(&missing).is_err(), "a missing dir errors, never panics");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn update_written_tracks_coalesced_changes_and_the_max_update_precheck() {
+    fn blank() -> Update {
+        Update {
+            name: "t".into(),
+            dir: PathBuf::new(),
+            display: None,
+            changes: Vec::new(),
+            written: 0,
+        }
+    }
+    let mut update = blank();
+    // Same name twice: the second replaces the first, in the total too.
+    update.set_change("a".into(), Some(vec![0u8; 10]));
+    update.set_change("a".into(), Some(vec![0u8; 4]));
+    assert_eq!(update.written, 4);
+    assert_eq!(update.changes.len(), 1);
+    assert_eq!(update.changes[0].1.as_ref().unwrap().len(), 4);
+    // A deletion frees its bytes from the total.
+    update.set_change("a".into(), None);
+    assert_eq!(update.written, 0);
+    assert_eq!(update.changes, vec![("a".to_string(), None)]);
+
+    // The `write_blob` pre-check, before any copy: A near the cap
+    // fits, A+B past it does not, and a same-name rewrite does.
+    let mut update = blank();
+    let big = vec![7u8; MAX_UPDATE - 10];
+    let name_a = CString::new("a").unwrap();
+    assert_eq!(
+        write_blob(
+            std::ptr::null(),
+            &mut update,
+            name_a.as_ptr(),
+            big.as_ptr(),
+            big.len()
+        ),
+        S_OK
+    );
+    assert_eq!(update.written, MAX_UPDATE - 10);
+    let twenty = vec![9u8; 20];
+    let name_b = CString::new("b").unwrap();
+    assert_eq!(
+        write_blob(
+            std::ptr::null(),
+            &mut update,
+            name_b.as_ptr(),
+            twenty.as_ptr(),
+            twenty.len()
+        ),
+        UPDATE_TOO_BIG,
+        "A+B past one update refuses before copying"
+    );
+    assert_eq!(update.written, MAX_UPDATE - 10, "the refusal changed nothing");
+    assert_eq!(
+        delete_blob(std::ptr::null(), &mut update, name_a.as_ptr()),
+        S_OK
+    );
+    assert_eq!(update.written, 0, "deleting A reduces the total");
+    assert_eq!(
+        write_blob(
+            std::ptr::null(),
+            &mut update,
+            name_b.as_ptr(),
+            big.as_ptr(),
+            big.len()
+        ),
+        S_OK,
+        "B fits once A is deleted"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_corrupt_container_can_be_deleted() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-corrupt-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    std::fs::create_dir_all(dir.join("v1")).unwrap();
+    std::fs::write(dir.join("v1").join(MANIFEST), b"torn").unwrap();
+    assert_eq!(
+        match current_named(&dir, "slot") {
+            Err(e) => e.kind(),
+            Ok(_) => panic!("a corrupt manifest must not read as a version"),
+        },
+        std::io::ErrorKind::InvalidData,
+        "the manifest is corrupt, so no complete version reads"
+    );
+    assert_eq!(delete(&root, "slot"), S_OK);
+    assert!(!dir.exists(), "the corrupt container was renamed away and removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
+        // A corrupt container (no complete committed version) is
+        // deletable all the same: rename it away unchanged.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
@@ -1065,6 +1275,9 @@ extern "system" fn create_container(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     put(out, give(p.container(&name)))
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
@@ -1186,6 +1399,9 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     put(
         out,
         give(Update {
@@ -1193,6 +1409,7 @@ extern "system" fn create_update(
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
+            written: 0,
         }),
     )
 }
@@ -1217,13 +1434,18 @@ extern "system" fn write_blob(
     if size > MAX_UPDATE {
         return UPDATE_TOO_BIG;
     }
+    // Before the copy: the cumulative total (a same-name write it
+    // replaces counting freed) must stay within one update.
+    if update.written_with(&name, size) > MAX_UPDATE {
+        return UPDATE_TOO_BIG;
+    }
     let data = if size == 0 {
         Vec::new()
     } else {
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    update.set_change(name, Some(data));
     S_OK
 }
 
@@ -1231,7 +1453,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            update.set_change(name, None);
             S_OK
         }
         _ => E_INVALIDARG,
@@ -1322,16 +1544,17 @@ mod crash_tests {
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
-        Update {
+        let mut update = Update {
             name: "Slot".into(),
             dir: container_dir(root, "Slot"),
             display: Some(display.into()),
-            changes: changes
-                .iter()
-                .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
-                .collect(),
+            changes: Vec::new(),
+            written: 0,
+        };
+        for (n, d) in changes {
+            update.set_change(n.to_string(), d.map(|d| d.as_bytes().to_vec()));
         }
-        .submit()
+        update.submit()
     }
 
     /// The container `Slot`: display name and blobs.

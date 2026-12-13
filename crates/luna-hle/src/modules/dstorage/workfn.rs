@@ -14,11 +14,14 @@ pub(super) fn staging_bytes(request: &Request) -> u64 {
 }
 
 /// Notifies `luna_gpu::mips` that an unrun read's transient mip buffer failed
-/// so its buffer and open mip-change counter are released. Must be called
-/// without holding the scheduler lock.
+/// so its buffer and open mip-change counter are released, and writes
+/// `E_ABORT` to an unrun status entry. Must be called without holding
+/// the scheduler lock.
 pub(super) fn drop_unrun(command: Command) {
-    if let Command::Read(_, Some(into)) = command {
-        luna_gpu::mips::landed(into, false);
+    match command {
+        Command::Read(_, Some(into)) => luna_gpu::mips::landed(into, false),
+        Command::Status(status) => abort_status(&status),
+        Command::Read(_, None) => {}
     }
 }
 
@@ -30,6 +33,7 @@ pub(super) fn close_lane(id: u64) {
     };
     let mut dropped = Vec::new();
     let mut dropped_requests = Vec::new();
+    let mut aborted: Vec<Status> = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes {
         lanes: queues,
@@ -41,12 +45,15 @@ pub(super) fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, into) = command {
-            destinations.remove(r.address_destination());
-            dropped_requests.push(r);
-            if let Some(into) = into {
-                dropped.push(into);
+        match command {
+            Command::Read(r, into) => {
+                destinations.remove(r.address_destination());
+                dropped_requests.push(r);
+                if let Some(into) = into {
+                    dropped.push(into);
+                }
             }
+            Command::Status(status) => aborted.push(status),
         }
     }
     for (_, r, _, into) in lane.reads.drain(..) {
@@ -56,7 +63,7 @@ pub(super) fn close_lane(id: u64) {
             dropped.push(into);
         }
     }
-    lane.statuses.clear(); // releases their arrays
+    aborted.extend(lane.statuses.drain(..).map(|(_, status)| status));
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -69,5 +76,8 @@ pub(super) fn close_lane(id: u64) {
     drop(dropped_requests);
     for into in dropped {
         luna_gpu::mips::landed(into, false);
+    }
+    for status in &aborted {
+        abort_status(status);
     }
 }
