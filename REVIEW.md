@@ -2070,6 +2070,82 @@ verify.ps1 -Full` VERIFY OK; diagnostics 922 passed. Hardware
 re-measurement owed (same route); read the new split/lock-wait
 line and the StripCopies count off the tablefill line.
 
+Tenth update (round 10: full-codebase swarm — 28 review agents
+over all 417,904 lines, then 20 verification agents re-reading
+every cited line; net +160 lines so far because most confirmed
+items are correctness hardening, with the big LOC cuts below
+staged behind their gates): confirmed-and-landed in five
+batches. (A) Toolchain honesty: `verify.ps1` fast mode and CI
+clippy now run `--all-targets` (the fast path silently skipped
+all 148 apps/luna bin tests; clippy never linted test code);
+`locales/` left the docs-only CI exclusion so locale PRs run the
+build job that enforces completeness (527-key parity verified).
+zip-logs sought pipeline notes under `data_dir` instead of
+`cache_dir`; `own_log::keep()` now runs before mods/advisor/
+NvAPI lines instead of after them; shader-heap raise passes the
+pre-mask exe path; `fsr_render_size` null-checks out-pointers;
+out-of-range global-table blocks call the original unlocked.
+(B) Sweep defers its key CAS under `e.kept` with a `used` re-read
+(stale pair could evict a just-made view); `Mine` gives hoarded
+slots back from the sweep's idle branch (Drop factored into
+`give_back_slots`); `set_heaps` unchanged check compares nonzero
+membership (1-heap slices reset `heap_tables` every re-set since
+round 9); `stage_clear_uav` honors `sync_heaps` failure and
+dedups held resources; `in_texture` checks dims 7/10 slice/face
+ranges and `buffer_range`/`unordered_range` use checked
+arithmetic. (C) Pipeline-make hardening: `make_or_refuse` on all
+synchronous paths and a catching `make_here` (panic = refused
+pipeline, counters restored, instead of hang/abort);
+`wait_for` requeues `NOT_QUEUED` pendings on entry and per wake
+(lost-requeue hang, 3 windows); evict reset stores `done=false`
+inside the QUEUE lock + saturating `LIVE_BYTES` + notify;
+`finished()` saturating; `waits_for_all` reads HEARTBEAT live
+(first-read caching latched bounded waits on); listed-thread
+`LISTED_QUEUED` released via Drop guard; duplicate `track()` at
+title creation removed; `translation_defers` resets on store;
+dead `leaves()`/`TranslationQueue::pop`/`key_of` deleted (tests
+migrated to production paths). (D, Cache: FULL) Batched lane
+reads skip DPP reads (silent wrong value for the target lane);
+mesh cone refuses Constant atoms and DPP-compare Lane atoms at
+plan time (static-prologue fallback instead of fatal emit);
+`bool_available` rejects Constant; PS-keep-waterfall env parsed
+once; `effect()` checks wave/quad before ReadNone; LShr bound
+requires a provably in-range shift (test updated). (E) Listed
+-shader index records its file path in `SHADER_AT` (first shed
+readback reused to rescan the file; cross-test pollution caught
+in verification and fixed by the path threading); warm-manifest
+identity hashes the cache folder basename (moved caches keep
+their manifest); virtual-drive short paths normalize `.`/`..`
+like verbatim ones (mount-root escape); net guards cap
+sockaddr/list counts before slicing and check the WSAIoctl
+output buffer; `GetModuleFileName` defers null out-buffers to
+the host. Refuted during verification (recorded so they are not
+re-litigated): HUD double-restore is two different states;
+`twin` WHOLE-expansion is unsafe for `twin_in` (ranged
+through-rows only, gated on a `TWINS_NOT>0` repro);
+`discard_textures_with_layouts` needs no `stated()` (post-state
+== tracked); merge raw-load guard and `fold_mesh_wave32` guard
+are correct as-is; `buffer_copy` unification rejected (past-end
+semantics genuinely differ); `SHADER_HEAPS_READ` leak is
+load-bearing; slice `dedup` does not exist on stable; the
+DEAD-only `optimise()` panic is unreachable (effects mask
+includes DEAD). Deferred with gates: discard-split precision and
+one-hold execute window (awaiting round-9 split counters);
+stripped-list cache (StripCopies counter running); heap budget
+raise (awaiting wait counters); MRT placeholder records (draw
+#1, ~20-30 LOC, next batch); plane SRV ring redesign, `late_met`
+graphics-waiter gating, hudless predicate (need hardware/WARP
+evidence); shader dedup program (dominators/bounds/float domains
+≈ −250…−400 honest, not −910 — behind golden-digest/DXIL-diff
+audits and translate A/Bs, Cache: FULL milestone); locale
+parity test + 2 missing keys × 11 locales (needs translations);
+half-UI persistent viewports, incremental `texevents::take`,
+and other perf items (all A/B-gated per §3). `tools/verify.ps1
+-Full` VERIFY OK (now with `--all-targets` clippy/tests);
+diagnostics 922 passed; census unchanged 2,205 `#[test]` / 64
+`#[ignore]`. Hardware re-measurement owed (same CardTimes route;
+the split/lock-wait/strip lines from round 9 are in this build).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
