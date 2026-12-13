@@ -130,7 +130,6 @@ pub(crate) fn sweep() {
         let shared = &SHARED[(start + i) % SHARED.len()];
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
-        let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock_or_poison().as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
@@ -141,18 +140,18 @@ pub(crate) fn sweep() {
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock_or_poison().as_mut()
             {
-                unindexed.extend(
-                    gone.iter()
-                        .filter(|view| view.range.is_some())
-                        .filter_map(|view| ranged.remove(view.key)),
-                );
+                for view in gone.iter().filter(|view| view.range.is_some()) {
+                    drop(ranged.remove(view.key));
+                }
             }
             count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, move into `retired` before dropping `unindexed`
-        // so the last `Arc` ref stays alive until the batched `retire_all` below.
+        // Out of their map and its index, move into `retired` for the
+        // batched `retire_all` below. The index's clone dropped above is
+        // not the last: `gone` holds another (the sole writer,
+        // `cache_shared_kept`, inserts the same `Arc` clone into the
+        // index under this shard's lock).
         retired.extend(gone.into_iter().map(Ended::Kept));
-        drop(unindexed);
     }
     if !retired.is_empty() {
         retire_all(retired);

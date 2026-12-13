@@ -364,6 +364,8 @@ impl super::HostHeap {
                     self.null_kind[index as usize]
                         .store(wanted, std::sync::atomic::Ordering::Relaxed);
                 }
+            } else if kept.is_none() && self.sampler {
+                self.null_sampler(index);
             } else if kept.is_some() {
                 self.null_kind[index as usize]
                     .store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);

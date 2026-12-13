@@ -177,29 +177,9 @@ pub(super) fn fits(
 /// Whether the host supports typed unordered access views in `format`
 /// (asked once per format; a device constant).
 pub(super) fn typed_store(format: u32) -> bool {
-    fn query(format: u32) -> bool {
-        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-            Format: DXGI_FORMAT(format as i32),
-            ..Default::default()
-        };
-        host().is_some_and(|h| {
-            // SAFETY: a plain query into a struct of its size.
-            unsafe {
-                h.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            }
-            .is_ok()
-                && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-        })
-    }
-    static KNOWN: [std::sync::OnceLock<bool>; 256] = [const { std::sync::OnceLock::new() }; 256];
-    match usize::try_from(format) {
-        Ok(idx) if idx < 256 => *KNOWN[idx].get_or_init(|| query(format)),
-        _ => query(format),
-    }
+    buffer_format_support(DXGI_FORMAT(format as i32)).0
+        & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+        != 0
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -313,4 +293,15 @@ pub(super) fn sampler_in_views(view: &View, place: &'static str) -> bool {
         );
     }
     true
+}
+
+#[cfg(test)]
+mod typed_store_tests {
+    use super::*;
+
+    #[test]
+    fn typed_store_rejects_out_of_range_format() {
+        assert!(!typed_store(256));
+        assert!(!typed_store(u32::MAX));
+    }
 }

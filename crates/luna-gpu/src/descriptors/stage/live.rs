@@ -63,6 +63,33 @@ impl Drop for Live {
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// Clears the key of every entry of `table` whose ranged generation
+/// answers and whose range meets `[start, end)` ([`changed`]): counted
+/// under `looked` and [`N::Searched`].
+fn clear_meeting(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    looked: N,
+    start: u64,
+    end: u64,
+) {
+    if let Some(ranged) = ranged.lock_or_poison().as_ref() {
+        let (seen, searched) = ranged.meeting(start, end, |i, &generation| {
+            if let Some(e) = table.made(i) {
+                let key = e.key.load(Acquire);
+                if answers(key, generation)
+                    && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok()
+                {
+                    moved_now();
+                    count(N::Cleared);
+                }
+            }
+        });
+        count_n(looked, seen);
+        count_n(N::Searched, searched);
+    }
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
 /// answer no more and are made again at their next use, and the answers
@@ -83,37 +110,9 @@ pub(crate) fn changed(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
-    if let Some(ranged) = RANGED.lock_or_poison().as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation)
-                    && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok()
-                {
-                    moved_now();
-                    count(N::Cleared);
-                }
-            }
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
-    }
+    clear_meeting(&TABLE, &RANGED, N::Looked, start, end);
     // The same for the entries of placed textures and mip handles.
-    if let Some(ranged) = RANGED_ENTRIES.lock_or_poison().as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation)
-                    && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok()
-                {
-                    moved_now();
-                    count(N::Cleared);
-                }
-            }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
-    }
+    clear_meeting(&PLACED_TABLE, &RANGED_ENTRIES, N::LookedPlaced, start, end);
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
     // use), and counted after, as a cleared key is: a list whose word names
@@ -140,13 +139,16 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> = OPEN_SETS
-        .lock_or_poison()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
+    let sets: Vec<Arc<FrameSet>> = {
+        let mut open = OPEN_SETS.lock_or_poison();
+        open.retain(|s| s.strong_count() > 0);
+        open.iter().filter_map(Weak::upgrade).collect()
+    };
     for set in sets {
         let inner = set.inner.lock_or_poison();
+        if !inner.span.is_some_and(|(from, to)| from < end && start < to) {
+            continue;
+        }
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner
             .framed

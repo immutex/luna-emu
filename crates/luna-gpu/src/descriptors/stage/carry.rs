@@ -81,7 +81,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if !within(&m.heap, range.0, range.1) {
             return [0; 5];
         }
-        let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
+        let Ok(framed) = m.frame(heap, view.clone(), range) else {
             return [0; 5];
         };
         count(N::Carried);
@@ -98,7 +98,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
                 index: framed.index,
                 slot: framed.slot,
                 serial: m.set.serial,
-                position,
+                position: 0,
             },
         )
     })

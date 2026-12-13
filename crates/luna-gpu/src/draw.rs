@@ -838,7 +838,6 @@ struct Scratch {
     starts: Vec<Placed>,
     selected: Vec<u32>,
     viewed: Vec<(u32, ResourceType)>,
-    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
@@ -854,7 +853,6 @@ impl Scratch {
             starts,
             selected,
             viewed,
-            kinds,
         } = self;
         values.reuse();
         made.reuse();
@@ -865,7 +863,6 @@ impl Scratch {
         starts.reuse();
         selected.reuse();
         viewed.reuse();
-        kinds.reuse();
     }
 }
 
@@ -1132,6 +1129,17 @@ struct Counts {
     objects: u64,
 }
 
+impl Counts {
+    /// Whether the buffer/texture bits were emptied and whether a buffer
+    /// object's write lock opened, since these counts (`now`).
+    fn emptied_opened(&self, now: &Counts) -> (bool, bool) {
+        (
+            (self.buffers, self.textures) != (now.buffers, now.textures),
+            self.objects != now.objects,
+        )
+    }
+}
+
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
 /// by entry, and as bits) and those a bind selects beside them (by a root
 /// constant, or moved halves through), in order.
@@ -1270,6 +1278,17 @@ struct Entry {
     own: Own,
 }
 
+impl Entry {
+    fn null(host: &crate::descriptor::host::HostHeap) -> Self {
+        Self {
+            word: host.title_null(),
+            owed: false,
+            lasts: Lasts::List,
+            own: Own::None,
+        }
+    }
+}
+
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
 /// or the state's for a persistent table.
 #[derive(Clone, Copy)]
@@ -1333,6 +1352,13 @@ pub(super) fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHea
 pub(super) fn table_word_slot(word: u32) -> u32 {
     debug_assert_eq!(word & luna_shader::emit::BYTES_IN_HEAP, 0);
     word & PACKED_SLOT_MASK
+}
+
+/// Whether `word` names staged slot `index`: not a heap-bytes word, and
+/// its slot bits (packed shift off) are `index`.
+#[inline]
+pub(super) fn table_word_names(word: u32, index: u32) -> bool {
+    word & luna_shader::emit::BYTES_IN_HEAP == 0 && word & PACKED_SLOT_MASK == index
 }
 
 #[inline]

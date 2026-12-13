@@ -26,12 +26,11 @@ impl super::State {
         compute: bool,
         stage_idx: usize,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected, viewed, kinds): (
+        (words, starts, selected, viewed): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
             &mut Vec<(u32, ResourceType)>,
-            &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -109,6 +108,11 @@ impl super::State {
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                crate::tablefill::add(crate::tablefill::N::MissingRoot, 1);
+                once!(
+                    slot,
+                    "descriptor table: a stage names a root with no table bound there, it is skipped"
+                );
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -121,9 +125,7 @@ impl super::State {
                 if let Some(sheap) = self.heap_of(table) {
                     for u in &table_plan.used {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if !self.past_host_in(sheap, handle) {
-                            self.table_entry_in(list, u, compute, sheap, handle);
-                        }
+                        self.table_entry_in(list, u, sheap, handle);
                     }
                 }
                 continue;
@@ -284,20 +286,20 @@ impl super::State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                kinds.clear();
-                for (k, ..) in &twins {
-                    kinds.push(
-                        built
-                            .entries
-                            .iter()
-                            .find(|&&e| e & crate::tablefill::INDEX == *k)
-                            .map(|&e| entry_kind(e)),
-                    );
-                }
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
+                for (k, view, twin) in &twins {
+                    let kind = {
+                        let built = self.built_ref(compute, at);
+                        built
+                            .at
+                            .get(*k as usize)
+                            .copied()
+                            .and_then(|a| a.checked_sub(1))
+                            .and_then(|i| built.entries.get(i as usize).copied())
+                            .map(entry_kind)
+                    };
                     let Some(kind) = kind else {
                         continue;
                     };

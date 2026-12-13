@@ -290,6 +290,19 @@ impl Built {
         }
     }
 
+    /// The `bytes` slots as a bitset by slot, sized for `words`: slots at
+    /// or past `words` are ignored.
+    pub(super) fn bytes_bits(&self) -> Vec<u64> {
+        let mut bits = vec![0u64; self.words.len().div_ceil(64)];
+        for &k in &self.bytes {
+            let k = k as usize;
+            if k < self.words.len() && k / 64 < bits.len() {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+        }
+        bits
+    }
+
     /// Whether the entry at slot `k` of the table is owed.
     pub(super) fn owes(&self, k: u32) -> bool {
         self.owing

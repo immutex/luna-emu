@@ -103,6 +103,7 @@ pub(super) fn make_or_retry<'a, T>(
     }
     let made = make(pending);
     if made.is_none() {
+        tracing::debug!(queued = pending.len(), "host heap: make failed, queued writes kept for retry");
         // At least 1, so `retry_due`'s never-failed 0 stays distinct.
         cell.last_fail_ms
             .store(now_ms.max(1), std::sync::atomic::Ordering::Relaxed);

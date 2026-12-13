@@ -67,19 +67,21 @@ impl super::State {
 
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
-    /// readable for the draw. Callers resolve the heap once (for the
-    /// past-the-end check) and pass it in.
+    /// readable for the draw. Callers resolve the heap once and pass it
+    /// in; a slot at or past the host heap's count has no host slot.
     pub(crate) fn table_entry_in(
         &self,
         list: &HostList,
         u: &UsedResource,
-        _compute: bool,
         heap: &crate::descriptor::Heap,
         handle: u64,
     ) {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        if index >= host.count() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::nullviews::clear();
         if let Some(view) = host.mirror(index, handle, true) {
@@ -96,15 +98,6 @@ impl super::State {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
             }
         }
-    }
-
-    /// Whether `end` lies at or past the host heap's count: the title's
-    /// slot there has no host slot of its own.
-    pub(crate) fn past_host_in(&self, heap: &crate::descriptor::Heap, end: u64) -> bool {
-        let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-            return false;
-        };
-        index >= host.count()
     }
 
     /// For a stage that reads no table through lists: the host slots of
@@ -127,9 +120,7 @@ impl super::State {
                 && heap.samplers()
             {
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
-                if !self.past_host_in(heap, handle) {
-                    self.table_entry_in(list, u, compute, heap, handle);
-                }
+                self.table_entry_in(list, u, heap, handle);
             }
         }
     }
@@ -162,24 +153,16 @@ impl super::State {
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
         let mut viewed = std::mem::take(&mut self.scratch.viewed);
-        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
+        selected.clear();
         viewed.clear();
-        kinds.clear();
-        let lists = (
-            &mut words,
-            &mut starts,
-            &mut selected,
-            &mut viewed,
-            &mut kinds,
-        );
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, stage_idx, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
         self.scratch.viewed = viewed;
-        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);

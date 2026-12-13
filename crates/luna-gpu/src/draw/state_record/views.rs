@@ -19,10 +19,7 @@ impl super::State {
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.single_held(heap_key, host, &view)?;
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(pack_table_word(index, host))
@@ -42,10 +39,7 @@ impl super::State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.single_held(heap_key, host, twin)?;
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(pack_table_word(index, host))
@@ -138,6 +132,22 @@ impl super::State {
         );
         self.singles.1.extend((first + 1..first + n).rev());
         Some(first)
+    }
+
+    /// A single dynamic slot ([`State::single`]) with a held view of
+    /// `view` made in it ([`HostHeap::make_held`]): the slot, held for
+    /// the list with its other dynamic slots.
+    pub(crate) fn single_held(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        view: &View,
+    ) -> Option<u32> {
+        let index = self.single(heap_key, host)?;
+        if let Some(resource) = host.make_held(index, view) {
+            self.held.push(HeldResource(resource));
+        }
+        Some(index)
     }
 
     /// The first draws, at debug level: what they bind and read

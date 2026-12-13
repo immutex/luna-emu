@@ -86,15 +86,15 @@ impl Mine {
     }
 
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
-    /// slot of the thread's set: it and its place in the set; what the
-    /// list's entry is instead if it cannot.
+    /// slot of the thread's set; what the list's entry is instead if it
+    /// cannot.
     #[allow(clippy::result_large_err)]
     pub(super) fn frame(
         &mut self,
         heap: &Heap,
         view: View,
         range: (u64, u64),
-    ) -> Result<(Arc<Framed>, u32), Got> {
+    ) -> Result<Arc<Framed>, Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
             return Err(Got::Direct(view));
@@ -140,7 +140,7 @@ impl Mine {
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
-        let (framed, position) = self.set.add(heap, framed, resource);
+        let framed = self.set.add(heap, framed, resource);
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
         // its set's. (A change told after this look finds it in its set.)
@@ -153,7 +153,7 @@ impl Mine {
             }
             count(N::MetWhileMade);
         }
-        Ok((framed, position))
+        Ok(framed)
     }
 
     /// A staging slot: one of the thread's, or of a block newly taken.

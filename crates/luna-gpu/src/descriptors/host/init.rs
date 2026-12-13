@@ -123,12 +123,8 @@ impl super::HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock_or_poison().push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        let gpu_bytes = u64::from(size) * u64::from(step);
+        GPU_RANGES.lock_or_poison().push((gpu, gpu_bytes, u64::from(step), sampler));
         let table = |what: &'static str, bytes: u64| {
             (!sampler)
                 .then(|| {
@@ -198,6 +194,7 @@ impl super::HostHeap {
             heap,
             cpu,
             gpu,
+            gpu_bytes,
             step,
             count,
             dynamic,

@@ -106,9 +106,10 @@ impl Drop for Ended {
             resources,
             resource_ptrs: _,
             framed,
+            span: _,
         } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        SETS[1].fetch_add(1, Relaxed);
+        SETS[2].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {

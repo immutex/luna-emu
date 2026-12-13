@@ -107,28 +107,10 @@ impl super::HostHeap {
         self.keep(index, None);
         self.set_shift(index, 0);
         self.set_view_address(index, 0);
-        let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.cpu(index),
-            )
-        };
-        crate::shows::wrote(self.cpu(index), None, "null");
+        write_null(
+            NullDesc::Unordered(null_uav_raw_buffer_desc()),
+            self.cpu(index),
+        );
     }
 
     /// The shader-visible handle of slot `index`.

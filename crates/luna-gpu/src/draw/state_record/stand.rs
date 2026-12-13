@@ -98,9 +98,7 @@ impl super::State {
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
-            let emptied =
-                (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
+            let (emptied, opened) = built.counts.emptied_opened(&now);
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
@@ -244,10 +242,14 @@ impl super::State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let bytes_bits = built.bytes_bits();
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if bytes_bits
+                    .get(k as usize / 64)
+                    .is_some_and(|w| w & 1 << (k % 64) != 0)
+                {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -291,9 +293,7 @@ impl super::State {
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
-            let emptied =
-                (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
+            let (emptied, opened) = built.counts.emptied_opened(&now);
             if emptied {
                 tablefill::add(N::Emptied, 1);
             }
@@ -358,11 +358,9 @@ impl super::State {
             }
         }
         built.found.clear();
-        if !stands {
-            // (A list just built: not a bind of a standing list.)
-        } else if worked == 0 {
+        if stands && worked == 0 {
             tablefill::add(N::Found, 1);
-        } else {
+        } else if stands {
             tablefill::add(N::Worked, 1);
             tablefill::add(N::WorkedEntries, worked);
         }

@@ -294,7 +294,7 @@ pub(super) fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             return None;
         }
         Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
+            Ok(framed) => {
                 count(N::FallbackMade);
                 let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
                 m.fallback.insert(key, framed);

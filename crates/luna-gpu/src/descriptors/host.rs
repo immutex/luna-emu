@@ -32,12 +32,12 @@ mod validate;
 pub(crate) use memo::find_in_list;
 #[cfg(test)]
 use nullview::{
-    Channels, NULL_SIG_TEX_UAV, NULL_UAV_DIMENSIONS, NullDesc, channels, null_buffer_view_desc,
-    null_desc, null_like_desc, null_uav_buffer_desc, null_uav_desc, null_view_desc,
+    Channels, NULL_SIG_TEX_UAV, NULL_UAV_DIMENSIONS, channels, null_buffer_view_desc, null_desc,
+    null_like_desc, null_uav_buffer_desc, null_uav_desc, null_view_desc,
 };
 use nullview::{
-    give_back, null_buffer_view, null_desc_of_sig, null_kind_of_sig, null_sig, null_uav_buffer_raw,
-    null_uav_format, unordered_format, write_null,
+    NullDesc, give_back, null_buffer_view, null_desc_of_sig, null_kind_of_sig, null_sig,
+    null_uav_buffer_raw, null_uav_format, null_uav_raw_buffer_desc, unordered_format, write_null,
 };
 pub(super) use nullview::{null_for, null_for_retired, null_view};
 pub(crate) use shifts::Shifts;
@@ -52,8 +52,8 @@ use validate::buffer_view_ok_with_limit;
 #[cfg(feature = "diagnostics")]
 use validate::made_how;
 use validate::{
-    buffer_view_ok, elements_inside, left_null, null_buffer, raw_buffer_elements, refusal,
-    typeless_as_float, with_slack,
+    buffer_format_support, buffer_view_ok, elements_inside, left_null, null_buffer,
+    raw_buffer_elements, refusal, typeless_as_float, with_slack,
 };
 
 /// Logs `what` the first time it happens.
@@ -178,6 +178,9 @@ pub(crate) struct HostHeap {
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
+    /// Its GPU range in bytes (`size * step` at making), for
+    /// [`GPU_RANGES`] and its removal on drop.
+    gpu_bytes: u64,
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
@@ -461,6 +464,16 @@ pub(crate) fn near_heaps(va: u64) -> String {
         text.push_str(&format!("; {kind} heap {start:#x}+{bytes:#x}: {place}"));
     }
     text
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        let mine = (self.gpu, self.gpu_bytes, u64::from(self.step), self.sampler);
+        let mut ranges = GPU_RANGES.lock_or_poison();
+        if let Some(at) = ranges.iter().position(|&r| r == mine) {
+            ranges.remove(at);
+        }
+    }
 }
 
 /// The host's limit for shader-visible view heaps on resource binding

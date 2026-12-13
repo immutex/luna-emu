@@ -47,7 +47,9 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
-/// the list `live`, as [`take`].
+/// the list `live`, as [`take`]. A hit on a table entry (kind 0) notes
+/// the use (touch on its `used`); a carried hit (a view of
+/// per-frame memory in its set) notes none, as it has no `used` to note.
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     debug_assert!(
         live.serial() != 0,
@@ -57,23 +59,25 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
         0 => {
             let e = entry_made(r.i)?;
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
+            touch(&e.used, now());
             Some(Taken {
                 shows: Shows::Kept(kept),
                 found: Found::Table,
                 made: false,
             })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
-            Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
-                Got::Staged(taken) => Some(taken),
-                _ => None,
-            },
-        },
-        MIP => match take_entry(r, false) {
-            Got::Staged(taken) => Some(taken),
-            _ => None,
-        },
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED
+                && let Some(taken) = carried(r).and_then(|c| take_carried(&c))
+            {
+                Some(taken)
+            } else {
+                match take_entry(r, false) {
+                    Got::Staged(taken) => Some(taken),
+                    _ => None,
+                }
+            }
+        }
         _ => None,
     }
 }

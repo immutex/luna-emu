@@ -256,7 +256,7 @@ pub(crate) fn line(frames: f64) {
         per(N::LetGo.into()),
         per(N::LetGoPlaced.into()),
     );
-    let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
+    let [alive, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
     let held: usize = {
         let open: Vec<Arc<FrameSet>> = OPEN_SETS
             .lock_or_poison()

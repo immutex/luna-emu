@@ -369,14 +369,7 @@ pub(super) fn null_uav_texture_desc(
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 pub(super) fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_buffer_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null(NullDesc::Shader(null_buffer_view_desc()), at);
 }
 
 /// [`null_buffer_view`]'s description.
@@ -424,14 +417,7 @@ pub(super) fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_
 /// view; null buffer views there did not stop the world's low-address
 /// page faults, so they are not the cause.
 pub(crate) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null(NullDesc::Shader(null_view_desc()), at);
 }
 
 /// [`null_view`]'s description.

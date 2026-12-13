@@ -94,10 +94,11 @@ impl super::State {
             return Some(Lasts::List);
         }
         let raw = crate::descriptor::RawSlot::read(handle);
+        let slot = word & PACKED_SLOT_MASK;
         if let Some(r) = raw.staged_record()
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && table_word_names(word, q.index)
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -108,7 +109,7 @@ impl super::State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && table_word_names(word, taken.index())
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
                     Some(steady) if self.seen.named.test(n) => {
@@ -273,12 +274,7 @@ impl super::State {
         };
         let Some(slot_raw) = slot_raw else {
             count(null_kind);
-            return Some(Entry {
-                word: host.title_null(),
-                owed: false,
-                lasts: Lasts::List,
-                own: Own::None,
-            });
+            return Some(Entry::null(host));
         };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
@@ -489,25 +485,14 @@ impl super::State {
                     }
                     None => {
                         count(null_kind);
-                        Some(Entry {
-                            word: host.title_null(),
-                            owed: false,
-                            lasts: Lasts::List,
-                            own: Own::None,
-                        })
+                        Some(Entry::null(host))
                     }
                 }
             }
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
-                    None => {
-                        let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
-                        }
-                        index
-                    }
+                    None => self.single_held(heap_key, host, &view)?,
                 };
                 null_read(&view);
                 let steady = after(&view, None);
@@ -523,13 +508,75 @@ impl super::State {
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
                 count(null_kind);
-                Some(Entry {
-                    word: host.title_null(),
-                    owed: false,
-                    lasts: Lasts::List,
-                    own: Own::None,
-                })
+                Some(Entry::null(host))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod table_word_names_tests {
+    use super::*;
+
+    #[test]
+    fn table_word_names_masks_packed_shift_and_rejects_heap_words() {
+        let slot = 0x000A_BCDEu32;
+        assert!(table_word_names(slot, slot));
+        for shift in [1u32, 2, 3] {
+            let packed = slot | (shift << 28);
+            assert!(table_word_names(packed, slot), "packed {packed:#x}");
+            assert!(!table_word_names(packed, slot + 1));
+        }
+        assert!(!table_word_names(luna_shader::emit::BYTES_IN_HEAP | slot, slot));
+        assert!(!table_word_names(slot, slot + 1));
+        assert!(table_word_names(0, 0));
+    }
+
+    #[test]
+    fn bytes_bits_sets_only_in_range_slots() {
+        let mut built = Built {
+            words: vec![0; 131],
+            bytes: vec![0, 63, 64, 130],
+            ..Default::default()
+        };
+        assert_eq!(built.bytes_bits(), [1u64 | (1 << 63), 1, 1 << 2]);
+        built.bytes = vec![131, 999];
+        assert_eq!(built.bytes_bits(), [0, 0, 0], "out-of-range slots ignored");
+        built.words.clear();
+        built.bytes = vec![0];
+        assert!(built.bytes_bits().is_empty());
+    }
+
+    #[test]
+    fn counts_emptied_opened_compares_buffers_textures_and_objects() {
+        let base = Counts {
+            moved: 7,
+            buffers: 1,
+            textures: 2,
+            objects: 3,
+        };
+        assert_eq!(base.emptied_opened(&base), (false, false));
+        let emptied = Counts {
+            textures: 9,
+            ..base
+        };
+        assert_eq!(base.emptied_opened(&emptied), (true, false));
+        let opened = Counts {
+            objects: 8,
+            ..base
+        };
+        assert_eq!(base.emptied_opened(&opened), (false, true));
+        assert_eq!(
+            base.emptied_opened(&Counts {
+                buffers: 0,
+                objects: 0,
+                ..base
+            }),
+            (true, true)
+        );
+        assert_eq!(
+            base.emptied_opened(&Counts { moved: 99, ..base }),
+            (false, false)
+        );
     }
 }

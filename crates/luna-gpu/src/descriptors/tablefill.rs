@@ -422,9 +422,12 @@ pub(crate) enum N {
     /// packed shifts (`crate::draw`'s `strip_shifts`): sizes the
     /// stripped-list cache that would amortize them.
     StripCopies,
+    /// Roots missing at a bind (`crate::draw`'s `stage_lists`): a stage
+    /// names a root with no table bound there (skipped).
+    MissingRoot,
 }
 
-const COUNTS: usize = N::StripCopies as usize + 1;
+const COUNTS: usize = N::MissingRoot as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -449,7 +452,7 @@ const TOGETHER: u32 = 256;
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
 pub(crate) fn add(n: N, by: u64) {
-    if matches!(n, N::Dropped | N::OddLayouts) {
+    if matches!(n, N::Dropped | N::OddLayouts | N::MissingRoot) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
@@ -499,7 +502,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
-         {:.0} binds rebuilt a replaced stage's table list stripped of its packed shifts{}",
+         {:.0} binds rebuilt a replaced stage's table list stripped of its packed shifts; roots missing at a bind {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -527,6 +530,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         at(N::StripCopies),
+        at(N::MissingRoot),
         carry_check_text(v),
     )
 }

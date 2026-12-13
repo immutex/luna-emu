@@ -29,12 +29,16 @@ pub(super) struct SetInner {
     pub(super) resource_ptrs: crate::host::FastSet<usize>,
     /// Its views, by their place in the set (what a record carries).
     pub(super) framed: Vec<Arc<Framed>>,
+    /// The span its views' ranges lie in (lowest start to highest end;
+    /// none: no view yet), updated in [`FrameSet::add`] under the same
+    /// lock as the push, so a change can skip a set it cannot meet.
+    pub(super) span: Option<(u64, u64)>,
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
 /// [`OPEN_SETS`] when asked, not at each view made); sets given back after
 /// they ended and slots they held, since the start.
-pub(super) static SETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(super) static SETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(super) static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// The sets not ended: what a change looks through ([`changed`]).
 pub(super) static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
@@ -57,18 +61,19 @@ impl FrameSet {
         set
     }
 
-    /// The set has `framed`, in its slot, showing `resource`: its place in
-    /// the set. The slot is the set's from here on ([`Heap::owner`]), and
-    /// the view is found there ([`Heap::framed`], stored first: a bind
-    /// that finds the owner finds the view).
+    /// The set has `framed`, in its slot, showing `resource`. The slot
+    /// is the set's from here on ([`Heap::owner`]), and the view is found
+    /// there ([`Heap::framed`], stored first: a bind that finds the
+    /// owner finds the view).
     pub(super) fn add(
         &self,
         heap: &Heap,
         framed: Framed,
         resource: Option<ID3D12Resource>,
-    ) -> (Arc<Framed>, u32) {
+    ) -> Arc<Framed> {
         use windows::core::Interface;
         let slot = framed.slot;
+        let range = framed.range;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
         // was told before the making's check ([`Mine::frame`]).
@@ -91,7 +96,11 @@ impl FrameSet {
             inner.resources.push(resource);
         }
         inner.framed.push(framed.clone());
-        (framed, inner.framed.len() as u32 - 1)
+        inner.span = Some(match inner.span {
+            Some((from, to)) => (from.min(range.0), to.max(range.1)),
+            None => range,
+        });
+        framed
     }
 
     /// The slots it has.
