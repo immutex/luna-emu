@@ -576,7 +576,6 @@ impl State {
     /// Whether the device is already gone, said once at `stage` with the
     /// trail and the debug queue drained: the poll that localises a
     /// removal discovered at bind time to the stage recording then.
-
     pub(super) fn removed_at(&self, stage: RemovedStage, list: &HostList) -> bool {
         let Some(why) = crate::descriptor::host::device_removed() else {
             return false;

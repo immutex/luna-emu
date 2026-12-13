@@ -761,11 +761,11 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already. `publish` runs outside
 /// the lock, only where the translation was made here.
-fn timed_core<'a>(
-    cell: &'a OnceLock<Option<Translated>>,
+fn timed_core(
+    cell: &OnceLock<Option<Translated>>,
     init: impl FnOnce() -> Option<Translated>,
     publish: impl FnOnce(),
-) -> Option<&'a Translated> {
+) -> Option<&Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
