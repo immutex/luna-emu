@@ -100,7 +100,8 @@ fn wide(text: *const u16) -> Option<String> {
 
 /// An IPv4 or IPv6 `sockaddr` of `len` bytes.
 fn socket_addr(addr: *const u8, len: i32) -> Option<SocketAddr> {
-    let len = usize::try_from(len).ok()?;
+    // Capped at the largest sockaddr form before any slice is formed.
+    let len = usize::try_from(len).ok()?.min(28);
     if addr.is_null() || len < 4 {
         return None;
     }
@@ -116,7 +117,7 @@ fn socket_addr(addr: *const u8, len: i32) -> Option<SocketAddr> {
 
 /// A raw address of family `kind` (`gethostbyaddr` style).
 fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
-    let len = usize::try_from(len).ok()?;
+    let len = usize::try_from(len).ok()?.min(16);
     if addr.is_null() {
         return None;
     }
@@ -311,7 +312,9 @@ pub extern "system" fn WSAConnectByList(
     if !list.is_null() {
         // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
         let entries = unsafe {
-            let count = usize::try_from(list.cast::<i32>().read()).unwrap_or(0);
+            let count = usize::try_from(list.cast::<i32>().read())
+                .unwrap_or(0)
+                .min(64);
             std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count)
         };
         if !entries
@@ -420,7 +423,12 @@ pub extern "system" fn WSAIoctl(
     let result = host!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
         s, code, input, input_len, output, output_len, returned, overlapped, completion,
     );
-    if result == 0 && code == SIO_GET_EXTENSION_FUNCTION_POINTER && input_len >= 16 {
+    if result == 0
+        && code == SIO_GET_EXTENSION_FUNCTION_POINTER
+        && input_len >= 16
+        && !output.is_null()
+        && (output_len as usize) >= std::mem::size_of::<usize>()
+    {
         // SAFETY: the host just read a GUID from `input` and wrote a pointer to `output`.
         unsafe {
             let ours = match input.cast::<Guid>().read_unaligned() {

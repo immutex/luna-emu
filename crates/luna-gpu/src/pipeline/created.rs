@@ -638,6 +638,8 @@ pub(super) fn load_shader_bytes(short: u64) -> Option<Arc<[u8]>> {
 
 fn load_shader_bytes_in(path: &Path, short: u64) -> Option<Arc<[u8]>> {
     let mut index = SHADER_AT.lock_or_poison();
+    // A listed index carries its file's path (see `index_listed`), so it
+    // survives this check and the first shed readback needs no rescan.
     if index
         .as_ref()
         .is_some_and(|(seen, _, _)| seen.as_deref() != Some(path))
@@ -953,6 +955,7 @@ fn index_listed(
     bytes: &[u8],
     whole: u64,
     entries: &HashMap<u64, (blake3::Hash, &[u8], Option<Arc<Shader>>)>,
+    path: Option<&Path>,
 ) {
     let base = bytes.as_ptr() as usize;
     let mut index = SHADER_AT.lock_or_poison();
@@ -969,23 +972,24 @@ fn index_listed(
                 )
             })
             .collect();
-        *index = Some((None, whole, at));
+        *index = Some((path.map(|p| p.to_path_buf()), whole, at));
     }
 }
 
 impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
-    pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
+    pub(crate) fn new(bytes: &'a [u8], path: Option<&Path>) -> (Self, u64) {
         Self::new_with_threads(
             bytes,
+            path,
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(8),
         )
     }
 
-    fn new_with_threads(bytes: &'a [u8], max_threads: usize) -> (Self, u64) {
+    fn new_with_threads(bytes: &'a [u8], path: Option<&Path>, max_threads: usize) -> (Self, u64) {
         let (records, whole) = collect_shader_slices(bytes);
         if records.is_empty() {
             return (Self(HashMap::new()), whole);
@@ -997,7 +1001,7 @@ impl<'a> ListedShaders<'a> {
                 let full = blake3::hash(container);
                 entries.insert(short_hash(full), (full, container, None));
             }
-            index_listed(bytes, whole, &entries);
+            index_listed(bytes, whole, &entries, path);
             return (Self(entries), whole);
         }
         let chunk_size = (records.len() / (threads * 4)).clamp(16, 256);
@@ -1030,7 +1034,7 @@ impl<'a> ListedShaders<'a> {
                 entries.insert(short, (full, container, None));
             }
         }
-        index_listed(bytes, whole, &entries);
+        index_listed(bytes, whole, &entries, path);
         (Self(entries), whole)
     }
 
@@ -1399,8 +1403,9 @@ pub(crate) fn read_listed_batched(
     batch_size: usize,
     mut hand_batch: impl FnMut(Vec<super::make::Pending>),
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
-    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
+    let shaders_path = dir.join(SHADERS_FILE);
+    let (bytes, shaders_fingerprint) = read_fingerprinted(&shaders_path)?;
+    let (mut stored, shaders_whole) = ListedShaders::new(&bytes, Some(&shaders_path));
     let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
@@ -1581,7 +1586,7 @@ mod tests {
         assert_eq!(visit_shaders(&file, |_, _| count += 1), whole as u64);
         assert_eq!(count, 1);
         let live = super::super::shader("pixel", data);
-        let (mut stored, stored_whole) = ListedShaders::new(&file);
+        let (mut stored, stored_whole) = ListedShaders::new(&file, None);
         assert_eq!(stored_whole, whole as u64);
         assert_eq!(stored.hashes(), HashSet::from([live.hash.clone()]));
         assert!(
@@ -1614,8 +1619,8 @@ mod tests {
         file.extend_from_slice(&128u32.to_le_bytes());
         file.extend_from_slice(&[1, 2, 3]);
 
-        let (seq, seq_whole) = ListedShaders::new_with_threads(&file, 1);
-        let (par, par_whole) = ListedShaders::new_with_threads(&file, 4);
+        let (seq, seq_whole) = ListedShaders::new_with_threads(&file, None, 1);
+        let (par, par_whole) = ListedShaders::new_with_threads(&file, None, 4);
         assert_eq!(seq_whole, whole);
         assert_eq!(par_whole, whole);
         assert_eq!(seq.hashes(), par.hashes());
@@ -1888,7 +1893,7 @@ mod tests {
 
         let (priv_before, ws_before) = mem_mib();
         let began = Instant::now();
-        let (mut stored, _) = ListedShaders::new(&shader_bytes);
+        let (mut stored, _) = ListedShaders::new(&shader_bytes, None);
         let mut states = GraphicsStates::default();
         let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
         let mut digest = blake3::Hasher::new();
@@ -1939,7 +1944,7 @@ mod tests {
         let mut expected = None;
         for fast in [false, true, true, false] {
             let began = Instant::now();
-            let (mut stored, _) = ListedShaders::new(&bytes);
+            let (mut stored, _) = ListedShaders::new(&bytes, None);
             let mut used = 0;
             let mut fingerprint = blake3::Hasher::new();
             for r in &recipes {

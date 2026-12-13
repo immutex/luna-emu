@@ -528,7 +528,13 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     };
     let host = crate::host::host();
     let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
+        // The folder basename alone carries the adapter/driver/PIX scope
+        // (see `blobs`): the absolute parent would silently lose the
+        // manifest for a moved/copied cache.
+        dir: dir
+            .file_name()
+            .map(|n| n.as_encoded_bytes().to_vec())
+            .unwrap_or_default(),
         exe,
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),

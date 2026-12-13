@@ -146,16 +146,7 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
+    let parts = normalized_parts(tail);
     for part in parts {
         out.push(backslash);
         out.extend_from_slice(part);
@@ -168,6 +159,22 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
+/// `tail`'s segments with `.` dropped and `..` popping (never above
+/// the root the segments append to), as [`verbatim`] has always done.
+fn normalized_parts(tail: &[u16]) -> Vec<&[u16]> {
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
 /// Rewrites `path` against the given host `root`, returning a NUL-terminated
 /// UTF-16 host path.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
@@ -177,13 +184,28 @@ fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> 
         out.push(0);
         return out;
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
+    // The short form normalizes exactly like the verbatim one: an
+    // unnormalized `..` tail would otherwise escape the mounted root.
+    let parts = normalized_parts(tail);
+    let mut out = Vec::with_capacity(root.len() + tail.len() + 1);
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
+    let backslash = u16::from(b'\\');
+    if parts.is_empty() {
+        // Empty/`..`-only tail: keep the original trailing separator
+        // (`X:`/`X:name` relative forms gain one against a bare root).
+        if !needs_sep || !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.push(backslash);
+        }
+        out.push(0);
+        return out;
     }
-    out.extend_from_slice(tail);
+    while out.last() == Some(&backslash) {
+        out.pop();
+    }
+    for part in parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
     out.push(0);
     out
 }

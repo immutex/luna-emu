@@ -54,6 +54,9 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_w(module, out, size);
     };
+    if out.is_null() {
+        return host::get_module_file_name_w(module, out, size);
+    }
     let wide: Vec<u16> = path.encode_utf16().collect();
     // SAFETY: the title passes a buffer of `size` characters.
     copy_truncated(&wide, unsafe {
@@ -66,6 +69,9 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
+    if out.is_null() {
+        return host::get_module_file_name_a(module, out, size);
+    }
     let path = wide_to_code_page(&path, CP_ACP);
     // SAFETY: the title passes a buffer of `size` bytes.
     copy_truncated(&path, unsafe {
