@@ -18,7 +18,7 @@ jobs:
   hygiene:
     name: Hygiene and tool tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,6 +28,11 @@ jobs:
         run: |
           python3 .github/tests/security_guard.py
           python3 .github/tests/test_workflow_pins.py
+
+      - name: Cargo audit (advisory DB; fails on known vulnerabilities)
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit
 
       - name: No committed binaries in PRs
         if: github.event_name == 'pull_request'
@@ -54,6 +59,27 @@ jobs:
               sys.exit(1)
           print("All locales/*.json files are valid JSON.")
           PY
+
+      - name: Locales key parity (messages keys identical to en.json)
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          en = set(json.load(open("locales/en.json", encoding="utf-8"))["messages"])
+          bad = [p for p in sorted(glob.glob("locales/*.json"))
+                 if set(json.load(open(p, encoding="utf-8"))["messages"]) != en]
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          print("All locales have identical message keys to en.json.")
+          PY
+
+      - name: No CR bytes in linux scripts (LF-only; no-op until linux/ exists)
+        run: |
+          if [ -d linux ]; then
+            CR=$(grep -rlP '\r' linux --include='*.sh' --include='*.env' || true)
+            if [ -n "$CR" ]; then echo "::error::CR byte in linux script (must be LF-only):"; echo "$CR"; exit 1; fi
+            for f in $(find linux -name '*.sh'); do bash -n "$f"; done
+          fi
 
       - name: Python tool tests
         run: |
@@ -91,9 +117,9 @@ jobs:
 
       - name: Rust toolchain
         if: steps.filter.outputs.code_changed == 'true'
+        # No `toolchain:` input: rust-toolchain.toml pins channel 1.98.1
+        # plus the rustfmt/clippy components these steps need.
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
 
       - name: Cache Cargo
         if: steps.filter.outputs.code_changed == 'true'
@@ -120,6 +146,59 @@ jobs:
           cargo test -p luna-shader --features diagnostics
           cargo test -p luna-gpu --lib --features diagnostics
 
+      - name: Tracy feature check
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check -p luna --features tracy
+
+      - name: Aftermath feature check
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check -p luna --features aftermath
+
+      - name: Diag profile check
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check --profile diag -p luna --features diagnostics
+
       - name: Release build
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p luna
+
+  linux-subset:
+    name: Linux subset (unix-clean crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain (match rust-toolchain.toml channel; explicit so rustup does not install the windows-msvc target list on ubuntu)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.98.1"
+      - name: Linux-subset tests
+        run: cargo test -p luna-core -p luna-pe -p luna-formats -p luna-pipeline -p luna-tracy
+      - name: luna-game check (windows-gated deps; promote to test when green)
+        run: cargo check -p luna-game
+
+  msrv:
+    name: MSRV 1.88 (linux subset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.88"
+      - name: MSRV check (subset; expand to --workspace once the lockfile is 1.88-clean)
+        run: cargo check -p luna-core -p luna-pe -p luna-formats -p luna-pipeline -p luna-tracy -p luna-game
+
+  fast-profile:
+    name: Fast profile build (dispatch only)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build --profile fast (fat LTO; no artifact upload — proof-of-build only)
+        run: cargo build --profile fast -p luna

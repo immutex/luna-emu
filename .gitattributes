@@ -3,3 +3,6 @@
 crates/luna-shader/src/**/*.rs text eol=lf
 crates/luna-gpu/src/shader/shader_cache.rs text eol=lf
 locales/*.json text eol=lf
+# Linux launcher scripts: LF is load-bearing (bash fails on CRLF).
+linux/**/*.sh text eol=lf
+linux/**/*.env text eol=lf
