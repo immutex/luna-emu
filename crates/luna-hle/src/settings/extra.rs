@@ -328,32 +328,29 @@ fn controls_value(key: &str) -> Option<String> {
     use crate::modules::gameinput::mouse;
     match key {
         "sensitivity" => Some(mouse::look_sensitivity().to_string()),
-        "invert_y" => Some(
-            (if mouse::look_invert_y() { "1" } else { "0" }).to_owned(),
-        ),
-        "wheel_invert" => Some(
-            (if mouse::wheel_invert() { "1" } else { "0" }).to_owned(),
-        ),
-        "vehicle_auto_center" => Some(
-            mouse::vehicle_auto_center_mode()
-                .ini_value()
-                .to_owned(),
-        ),
+        "invert_y" => Some((if mouse::look_invert_y() { "1" } else { "0" }).to_owned()),
+        "wheel_invert" => Some((if mouse::wheel_invert() { "1" } else { "0" }).to_owned()),
+        "vehicle_auto_center" => Some(mouse::vehicle_auto_center_mode().ini_value().to_owned()),
         _ => None,
     }
 }
 
 /// The index of `key`'s live Controls value in `o.values`, when it names
-/// one: the sensitivity by number (within `1e-4`), the rest by their kept
-/// text (`1`/`0`, or the auto-center mode's `ini_value`).
+/// one: sensitivity picks the nearest offered step (matching Classic Controls
+/// so custom or `[`/`]` values like `0.20` do not fall back to `1`), and the
+/// rest match their kept text (`1`/`0`, or the auto-center mode's `ini_value`).
 fn controls_index(o: &Start) -> Option<usize> {
     if o.key == "sensitivity" {
         let sens = crate::modules::gameinput::mouse::look_sensitivity();
-        return o.values.iter().position(|(v, _)| {
-            v.parse::<f32>()
-                .ok()
-                .is_some_and(|cand| (cand - sens).abs() < 1e-4)
-        });
+        return o
+            .values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (v, _))| {
+                v.parse::<f32>().ok().map(|cand| (idx, (cand - sens).abs()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(idx, _)| idx);
     }
     let kept = controls_value(o.key)?;
     o.values.iter().position(|(v, _)| *v == kept)
@@ -495,7 +492,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
+pub(super) fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" {
         o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0)
     } else {
@@ -504,15 +501,18 @@ fn default_of(o: &Start) -> usize {
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
+/// Controls options (`Store::Controls`) are never env-locked because `controls.ini`
+/// overrides env defaults and edits take effect live (matching Classic Controls).
 pub(super) fn fixed(i: usize) -> bool {
-    match STARTS[i].first {
+    let o = &STARTS[i];
+    if o.store == Store::Controls {
+        return false;
+    }
+    match o.first {
         Some(first) if first.starts_with("--") => {
             std::env::args().any(|a| a == first || a.starts_with(&format!("{first}=")))
         }
-        Some(var) => {
-            env_chooses(std::env::var_os(var).as_deref())
-                && !SET_BY_MENU.lock_or_poison().contains(&var)
-        }
+        Some(var) => first_raw(var).is_some() && !SET_BY_MENU.lock_or_poison().contains(&var),
         None => false,
     }
 }
@@ -578,11 +578,7 @@ pub(super) fn set_inner(s: &mut State, i: usize, to: usize, defer: bool) {
                 _ => Err(format!("{} is not a Controls option", o.key)),
             };
             match result {
-                Ok(_) => println!(
-                    "settings       menu: {} -> {}",
-                    o.key,
-                    name(o.values[to].1)
-                ),
+                Ok(_) => println!("settings       menu: {} -> {}", o.key, name(o.values[to].1)),
                 Err(e) => println!("settings       menu: controls.ini not written ({e})"),
             }
             return;
@@ -764,16 +760,14 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while its mixer is live),
 /// and not the Controls options (set live through `controls.ini` above).
 pub(super) fn start_needs_restart(key: &str) -> bool {
-    start_needs_restart_with_haptics(
-        key,
-        crate::modules::gameinput::dualsense_haptics_live(),
-    )
+    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
 }
 
 pub(super) fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
     !matches!(
         key,
         "display_mode"
+            | "graphics_preset"
             | "ds_trigger_strength"
             | "ds_lightbar"
             | "haptics_gain"
@@ -1138,5 +1132,30 @@ mod tests {
 
         assert!(is_fixed);
         assert_eq!(shown, "streamline");
+    }
+
+    #[test]
+    fn controls_rows_and_graphics_preset_never_need_restart_and_controls_are_not_env_fixed() {
+        for key in [
+            "sensitivity",
+            "invert_y",
+            "wheel_invert",
+            "vehicle_auto_center",
+            "graphics_preset",
+            "display_mode",
+            "panel_scale",
+        ] {
+            assert!(
+                !start_needs_restart_with_haptics(key, false),
+                "{key} must be live (not pending restart)"
+            );
+        }
+        assert!(start_needs_restart_with_haptics("ds_haptics", false));
+        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
+        assert!(start_needs_restart_with_haptics("controls", false));
+
+        // Controls rows stay editable even if LARP_VEHICLE_AUTO_CENTER is set.
+        let ac_idx = start("vehicle_auto_center").expect("vehicle_auto_center");
+        assert!(!fixed(ac_idx));
     }
 }

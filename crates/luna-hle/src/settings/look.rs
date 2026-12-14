@@ -548,10 +548,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
+                let o = &super::extra::STARTS[i];
+                let n = o.values.len();
                 let now = super::extra::current(s, i);
                 let to = if act & RESET != 0 {
-                    0
+                    super::extra::default_of(o)
                 } else if back {
                     (now + n - 1) % n
                 } else {
@@ -974,7 +975,7 @@ fn view(s: &State) -> View {
                     mouse::keyboard_driving_wanted(),
                 ),
             ],
-            Vec::new(),
+            vec![t("look.console.next").to_owned()],
         ),
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
@@ -1010,19 +1011,10 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
-                Vec::new()
-            } else {
+            let mut notes = if super::extra::start_needs_restart(o.key) {
                 vec![t("look.console.next").to_owned()]
+            } else {
+                Vec::new()
             };
             if super::extra::fixed(i) {
                 notes.push(luna_core::i18n::format(
