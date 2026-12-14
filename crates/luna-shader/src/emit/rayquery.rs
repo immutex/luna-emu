@@ -1092,54 +1092,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
-        use windows::Win32::Graphics::Dxgi::*;
         use windows::core::Interface;
 
         use crate::emit::host::{GPU_TEST_LOCK, Host};
-
-        fn open_device(warp: bool) -> Result<Host, String> {
-            let err = |e: windows::core::Error| e.message().to_string();
-            // SAFETY: standard DXGI/D3D12 device initialization with valid out pointers.
-            unsafe {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let mut device: Option<ID3D12Device> = None;
-                if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .map_err(err)?;
-                } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                    if let Some(made) = &device
-                        && let Ok(adapter) =
-                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0
-                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-                let device = device.ok_or("no device")?;
-                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                    HighestShaderModel: D3D_SHADER_MODEL_6_6,
-                };
-                device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_SHADER_MODEL,
-                        (&raw mut sm).cast(),
-                        size_of_val(&sm) as u32,
-                    )
-                    .map_err(err)?;
-                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                    return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-                }
-                Ok(Host { device })
-            }
-        }
 
         fn make_buffer(
             device: &ID3D12Device,
@@ -1376,7 +1333,7 @@ mod tests {
         let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match open_device(warp) {
+            let host = match Host::new_warp(warp) {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("no SM 6.6 {label} device ({e}); skipped");

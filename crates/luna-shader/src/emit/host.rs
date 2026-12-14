@@ -69,7 +69,13 @@ fn err(e: windows::core::Error) -> String {
 impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        let warp = crate::env_var("WARP").is_ok_and(|v| v == "1");
+        Self::new_warp(crate::env_var("WARP").is_ok_and(|v| v == "1"))
+    }
+
+    /// Creates a SM 6.6 D3D12 host on the WARP software adapter (`warp = true`)
+    /// or the default hardware adapter (`warp = false`, refusing software
+    /// adapters when no hardware GPU is present).
+    pub fn new_warp(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
