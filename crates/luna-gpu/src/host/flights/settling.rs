@@ -13,9 +13,11 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock_or_poison();
+    // Kept held across the settle, as the submission lock is by `submit`'s
+    // callers: the landing thread never takes it.
+    let _submitted = host.submitted.lock_or_poison();
     drop(locking);
-    host.settle(&mut submitted, why);
+    host.settle(why);
 }
 
 /// [`settle_now`] for a fence the title blocks on.

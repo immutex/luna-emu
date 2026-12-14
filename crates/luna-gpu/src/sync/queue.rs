@@ -417,11 +417,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// Drains ready work on every queue, allowing only the presenting queue to
 /// pass unmet waits when a presenting queue address is supplied.
 fn drain_held(presenting: Option<usize>) {
-    drain_held_with(presenting, emit_pix_op);
-}
-
-fn drain_held_with(presenting: Option<usize>, on_pix: impl FnMut(&Queue, PixOp)) {
-    drain_held_with_value(presenting, on_pix, value_met);
+    drain_held_with_value(presenting, emit_pix_op, value_met);
 }
 
 fn drain_held_with_value(
@@ -903,7 +899,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         release_held(Releaser::Queue);
         return;
     }
-    let _ = this;
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(
@@ -1060,7 +1055,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::late_signal(fence, value) {
         return S_OK;
     }
-    let _ = this;
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
@@ -1127,7 +1121,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(Releaser::Queue);
         }
     }
-    let _ = (this, value);
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
@@ -1912,18 +1905,26 @@ mod tests {
             let _guard = releasing(Releaser::Fence);
 
             // While gate1 is still 0, nothing drains.
-            drain_held_with(None, |_, op| {
-                drained.push((op, crate::fence::value(progress)));
-            });
+            drain_held_with_value(
+                None,
+                |_, op| {
+                    drained.push((op, crate::fence::value(progress)));
+                },
+                value_met,
+            );
             assert!(drained.is_empty());
             assert_eq!(crate::fence::value(progress), 0);
 
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
             crate::fence::set(gate1, 1);
-            drain_held_with(None, |_, op| {
-                drained.push((op, crate::fence::value(progress)));
-            });
+            drain_held_with_value(
+                None,
+                |_, op| {
+                    drained.push((op, crate::fence::value(progress)));
+                },
+                value_met,
+            );
             assert_eq!(
                 drained,
                 vec![
@@ -1936,9 +1937,13 @@ mod tests {
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
             crate::fence::set(gate2, 2);
-            drain_held_with(None, |_, op| {
-                drained.push((op, crate::fence::value(progress)));
-            });
+            drain_held_with_value(
+                None,
+                |_, op| {
+                    drained.push((op, crate::fence::value(progress)));
+                },
+                value_met,
+            );
         }
 
         assert_eq!(
@@ -2014,7 +2019,7 @@ mod tests {
         crate::fence::set(gate, 1);
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(None, |_, _| {});
+            drain_held_with_value(None, |_, _| {}, value_met);
         }
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(

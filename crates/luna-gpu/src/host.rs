@@ -89,18 +89,14 @@ pub(crate) use seh::*;
 #[cfg(test)]
 pub(crate) use tests::pix_test_support;
 
-/// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
-pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
-}
-
-/// A console state as a host texture state: PC bits only, and none of the
-/// buffer-only ones the console allows on textures (vertex, constant and
-/// index buffer, stream out, indirect arguments, as in "generic read").
+/// A console state as a host texture state: PC bits only (without the
+/// console's own bits, compression hints from bit 25 up, which the host
+/// rejects), and none of the buffer-only ones the console allows on
+/// textures (vertex, constant and index buffer, stream out, indirect
+/// arguments, as in "generic read").
 pub(crate) fn texture_state(state: u32) -> u32 {
     const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200;
-    pc_state(state) & !BUFFER_ONLY
+    state & 0x01ff_ffff & !BUFFER_ONLY
 }
 
 /// The render target slots of a thread's own view heap ([`Host::rtv`]):

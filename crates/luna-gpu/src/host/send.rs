@@ -317,31 +317,57 @@ impl Host {
         })
     }
 
-    pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
+    /// Compiles `source` as a `cs_5_1` `main` named `name`, for the card
+    /// copies' passes ([`Host::make_card_work`], [`Host::make_card_inflight`]).
+    /// With `log_errors` (only the compare's caller) the compiler's errors
+    /// blob is taken and said on failure; without it none is taken and the
+    /// blob is discarded, as those callers did.
+    fn compile_compute(
+        source: &str,
+        name: windows::core::PCSTR,
+        log_errors: bool,
+    ) -> windows::core::Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
-        let source = CARD_COMPARE_WIDE;
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
-        let compiled = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
+        let compiled = if log_errors {
+            unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(),
+                    source.len(),
+                    name,
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            }
+        } else {
+            unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(),
+                    source.len(),
+                    name,
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )
+            }
         };
         if let Err(e) = compiled {
-            if let Some(errors) = errors {
+            if log_errors && let Some(errors) = errors {
                 let text = unsafe {
                     std::slice::from_raw_parts(
                         errors.GetBufferPointer().cast::<u8>(),
@@ -355,7 +381,37 @@ impl Host {
             }
             return Err(e);
         }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        code.ok_or_else(windows::core::Error::empty)
+    }
+
+    /// The compute pipeline state of `code` under `root`, for the card
+    /// copies' passes.
+    fn compute_pso(
+        &self,
+        root: &ID3D12RootSignature,
+        code: &windows::Win32::Graphics::Direct3D::ID3DBlob,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        // SAFETY: the blob's own bytes.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            self.device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+        }
+    }
+
+    pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
+        let code =
+            Self::compile_compute(CARD_COMPARE_WIDE, windows::core::s!("card compare"), true)?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -365,66 +421,34 @@ impl Host {
             .ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
-        // SAFETY: the blob's own bytes.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
-            let pso: ID3D12PipelineState =
-                self.device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: bytes.as_ptr().cast(),
-                            BytecodeLength: bytes.len(),
-                        },
-                        ..Default::default()
-                    })?;
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-                inflight: if inflight_fetch() {
-                    self.make_card_inflight(RESULTS)
-                } else {
-                    None
-                },
-            })
-        }
+        let pso = self.compute_pso(&root, &code)?;
+        Ok(CardWork {
+            sync: vec![list()?],
+            check: vec![list()?],
+            fetch: list()?,
+            root,
+            pso,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+            inflight: if inflight_fetch() {
+                self.make_card_inflight(RESULTS)
+            } else {
+                None
+            },
+        })
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     pub(super) fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out
-            // pointer is ours.
-            unsafe {
-                D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
-                    windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
-                    windows::core::s!("main"),
-                    windows::core::s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let code = Self::compile_compute(
+                CARD_FETCH,
+                windows::core::s!("card fetch in flight"),
+                false,
+            )?;
             let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) = self
                 .shared_buffer(Pool::ReadBack, 4 + results)
@@ -439,31 +463,15 @@ impl Host {
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
             let root = card_fetch_root_signature(&self.device)?;
-            // SAFETY: the blob's own bytes.
-            unsafe {
-                let bytes = std::slice::from_raw_parts(
-                    code.GetBufferPointer().cast::<u8>(),
-                    code.GetBufferSize(),
-                );
-                let pso: ID3D12PipelineState =
-                    self.device
-                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                            pRootSignature: std::mem::transmute_copy(&root),
-                            CS: D3D12_SHADER_BYTECODE {
-                                pShaderBytecode: bytes.as_ptr().cast(),
-                                BytecodeLength: bytes.len(),
-                            },
-                            ..Default::default()
-                        })?;
-                Ok(CardInflight {
-                    root,
-                    pso,
-                    table: (table, table_data as usize, 4 + results),
-                    fetched: (fetched, fetched_data as usize, slots),
-                    landed: 0,
-                    brought: Vec::new(),
-                })
-            }
+            let pso = self.compute_pso(&root, &code)?;
+            Ok(CardInflight {
+                root,
+                pso,
+                table: (table, table_data as usize, 4 + results),
+                fetched: (fetched, fetched_data as usize, slots),
+                landed: 0,
+                brought: Vec::new(),
+            })
         })();
         match made {
             Ok(inflight) => {
@@ -480,6 +488,49 @@ impl Host {
         }
     }
 
+    /// Runs one of [`Host::card_before`]'s own lists on the graphics queue:
+    /// resets `prelude` under the host zone, names it `layer` ahead, lets
+    /// `record` record onto its list, closes the layer, closes the list and
+    /// executes it on the graphics queue under the host zone, and marks it
+    /// sent ([`Host::card_sent`]). The `QUEUE_ORDER` and `CARD_WORK` guards
+    /// stay with the caller: this takes neither lock.
+    ///
+    /// # Safety
+    /// `prelude`'s list's last run finished, so it may be reset; the buffers
+    /// `record` touches live for the run and the ranges it uses lie in them.
+    pub(super) unsafe fn execute_prelude(
+        &self,
+        prelude: &Prelude,
+        layer: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let (allocator, list) = prelude;
+        crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: the caller guarantees the list's last run finished.
+            unsafe {
+                allocator.Reset()?;
+                list.Reset(allocator, None)
+            }
+        })?;
+        crate::cardzones::layer(list, true, layer);
+        record(list)?;
+        crate::cardzones::layer_close(list);
+        crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: a closed list of ours on the graphics queue; the
+            // caller guarantees the list and its buffers live for the run.
+            unsafe {
+                list.Close()?;
+                let cmd: ID3D12CommandList = list.cast()?;
+                self.with_queue(crate::queues::GRAPHICS, |q| {
+                    q.ExecuteCommandLists(&[Some(cmd)])
+                });
+                Ok(())
+            }
+        })?;
+        self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
+    }
+
     /// Before a submission's lists run, for copies in the card's memory
     /// ([`crate::shadow::cards`]): what changed on their CPU side since
     /// the last submission goes to their card side (a list of ours, run
@@ -490,12 +541,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    pub(super) fn card_before(
-        &self,
-        _runs: &[&HostList],
-        back: &[Declared],
-        flown: bool,
-    ) -> Option<CardPlan> {
+    pub(super) fn card_before(&self, back: &[Declared], flown: bool) -> Option<CardPlan> {
         let _zone = luna_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -618,17 +664,11 @@ impl Host {
                     "no host list to bring host copies in the card's memory up to date"
                 ));
             };
-            let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        allocator.Reset()?;
-                        list.Reset(allocator, None)
-                    })?;
-                    crate::cardzones::layer(list, true, "layer: card copies brought up to date");
+                self.execute_prelude(&sync, "layer: card copies brought up to date", |list| {
                     let copies = |shadow: &crate::shadow::Shadow,
                                   staging: &ID3D12Resource,
                                   ranges: &[(usize, usize)]| {
@@ -708,24 +748,14 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
-                    crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?;
-                        self.with_queue(crate::queues::GRAPHICS, |q| {
-                            q.ExecuteCommandLists(&[Some(cmd)])
-                        });
-                        Ok(())
-                    })?;
                     Ok(())
-                })()
+                })
             };
             if let Err(e) = recorded {
                 fail(format_args!(
                     "host copies in the card's memory could not be brought up to date ({e})"
                 ));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -740,37 +770,21 @@ impl Host {
                     "no host list for copies between host copies on the card"
                 ));
             };
-            let (allocator, list) = &sync;
             // SAFETY: as for the send-up's list; the ranges lie in the
             // buffers (checked when they were planned).
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        allocator.Reset()?;
-                        list.Reset(allocator, None)
-                    })?;
-                    crate::cardzones::layer(list, true, "layer: copies between card copies");
+                self.execute_prelude(&sync, "layer: copies between card copies", |list| {
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
-                    crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?;
-                        self.with_queue(crate::queues::GRAPHICS, |q| {
-                            q.ExecuteCommandLists(&[Some(cmd)])
-                        });
-                        Ok(())
-                    })?;
                     Ok(())
-                })()
+                })
             };
             if let Err(e) = recorded {
                 fail(format_args!(
                     "copies between host copies on the card could not be sent ({e})"
                 ));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -985,21 +999,29 @@ impl Host {
         }
     }
 
-    /// The relay's own list, fence, event for [`Host::relay_card_back`].
-    pub(super) fn make_relay_fetch(&self) -> Option<RelayFetch> {
+    /// A list, fence and event of our own ([`Prelude`], its fence, its
+    /// event), for a fetch or read that waits on the card on a thread of
+    /// its own ([`Host::make_relay_fetch`], [`Host::read_now`]).
+    pub(super) fn fence_pair(&self) -> Option<(Prelude, ID3D12Fence, HANDLE)> {
         let list = self.own_pair()?;
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
-            Some(RelayFetch {
-                list,
-                fence,
-                event,
-                sent: 0,
-                buffer: None,
-            })
+            Some((list, fence, event))
         }
+    }
+
+    /// The relay's own list, fence, event for [`Host::relay_card_back`].
+    pub(super) fn make_relay_fetch(&self) -> Option<RelayFetch> {
+        let (list, fence, event) = self.fence_pair()?;
+        Some(RelayFetch {
+            list,
+            fence,
+            event,
+            sent: 0,
+            buffer: None,
+        })
     }
 
     /// Copies subresources of `texture` (in a state a copy reads, with no
@@ -1028,18 +1050,13 @@ impl Host {
         let _zone = luna_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock_or_poison();
         if own.is_none() {
-            let list = self.own_pair()?;
-            // SAFETY: plain objects of our own.
-            *own = unsafe {
-                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own {
-                    list,
-                    fence,
-                    event,
-                    sent: 0,
-                })
-            };
+            let (list, fence, event) = self.fence_pair()?;
+            *own = Some(Own {
+                list,
+                fence,
+                event,
+                sent: 0,
+            });
         }
         let o = own.as_mut()?;
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
@@ -1103,6 +1120,30 @@ impl Host {
             buffer.Unmap(0, Some(&raw const written));
             Some(bytes)
         }
+    }
+
+    /// Grows `slot` (a fetch buffer, its mapping and its bytes) to hold
+    /// `total` bytes where it holds fewer now, and gives its buffer and
+    /// mapping: the memory fetched pieces come down to, in
+    /// [`Host::card_back`] (its `CARD_WORK` guard held by the caller across
+    /// this call, as before) and [`Host::relay_card_back`] alike.
+    pub(super) fn grow_fetched(
+        &self,
+        slot: &mut Option<(ID3D12Resource, usize, u64)>,
+        total: u64,
+    ) -> (ID3D12Resource, usize) {
+        if slot.as_ref().is_none_or(|f| f.2 < total) {
+            let size = total.next_multiple_of(16 << 20);
+            *slot = self
+                .shared_buffer(Pool::ReadBack, size)
+                .map(|(buffer, data)| (buffer, data as usize, size));
+        }
+        let Some((buffer, data, _)) = slot.clone() else {
+            fail(format_args!(
+                "no memory to fetch what shaders wrote to the card's memory ({total} bytes)"
+            ));
+        };
+        (buffer, data)
     }
 
     /// [`late`], on the thread that lands flights: for the plans of the
@@ -1201,17 +1242,7 @@ impl Host {
                 "no list, fence or event to fetch what shaders wrote to the card's memory"
             ));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self
-                .shared_buffer(Pool::ReadBack, size)
-                .map(|(buffer, data)| (buffer, data as usize, size));
-        }
-        let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!(
-                "no memory to fetch what shaders wrote to the card's memory ({total} bytes)"
-            ));
-        };
+        let (buffer, data) = self.grow_fetched(&mut f.buffer, total);
         f.sent += 1;
         let ((allocator, list), fence, event, sent) =
             (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -1502,13 +1533,7 @@ impl Host {
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
+            let flights: Vec<&Flight> = flights_of(&items);
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -1702,17 +1727,7 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self
-                    .shared_buffer(Pool::ReadBack, size)
-                    .map(|(buffer, data)| (buffer, data as usize, size));
-            }
-            let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!(
-                    "no memory to fetch what shaders wrote to the card's memory ({total} bytes)"
-                ));
-            };
+            let (fetched, data) = self.grow_fetched(&mut work.fetched, total);
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
@@ -1723,7 +1738,7 @@ impl Host {
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(
-                            fetched,
+                            &fetched,
                             at,
                             &plan.ranges[i].shadow.buffer,
                             lo as u64,
@@ -1769,7 +1784,7 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of
                 // them; the copy into it has run.
                 let gpu = unsafe {
-                    std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo)
+                    std::slice::from_raw_parts((data + at as usize) as *const u8, hi - lo)
                 };
                 let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
                 written[i] += merged;

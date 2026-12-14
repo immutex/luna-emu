@@ -5,6 +5,33 @@ use super::swapcfg::*;
 use super::winstate::*;
 use super::*;
 
+/// The planes laid over the first, each with the format it is read in:
+/// its own as the window has it. A plane of a format that cannot be
+/// presented is left out (said once). Lock-free, before the presenter's
+/// lock in `Host::present`.
+fn presentable_planes(
+    over: &[std::sync::Arc<crate::resource::HostTexture>],
+) -> Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> {
+    over.iter()
+        .filter_map(|plane| {
+            // SAFETY: a live resource.
+            let of = unsafe { plane.texture.GetDesc() };
+            let Some(viewed) = swap_format(of.Format) else {
+                static ONCE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        format = of.Format.0,
+                        "present: a plane of this format is not shown (said once)"
+                    );
+                }
+                return None;
+            };
+            Some((&**plane, viewed, of.Width as u32, of.Height))
+        })
+        .collect()
+}
+
 impl super::super::Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
@@ -33,25 +60,7 @@ impl super::super::Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
-            .iter()
-            .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            format = of.Format.0,
-                            "present: a plane of this format is not shown (said once)"
-                        );
-                    }
-                    return None;
-                };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
-            })
-            .collect();
+        let over = presentable_planes(over);
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if luna_core::NATIVE_OUTPUT.get() == Some(&own) {

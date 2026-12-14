@@ -221,7 +221,7 @@ pub(crate) fn log_removal_context() {
             return;
         }
     };
-    let flights = flights_of(&line);
+    let flights = flights_of(&line.line);
     if !flights.is_empty() {
         say_flights(&flights, "in the line at the removal", 0, true);
     }

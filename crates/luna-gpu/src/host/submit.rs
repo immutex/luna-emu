@@ -61,6 +61,59 @@ fn at_ends<'a>(
     groups
 }
 
+/// A late submission's tails, gathered after its groups were sent: the
+/// card-closed ranges each list declared, the copy-back spans its writes
+/// below the pipe mark, and its bottom-of-pipe writes, each write with the
+/// mark behind `list`'s group (`marks.get(group).unwrap_or(fence)`, the
+/// last signal when the group has none in `marks`).
+type LateWritten = (usize, crate::queue::Written, usize, u64);
+
+fn late_tails(
+    runs: &[&HostList],
+    groups_of: &[usize],
+    marks: &[u64],
+    fence: u64,
+) -> (Vec<Closed>, Vec<(usize, usize)>, Vec<LateWritten>) {
+    let mut closed: Vec<Closed> = Vec::new();
+    let mut backs: Vec<(usize, usize)> = Vec::new();
+    let mut writes: Vec<LateWritten> = Vec::new();
+    for (&list, &group) in runs.iter().zip(groups_of) {
+        if list.sparse_flags.load(Ordering::Relaxed) & LIST_SPARSE_CARD_CLOSED != 0 {
+            for (copy, address, len, from) in list.card_closed.lock_or_poison().iter() {
+                let range = (*address, *address + *len);
+                match closed.iter_mut().find(|(c, _, f)| {
+                    std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)
+                }) {
+                    Some((_, ranges, _)) => {
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
+                        }
+                    }
+                    None => closed.push((copy.clone(), vec![range], from.clone())),
+                }
+            }
+        }
+        // Each write counts from the signal behind its list's group.
+        if list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_BACKS_WRITES != 0 {
+            let mark = marks.get(group).copied().unwrap_or(fence);
+            let deferred = list.deferred();
+            for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                if row > 0 && rows > 0 {
+                    let span = rows
+                        .saturating_sub(1)
+                        .saturating_mul(pitch)
+                        .saturating_add(row);
+                    backs.push((at, at.saturating_add(span)));
+                }
+            }
+            for &(at, what, bytes) in &deferred.writes {
+                writes.push((at, what, bytes, mark));
+            }
+        }
+    }
+    (closed, backs, writes)
+}
+
 /// The run each timed window belongs to, for the diagnostics timing path:
 /// `starts` are the windows' first list indices and `firsts` each run's
 /// first list index (rising). A window starting at a run start maps to
@@ -550,8 +603,12 @@ impl Host {
     /// counted for the reason that asked the furthest (the title's first on
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
-    /// ([`Host::title_ordered`]).
-    pub(super) fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    /// ([`Host::title_ordered`]). With `c` `None` (the caller saw no
+    /// graphics flights above `floor` with [`Host::has_flights`], so no
+    /// [`Touch`] was built) the flights are not consulted: the need ladder
+    /// above is the same, `found` stays `[0; 2]`, and the single
+    /// [`Host::order`] call is the same.
+    pub(super) fn compute_lists(&self, c: Option<&Touch>, title: u64, floor: u64, setup: bool) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
         let mut raise = |value: u64, why: usize| {
@@ -570,9 +627,11 @@ impl Host {
             crate::queues::WHY_SEND,
         );
         let mut found = [0; 2];
-        if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| {
-            across(COMPUTE, c, flights, waited, floor)
-        }) {
+        if let Some(c) = c
+            && let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| {
+                across(COMPUTE, c, flights, waited, floor)
+            })
+        {
             raise(shared, crate::queues::WHY_SHARED);
             if let Some((latest, textures)) = untold {
                 raise(latest, crate::queues::WHY_UNTOLD);
@@ -584,29 +643,6 @@ impl Host {
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
         }
-    }
-
-    /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
-    /// no graphics flights above `floor`, avoiding building a [`Touch`].
-    pub(super) fn compute_lists_no_flights(&self, title: u64, setup: bool) {
-        use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
-            if value > need.0 {
-                need = (value, why);
-            }
-        };
-        if setup {
-            raise(
-                self.signalled[GRAPHICS].load(Ordering::Acquire),
-                crate::queues::WHY_SETUP,
-            );
-        }
-        raise(
-            self.sends_at.load(Ordering::Acquire),
-            crate::queues::WHY_SEND,
-        );
-        self.order(COMPUTE, need.0, need.1);
     }
 
     /// A compute queue submission's lists go behind the relay's last fetch
@@ -906,16 +942,181 @@ impl Host {
     /// landed everything in the air ([`late`]) and nothing is being landed.
     /// Every point that settled the flights comes here, so each still sees
     /// title memory, fences and bottom-of-pipe values as after a settle.
-    /// `submitted` is the submission lock's value (held by the caller; the
-    /// landing thread never takes it); `why` one of the `WHY_` places.
-    /// Nothing happens if nothing flies.
-    pub(super) fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+    /// The caller holds the submission lock (the landing thread never
+    /// takes it); `why` one of the `WHY_` places. Nothing happens if
+    /// nothing flies.
+    pub(super) fn settle(&self, why: usize) {
         if !late() {
             return;
         }
         let _zone = luna_tracy::zone!("settle: every flight landed", "why {why}");
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
+    }
+
+    /// What [`Host::submit`]'s lists touch, kept with their flight: built
+    /// now ([`FlightTouch::Ready`]) and put behind the other queue's
+    /// flights they share with, or deferred ([`FlightTouch::Pending`], the
+    /// `noted` going with it) where no such flight is in the air. Branch
+    /// order as in `submit`: an `own` submission always builds it; a
+    /// graphics submission builds and orders it only behind compute
+    /// flights in the air (with none, nothing is called); a compute one
+    /// likewise behind graphics flights, else orders with no touch at all
+    /// ([`Host::compute_lists`] with `None`). `from` is `queue`'s fence
+    /// value signalled last before the lists, `after_graphics` the
+    /// graphics queue's fence value behind the lists
+    /// (`after[crate::queues::GRAPHICS]`), `floor` from
+    /// [`Host::title_ordered`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flight_touch(
+        &self,
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        noted: PreludeNotes,
+        from: u64,
+        queue: usize,
+        own: bool,
+        floor: u64,
+        after_graphics: u64,
+        setup: bool,
+    ) -> FlightTouch {
+        if own {
+            let t = Box::new(Touch::of(runs, card, &noted, from));
+            if queue == crate::queues::GRAPHICS {
+                self.graphics_lists(&t, floor);
+            } else {
+                self.compute_lists(Some(&t), after_graphics, floor, setup);
+            }
+            FlightTouch::Ready(t)
+        } else if queue == crate::queues::GRAPHICS {
+            if self.has_flights(crate::queues::COMPUTE, floor) {
+                let t = Box::new(Touch::of(runs, card, &noted, from));
+                self.graphics_lists(&t, floor);
+                FlightTouch::Ready(t)
+            } else {
+                FlightTouch::Pending {
+                    noted,
+                    from,
+                    built: std::sync::OnceLock::new(),
+                }
+            }
+        } else if self.has_flights(crate::queues::GRAPHICS, floor) {
+            let t = Box::new(Touch::of(runs, card, &noted, from));
+            self.compute_lists(Some(&t), after_graphics, floor, setup);
+            FlightTouch::Ready(t)
+        } else {
+            self.compute_lists(None, after_graphics, floor, setup);
+            FlightTouch::Pending {
+                noted,
+                from,
+                built: std::sync::OnceLock::new(),
+            }
+        }
+    }
+
+    /// One write-watch asking for everything `submit` refreshes
+    /// (`crate::watch::ask_once`): per copy, the span of its refreshed
+    /// ranges, and the sources of steps done on the card. Called at the
+    /// same point of `submit`, under the submission lock (`_submitted` is
+    /// that lock's array, held by the caller throughout): the
+    /// `ASK_SCRATCH` borrow spans the whole body, settles included, as it
+    /// did inline. Returns the opened window and the time its settles
+    /// took, for `submit`'s `settled`.
+    pub(super) fn ask_dirty_window(
+        &self,
+        runs: &[&HostList],
+        late: bool,
+        behind: bool,
+        _submitted: &mut [u64; 2],
+    ) -> (crate::upload::DirtyWindow, std::time::Duration) {
+        crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
+        // One write-watch asking for everything the submission refreshes
+        // (`crate::watch::ask_once`): per copy, the span of its refreshed
+        // ranges.
+        let mut dirty_window = crate::upload::DirtyWindow::inactive();
+        let mut settled = std::time::Duration::ZERO;
+        thread_local! {
+            static ASK_SCRATCH: std::cell::RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
+                std::cell::RefCell::new((FastMap::default(), Vec::new()));
+        }
+        ASK_SCRATCH.with(|cell| {
+            let (spans, ranges) = &mut *cell.borrow_mut();
+            spans.reuse();
+            ranges.reuse();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len, _) = step
+                        && !shadow.unwatched()
+                    {
+                        let span = spans
+                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                            .or_insert((*address, *address + *len));
+                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    }
+                }
+            }
+            // The sources of steps done on the card ([`copy_late`],
+            // [`refresh_late`]): whether the title wrote them under the
+            // flights' writes is told by this asking.
+            let mut add_span =
+                |shadow: &std::sync::Arc<crate::shadow::Shadow>, a: usize, b: usize| {
+                    if shadow.unwatched() {
+                        return;
+                    }
+                    let span = spans
+                        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                        .or_insert((a, b));
+                    *span = (span.0.min(a), span.1.max(b));
+                };
+            PLANNED.with(|p| {
+                for planned in p.borrow().values() {
+                    match planned {
+                        Planned::Copy(source, _, src, len, _) => {
+                            add_span(source, *src, *src + *len)
+                        }
+                        Planned::Refresh(pieces) => {
+                            for (w, a, b) in pieces {
+                                add_span(w, *a, *b);
+                            }
+                        }
+                        Planned::Fill(shadow, _, _, _, _, from, to) => add_span(shadow, *from, *to),
+                        Planned::Wait(..) => {}
+                    }
+                }
+            });
+            ranges.extend(spans.values().copied());
+            dirty_window.open(ranges);
+            // Steps planned for the card whose source the title wrote under
+            // the flights' writes: off the plan, and if that blocks the
+            // submission now, the wait it would have had before its steps
+            // (only for the flights that write what it reads), and the
+            // asking again (the landing wrote title memory).
+            if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                let settling = std::time::Instant::now();
+                {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                    relay_wait(WHY_READ, |line| {
+                        blocked_by(&line.written, &line.by_copy, runs, false).is_none()
+                    });
+                }
+                let waited = settling.elapsed();
+                CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                settled += waited;
+                dirty_window.open(ranges);
+            }
+            // Behind flights: the title wrote memory that a flight's shaders
+            // may write too, and this submission refreshes it. The flights
+            // are settled, and the asking made again: the copy-back wrote
+            // title memory, which other copies of it must see.
+            if behind && stale_under_flights(runs) {
+                let settling = std::time::Instant::now();
+                self.settle(WHY_STALE);
+                settled += settling.elapsed();
+                dirty_window.open(ranges);
+            }
+        });
+        (dirty_window, settled)
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -972,7 +1173,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
@@ -985,7 +1186,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
-                self.settle(&mut submitted, why);
+                self.settle(why);
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
@@ -1061,96 +1262,8 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        crate::submitzones::to(crate::submitzones::Place::AskOnce);
-        crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
-        // One write-watch asking for everything the submission refreshes
-        // (`crate::watch::ask_once`): per copy, the span of its refreshed
-        // ranges.
-        let mut dirty_window = crate::upload::DirtyWindow::inactive();
-        {
-            thread_local! {
-                static ASK_SCRATCH: std::cell::RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
-                    std::cell::RefCell::new((FastMap::default(), Vec::new()));
-            }
-            ASK_SCRATCH.with(|cell| {
-                let (spans, ranges) = &mut *cell.borrow_mut();
-                spans.reuse();
-                ranges.reuse();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
-                        }
-                    }
-                }
-                // The sources of steps done on the card ([`copy_late`],
-                // [`refresh_late`]): whether the title wrote them under the
-                // flights' writes is told by this asking.
-                let mut add_span =
-                    |shadow: &std::sync::Arc<crate::shadow::Shadow>, a: usize, b: usize| {
-                        if shadow.unwatched() {
-                            return;
-                        }
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((a, b));
-                        *span = (span.0.min(a), span.1.max(b));
-                    };
-                PLANNED.with(|p| {
-                    for planned in p.borrow().values() {
-                        match planned {
-                            Planned::Copy(source, _, src, len, _) => {
-                                add_span(source, *src, *src + *len)
-                            }
-                            Planned::Refresh(pieces) => {
-                                for (w, a, b) in pieces {
-                                    add_span(w, *a, *b);
-                                }
-                            }
-                            Planned::Fill(shadow, _, _, _, _, from, to) => {
-                                add_span(shadow, *from, *to)
-                            }
-                            Planned::Wait(..) => {}
-                        }
-                    }
-                });
-                ranges.extend(spans.values().copied());
-                dirty_window.open(ranges);
-                // Steps planned for the card whose source the title wrote under
-                // the flights' writes: off the plan, and if that blocks the
-                // submission now, the wait it would have had before its steps
-                // (only for the flights that write what it reads), and the
-                // asking again (the landing wrote title memory).
-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
-                    let settling = std::time::Instant::now();
-                    {
-                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| {
-                            blocked_by(&line.written, &line.by_copy, runs, false).is_none()
-                        });
-                    }
-                    let waited = settling.elapsed();
-                    CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                    settled += waited;
-                    dirty_window.open(ranges);
-                }
-                // Behind flights: the title wrote memory that a flight's shaders
-                // may write too, and this submission refreshes it. The flights
-                // are settled, and the asking made again: the copy-back wrote
-                // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
-                    let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
-                    dirty_window.open(ranges);
-                }
-            });
-        }
+        let (dirty_window, ask_settled) = self.ask_dirty_window(runs, late, behind, &mut submitted);
+        settled += ask_settled;
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Per run: the lists' length after it, whether it discarded a
@@ -1287,7 +1400,7 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(WHY_MOST);
             settled += settling.elapsed();
         }
         // Buffer objects (`crate::bufobj`, diagnostics): flush any object a list
@@ -1362,7 +1475,7 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(&back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -1373,39 +1486,17 @@ impl Host {
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
         let touch = if late {
-            let from = submitted[queue];
-            if own {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                if queue == crate::queues::GRAPHICS {
-                    self.graphics_lists(&t, floor);
-                } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-                }
-                Some(FlightTouch::Ready(t))
-            } else if queue == crate::queues::GRAPHICS {
-                if self.has_flights(crate::queues::COMPUTE, floor) {
-                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                    self.graphics_lists(&t, floor);
-                    Some(FlightTouch::Ready(t))
-                } else {
-                    Some(FlightTouch::Pending {
-                        noted,
-                        from,
-                        built: std::sync::OnceLock::new(),
-                    })
-                }
-            } else if self.has_flights(crate::queues::GRAPHICS, floor) {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-                Some(FlightTouch::Ready(t))
-            } else {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
-                Some(FlightTouch::Pending {
-                    noted,
-                    from,
-                    built: std::sync::OnceLock::new(),
-                })
-            }
+            Some(self.flight_touch(
+                runs,
+                card.as_ref(),
+                noted,
+                submitted[queue],
+                queue,
+                own,
+                floor,
+                after[crate::queues::GRAPHICS],
+                setup,
+            ))
         } else {
             None
         };
@@ -1436,43 +1527,7 @@ impl Host {
                     "a submission sent ahead could not be followed by a signal ({e})"
                 )),
             };
-            let mut closed: Vec<Closed> = Vec::new();
-            let mut backs: Vec<(usize, usize)> = Vec::new();
-            let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-            for (&list, &group) in runs.iter().zip(&groups_of) {
-                if list.sparse_flags.load(Ordering::Relaxed) & LIST_SPARSE_CARD_CLOSED != 0 {
-                    for (copy, address, len, from) in list.card_closed.lock_or_poison().iter() {
-                        let range = (*address, *address + *len);
-                        match closed.iter_mut().find(|(c, _, f)| {
-                            std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)
-                        }) {
-                            Some((_, ranges, _)) => {
-                                if !ranges.contains(&range) {
-                                    ranges.push(range);
-                                }
-                            }
-                            None => closed.push((copy.clone(), vec![range], from.clone())),
-                        }
-                    }
-                }
-                // Each write counts from the signal behind its list's group.
-                if list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_BACKS_WRITES != 0 {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    let deferred = list.deferred();
-                    for &(_, at, [row, rows, pitch]) in &deferred.backs {
-                        if row > 0 && rows > 0 {
-                            let span = rows
-                                .saturating_sub(1)
-                                .saturating_mul(pitch)
-                                .saturating_add(row);
-                            backs.push((at, at.saturating_add(span)));
-                        }
-                    }
-                    for &(at, what, bytes) in &deferred.writes {
-                        writes.push((at, what, bytes, mark));
-                    }
-                }
-            }
+            let (closed, backs, writes) = late_tails(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add(
                 (prepared - started).saturating_sub(settled).as_micros() as u64,
                 Ordering::Relaxed,

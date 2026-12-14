@@ -112,10 +112,8 @@ pub(crate) struct InflightGuard {
 
 impl InflightGuard {
     /// Counts this wait from `active` (the caller passes
-    /// `crate::cardzones::times()`); `kind` is the seam the wait passes
-    /// its event kind through. Inactive guards count nothing.
-    pub(crate) fn start(kind: u32, active: bool) -> InflightGuard {
-        let _ = kind;
+    /// `crate::cardzones::times()`). Inactive guards count nothing.
+    pub(crate) fn start(active: bool) -> InflightGuard {
         if !active {
             return InflightGuard { active: false };
         }
@@ -186,7 +184,7 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     luna_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
-    let _inflight = InflightGuard::start(kind, crate::cardzones::times());
+    let _inflight = InflightGuard::start(crate::cardzones::times());
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
@@ -320,14 +318,14 @@ mod tests {
             WAITS.load(Ordering::Relaxed),
             OVERLAP.load(Ordering::Relaxed),
         );
-        let first = InflightGuard::start(ORIGIN, true);
-        let second = InflightGuard::start(2, true);
+        let first = InflightGuard::start(true);
+        let second = InflightGuard::start(true);
         assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0 + 2);
         assert_eq!(WAITS.load(Ordering::Relaxed), waits0 + 2);
         assert_eq!(OVERLAP.load(Ordering::Relaxed), overlap0 + 1);
         assert!(MAX.load(Ordering::Relaxed) >= 2);
 
-        let inactive = InflightGuard::start(1, false);
+        let inactive = InflightGuard::start(false);
         assert_eq!(INFLIGHT.load(Ordering::Relaxed), inflight0 + 2);
         assert_eq!(WAITS.load(Ordering::Relaxed), waits0 + 2);
 

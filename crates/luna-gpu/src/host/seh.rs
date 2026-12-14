@@ -116,12 +116,11 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining, true);
             break;
         }
+        let guard = info.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0;
         // Diagnostics: a guard page in a copy's range (a thread's stack
         // beside title memory), said once per region.
         #[cfg(feature = "diagnostics")]
-        if info.State == MEM_COMMIT
-            && info.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0
-        {
+        if info.State == MEM_COMMIT && guard {
             static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
             let mut said = SAID.lock_or_poison();
             if said.len() < 64 && !said.contains(&(info.AllocationBase as usize)) {
@@ -141,7 +140,6 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         // found copies of title memory reaching ten guard pages at
         // the bottom of thread stacks (a window at 0, windows in the low
         // heaps), each read through the kernel.
-        let guard = info.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0;
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS || guard {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
@@ -158,25 +156,26 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
 pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
-    for_pieces(src as usize, len, 64 << 10, |at, n| {
-        let to = dst.wrapping_add(at - src as usize);
-        if !read_to(at as *const u8, to, n, in_place) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
-                if !read_to(at as *const u8, to, n, in_place) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
-                }
-            });
-        }
-    });
+    for_pieces_fallback(
+        src as usize,
+        len,
+        |at, n| {
+            let to = dst.wrapping_add(at - src as usize);
+            read_to(at as *const u8, to, n, in_place)
+        },
+        |at, n| {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+            let to = dst.wrapping_add(at - src as usize);
+            // SAFETY: inside the destination, which is mapped.
+            unsafe { to.write_bytes(0, n) };
+        },
+    );
 }
 
-/// The flights in `line`, oldest first.
-pub(super) fn flights_of(line: &Line) -> Vec<&Flight> {
-    line.line
+/// The flights in `items`, oldest first.
+pub(super) fn flights_of(items: &[Late]) -> Vec<&Flight> {
+    items
         .iter()
         .filter_map(|l| match l {
             Late::Run(flight) => Some(flight),
@@ -248,7 +247,7 @@ pub(super) fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: 
 #[cfg(feature = "diagnostics")]
 pub(super) fn unfinished_flights() {
     let line = line();
-    let flights = flights_of(&line);
+    let flights = flights_of(&line.line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
@@ -575,19 +574,33 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
         return true;
     }
     let mut all = true;
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
+    for_pieces_fallback(dst as usize, len, write, |at, n| {
+        all = false;
+        crate::shadow::race(7, || {
+            format!("our write into title memory at {at:#x}+{n:#x} failed")
+        });
+    });
+    all
+}
+
+/// The fallback walk over `[start, start + len)`: `try_op` at 64 KiB
+/// pieces first, and in a piece that fails `try_op` again at 4 KiB
+/// sub-chunks, with `on_miss` for each sub-chunk that still fails.
+pub(super) fn for_pieces_fallback(
+    start: usize,
+    len: usize,
+    mut try_op: impl FnMut(usize, usize) -> bool,
+    mut on_miss: impl FnMut(usize, usize),
+) {
+    for_pieces(start, len, 64 << 10, |at, n| {
+        if !try_op(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                if !write(at, n) {
-                    all = false;
-                    crate::shadow::race(7, || {
-                        format!("our write into title memory at {at:#x}+{n:#x} failed")
-                    });
+                if !try_op(at, n) {
+                    on_miss(at, n);
                 }
             });
         }
     });
-    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of

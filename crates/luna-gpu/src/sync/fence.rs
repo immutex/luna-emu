@@ -741,14 +741,31 @@ mod tests {
 
         /// The call has not returned. Only meaningful once the waiter has
         /// blocked ([`TestFence::wait_until_blocked`]): before that it
-        /// passes whatever the fence does. A fence that woke it early may
-        /// not have returned yet; [`Self::short_while`] gives it the chance.
+        /// passes whatever the fence does. Polls until a 50 ms deadline,
+        /// giving a fence that woke it early the chance to return: a
+        /// return (or the waiter panicking) before the deadline fails,
+        /// the deadline with nothing returned confirms it blocked. A
+        /// correct fence cannot return before its target, so no
+        /// false-fail.
         fn assert_blocked(&self) {
-            assert!(
-                matches!(self.returned.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                "the waiter for {} returned before the fence reached it",
-                self.target
-            );
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match self.returned.try_recv() {
+                    Ok(_) => panic!(
+                        "the waiter for {} returned before the fence reached it",
+                        self.target
+                    ),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("the waiter for {} panicked", self.target)
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
         }
 
         /// The call returns S_OK; waits for it.
@@ -763,13 +780,6 @@ mod tests {
                     panic!("the waiter for {} panicked", self.target)
                 }
             }
-        }
-
-        /// Time for a waiter woken too early to return, before
-        /// [`Self::assert_blocked`]. A fence that wakes no one early never
-        /// fails on it, however long a thread is held up.
-        fn short_while() {
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -794,7 +804,6 @@ mod tests {
 
         // Intermediate value below target must not unblock the waiter.
         set(f.ptr(), 3);
-        Waiter::short_while();
         waiter.assert_blocked();
 
         set(f.ptr(), 5);
@@ -811,7 +820,6 @@ mod tests {
 
         set(f.ptr(), 3);
         w3.assert_returns_ok();
-        Waiter::short_while();
         w5a.assert_blocked();
         w5b.assert_blocked();
 
@@ -1066,7 +1074,6 @@ mod tests {
         f.wait_until_blocked(1);
         set_monotonic(f.ptr(), 5);
         set_monotonic(f.ptr(), 5);
-        Waiter::short_while();
         waiter.assert_blocked();
         assert_eq!(completed(f.ptr()), 6);
         set_monotonic(f.ptr(), 8);
@@ -1263,10 +1270,23 @@ mod tests {
             rewound.wait();
             f.wait_until_blocked(1);
 
-            // Intermediate value below 8 must keep the caller blocked.
+            // Intermediate value below 8 must keep the caller blocked:
+            // poll `done` to a 50 ms deadline, as `assert_blocked` does
+            // for a `Waiter` (a correct fence cannot return before 8).
             set(f.ptr(), 7);
-            Waiter::short_while();
-            assert!(!done.load(Ordering::Acquire));
+            {
+                let deadline = Instant::now() + Duration::from_millis(50);
+                loop {
+                    assert!(
+                        !done.load(Ordering::Acquire),
+                        "the caller returned before the fence reached 8"
+                    );
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
 
             set(f.ptr(), 8);
             assert!(wait_until_true(&done, HANG_GUARD));
