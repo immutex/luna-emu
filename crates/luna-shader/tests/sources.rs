@@ -168,11 +168,29 @@ fn core_reaches_scoped_only_at_known_sites() {
             }
             // `.synthetic(inst, ..)` is `rayquery::OpenQuery::synthetic`'s
             // one core call; `planned.synthetic(..)` is the sites planner's
-            // own API, not the scoped subsystem.
+            // own API, not the scoped subsystem. Declaration and import lines
+            // are also pinned so a core file cannot alias a scoped module
+            // (`use super::alike as a;`) and bypass the `name::` scan.
+            let is_decl_or_import = trimmed.starts_with("use ")
+                || trimmed.starts_with("mod ")
+                || trimmed.starts_with("#[path")
+                || (trimmed.starts_with("pub")
+                    && (trimmed.contains(" use ") || trimmed.contains(" mod ")));
+            let mentions_scoped = |s: &str| {
+                ["own_bits", "alike", "rayquery"].iter().any(|ident| {
+                    s.match_indices(ident).any(|(idx, _)| {
+                        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                        let prev = s[..idx].chars().next_back();
+                        let next = s[idx + ident.len()..].chars().next();
+                        !prev.is_some_and(is_ident) && !next.is_some_and(is_ident)
+                    })
+                })
+            };
             if trimmed.contains("own_bits::")
                 || trimmed.contains("alike::")
                 || trimmed.contains("rayquery::")
                 || trimmed.contains(".synthetic(inst,")
+                || (is_decl_or_import && mentions_scoped(trimmed))
             {
                 actual_refs.push((name.clone(), trimmed.to_owned()));
             }
@@ -201,12 +219,16 @@ fn core_reaches_scoped_only_at_known_sites() {
             "emit/lower/setup.rs",
             "Some((_, false, _)) if !LOCAL_WAVES.get() => super::super::own_bits::find(p, x.st),",
         ),
+        ("emit/lower.rs", "#[path = \"rayquery.rs\"]"),
+        ("emit/lower.rs", "pub(super) mod rayquery;"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         (
             "emit/lower.rs",
             "ray_queries: HashMap<u32, rayquery::OpenQuery>,",
         ),
+        ("emit/mod.rs", "mod alike;"),
+        ("emit/mod.rs", "mod own_bits;"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))

@@ -4068,7 +4068,40 @@ mod fold_tests {
             k.m.terminate(u2, Term::Br(u1));
 
             k.m.optimise(passes);
-            k.m.write();
+            let reached = k.m.reached();
+            assert!(reached[k.b], "entry block must remain reachable");
+            assert!(
+                !reached[u1] && !reached[u2],
+                "unreachable cycle must stay unreachable"
+            );
+            assert!(
+                !reached[b],
+                "passes={passes:#x}: unreachable pred must not block merging b into entry"
+            );
+            let phis: usize =
+                k.m.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| reached[i])
+                    .map(|(_, blk)| blk.phis.len())
+                    .sum();
+            assert_eq!(
+                phis, 0,
+                "passes={passes:#x}: single-predecessor phi must be folded away"
+            );
+            let writes = k
+                .m
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| reached[i])
+                .flat_map(|(_, blk)| blk.body.iter())
+                .filter(|&&i| {
+                    matches!(&k.m.insts[i as usize].op, Op::Call(f, _) if V::Func(*f) == k.writes)
+                })
+                .count();
+            assert_eq!(writes, 1, "reachable write call must survive");
+            assert!(!k.m.write().is_empty());
         }
     }
 
@@ -4564,10 +4597,41 @@ mod fold_tests {
 
     #[test]
     fn optimise_single_pass_flags_produce_output() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        let base = tests::build_random_module(7).write();
+        assert!(!base.is_empty());
+        for flag in [FIRST, 0] {
             let mut m = tests::build_random_module(7);
             m.optimise(flag);
-            assert!(!m.write().is_empty(), "flag {flag} wrote nothing");
+            assert_eq!(
+                m.write(),
+                base,
+                "flag {flag:#x} alone must be a byte-identical no-op"
+            );
+        }
+        for (name, flag, want_len, want_hash) in [
+            (
+                "DEAD",
+                DEAD,
+                1588usize,
+                "8d31fcbdb248329e2a5c6facbdf51e8dc21f12bb9bc5ebf9865a45b65ebb4f91",
+            ),
+            (
+                "FOLD",
+                FOLD,
+                2048usize,
+                "7fd6ff4cfdd9e5aea0cfb5dcdb5d521ffc2a8509baac176a059ebb1b64e0e7d2",
+            ),
+        ] {
+            let mut m = tests::build_random_module(7);
+            m.optimise(flag);
+            let bytes = m.write();
+            let hash = blake3::hash(&bytes).to_hex();
+            assert_eq!(bytes.len(), want_len, "flag {name} byte length drifted");
+            assert_eq!(
+                hash.as_str(),
+                want_hash,
+                "flag {name} golden digest drifted"
+            );
         }
     }
 
