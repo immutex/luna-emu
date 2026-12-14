@@ -20,7 +20,9 @@ fn heap_failed_reserve_leaves_a_bare_heap_uncreated() {
 #[test]
 fn heap_reserve_rollback_merges_the_range_back() {
     let mut heap = Heap::default();
-    let apu = heap.reserve(0x1000, 0x1000).expect("the virtual range fits");
+    let apu = heap
+        .reserve(0x1000, 0x1000)
+        .expect("the virtual range fits");
     assert!(heap.created);
     heap.rollback(apu, 0x1000);
     // The rolled-back range merges with what followed it: one range.
@@ -453,7 +455,10 @@ impl XmaFixture {
         // SAFETY: two packets were allocated.
         unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut output, &mut output_apu, output_bytes, 0x100, 2), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, output_bytes, 0x100, 2),
+            S_OK
+        );
         // SAFETY: the ring was just allocated.
         unsafe { output.cast::<u8>().write_bytes(0x55, output_bytes as usize) };
         let mut acp = std::ptr::null_mut();
@@ -1259,7 +1264,14 @@ fn xma_submit_does_not_hold_the_state_lock_while_enabling() {
     assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
     let mask = COMMAND_COMPLETED;
     assert_eq!(
-        (m.submit)(acp, REGISTER_MESSAGES, 0, u32::MAX, (&raw const mask).cast(), 0),
+        (m.submit)(
+            acp,
+            REGISTER_MESSAGES,
+            0,
+            u32::MAX,
+            (&raw const mask).cast(),
+            0
+        ),
         S_OK
     );
 
@@ -1287,9 +1299,14 @@ fn xma_submit_does_not_hold_the_state_lock_while_enabling() {
         let got = (m.pop_message)(this, std::ptr::null_mut());
         let _ = popped.send(got);
     });
-    let popped_done = pop_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+    let popped_done = pop_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_ok();
     popper.join().unwrap();
-    assert!(!submit_rx.try_recv().is_ok(), "submit should block on the voice");
+    assert!(
+        !submit_rx.try_recv().is_ok(),
+        "submit should block on the voice"
+    );
     drop(voice_guard);
     drop(unsafe { Box::from_raw(guard_box) });
     submitter.join().unwrap();

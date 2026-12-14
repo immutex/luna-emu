@@ -526,7 +526,10 @@ mod tests {
         let live = std::ptr::dangling_mut::<Host>();
         assert_eq!(create_result(S_OK, live), S_OK);
         assert_eq!(create_result(S_OK, std::ptr::null_mut()), E_POINTER);
-        assert_eq!(create_result(UNSUPPORTED, std::ptr::null_mut()), UNSUPPORTED);
+        assert_eq!(
+            create_result(UNSUPPORTED, std::ptr::null_mut()),
+            UNSUPPORTED
+        );
         assert_eq!(create_result(UNSUPPORTED, live), UNSUPPORTED);
     }
 

@@ -226,7 +226,9 @@ impl<'a> super::Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = *forget_cache.entry((e, i)).or_insert_with(|| self.b.forget(e, i));
+                        e = *forget_cache
+                            .entry((e, i))
+                            .or_insert_with(|| self.b.forget(e, i));
                     }
                     c = self.b.or(c, e);
                 }

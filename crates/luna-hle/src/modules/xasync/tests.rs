@@ -608,7 +608,12 @@ extern "system" fn reenter_outer_term_cb(ctx: *mut c_void) {
         let ctx = unsafe { &*ctx_ptr.cast::<ReenterCtx>() };
         lock(&ctx.events).push("inner");
     }
-    let hr = XTaskQueueTerminate(q, true, ctx as *const ReenterCtx as *mut c_void, Some(inner));
+    let hr = XTaskQueueTerminate(
+        q,
+        true,
+        ctx as *const ReenterCtx as *mut c_void,
+        Some(inner),
+    );
     ctx.term_hr.store(hr, Ordering::Release);
     lock(&ctx.events).push("outer_exit");
     reenter_signal(ctx);
@@ -626,7 +631,12 @@ extern "system" fn reenter_outer_defer_cb(ctx: *mut c_void) {
     }
     lock(&ctx.events).push("outer_enter");
     let q = ctx.queue.load(Ordering::Acquire) as *const Queue;
-    let hr = XTaskQueueTerminate(q, false, ctx as *const ReenterCtx as *mut c_void, Some(inner));
+    let hr = XTaskQueueTerminate(
+        q,
+        false,
+        ctx as *const ReenterCtx as *mut c_void,
+        Some(inner),
+    );
     ctx.term_hr.store(hr, Ordering::Release);
     lock(&ctx.events).push(if ctx.inner_ran.load(Ordering::Acquire) {
         "inner_ran_early"

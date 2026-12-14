@@ -245,7 +245,9 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
             f.rva,
             "streamed chunks",
             Some("vertex copies it fills keep the bytes they were made with"),
-            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+            || unsafe {
+                luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            },
         );
     }
 }

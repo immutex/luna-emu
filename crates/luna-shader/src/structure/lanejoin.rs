@@ -155,7 +155,11 @@ impl<'a> super::Lanes<'a> {
         joined: &[(Value, usize, Vec<Bool>)],
         cond: &[Bool],
         execs: &[Vec<Option<Bool>>],
-    ) -> (HashMap<usize, Bool>, HashSet<(usize, usize)>, HashSet<usize>) {
+    ) -> (
+        HashMap<usize, Bool>,
+        HashSet<(usize, usize)>,
+        HashSet<usize>,
+    ) {
         let blocks = &self.p.blocks;
         let mut left = HashMap::new();
         let mut revived = HashSet::new();

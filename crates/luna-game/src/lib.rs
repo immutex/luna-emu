@@ -44,8 +44,7 @@ pub struct KnownBuild {
 /// BLAKE3 of the retail executable every hook and mip table is keyed by:
 /// the one literal, named here so the tables and their tests cannot drift
 /// onto a second copy of the hash.
-pub const RETAIL_BLAKE3: &str =
-    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub const RETAIL_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Builds we support.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {

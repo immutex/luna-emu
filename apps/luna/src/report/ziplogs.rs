@@ -389,7 +389,10 @@ mod profile_redaction_tests {
     fn a_clean_text_is_borrowed_end_to_end() {
         use std::borrow::Cow;
         let clean = "nothing to hide here\n";
-        assert!(matches!(redact(clean, Some(r"D:\Profiles\Alice")), Cow::Borrowed(_)));
+        assert!(matches!(
+            redact(clean, Some(r"D:\Profiles\Alice")),
+            Cow::Borrowed(_)
+        ));
         assert!(matches!(redact(clean, None), Cow::Borrowed(_)));
         assert!(matches!(
             redact_profile(clean, r"D:\Profiles\Alice"),

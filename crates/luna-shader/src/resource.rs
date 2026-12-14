@@ -987,7 +987,9 @@ impl<'a> Tracer<'a> {
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
                     return Err(AddrFail::Msg("an address not in SGPRs"));
                 };
-                let v = inst.read(Reg::V(reg)).ok_or(AddrFail::Msg("a global address"))?;
+                let v = inst
+                    .read(Reg::V(reg))
+                    .ok_or(AddrFail::Msg("a global address"))?;
                 let mut extra = self.sum(self.vorigin(v));
                 if extra.base.is_some() {
                     return Err(AddrFail::Msg("an offset from a root parameter"));
@@ -1050,7 +1052,8 @@ impl<'a> Tracer<'a> {
                 dynamic: s.dynamic.or(extra.dynamic),
             });
         }
-        let reg = self.inputs[base.0 as usize].ok_or(AddrFail::Raw(NoBase::NotFromRootParameter))?;
+        let reg =
+            self.inputs[base.0 as usize].ok_or(AddrFail::Raw(NoBase::NotFromRootParameter))?;
         let (param, _) = self
             .param_of(reg)
             .ok_or(AddrFail::Raw(NoBase::NotFromRootParameter))?;
@@ -1059,7 +1062,11 @@ impl<'a> Tracer<'a> {
             RootType::Descriptor => {
                 let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
-                Some(input.ok_or(AddrFail::Msg("a root descriptor without its high half"))?.1)
+                Some(
+                    input
+                        .ok_or(AddrFail::Msg("a root descriptor without its high half"))?
+                        .1,
+                )
             }
             _ => return Err(AddrFail::Raw(NoBase::FromRootParameterNoAddress)),
         };
@@ -1145,9 +1152,10 @@ impl<'a> Tracer<'a> {
             return false;
         };
         inst.name() == "v_add_co_ci_u32"
-            && f.src[..2.min(f.src.len())]
-                .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried_in(t, high, depth - 1)))
+            && f.src[..2.min(f.src.len())].iter().any(|o| {
+                self.vterm(inst, o)
+                    .is_some_and(|t| self.carried_in(t, high, depth - 1))
+            })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> AddrFail {

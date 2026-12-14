@@ -451,10 +451,7 @@ impl Module {
                             let inner = match self.insts[y as usize].op {
                                 // `x` as the masked value first (the mask in `y`, then in `x`).
                                 Op::Bin(Bin::And, x, y) => {
-                                    if self
-                                        .int_k(y)
-                                        .is_some_and(|(_, k)| k & to_mask == to_mask)
-                                    {
+                                    if self.int_k(y).is_some_and(|(_, k)| k & to_mask == to_mask) {
                                         Some(x)
                                     } else if self
                                         .int_k(x)

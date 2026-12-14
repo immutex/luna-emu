@@ -153,10 +153,7 @@ mod tests {
         let bin = root.join("bin");
         assert_eq!(
             log_dirs(root, &bin),
-            vec![
-                (root.join("logs"), "logs"),
-                (bin.join("logs"), "bin/logs"),
-            ]
+            vec![(root.join("logs"), "logs"), (bin.join("logs"), "bin/logs"),]
         );
         let base = std::env::temp_dir().join(format!("luna-own-log-newest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

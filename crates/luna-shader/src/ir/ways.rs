@@ -444,9 +444,10 @@ fn stalls(p: &Program, n: usize, b: usize, target: usize, first: usize, inside: 
         false
     };
     let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-        p.blocks[x].insts.iter().any(|i| {
-            i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
-        })
+        p.blocks[x]
+            .insts
+            .iter()
+            .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
     });
     let start: State = (first, b, facts);
     // A loop that provably never ends for a wave with no lane is always guarded. The

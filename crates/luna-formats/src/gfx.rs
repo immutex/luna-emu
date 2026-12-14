@@ -142,13 +142,9 @@ impl<P: Copy> Contour<P> {
     pub fn reversed(&self) -> Contour<P> {
         let mut points = Vec::with_capacity(self.edges.len() + 1);
         points.push(self.start);
-        points.extend(
-            self.edges
-                .iter()
-                .map(|edge| match *edge {
-                    Edge::Line(to) | Edge::Curve { to, .. } => to,
-                }),
-        );
+        points.extend(self.edges.iter().map(|edge| match *edge {
+            Edge::Line(to) | Edge::Curve { to, .. } => to,
+        }));
         let edges = self
             .edges
             .iter()
@@ -1342,16 +1338,17 @@ mod tests {
     /// where it starts is force-closed: only the last end moves.
     #[test]
     fn reversed_and_close_pin_the_corners() {
-        let triangle = lines(
-            point(0, 0),
-            &[point(20, 0), point(0, 20), point(0, 0)],
-        );
+        let triangle = lines(point(0, 0), &[point(20, 0), point(0, 20), point(0, 0)]);
         let reversed = triangle.reversed();
         assert_eq!(
             reversed,
             lines(point(0, 0), &[point(0, 20), point(20, 0), point(0, 0)])
         );
-        assert_eq!(reversed.reversed(), triangle, "reversing twice is the identity");
+        assert_eq!(
+            reversed.reversed(),
+            triangle,
+            "reversing twice is the identity"
+        );
         assert!(reversed.closed());
 
         let leaf = Contour {

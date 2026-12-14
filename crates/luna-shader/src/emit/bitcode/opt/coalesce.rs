@@ -220,8 +220,7 @@ impl Module {
             let mut seg_start = 0usize;
             while seg_start < body.len() {
                 let mut seg_end = seg_start;
-                while seg_end < body.len() && self.class(effects, body[seg_end]) != Effect::Writes
-                {
+                while seg_end < body.len() && self.class(effects, body[seg_end]) != Effect::Writes {
                     seg_end += 1;
                 }
 
@@ -424,7 +423,10 @@ impl Module {
     ) -> Option<CoalesceHandle> {
         let annotated = self.call_args(h, ff.annotate?)?;
         let raw_h = *annotated.get(1)?;
-        if ff.binding.is_some_and(|bid| self.call_args(raw_h, bid).is_some()) {
+        if ff
+            .binding
+            .is_some_and(|bid| self.call_args(raw_h, bid).is_some())
+        {
             let slot = self.binding_slot(h, ff)?;
             if slot == u64::from(SLOT_TABLES)
                 || slot == u64::from(SLOT_SHIFTS)
@@ -519,11 +521,7 @@ impl Module {
     /// Guarded same-BB post-clamp coalescing of adjacent scalar
     /// `rawBufferLoad.i32(mask=1)` calls on provably non-straddling handles
     /// into 2/3/4-dword vector loads (`mask = 3/7/15`) with true alignment.
-    pub(super) fn coalesce_raw_loads_i32(
-        &mut self,
-        effects: &[Effect],
-        facts: &FuncFacts,
-    ) -> bool {
+    pub(super) fn coalesce_raw_loads_i32(&mut self, effects: &[Effect], facts: &FuncFacts) -> bool {
         let Some(raw_load_i32_fn) = facts.raw_i32 else {
             return false;
         };

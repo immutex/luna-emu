@@ -1558,7 +1558,6 @@ impl Shader {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1801,7 +1800,6 @@ thread_local! {
     /// How many mesh shaders [`Shader::try_fold_mesh_wave32`] folded on this thread, for tests.
     pub(crate) static MESH_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
 
 #[cfg(test)]
 mod bound_tests;

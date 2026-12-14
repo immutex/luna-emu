@@ -423,7 +423,13 @@ fn lowering_of(h: u64) -> Lowering {
     }
 }
 
-tls_rule!(LOWERING, EnteredLowering, Lowering, enter_lowering, current_lowering);
+tls_rule!(
+    LOWERING,
+    EnteredLowering,
+    Lowering,
+    enter_lowering,
+    current_lowering
+);
 
 /// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`, alone or under
 /// the wave-wide branches) keep each `s_cbranch_execz` they leave out as a mark, and keep a wave
@@ -527,11 +533,9 @@ fn rules_digest(
         program,
         r,
         host_wave32,
-        RAYQUERY_DIGEST
-            .get_or_init(|| *blake3::hash(crate::SCOPED_RAYQUERY.as_bytes()).as_bytes()),
+        RAYQUERY_DIGEST.get_or_init(|| *blake3::hash(crate::SCOPED_RAYQUERY.as_bytes()).as_bytes()),
         ALIKE_DIGEST.get_or_init(|| *blake3::hash(crate::SCOPED_ALIKE.as_bytes()).as_bytes()),
-        OWN_BITS_DIGEST
-            .get_or_init(|| *blake3::hash(crate::SCOPED_OWN_BITS.as_bytes()).as_bytes()),
+        OWN_BITS_DIGEST.get_or_init(|| *blake3::hash(crate::SCOPED_OWN_BITS.as_bytes()).as_bytes()),
         #[cfg(test)]
         tags,
     )

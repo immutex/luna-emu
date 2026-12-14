@@ -46,7 +46,11 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
         .filter(|e| e.1 == Rule::LanePairs)
         .map(|e| e.0)
         .collect();
-    assert_eq!(lane_pairs.len(), 11, "WHOLE LanePairs entries: {lane_pairs:#x?}");
+    assert_eq!(
+        lane_pairs.len(),
+        11,
+        "WHOLE LanePairs entries: {lane_pairs:#x?}"
+    );
     for &hash in &NO_WHOLE {
         assert_eq!(
             WHOLE.iter().find(|e| e.0 == hash),

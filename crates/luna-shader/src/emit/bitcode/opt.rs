@@ -413,11 +413,7 @@ pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
 fn canonical_bin_operands(op: Bin, ty: &TypeDef, a: V, b: V) -> (V, V) {
     let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
         && matches!(ty, TypeDef::Int(_));
-    if commutes && b < a {
-        (b, a)
-    } else {
-        (a, b)
-    }
+    if commutes && b < a { (b, a) } else { (a, b) }
 }
 
 /// Whether `b32` read as an `f32` is a signaling NaN: exponent all ones with

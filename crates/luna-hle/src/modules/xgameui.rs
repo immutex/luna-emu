@@ -303,11 +303,7 @@ mod tests {
             internal: [0; 4],
         };
         assert_eq!(
-            xasync::finished_with(
-                &mut block,
-                (&raw const TEXT).cast(),
-                Ok(vec![b'a', 0])
-            ),
+            xasync::finished_with(&mut block, (&raw const TEXT).cast(), Ok(vec![b'a', 0])),
             S_OK
         );
         let mut buffer = [0u8; 8];
@@ -333,11 +329,7 @@ mod tests {
             internal: [0; 4],
         };
         assert_eq!(
-            xasync::finished_with(
-                &mut block,
-                (&raw const TEXT).cast(),
-                Ok(vec![b'a', 0])
-            ),
+            xasync::finished_with(&mut block, (&raw const TEXT).cast(), Ok(vec![b'a', 0])),
             S_OK
         );
         assert_eq!(

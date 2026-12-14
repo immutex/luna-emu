@@ -105,7 +105,15 @@ impl Module {
     /// branches per-lane. Returns the reverse postorder with them.
     fn lane_regions(
         &self,
-    ) -> Result<(Vec<usize>, Vec<bool>, Vec<Option<usize>>, HashMap<usize, usize>), Why> {
+    ) -> Result<
+        (
+            Vec<usize>,
+            Vec<bool>,
+            Vec<Option<usize>>,
+            HashMap<usize, usize>,
+        ),
+        Why,
+    > {
         let (rpo, preds, _) = self.dominators();
         let n = self.blocks.len();
         let count = self.insts.len();
@@ -484,7 +492,9 @@ impl Module {
         }
         // `v` is there at the end of block `b`
         let at_end = |v: V, b: usize| match v {
-            V::Inst(x) => place[x as usize].is_some_and(|(d, _)| super::opt::dominates(&idom, d, b)),
+            V::Inst(x) => {
+                place[x as usize].is_some_and(|(d, _)| super::opt::dominates(&idom, d, b))
+            }
             _ => true,
         };
         for &b in &rpo {
@@ -891,7 +901,6 @@ impl Pairing<'_> {
         Ok(())
     }
 }
-
 
 #[cfg(test)]
 mod tests;

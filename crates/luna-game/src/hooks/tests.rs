@@ -118,7 +118,10 @@ fn check_function(name: &str, f: &Function) {
 /// A rewritten load's invariants: both forms there, the same length.
 fn check_load(name: &str, l: &Load) {
     assert_ne!(l.rva, 0, "{name}: rva is 0");
-    assert!(!l.old.is_empty() && !l.new.is_empty(), "{name}: an empty form");
+    assert!(
+        !l.old.is_empty() && !l.new.is_empty(),
+        "{name}: an empty form"
+    );
     assert_eq!(l.old.len(), l.new.len(), "{name}: old/new lengths differ");
 }
 
@@ -263,8 +266,14 @@ fn hookstable_functions(h: &Hooks) -> Vec<(&'static str, Function)> {
         push("heap_events.end_phase_submit", events.end_phase_submit);
         push("heap_events.material_create", events.material_create);
         push("heap_events.material_set_param", events.material_set_param);
-        push("heap_events.material_copy_param", events.material_copy_param);
-        push("heap_events.material_set_texture", events.material_set_texture);
+        push(
+            "heap_events.material_copy_param",
+            events.material_copy_param,
+        );
+        push(
+            "heap_events.material_set_texture",
+            events.material_set_texture,
+        );
         push(
             "heap_events.material_rebuild_textures",
             events.material_rebuild_textures,
@@ -312,12 +321,7 @@ fn hookstable_functions(h: &Hooks) -> Vec<(&'static str, Function)> {
 fn hookstable_loads(h: &Hooks) -> Vec<(&'static str, Load)> {
     let mut out = Vec::new();
     if let Some(pieces) = h.pieces {
-        out.extend(
-            pieces
-                .loads
-                .iter()
-                .map(|l| ("pieces.loads", *l)),
-        );
+        out.extend(pieces.loads.iter().map(|l| ("pieces.loads", *l)));
     }
     if let Some(range) = h.range_allocator {
         out.push(("range_allocator.is_free_node_head", range.is_free_node_head));
@@ -420,7 +424,9 @@ fn every_subrender_call_site_is_a_direct_call() {
 fn built_elements(by: crate::subrender::By) -> usize {
     match by {
         crate::subrender::By::Slot => 6,
-        crate::subrender::By::Worker | crate::subrender::By::Thread | crate::subrender::By::Rank => 5,
+        crate::subrender::By::Worker
+        | crate::subrender::By::Thread
+        | crate::subrender::By::Rank => 5,
     }
 }
 
@@ -439,7 +445,11 @@ fn subrender_table_rows_fit_and_do_not_overlap() {
     for t in s.tables {
         let built = built_elements(t.by);
         let need = |row: usize| row + built * t.stride;
-        assert!(t.rows.windows(2).all(|w| w[0] < w[1]), "{:#x}: rows not increasing", t.rva);
+        assert!(
+            t.rows.windows(2).all(|w| w[0] < w[1]),
+            "{:#x}: rows not increasing",
+            t.rva
+        );
         for w in t.rows.windows(2) {
             assert!(
                 need(w[0]) <= w[1],

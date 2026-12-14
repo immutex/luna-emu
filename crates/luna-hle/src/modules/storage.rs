@@ -200,7 +200,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-tree-{tag}-{}-{unique}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("larp-tree-{tag}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -244,7 +245,11 @@ mod tests {
         };
         let linked_out = link(&dir.join("linked"), &outside);
         let linked_loop = link(&dir.join("loop"), &dir);
-        assert_eq!(tree_bytes(&dir), 3, "linked_out={linked_out} loop={linked_loop}");
+        assert_eq!(
+            tree_bytes(&dir),
+            3,
+            "linked_out={linked_out} loop={linked_loop}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }

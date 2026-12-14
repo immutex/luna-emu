@@ -78,7 +78,11 @@ fn code_rules_are_well_formed() {
             );
         }
     }
-    assert_eq!(defrag_ptrs.len(), 2, "DEFRAG_SCAN shared by exactly two rules");
+    assert_eq!(
+        defrag_ptrs.len(),
+        2,
+        "DEFRAG_SCAN shared by exactly two rules"
+    );
     assert!(
         defrag_ptrs.windows(2).all(|w| w[0] == w[1]),
         "DEFRAG_SCAN rules share one pointer"
@@ -335,7 +339,7 @@ fn table_rules_digest_frozen() {
         "e64fe110d8e0585eb905f10ff59ae7e430959a5aaf22fe7cb75366a6e1560d51",
         "acd3b0003a8fcab3db46bf4b49e1fc3a07992d2123d8f61cfe5bfb59cb949590",
         "25b8094f3278ec8b3e32bb0baec6e09773b4eea482397cea2ec2befd1082a0ba",
-        "73c7327ef046743467cda02da2108df776a49e90a381a13c681d3d29928fd7d8"
+        "73c7327ef046743467cda02da2108df776a49e90a381a13c681d3d29928fd7d8",
     ];
     assert_eq!(TABLE.len(), 11);
     for (row, want) in TABLE.iter().zip(FROZEN) {
@@ -407,7 +411,7 @@ fn code_golden_digest() {
         "5052ca8db6c128cdf141fa8f2dab3bbcbd0f39e92664299a6578ab34d3c46dd2",
         "39e77ecba8d6aa58e9cef5da6b203c1448d9bb0f946033e832dd1b47ce48f86a",
         "9cdb1453ec40d167c42d96e2aa1cff9324f23f102be707d874610fd22069e480",
-        "7c219911155e8b84183666056d9f2fc695ed4ea505eefc299bde08df4bd138ae"
+        "7c219911155e8b84183666056d9f2fc695ed4ea505eefc299bde08df4bd138ae",
     ];
     let mut keys: Vec<(usize, u64)> = Vec::new();
     for r in CODE {
@@ -444,7 +448,11 @@ fn code_golden_digest() {
                 any = true;
             }
             rows.push(if any {
-                f.0.finalize().as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+                f.0.finalize()
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
             } else {
                 NO_RULES.iter().map(|b| format!("{b:02x}")).collect()
             });
@@ -483,12 +491,7 @@ fn digest_injective_over_tables() {
     };
     let rows: Vec<(u64, [u8; 32])> = all_hashes
         .into_iter()
-        .map(|h| {
-            (
-                h,
-                rules_digest(h, None, table_rules_of(h), false, None),
-            )
-        })
+        .map(|h| (h, rules_digest(h, None, table_rules_of(h), false, None)))
         .collect();
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
@@ -520,10 +523,7 @@ fn code_rules_of(fnv: u64) -> Vec<&'static Code> {
 fn code_words_of(fnv: u64) -> Vec<u32> {
     let rules = code_rules_of(fnv);
     assert!(!rules.is_empty(), "no rule with fnv {fnv:016x}");
-    rules
-        .iter()
-        .flat_map(|r| r.words.iter().copied())
-        .collect()
+    rules.iter().flat_map(|r| r.words.iter().copied()).collect()
 }
 
 // --- Ported from `tests/reflection_cache.rs` (its text scraper of `code.rs` /
@@ -664,10 +664,7 @@ const FULL: u64 = 0x0af3_8db4_05c5_9ec3; // ff6fdf23ce0b9048
 fn rf_rules_of(fnv: u64) -> Vec<(usize, Vec<u32>)> {
     let rules = code_rules_of(fnv);
     assert!(!rules.is_empty(), "no rule with fnv {fnv:016x}");
-    rules
-        .iter()
-        .map(|r| (r.from, r.words.to_vec()))
-        .collect()
+    rules.iter().map(|r| (r.from, r.words.to_vec())).collect()
 }
 
 /// Whether a rule is one of the stores': it names `s90`.

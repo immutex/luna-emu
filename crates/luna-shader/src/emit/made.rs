@@ -218,7 +218,9 @@ fn copied_from(
         for (&e, &q) in edges.iter().zip(preds) {
             match join(e) {
                 Some((z, zb))
-                    if st.phi_masks.contains_key(&z) && crate::ir::dominates(idom, head, zb) && crate::ir::dominates(idom, zb, q) =>
+                    if st.phi_masks.contains_key(&z)
+                        && crate::ir::dominates(idom, head, zb)
+                        && crate::ir::dominates(idom, zb, q) =>
                 {
                     handed_round = true;
                     if !inside.contains(&z) {
@@ -394,8 +396,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     // every time it is (their writers dominate it)
     let settled = |t: Bool, b: usize| {
         st.bools.support(t).iter().all(|a| {
-            a.values()
-                .all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && crate::ir::dominates(&idom, d, b)))
+            a.values().all(|v| {
+                def.get(&v)
+                    .is_none_or(|&(d, _)| d != b && crate::ir::dominates(&idom, d, b))
+            })
         })
     };
     // whether `t` holds in every lane that is in block `at` with all of `facts` holding

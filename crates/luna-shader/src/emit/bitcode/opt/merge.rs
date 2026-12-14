@@ -12,8 +12,7 @@ fn raw_hit(
 ) -> Option<u32> {
     let (rkey, cur_mask) = info?;
     let &(prev_mask, prev_id) = map.get(&rkey)?;
-    ((prev_mask & cur_mask) == cur_mask
-        && (prev_mask == cur_mask || !unsafe_narrow[i as usize]))
+    ((prev_mask & cur_mask) == cur_mask && (prev_mask == cur_mask || !unsafe_narrow[i as usize]))
         .then_some(prev_id)
 }
 
@@ -77,7 +76,9 @@ impl Module {
         // non-extract use, because OOB status can differ across widths.
         let raw_load_unsafe_narrow: Vec<bool> = if has_raw_load {
             let scan = self.raw_use_scan();
-            (0..self.insts.len()).map(|i| scan.unsafe_narrow(i)).collect()
+            (0..self.insts.len())
+                .map(|i| scan.unsafe_narrow(i))
+                .collect()
         } else {
             Vec::new()
         };
@@ -261,8 +262,7 @@ impl Module {
                     None
                 };
                 if unchanging {
-                    if let Some(prev_id) =
-                        raw_hit(&known_raw, raw_info, &raw_load_unsafe_narrow, i)
+                    if let Some(prev_id) = raw_hit(&known_raw, raw_info, &raw_load_unsafe_narrow, i)
                     {
                         repl[i as usize] = Some(V::Inst(prev_id));
                         changed = true;
@@ -283,8 +283,7 @@ impl Module {
                 } else if passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes) {
                     // Reads of memory, and wave operations (the same lanes run
                     // the whole block): the block's own earlier one.
-                    if let Some(prev_id) =
-                        raw_hit(&read_raw, raw_info, &raw_load_unsafe_narrow, i)
+                    if let Some(prev_id) = raw_hit(&read_raw, raw_info, &raw_load_unsafe_narrow, i)
                     {
                         repl[i as usize] = Some(V::Inst(prev_id));
                         changed = true;
@@ -534,36 +533,35 @@ impl Module {
             }
         }
 
-        let reap_dead_trampolines =
-            |blocks: &mut [super::super::Block],
-             reached: &mut [bool],
-             pred_count: &mut [usize],
-             thread_next: &[Option<usize>],
-             changed: &mut bool| {
-                let mut dead_q = Vec::new();
-                for e in 1..n {
-                    if reached[e] && pred_count[e] == 0 && thread_next[e].is_some() {
-                        dead_q.push(e);
-                    }
+        let reap_dead_trampolines = |blocks: &mut [super::super::Block],
+                                     reached: &mut [bool],
+                                     pred_count: &mut [usize],
+                                     thread_next: &[Option<usize>],
+                                     changed: &mut bool| {
+            let mut dead_q = Vec::new();
+            for e in 1..n {
+                if reached[e] && pred_count[e] == 0 && thread_next[e].is_some() {
+                    dead_q.push(e);
                 }
-                let mut qi = 0;
-                while qi < dead_q.len() {
-                    let e = dead_q[qi];
-                    qi += 1;
-                    if !reached[e] {
-                        continue;
-                    }
-                    if let Some(Term::Br(nxt)) = blocks[e].term {
-                        reached[e] = false;
-                        blocks[e].term = None;
-                        pred_count[nxt] -= 1;
-                        if reached[nxt] && pred_count[nxt] == 0 && thread_next[nxt].is_some() {
-                            dead_q.push(nxt);
-                        }
-                        *changed = true;
-                    }
+            }
+            let mut qi = 0;
+            while qi < dead_q.len() {
+                let e = dead_q[qi];
+                qi += 1;
+                if !reached[e] {
+                    continue;
                 }
-            };
+                if let Some(Term::Br(nxt)) = blocks[e].term {
+                    reached[e] = false;
+                    blocks[e].term = None;
+                    pred_count[nxt] -= 1;
+                    if reached[nxt] && pred_count[nxt] == 0 && thread_next[nxt].is_some() {
+                        dead_q.push(nxt);
+                    }
+                    *changed = true;
+                }
+            }
+        };
 
         // Phase 3B: reap dead trampolines using live terminators.
         reap_dead_trampolines(

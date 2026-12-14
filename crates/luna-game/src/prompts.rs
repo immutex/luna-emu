@@ -2207,9 +2207,7 @@ mod tests {
         assert_eq!(slots.len(), 4);
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
         let unit = 1432.0 / 3.0;
-        let (up, left, down, right) = (
-            slots[0].1, slots[1].1, slots[2].1, slots[3].1,
-        );
+        let (up, left, down, right) = (slots[0].1, slots[1].1, slots[2].1, slots[3].1);
         assert_eq!(slots[0].0, SlotInput::Key("W"));
         assert_eq!(slots[1].0, SlotInput::Key("A"));
         assert_eq!(slots[2].0, SlotInput::Key("S"));
@@ -2221,9 +2219,18 @@ mod tests {
         }
         assert!(close(left[0], -140.0), "{left:?}");
         assert!(close(right[2], 1420.0), "{right:?}");
-        assert!(close((down[0] + down[2]) / 2.0, 640.0), "down centred: {down:?}");
-        assert!(close((up[0] + up[2]) / 2.0, (down[0] + down[2]) / 2.0), "up over down");
-        assert!(close(left[2] + 64.0, down[0]) && close(down[2] + 64.0, right[0]), "gaps");
+        assert!(
+            close((down[0] + down[2]) / 2.0, 640.0),
+            "down centred: {down:?}"
+        );
+        assert!(
+            close((up[0] + up[2]) / 2.0, (down[0] + down[2]) / 2.0),
+            "up over down"
+        );
+        assert!(
+            close(left[2] + 64.0, down[0]) && close(down[2] + 64.0, right[0]),
+            "gaps"
+        );
     }
 
     #[test]

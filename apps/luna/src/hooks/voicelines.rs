@@ -156,7 +156,9 @@ pub fn speech(blake3_hex: &str, base: usize) {
             f.rva,
             "speech lines",
             None,
-            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+            || unsafe {
+                luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            },
         );
     }
 }
