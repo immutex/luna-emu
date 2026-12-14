@@ -448,6 +448,180 @@ fn warp_executes_split_discard_scopes_cleanly() {
     );
 }
 
+/// Companion to `warp_executes_split_discard_scopes_cleanly` for precise
+/// discard splits: discarding Texture A in List 1 and accessing disjoint
+/// Texture B -> C in List 2 is legal in a **single** `ExecuteCommandLists`
+/// scope (no access to A follows its `SyncAfter = NONE` discard).
+#[test]
+fn warp_executes_disjoint_discard_and_access_in_one_scope() {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    let Some((device, queue, fence)) =
+        (|| -> Option<(ID3D12Device10, ID3D12CommandQueue, ID3D12Fence)> {
+            // SAFETY: plain WARP device/queue/fence creation.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                let mut dev: Option<ID3D12Device10> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev).ok()?;
+                let device = dev?;
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                Some((device, queue, fence))
+            }
+        })()
+    else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP ID3D12Device10 unavailable in CI"
+        );
+        eprintln!("WARP ID3D12Device10 unavailable: skipped");
+        return;
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..Default::default()
+    };
+    let make_tex = |layout: D3D12_BARRIER_LAYOUT| -> Option<ID3D12Resource> {
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid default-heap texture description on a live WARP device.
+        unsafe {
+            device
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    layout,
+                    None,
+                    None,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        tex
+    };
+    let (Some(a), Some(b), Some(c)) = (
+        make_tex(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        make_tex(D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+        make_tex(D3D12_BARRIER_LAYOUT_COPY_DEST),
+    ) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP textures unavailable in CI"
+        );
+        eprintln!("WARP textures unavailable: skipped");
+        return;
+    };
+    let make_list = |device: &ID3D12Device10| -> windows::core::Result<(
+        ID3D12CommandAllocator,
+        ID3D12GraphicsCommandList7,
+    )> {
+        // SAFETY: plain WARP list creation on a live device.
+        unsafe {
+            let alloc = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+            Ok((alloc, list))
+        }
+    };
+    let (Ok((alloc1, list1)), Ok((alloc2, list2))) = (make_list(&device), make_list(&device))
+    else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP lists unavailable in CI"
+        );
+        eprintln!("WARP lists unavailable: skipped");
+        return;
+    };
+    let _ = (&alloc1, &alloc2);
+    // List 1 discards Texture A to UNDEFINED (SyncAfter = NONE).
+    record(
+        &list1,
+        &[],
+        &[Texture {
+            sync: [super::SYNC_ALL, super::SYNC_NONE],
+            access: [super::ACCESS_SHADER_RESOURCE, super::ACCESS_NO_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED],
+            resource: a.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }],
+    );
+    // List 2 accesses only disjoint Textures B -> C (never touches A).
+    // SAFETY: open list; both textures are live and whole.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&c),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&b),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        list2.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    // Execute BOTH lists in ONE `ExecuteCommandLists` call.
+    // SAFETY: closed lists on our queue with all three textures live.
+    unsafe {
+        list1.Close().expect("discard list closes");
+        list2.Close().expect("disjoint access list closes");
+        queue.ExecuteCommandLists(&[
+            Some(list1.cast().expect("list1 casts")),
+            Some(list2.cast().expect("list2 casts")),
+        ]);
+        queue.Signal(&fence, 1).expect("signal 1");
+        let event = CreateEventW(None, false, false, None).expect("event");
+        fence
+            .SetEventOnCompletion(1, event)
+            .expect("event on fence");
+        assert_eq!(
+            WaitForSingleObject(event, 10_000),
+            WAIT_OBJECT_0,
+            "fused disjoint discard + access executes and signals"
+        );
+    }
+    assert!(
+        // SAFETY: a plain query on a live device.
+        unsafe { device.GetDeviceRemovedReason() }.is_ok(),
+        "device survives disjoint discard + access in one scope"
+    );
+}
+
 /// Spike (run alone: enabling the debug layer poisons other devices in
 /// the process): the fused form — discard and access in ONE
 /// `ExecuteCommandLists` — must be named by ID 1417 if this host's

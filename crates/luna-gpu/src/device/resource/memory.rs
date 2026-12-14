@@ -229,6 +229,9 @@ pub(crate) struct HostTexture {
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) filled: bool,
+    /// Placed or tiled in the shared alias pool (`crate::poolheap`), where two
+    /// distinct `HostTexture` objects can alias the same physical heap pages.
+    pub(super) pooled: bool,
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     pub(super) fed: std::sync::atomic::AtomicBool,

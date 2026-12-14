@@ -577,6 +577,7 @@ pub(super) extern "system" fn discard_resource(
                 }
             }
             DiscardStep::Barriers(subs) => {
+                list.note_texture_touch(&copy);
                 crate::barriers::discard_textures_with_layouts(list, &copy.texture, &subs);
             }
         }

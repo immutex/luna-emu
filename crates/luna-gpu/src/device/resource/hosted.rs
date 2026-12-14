@@ -44,6 +44,7 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
+            pooled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
@@ -83,6 +84,11 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether this texture lives in the shared alias pool (`crate::poolheap`).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -414,6 +420,7 @@ pub(super) fn host_texture(
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Box<[u32]>,
+    bool,
 )> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -489,7 +496,7 @@ pub(super) fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -697,7 +704,7 @@ pub(super) fn host_texture(
             if half || half_depth {
                 crate::output_mode::ui_half::halved(&t);
             }
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");

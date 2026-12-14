@@ -271,6 +271,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    textures: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -288,13 +289,15 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for (i, item) in kept.iter().enumerate() {
+        let key = Arc::as_ptr(&item.copy) as usize;
         if !first_pointer(&kept, i, |item| Arc::as_ptr(&item.copy) as usize) {
             continue;
         }
+        textures.push(key);
         let (there, back) =
             crate::barriers::bracket(&item.copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
-            moved.push(Arc::as_ptr(&item.copy) as usize);
+            moved.push(key);
         }
         to.extend(there);
         from.extend(back);

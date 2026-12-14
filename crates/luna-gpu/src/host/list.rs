@@ -44,10 +44,14 @@ pub(crate) struct HostList {
     /// carries barriers.
     pub(super) has_barrier: std::sync::atomic::AtomicBool,
     /// A barrier recorded on this list took a texture to `UNDEFINED`
-    /// (`SyncAfter = NONE`): no access to it may follow in the same
-    /// `ExecuteCommandLists` scope, so submissions split after this list
-    /// (`HostList::mark_discarded`, `host::submit`).
+    /// (`SyncAfter = NONE`): no access to that texture/subresource may follow
+    /// in the same `ExecuteCommandLists` scope (`HostList::mark_discarded`, `host::submit`).
     pub(super) discarded: std::sync::atomic::AtomicBool,
+    /// A title barrier on this list entered a pooled (`poolheap`) texture from
+    /// `LAYOUT_UNDEFINED` with `SYNC_NONE`: if an earlier list in the same
+    /// submission discarded a pooled texture, this list must start a new scope
+    /// so aliased heap pages cannot overlap unsynchronized.
+    pub(super) entered_pooled_unsynced: std::sync::atomic::AtomicBool,
     /// The frame stamp of this frame's heap pass this list recorded a
     /// strides root against while the pass was still mirroring
     /// (`crate::draw::State::heap_buffers`): `Host::submit` waits for
@@ -225,6 +229,11 @@ pub(super) struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     pub(super) write: bool,
+    /// A non-barrier command (`HostList::uses`, `DiscardStep::Barriers`, or
+    /// `hudless::before_target_draw`) accessed the texture on this list without
+    /// carrying a subresource range — treated conservatively as a whole-texture
+    /// access for discard-split precision.
+    pub(super) touched_whole: bool,
 }
 
 impl Named {
@@ -234,6 +243,7 @@ impl Named {
             last: 0,
             seen: 0,
             write: false,
+            touched_whole: false,
         }
     }
 }

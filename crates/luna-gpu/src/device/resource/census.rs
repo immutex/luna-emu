@@ -253,7 +253,8 @@ pub(super) fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Optio
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
+        let Some((texture, casts, is_pooled)) =
+            host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
         else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -289,6 +290,7 @@ pub(super) fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Optio
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pooled = is_pooled;
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);

@@ -1,41 +1,178 @@
 use super::*;
 
-/// Submission group boundaries and each run's group, from the per-run
-/// facts recorded in `submit` (`after`: the lists' length after the run,
-/// whether it discarded a texture to `UNDEFINED`, and whether it ends
-/// at a bottom-of-pipe write; `behind_at`: the lists' length where the
-/// copyback-behind list goes). A run ends a group when it discarded
-/// (no access may follow in the same scope) or, only when sent late,
-/// when it ends at such a write. Boundaries are deduped and below
-/// `final_len`; `groups_of[i]` is the group run `i`'s list is in.
+/// Subresource mask of a texture for precise discard-split analysis: exact
+/// bitmask for subresources `0..64`, or conservative [`Self::Whole`] when the
+/// range is `WHOLE`, exceeds 64 subresources, or fails shape/bounds validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubSet {
+    Whole,
+    Bits(u64),
+}
+
+impl SubSet {
+    pub(super) fn from_range(shape: [u32; 3], sub: [u32; 6]) -> Self {
+        if sub == crate::barriers::WHOLE {
+            return Self::Whole;
+        }
+        let Some(total) = crate::resource::subresource_total(shape) else {
+            return Self::Whole;
+        };
+        if total == 0 {
+            return Self::Whole;
+        }
+        let [mips, slices, planes] = shape;
+        if sub[1] == 0 {
+            let idx = sub[0];
+            if idx >= total || idx >= 64 {
+                Self::Whole
+            } else {
+                Self::Bits(1u64 << idx)
+            }
+        } else {
+            let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+            let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+            let plane_end = sub[4].saturating_add(sub[5]).min(planes);
+            if sub[0] >= mip_end || sub[2] >= slice_end || sub[4] >= plane_end {
+                return Self::Whole;
+            }
+            let plane_stride = mips.saturating_mul(slices);
+            let mut bits = 0u64;
+            for p in sub[4]..plane_end {
+                for s in sub[2]..slice_end {
+                    for m in sub[0]..mip_end {
+                        let idx = m
+                            .saturating_add(s.saturating_mul(mips))
+                            .saturating_add(p.saturating_mul(plane_stride));
+                        if idx >= total || idx >= 64 {
+                            return Self::Whole;
+                        }
+                        bits |= 1u64 << idx;
+                    }
+                }
+            }
+            if bits == 0 {
+                Self::Whole
+            } else {
+                Self::Bits(bits)
+            }
+        }
+    }
+
+    fn union(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Whole, _) | (_, Self::Whole) => Self::Whole,
+            (Self::Bits(a), Self::Bits(b)) => Self::Bits(a | b),
+        };
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Whole, _) | (_, Self::Whole) => true,
+            (Self::Bits(a), Self::Bits(b)) => (a & b) != 0,
+        }
+    }
+}
+
+/// Inserts or unions `(key, set)` in a per-run scope list.
+pub(super) fn push_scope_set(list: &mut Vec<(usize, SubSet)>, key: usize, set: SubSet) {
+    if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == key) {
+        existing.union(set);
+    } else {
+        list.push((key, set));
+    }
+}
+
+/// Per-run scope facts recorded during submission preparation for [`group_ends`].
+struct RunScope {
+    /// `lists.len()` before this run's sync/prelude/list.
+    start: usize,
+    /// `lists.len()` after this run.
+    end: usize,
+    /// True if `list.list` itself was pushed (not skipped/released).
+    pushed_list: bool,
+    /// True if this run ends at a bottom-of-pipe write.
+    ends_at_write: bool,
+    /// Conservative fallback: `list.discarded()` set without a tracked entry.
+    discard_any: bool,
+    /// True if this run discarded any alias-pool (`poolheap`) texture.
+    discard_pooled: bool,
+    /// True if this run entered an alias-pool texture from `UNDEFINED` with `SYNC_NONE`.
+    entered_pooled_unsynced: bool,
+    /// Union of `(texture_key, subresources)` discarded to `UNDEFINED` in this run.
+    discards: Vec<(usize, SubSet)>,
+    /// Union of `(texture_key, subresources)` accessed in this run (barriers + `touched_whole`).
+    accesses: Vec<(usize, SubSet)>,
+}
+
+/// Submission group boundaries and each run's group, from the per-run scope
+/// facts recorded in `submit`. A pending discard to `UNDEFINED` (`SyncAfter =
+/// NONE`) forces a new `ExecuteCommandLists` scope only before a later run (or
+/// `copyback::behind`) that actually accesses a conflicting `(texture, subresource)`,
+/// enters a pooled texture unsynchronized after a pooled discard, or follows a
+/// conservative `discard_any` fallback. An `ends_at_write` split (when `late`)
+/// also flushes pending discards for free.
 fn group_ends(
-    after: &[(usize, bool, bool)],
+    runs: &[RunScope],
     late: bool,
-    behind_at: Option<usize>,
+    behind: Option<(usize, &[usize])>,
     final_len: usize,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut ends: Vec<usize> = Vec::new();
-    let mut groups_of = Vec::with_capacity(after.len());
-    let mut any_discarded = false;
-    for &(len, discarded, ends_at_write) in after {
+    let mut groups_of = Vec::with_capacity(runs.len());
+    let mut pending: FastMap<usize, SubSet> = FastMap::default();
+    let mut pending_any = false;
+    let mut pending_pooled = false;
+
+    for run in runs {
+        let conflicts = run.pushed_list
+            && (pending_any
+                || (pending_pooled && run.entered_pooled_unsynced)
+                || run
+                    .accesses
+                    .iter()
+                    .any(|(k, s)| pending.get(k).is_some_and(|d| d.overlaps(s))));
+        if conflicts && run.start > 0 && run.start < final_len && ends.last() != Some(&run.start) {
+            crate::queues::note_split(0);
+            ends.push(run.start);
+            pending.clear();
+            pending_any = false;
+            pending_pooled = false;
+        }
         groups_of.push(ends.len());
-        any_discarded |= discarded;
-        if ((late && ends_at_write) || discarded) && len > 0 && ends.last() != Some(&len) {
-            crate::queues::note_split(if discarded { 0 } else { 2 });
-            ends.push(len);
+        if run.pushed_list {
+            for &(k, s) in &run.discards {
+                pending
+                    .entry(k)
+                    .and_modify(|existing| existing.union(s))
+                    .or_insert(s);
+            }
+            pending_any |= run.discard_any;
+            pending_pooled |= run.discard_pooled;
+        }
+        if late
+            && run.ends_at_write
+            && run.end > 0
+            && run.end < final_len
+            && ends.last() != Some(&run.end)
+        {
+            crate::queues::note_split(2);
+            ends.push(run.end);
+            pending.clear();
+            pending_any = false;
+            pending_pooled = false;
         }
     }
+
     // The copyback-behind list brackets the textures it copies back into:
-    // it needs its own scope only after a discard it could follow.
-    if let Some(at) = behind_at
-        && any_discarded
-        && at > 0
-        && ends.last() != Some(&at)
-    {
-        crate::queues::note_split(1);
-        ends.push(at);
+    // split before it only when it touches a texture still pending discard.
+    if let Some((at, behind_tex)) = behind {
+        let behind_conflicts = !behind_tex.is_empty()
+            && (pending_any || behind_tex.iter().any(|k| pending.contains_key(k)));
+        if behind_conflicts && at > 0 && at < final_len && ends.last() != Some(&at) {
+            crate::queues::note_split(1);
+            ends.push(at);
+        }
     }
-    ends.retain(|&end| end < final_len);
     (ends, groups_of)
 }
 
@@ -1266,12 +1403,14 @@ impl Host {
         settled += ask_settled;
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
-        // Per run: the lists' length after it, whether it discarded a
-        // texture, and whether it ends at a bottom-of-pipe write; the
-        // group boundaries are computed from these at the send
-        // (`group_ends`).
-        let mut run_ends: Vec<(usize, bool, bool)> = Vec::with_capacity(runs.len());
+        // Per run: precise discard/access scope facts for `group_ends`.
+        // Fast path: when no run in the batch discarded a texture, skip all
+        // discard/access collection (zero locks, zero allocations).
+        let any_discarded = runs.iter().any(|l| l.discarded());
+        let mut seen_discard = false;
+        let mut run_scopes: Vec<RunScope> = Vec::with_capacity(runs.len());
         let mut behind_at: Option<usize> = None;
+        let mut behind_textures: Vec<usize> = Vec::new();
         let any_waits =
             PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         // The planned waits grouped by list, once (was a full PLANNED
@@ -1313,7 +1452,8 @@ impl Host {
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            let run_start = lists.len();
+            firsts.push(run_start);
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -1328,6 +1468,11 @@ impl Host {
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
+            let mut pushed_list = false;
+            let mut discard_any = false;
+            let mut discard_pooled = false;
+            let mut discards = Vec::new();
+            let mut accesses = Vec::new();
             if list.released() {
                 crate::allocators::skipped();
             } else if !crate::pix::capturing()
@@ -1347,28 +1492,52 @@ impl Host {
             } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
-                list.layouts_submitted();
+                if any_discarded {
+                    (discard_any, discard_pooled) = list.layouts_submitted_with_scope(
+                        seen_discard,
+                        &mut discards,
+                        &mut accesses,
+                    );
+                    if discard_any || !discards.is_empty() {
+                        seen_discard = true;
+                    }
+                } else {
+                    list.layouts_submitted();
+                }
                 lists.push(list.list.cast().ok());
+                pushed_list = true;
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
             }
-            // Recorded for the group boundaries at the send (a list that
-            // ends at a bottom-of-pipe value write a queue may wait for
-            // ends a group: the fence is signalled behind it, and the
-            // write counts from there, not from the end of the flight;
-            // a list that discarded a texture ends one too).
-            run_ends.push((lists.len(), list.discarded(), list.ends_at_write()));
+            run_scopes.push(RunScope {
+                start: run_start,
+                end: lists.len(),
+                pushed_list,
+                ends_at_write: list.ends_at_write(),
+                discard_any,
+                discard_pooled,
+                entered_pooled_unsynced: pushed_list
+                    && seen_discard
+                    && list.entered_pooled_unsynced(),
+                discards,
+                accesses,
+            });
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own
-            && let Some(behind) =
-                crate::copyback::behind(self, runs, this_submission, &mut noted.moves)
+            && let Some(behind) = crate::copyback::behind(
+                self,
+                runs,
+                this_submission,
+                &mut noted.moves,
+                &mut behind_textures,
+            )
         {
-            // Behind the lists that wrote them, in its own scope: no
-            // access here follows a discard in any of them.
+            // Behind the lists that wrote them: split before it only when it
+            // touches a texture with a pending discard in `group_ends`.
             behind_at = Some(lists.len());
             lists.push(Some(behind));
         }
@@ -1504,7 +1673,12 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             // A group that would end with the submission's last list
             // is the submission itself (retained inside `group_ends`).
-            let (ends, groups_of) = group_ends(&run_ends, true, behind_at, lists.len());
+            let (ends, groups_of) = group_ends(
+                &run_scopes,
+                true,
+                behind_at.map(|at| (at, behind_textures.as_slice())),
+                lists.len(),
+            );
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -1553,7 +1727,12 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`),
         // split further at the group boundaries.
-        let (ends, _groups_of) = group_ends(&run_ends, false, behind_at, lists.len());
+        let (ends, _groups_of) = group_ends(
+            &run_scopes,
+            false,
+            behind_at.map(|at| (at, behind_textures.as_slice())),
+            lists.len(),
+        );
         #[cfg(feature = "diagnostics")]
         let (groups, group_runs): (Vec<&[Option<ID3D12CommandList>]>, Vec<Option<usize>>) =
             if timing_on() {
@@ -2363,75 +2542,182 @@ mod graphics_queue_lock_tests {
 
 #[cfg(test)]
 mod group_ends_tests {
-    use super::{group_ends, window_runs};
+    use super::{RunScope, SubSet, group_ends, window_runs};
+
+    fn scope(start: usize, end: usize) -> RunScope {
+        RunScope {
+            start,
+            end,
+            pushed_list: end > start,
+            ends_at_write: false,
+            discard_any: false,
+            discard_pooled: false,
+            entered_pooled_unsynced: false,
+            discards: Vec::new(),
+            accesses: Vec::new(),
+        }
+    }
 
     #[test]
-    fn discarded_middle_run_ends_its_scope() {
-        let after = [(1, false, false), (2, true, false), (3, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, None, 3);
+    fn disjoint_textures_after_discard_stay_in_one_scope_and_conflicting_run_splits() {
+        // Run 0 discards texture A; Run 1 accesses disjoint texture B (no split);
+        // Run 2 accesses texture A -> forward pending-union splits before Run 2.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xB, SubSet::Whole));
+        let mut r2 = scope(2, 3);
+        r2.accesses.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1, r2], false, None, 3);
         assert_eq!(ends, [2]);
         assert_eq!(groups_of, [0, 0, 1]);
     }
 
     #[test]
+    fn disjoint_vs_overlapping_subresources_split_precisely() {
+        // Texture A has 4 mips (shape [4, 1, 1]). Run 0 discards mip 0.
+        let mip0 = SubSet::from_range([4, 1, 1], [0, 0, 0, 0, 0, 0]);
+        let mip1 = SubSet::from_range([4, 1, 1], [1, 0, 0, 0, 0, 0]);
+        let mips01 = SubSet::from_range([4, 1, 1], [0, 2, 0, 1, 0, 1]);
+        assert!(!mip0.overlaps(&mip1));
+        assert!(mip0.overlaps(&mips01));
+
+        // Disjoint subresource mip 1 in Run 1 -> no split.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, mip0));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xA, mip1));
+        assert_eq!(group_ends(&[r0, r1], false, None, 2).0, [] as [usize; 0]);
+
+        // Overlapping box [0..2) in Run 1 -> splits before Run 1.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, mip0));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xA, mips01));
+        let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
+        assert_eq!(ends, [1]);
+        assert_eq!(groups_of, [0, 1]);
+
+        // Conservative fallbacks: WHOLE, zero shape, >64 subresource, empty box -> Whole.
+        assert_eq!(
+            SubSet::from_range([4, 1, 1], crate::barriers::WHOLE),
+            SubSet::Whole
+        );
+        assert_eq!(SubSet::from_range([0, 1, 1], [0; 6]), SubSet::Whole);
+        assert_eq!(
+            SubSet::from_range([10, 10, 1], [70, 0, 0, 0, 0, 0]),
+            SubSet::Whole
+        );
+        assert_eq!(
+            SubSet::from_range([4, 1, 1], [5, 1, 0, 1, 0, 1]),
+            SubSet::Whole
+        );
+    }
+
+    #[test]
     fn discarded_last_run_makes_no_trailing_group() {
-        let after = [(1, false, false), (2, true, false)];
-        let (ends, groups_of) = group_ends(&after, false, None, 2);
+        let r0 = scope(0, 1);
+        let mut r1 = scope(1, 2);
+        r1.discards.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
         assert_eq!(ends, [] as [usize; 0]);
         assert_eq!(groups_of, [0, 0]);
     }
 
     #[test]
-    fn consecutive_discards_split_each_time() {
-        let after = [(1, true, false), (2, true, false), (3, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, None, 3);
-        assert_eq!(ends, [1, 2]);
-        assert_eq!(groups_of, [0, 1, 2]);
-    }
-
-    #[test]
-    fn ends_at_write_only_splits_when_late() {
-        let after = [(1, false, true), (2, false, false)];
-        assert_eq!(group_ends(&after, false, None, 2).0, [] as [usize; 0]);
-        assert_eq!(group_ends(&after, true, None, 2).0, [1]);
-    }
-
-    #[test]
-    fn skipped_run_does_not_duplicate_ends() {
-        // The middle run is skipped (released or empty): it pushed no
-        // list, so its length repeats the previous run's.
-        let after = [(2, true, false), (2, false, false), (3, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, None, 3);
-        assert_eq!(ends, [2]);
-        assert_eq!(groups_of, [0, 1, 1]);
-    }
-
-    #[test]
-    fn prelude_of_next_run_lands_in_next_group() {
-        // Run 0 ends at lists.len()==1 (discarded); run 1's prelude and
-        // list take it to 3. The boundary is after run 0, so the prelude
-        // at index 1 is in the next group.
-        let after = [(1, true, false), (3, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, None, 3);
+    fn conservative_discard_any_splits_before_next_pushed_run() {
+        let mut r0 = scope(0, 1);
+        r0.discard_any = true;
+        let r1 = scope(1, 2);
+        let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
         assert_eq!(ends, [1]);
         assert_eq!(groups_of, [0, 1]);
     }
 
     #[test]
-    fn copyback_behind_is_always_its_own_scope() {
-        // Nothing discarded before it: the behind list needs no scope
-        // boundary of its own.
-        let after = [(1, false, false), (2, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, Some(2), 3);
-        assert_eq!(ends, [] as [usize; 0]);
-        assert_eq!(groups_of, [0, 0]);
-        // A discard before it: its own scope, as before.
-        let after = [(1, true, false), (2, false, false)];
-        let (ends, groups_of) = group_ends(&after, false, Some(2), 3);
-        assert_eq!(ends, [1, 2]);
+    fn ends_at_write_only_splits_when_late_and_clears_pending_discards() {
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        r0.ends_at_write = true;
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xA, SubSet::Whole));
+        // Sync: no ends_at_write split, so discard conflict splits at 1.
+        assert_eq!(group_ends(&[r0, r1], false, None, 2).0, [1]);
+
+        // Late: ends_at_write at end of r0 flushes pending discard of A, so r2
+        // accessing A gets no second split at 2.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let mut r1 = scope(1, 2);
+        r1.ends_at_write = true;
+        let mut r2 = scope(2, 3);
+        r2.accesses.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1, r2], true, None, 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 0, 1]);
+    }
+
+    #[test]
+    fn skipped_run_does_not_duplicate_ends_or_clear_pending_discard() {
+        let mut r0 = scope(0, 2);
+        r0.discards.push((0xA, SubSet::Whole));
+        let r1 = scope(2, 2); // skipped: pushed_list == false
+        let mut r2 = scope(2, 3);
+        r2.accesses.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1, r2], false, None, 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 0, 1]);
+    }
+
+    #[test]
+    fn prelude_of_next_run_lands_in_next_group() {
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let mut r1 = scope(1, 3); // prelude at 1, list at 2
+        r1.accesses.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1], false, None, 3);
+        assert_eq!(ends, [1]);
         assert_eq!(groups_of, [0, 1]);
-        // No behind list: no boundary.
-        assert_eq!(group_ends(&after, false, None, 3).0, [1]);
+    }
+
+    #[test]
+    fn copyback_behind_splits_only_when_touching_pending_discard() {
+        // Disjoint texture B in behind -> no split.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let r1 = scope(1, 2);
+        assert_eq!(
+            group_ends(&[r0, r1], false, Some((2, &[0xB])), 3).0,
+            [] as [usize; 0]
+        );
+        // Conflicting texture A in behind -> split before behind_at.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let r1 = scope(1, 2);
+        let (ends, groups_of) = group_ends(&[r0, r1], false, Some((2, &[0xA])), 3);
+        assert_eq!(ends, [2]);
+        assert_eq!(groups_of, [0, 0]);
+        // Already flushed by an earlier split -> behind does not split again.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xA, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1], false, Some((2, &[0xA])), 3);
+        assert_eq!(ends, [1]);
+        assert_eq!(groups_of, [0, 1]);
+    }
+
+    #[test]
+    fn pooled_unsynced_reentry_splits_after_pooled_discard() {
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        r0.discard_pooled = true;
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xB, SubSet::Whole));
+        r1.entered_pooled_unsynced = true;
+        let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
+        assert_eq!(ends, [1]);
+        assert_eq!(groups_of, [0, 1]);
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            n.touched_whole = true;
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -165,6 +166,28 @@ impl HostList {
         self.discarded.load(Ordering::Acquire)
     }
 
+    /// Marks that a title barrier on this list entered a pooled (`poolheap`)
+    /// texture from `LAYOUT_UNDEFINED` with `SYNC_NONE`.
+    pub(crate) fn mark_entered_pooled_unsynced(&self) {
+        self.entered_pooled_unsynced.store(true, Ordering::Release);
+    }
+
+    /// Whether [`HostList::mark_entered_pooled_unsynced`] was called for this recording.
+    pub(crate) fn entered_pooled_unsynced(&self) -> bool {
+        self.entered_pooled_unsynced.load(Ordering::Acquire)
+    }
+
+    /// Records a whole-texture command/barrier access on `copy` for
+    /// discard-split precision without altering `Named::last`/`write` or
+    /// `uses_changed` (used by `DiscardStep::Barriers` and `hudless::before_target_draw`).
+    pub(crate) fn note_texture_touch(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock_or_poison();
+        named
+            .entry(std::sync::Arc::as_ptr(copy) as usize)
+            .or_insert_with(|| Named::of(copy))
+            .touched_whole = true;
+    }
+
     /// A barrier of the title's just read for this list leaves the
     /// subresources `sub` of host texture `copy` in host layout `layout`
     /// (`crate::barriers` `title_groups`); `written`: the title writes
@@ -238,6 +261,48 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock_or_poison().iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// [`layouts_submitted`], plus per-run discard/access facts for precise
+    /// submission splitting (`host::submit::group_ends`) under the same
+    /// `entries` lock hold. Only called when at least one run in the batch
+    /// discarded a texture (zero overhead on normal batches).
+    pub(in crate::host) fn layouts_submitted_with_scope(
+        &self,
+        collect_accesses: bool,
+        discards: &mut Vec<(usize, super::submit::SubSet)>,
+        accesses: &mut Vec<(usize, super::submit::SubSet)>,
+    ) -> (bool, bool) {
+        let mut found_discard = false;
+        let mut discard_pooled = false;
+        {
+            let entries = self.entries.lock_or_poison();
+            for (copy, sub, layout) in entries.iter() {
+                copy.stated(*sub, *layout);
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let set = super::submit::SubSet::from_range(copy.shape(), *sub);
+                if *layout == crate::barriers::LAYOUT_UNDEFINED {
+                    found_discard = true;
+                    discard_pooled |= copy.pooled();
+                    super::submit::push_scope_set(discards, key, set);
+                }
+                if collect_accesses {
+                    super::submit::push_scope_set(accesses, key, set);
+                }
+            }
+        }
+        if collect_accesses {
+            let named = self.named.lock_or_poison();
+            for (&key, entry) in named.iter() {
+                if entry.touched_whole {
+                    super::submit::push_scope_set(accesses, key, super::submit::SubSet::Whole);
+                }
+            }
+        }
+        // Defensive fallback: if `mark_discarded()` was set without a matching
+        // `LAYOUT_UNDEFINED` entry in `entries`, treat as conservative any-discard.
+        let discard_any = self.discarded() && !found_discard;
+        (discard_any, discard_pooled)
     }
 
     /// The host layout `copy` is in at this point of the list's recording:

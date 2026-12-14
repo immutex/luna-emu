@@ -251,7 +251,8 @@ pub(crate) fn before_target_draw(
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
-    // list has run.
+    // list has run, and this list accessed it before `State::prepare`.
+    list.note_texture_touch(&host_texture);
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
