@@ -741,6 +741,7 @@ mod simd {
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn avx2_mask_u32_lo_hi(m: u16) -> (__m256i, __m256i) {
+        // SAFETY: caller guarantees AVX2 target feature is enabled.
         let b = unsafe { avx2_mask_blend_u8(m) };
         let lo = _mm256_cvtepi8_epi32(b);
         let hi = _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(b));
@@ -759,6 +760,9 @@ mod simd {
         v_one: __m256i,
     ) -> (__m256i, __m256i) {
         let idx = _mm256_or_si256(model_shl4, b32);
+        // SAFETY: `model_shl4` selects a valid model row (`model << 4`) and `b32` is
+        // in `0..16`, so every lane's gather index is in-bounds of `simd_start_freq`
+        // and `simd_recip` (`MODEL_COUNT * 16` elements).
         let (sf, rc) = unsafe {
             (
                 _mm256_i32gather_epi32::<4>(sf_ptr, idx),
@@ -833,6 +837,7 @@ mod simd {
         let v_low_bias = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
         let v_0xffff = _mm256_set1_epi32(0xffff);
         let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        // SAFETY: `BASE_SYM_LUT` is a 16-byte static array, valid for an unaligned 128-bit load.
         let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
 
         let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
@@ -856,6 +861,8 @@ mod simd {
                     let mut latch_arr = [0u8; 16];
                     let mut left_arr = [0u32; 16];
                     let mut model_arr = [0u32; 16];
+                    // SAFETY: stack arrays are 16 bytes (`latch_arr`) and 64 bytes (`left_arr`,
+                    // `model_arr`), covering the 128-bit and two 256-bit unaligned stores.
                     unsafe {
                         _mm_storeu_si128(latch_arr.as_mut_ptr().cast(), latch_bytes);
                         _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), left_lo);
@@ -908,6 +915,8 @@ mod simd {
                             }
                         }
                     }
+                    // SAFETY: `left_arr` and `model_arr` are 16 `u32` elements (64 bytes),
+                    // covering both 256-bit unaligned loads at offsets 0 and 8.
                     unsafe {
                         left_lo = _mm256_loadu_si256(left_arr.as_ptr().cast());
                         left_hi = _mm256_loadu_si256(left_arr.as_ptr().add(8).cast());
@@ -919,6 +928,9 @@ mod simd {
 
             // 2. Hot rANS step across all active phase-3 lanes in parallel (2 x 8-wide AVX2).
             if p3_mask != 0 {
+                // SAFETY: AVX2 is active (`#[target_feature(enable = "avx2")]`); `lane_s` is
+                // 64-byte aligned with 8 rows of 16 `u16`s, and `sf_ptr`/`rc_ptr` point to
+                // `Tables` arrays indexed by valid `model << 4 | bucket`.
                 unsafe {
                     let lt_lo = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_lo, v_sign));
                     let lt_hi = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_hi, v_sign));
@@ -1085,6 +1097,8 @@ mod simd {
                 let hi_m = (take_mask >> 8) as usize;
                 let lo_cnt = (lo_m as u32).count_ones();
                 let raw_hi = raw.checked_shr(lo_cnt * 8).unwrap_or(0);
+                // SAFETY: AVX2 is active and `avx2_mask_blend_u8` operates purely on registers
+                // and static lookup tables indexed by `u8`.
                 unsafe {
                     let src_vec = _mm_set_epi64x(raw_hi as i64, raw as i64);
                     let shuf_lo = u64::from_le_bytes(EXPAND_SHUF[lo_m]);
@@ -1103,6 +1117,8 @@ mod simd {
             // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
             let deliver = out_valid & !stalled;
             if deliver != 0 {
+                // SAFETY: AVX2 is active; `avx2_mask_blend_u8` and `_mm_blendv_epi8` are pure
+                // register/table SIMD operations.
                 unsafe {
                     let deliv_b = avx2_mask_blend_u8(deliver);
                     row_syms = _mm_blendv_epi8(row_syms, out_bytes, deliv_b);
@@ -1110,6 +1126,8 @@ mod simd {
                 out_valid &= !deliver;
                 done |= deliver;
                 if done == active_mask {
+                    // SAFETY: `pos < blocks * per` and `records` is sized `blocks * n_lanes * per`,
+                    // so `flush_row`'s write slice for `pos` is in-bounds.
                     unsafe {
                         flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
                     }

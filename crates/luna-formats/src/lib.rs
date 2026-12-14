@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! Platform-level data formats, shared by every Xbox Series title.
 //!
 //! Each module is pure (bytes in, bytes out, no I/O): [`texture`] (the

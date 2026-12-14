@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! Shared plumbing for every Luna crate and tool.
 //!
 //! * [`brand`]: single source of truth for application identity and env prefixes.
