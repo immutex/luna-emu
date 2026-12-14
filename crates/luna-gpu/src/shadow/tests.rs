@@ -594,7 +594,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use super::lookup1::unregister_from;
-use super::registry::{Entry, insert_entry};
+use super::registry::{Entry, insert_entry, window_snapshot};
 
 struct TrackDrop(Arc<AtomicBool>);
 
@@ -686,4 +686,155 @@ fn insert_entry_collects_replaced_shadow_for_retirement() {
     );
     drop(stale);
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_257th_entry_below_end_is_invisible_to_the_insert_window() {
+    // 300 taken entries, each ending past the new buffer's start, keyed
+    // upward from 0x1000: the window is the 256 nearest below the new end
+    // (the highest keys), so the 257th down -- and every entry below it --
+    // cannot be evicted by a registration over them.
+    let start = 0x10_000u64;
+    let mut map = BTreeMap::new();
+    for i in 0..300u64 {
+        let mut e = test_entry(0x20_000, None);
+        e.taken = true;
+        map.insert((0x1000 + i * 0x10, 7), e);
+    }
+    let (past_cap, near) = window_snapshot(&map, start + 0x1000, start);
+    assert!(past_cap, "a 257th entry lay beyond the window");
+    assert_eq!(near.len(), 256);
+    let keys: Vec<(u64, usize)> = near.iter().map(|&(k, _, _, _)| k).collect();
+    // The nearest entry is in, the 257th down is out.
+    assert!(keys.contains(&(0x1000 + 299 * 0x10, 7)));
+    assert!(!keys.contains(&(0x1000 + 43 * 0x10, 7)), "257th down");
+    assert!(!keys.contains(&(0x1000, 7)), "the furthest down");
+    // Exactly the top 256 keys, each taken, ending past `start`.
+    assert!(near.iter().all(|&(_, end, taken, _)| end > start && taken));
+}
+
+/// The same window through [`super::registry::insert`] itself: a mirrored
+/// registration over 300 taken entries (seeded straight into the table, as
+/// registering them would evict each other) lets go only the 256 nearest
+/// below its end; the 257th down and below stay registered. Past the cap
+/// is counted at `CAP_HITS[1]` (diagnostics builds).
+#[test]
+fn a_registration_over_300_taken_buffers_evicts_only_the_256_nearest() {
+    const BASE: u64 = 0x7e00_0600_0000;
+    const RESOURCE: usize = 0xE100;
+    {
+        let mut map = super::registry::buffers_mut();
+        for i in 0..300u64 {
+            map.insert(
+                (BASE + i * 0x10, RESOURCE + i as usize),
+                Entry {
+                    end: BASE + 0x3000,
+                    shadow: None,
+                    taken: true,
+                    upload: false,
+                    object: None,
+                },
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let before = super::registry::CAP_HITS[1].load(Ordering::Relaxed);
+    super::registry::insert(
+        0xE300,
+        BASE + 0x1000,
+        0x1000,
+        super::registry::Registered::Mirrored,
+    );
+    #[cfg(feature = "diagnostics")]
+    assert!(
+        super::registry::CAP_HITS[1].load(Ordering::Relaxed) > before,
+        "a 257th entry below the new end was counted at cap site 1"
+    );
+    {
+        let map = super::registry::buffers();
+        assert!(
+            !map.contains_key(&(BASE + 299 * 0x10, RESOURCE + 299)),
+            "the nearest taken entry was let go"
+        );
+        assert!(
+            map.contains_key(&(BASE + 43 * 0x10, RESOURCE + 43)),
+            "the 257th down stays registered"
+        );
+        assert!(
+            map.contains_key(&(BASE, RESOURCE)),
+            "the furthest seeded entry stays registered"
+        );
+        assert!(map.contains_key(&(BASE + 0x1000, 0xE300)), "the new entry");
+    }
+    // No trace for other tests: the survivors and the new entry go.
+    let mut map = super::registry::buffers_mut();
+    for i in 0..44u64 {
+        map.remove(&(BASE + i * 0x10, RESOURCE + i as usize));
+    }
+    map.remove(&(BASE + 0x1000, 0xE300));
+}
+
+#[test]
+fn runs_from_groups_stale_pages_as_a_reference_scan_does() {
+    use super::update::{decide, runs_from};
+    // Reference: extend the last run where the next stale page is
+    // adjacent, else open a new one.
+    fn reference(flags: &[Option<bool>], first: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (i, flag) in flags.iter().enumerate() {
+            if flag.is_some() {
+                let page = first + i;
+                match runs.last_mut() {
+                    Some(last) if last.1 == page => last.1 = page + 1,
+                    _ => runs.push((page, page + 1)),
+                }
+            }
+        }
+        runs
+    }
+    let patterns: &[&[Option<bool>]] = &[
+        &[],
+        &[None, None],
+        &[Some(true), Some(false), Some(true)],
+        &[
+            Some(false),
+            None,
+            Some(true),
+            Some(true),
+            None,
+            None,
+            Some(false),
+        ],
+        &[None, Some(true), None],
+        &[None, None, Some(false), Some(false)],
+    ];
+    for flags in patterns {
+        assert_eq!(
+            runs_from(flags, 10),
+            reference(flags, 10),
+            "flags {flags:?}"
+        );
+    }
+
+    // `decide` over a snapshot: never-copied and written-after-copy pages
+    // are stale (why kept), a page written at its copy time is fresh, and
+    // only pages whole in the range stamp.
+    let page = crate::watch::PAGE;
+    let copied = [0, 5, 9];
+    let written = [(100usize, 3u64), (101, 7), (102, 9)];
+    let buf = (100 * page, 103 * page);
+    let (flags, stamps) = decide(&copied, 100, 100, 102, &written, buf, buf);
+    assert_eq!(flags, [Some(true), Some(false), None]);
+    assert_eq!(stamps, [100, 101]);
+    let (flags, stamps) = decide(
+        &copied,
+        100,
+        100,
+        102,
+        &written,
+        (100 * page + 1, 102 * page),
+        buf,
+    );
+    assert_eq!(flags, [Some(true), Some(false), None]);
+    assert_eq!(stamps, [101], "a partly-in-range page is not stamped");
 }

@@ -632,17 +632,22 @@ fn lay_out(
     }
     let n = ones.len();
     let stride = n.div_ceil(64).max(1);
-    let mut shares = vec![0u64; n * stride];
-    for there in by_page.values() {
-        for &i in there {
-            let row = i * stride;
-            for &j in there {
-                if i != j {
-                    shares[row + (j >> 6)] |= 1u64 << (j & 63);
+    // Built once here: the tiled path reads it as bools, the packed path
+    // derives its bitset from it below (and so stops building the bitset
+    // where tiles are used, where it was never read).
+    let bool_shares: Vec<Vec<bool>> = {
+        let mut m = vec![vec![false; n]; n];
+        for there in by_page.values() {
+            for &i in there {
+                for &j in there {
+                    if i != j {
+                        m[i][j] = true;
+                    }
                 }
             }
         }
-    }
+        m
+    };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; n];
     let (placed, offsets) = if tiled {
@@ -657,19 +662,6 @@ fn lay_out(
                         && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
-        let bool_shares: Vec<Vec<bool>> = {
-            let mut m = vec![vec![false; n]; n];
-            for there in by_page.values() {
-                for &i in there {
-                    for &j in there {
-                        if i != j {
-                            m[i][j] = true;
-                        }
-                    }
-                }
-            }
-            m
-        };
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &bool_shares);
         let mut placed: Vec<(u64, u64, usize)> = (0..n)
@@ -690,6 +682,15 @@ fn lay_out(
         order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
         let specs: Vec<(u64, u64, usize)> =
             ones.iter().map(|o| (o.size, o.alignment, o.heap)).collect();
+        // The bitset the packing reads, derived from `bool_shares`.
+        let mut shares = vec![0u64; n * stride];
+        for (i, row) in bool_shares.iter().enumerate() {
+            for (j, &shared) in row.iter().enumerate() {
+                if shared {
+                    shares[i * stride + (j >> 6)] |= 1u64 << (j & 63);
+                }
+            }
+        }
         pack_members(&specs, &order, &shares, stride, heaps_n)
     };
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {

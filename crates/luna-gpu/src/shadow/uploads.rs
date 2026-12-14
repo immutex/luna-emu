@@ -322,6 +322,28 @@ pub(super) fn copy_title_to_direct(src: u64, dst: *mut u8, len: usize) {
     crate::regions::zero_foreign_taken(into, src as usize, src as usize);
 }
 
+/// Title memory `[start, start + len)` read into a fresh buffer beside the
+/// destination (write-combined upload memory or a direct write is not read
+/// back): unreadable chunks as zeros (counted piecewise), foreign taken
+/// parts put to 0, as [`copy_title_to_direct`] leaves them.
+pub(super) fn read_beside(start: u64, len: u64) -> Vec<u8> {
+    let mut beside = vec![0u8; len as usize];
+    let _ = read_title_piecewise(start, &mut beside);
+    crate::regions::zero_foreign_taken(&mut beside, start as usize, start as usize);
+    beside
+}
+
+/// Gives back an oversized diff scratch: cleared and shrunk where its
+/// capacity dwarfs the `len` bytes it now serves.
+pub(super) fn shrink_scratch(cur: &mut Vec<u8>, len: usize) {
+    if cur.capacity() > (4 << 20)
+        || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
+    {
+        cur.clear();
+        cur.shrink_to_fit();
+    }
+}
+
 /// Direct `GPU_UPLOAD` write for a non-readback `taken` or `bufobj` shadow:
 /// bypasses `OWNED_SENDS`, staging arenas, and the COPY queue completely.
 pub(super) fn owned_upload_direct(shadow: &Arc<Shadow>, why: Upload) {
@@ -335,13 +357,7 @@ pub(super) fn owned_upload_direct(shadow: &Arc<Shadow>, why: Upload) {
             };
             #[cfg(feature = "diagnostics")]
             {
-                let mut beside = vec![0u8; len];
-                let _ = read_title_piecewise(shadow.start, &mut beside);
-                crate::regions::zero_foreign_taken(
-                    &mut beside,
-                    shadow.start as usize,
-                    shadow.start as usize,
-                );
+                let beside = read_beside(shadow.start, len as u64);
                 // SAFETY: `dst` covers `len` writable bytes of mapped `GPU_UPLOAD` memory.
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
                 wc_sfence();
@@ -433,12 +449,7 @@ pub(super) fn owned_upload_direct_bufobj_written(
         }
         drop(mirror);
         crate::bufobj::sent_partial(object, cur, dirty_len as u64);
-        if cur.capacity() > (4 << 20)
-            || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
-        {
-            cur.clear();
-            cur.shrink_to_fit();
-        }
+        shrink_scratch(cur, len);
     });
 }
 
@@ -539,12 +550,7 @@ pub(super) fn owned_upload_bufobj_written(
                 bufobj_dirty_spans(prev, cur, spans);
                 if spans.is_empty() {
                     crate::bufobj::sent_partial(object, cur, 0);
-                    if cur.capacity() > (4 << 20)
-                        || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
-                    {
-                        cur.clear();
-                        cur.shrink_to_fit();
-                    }
+                    shrink_scratch(cur, len);
                     return Ok(false);
                 }
             } else {
@@ -609,12 +615,7 @@ pub(super) fn owned_upload_bufobj_written(
                 arena,
             });
             OWNED_WAITING.store(true, Ordering::Release);
-            if cur.capacity() > (4 << 20)
-                || (cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity())
-            {
-                cur.clear();
-                cur.shrink_to_fit();
-            }
+            shrink_scratch(cur, len);
             Ok(true)
         });
         match outcome {
@@ -708,13 +709,7 @@ pub(super) fn owned_upload_held(
             // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
             {
-                let mut beside = vec![0u8; len as usize];
-                let _ = read_title_piecewise(shadow.start, &mut beside);
-                crate::regions::zero_foreign_taken(
-                    &mut beside,
-                    shadow.start as usize,
-                    shadow.start as usize,
-                );
+                let beside = read_beside(shadow.start, len);
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
             }
@@ -733,13 +728,7 @@ pub(super) fn owned_upload_held(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                let _ = read_title_piecewise(shadow.start, &mut beside);
-                crate::regions::zero_foreign_taken(
-                    &mut beside,
-                    shadow.start as usize,
-                    shadow.start as usize,
-                );
+                let beside = read_beside(shadow.start, len);
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
             } else {

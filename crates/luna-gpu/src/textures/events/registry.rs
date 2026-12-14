@@ -268,6 +268,18 @@ pub(super) fn dropped(state: &Bytes) -> bool {
     matches!(state, Bytes::Dropped)
 }
 
+/// Gives a cut piece back before its read is published ([`read_late`]'s two
+/// released-under-the-read ends): the arena is cancelled, `counted` bytes
+/// come off the queue's total (none by the drain), and the read is counted
+/// released. The published end keeps its own bookkeeping.
+pub(super) fn cancel_counted(arena: Option<usize>, counted: u64) {
+    cancel_upload(arena);
+    if counted > 0 {
+        with_queue(|q| q.bytes = q.bytes.saturating_sub(counted));
+    }
+    add(READ_RELEASED, 1);
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -361,11 +373,7 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
     // Released while the upload memory was cut: give the piece and its
     // counted bytes back, and do not reach the settle that publishes a read.
     if dropped(&late.state()) {
-        cancel_upload(arena);
-        if !by_drain {
-            with_queue(|q| q.bytes = q.bytes.saturating_sub(f.total));
-        }
-        add(READ_RELEASED, 1);
+        cancel_counted(arena, if by_drain { 0 } else { f.total });
         return;
     }
     let mut hash = None;
@@ -394,11 +402,7 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         // Released while it was read: the bytes may be anything. Their
         // counted bytes (none by the drain) come off the queue's total, as
         // a release of a read upload does.
-        cancel_upload(arena);
-        if counted > 0 {
-            with_queue(|q| q.bytes = q.bytes.saturating_sub(counted));
-        }
-        add(READ_RELEASED, 1);
+        cancel_counted(arena, counted);
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -553,7 +557,11 @@ fn filled_read(late: &Late, before: u32) {
 /// has room for from the first, then the rest from the second — which is
 /// the concatenation of both ranges truncated to `most`, as collecting
 /// both whole and truncating gave.
-pub(super) fn window(lacking: &std::collections::BTreeSet<u64>, cursor: u64, most: usize) -> Vec<u64> {
+pub(super) fn window(
+    lacking: &std::collections::BTreeSet<u64>,
+    cursor: u64,
+    most: usize,
+) -> Vec<u64> {
     let mut v: Vec<u64> = lacking
         .range((
             std::ops::Bound::Excluded(cursor),

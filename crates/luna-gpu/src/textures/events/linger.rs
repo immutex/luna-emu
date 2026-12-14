@@ -108,12 +108,7 @@ pub(crate) fn linger_over(handle: u64) -> bool {
 /// back the view the slot shows, and a hold of the slot for another record
 /// is over.
 pub(crate) fn record_as_made(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_REVERTED);
-    }
+    take_held(handle, GAVE_UP_REVERTED);
 }
 
 /// After the drain made the due slots at `handles` again: ones still
@@ -221,11 +216,7 @@ pub(crate) fn slot_freed(handle: u64) {
     if showed {
         add(FREED_SHOWING, 1);
     }
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_OTHER_VIEW);
+    if take_held(handle, GAVE_UP_OTHER_VIEW) {
         add(FREED_HELD, 1);
     }
 }

@@ -1,6 +1,67 @@
 use super::cardmem::*;
 use super::*;
 
+/// Stage 1 of [`Shadow::copy_stale`] and [`Shadow::copy_stale_pieces`],
+/// pure over a snapshot of the pages' last-copy times (`copied`, whose page
+/// `base` is index 0): for each page `first..=last`, whether it is stale
+/// (`Some(never_copied)`, `None` fresh) against `written` (last writes by
+/// page, in page order), and the pages to stamp after copying -- the stale
+/// pages whole in `range` and in the buffer `(start, end)`, the stamp
+/// predicate both callers share verbatim. A page only partly in the range
+/// is copied in part and stays unstamped for the rest.
+pub(super) fn decide(
+    copied: &[u64],
+    base: usize,
+    first: usize,
+    last: usize,
+    written: &[(usize, u64)],
+    range: (usize, usize),
+    buf: (usize, usize),
+) -> (Vec<Option<bool>>, Vec<usize>) {
+    let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
+    let mut flags: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
+    let mut stamp_pages: Vec<usize> = Vec::new();
+    for page in first..=last {
+        let write = match writes.peek() {
+            Some(&&(p, w)) if p == page => {
+                writes.next();
+                w
+            }
+            _ => 0,
+        };
+        let at = copied[page - base];
+        if at == 0 || write > at {
+            flags.push(Some(at == 0));
+            if (page * PAGE).max(buf.0) >= range.0 && ((page + 1) * PAGE).min(buf.1) <= range.1 {
+                stamp_pages.push(page);
+            }
+        } else {
+            flags.push(None);
+        }
+    }
+    (flags, stamp_pages)
+}
+
+/// The stale page runs of `flags` (from page `first`), as `(start, end)`
+/// page ranges: maximal consecutive stale pages, the last cut at
+/// `first + flags.len()`.
+pub(super) fn runs_from(flags: &[Option<bool>], first: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut run: Option<usize> = None;
+    for (i, flag) in flags.iter().enumerate() {
+        let page = first + i;
+        if flag.is_some() {
+            run.get_or_insert(page);
+        } else if let Some(r) = run.take() {
+            runs.push((r, page));
+        }
+    }
+    if let Some(r) = run {
+        runs.push((r, first + flags.len()));
+    }
+    runs
+}
+
 impl super::Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
@@ -113,6 +174,53 @@ impl super::Shadow {
         Some(bytes + self.update_pieces(&pieces))
     }
 
+    /// The watched asking of `[from, to)` shared by [`Shadow::update_pieces`]
+    /// and [`Shadow::update_free`]: the scratch is taken, the caller's
+    /// `copy` runs over the written pages with it out, the scratch goes
+    /// back after the copy, and the checked/unchanged counts (over
+    /// `checked` bytes) are added. `Some(copied)` where the asking found
+    /// writes (the caller is done); `None` where unwatched (or nothing
+    /// written), the copy to be made whole by the caller.
+    pub(super) fn with_written(
+        &self,
+        from: usize,
+        to: usize,
+        checked: usize,
+        copy: impl FnOnce(&[(usize, u64)], u64) -> usize,
+    ) -> Option<usize> {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = checked;
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        let asking = std::time::Instant::now();
+        let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let found = crate::watch::writes_into(from, to, &mut written);
+        if let Some(now) = found {
+            self.watched.store(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::watch::observe(from, to);
+                let us = asking.elapsed().as_micros() as u64;
+                crate::regions::asked(from, us);
+                crate::askwhy::asked(from, to, us);
+            }
+            let copied = copy(&written, now);
+            WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, checked as u64);
+                add(C::Unchanged, checked.saturating_sub(copied) as u64);
+            }
+            return Some(copied);
+        }
+        WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
+        self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        None
+    }
+
     /// Brings `pieces` (in order, apart; each with the gap of
     /// [`Shadow::update`] it lies in) up to date as [`Shadow::update_free`]
     /// does, where the rest of their gaps is final ranges just brought up
@@ -136,34 +244,12 @@ impl super::Shadow {
             let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
-            if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-                #[cfg(feature = "diagnostics")]
-                let asking = std::time::Instant::now();
-                let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-                let found = crate::watch::writes_into(first, last, &mut written);
-                if let Some(now) = found {
-                    self.watched.store(1, Ordering::Relaxed);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        crate::watch::observe(first, last);
-                        let us = asking.elapsed().as_micros() as u64;
-                        crate::regions::asked(first, us);
-                        crate::askwhy::asked(first, last, us);
-                    }
-                    let copied = self.copy_stale_pieces(&group, span, now, &written);
-                    WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        let asked: usize = group.iter().map(|r| r.1 - r.0).sum();
-                        add(C::Checked, asked as u64);
-                        add(C::Unchanged, asked.saturating_sub(copied) as u64);
-                    }
-                    bytes += copied;
-                    continue;
-                }
-                WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
-                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            let checked: usize = group.iter().map(|r| r.1 - r.0).sum();
+            if let Some(copied) = self.with_written(first, last, checked, |written, now| {
+                self.copy_stale_pieces(&group, span, now, written)
+            }) {
+                bytes += copied;
+                continue;
             }
             // Not watched (or nothing asked): copied whole.
             bytes += group
@@ -172,6 +258,19 @@ impl super::Shadow {
                 .sum::<usize>();
         }
         bytes
+    }
+
+    /// Stamps `stamp_pages` copied at `now`, never regressing a page
+    /// another asking stamped meanwhile.
+    pub(super) fn stamp(&self, base: usize, stamp_pages: &[usize], now: u64) {
+        if stamp_pages.is_empty() {
+            return;
+        }
+        let mut copied = self.copied.lock_or_poison();
+        for &page in stamp_pages {
+            let at = &mut copied[page - base];
+            *at = (*at).max(now);
+        }
     }
 
     /// [`Shadow::copy_stale`] of the pieces of one asking (in order, apart,
@@ -197,38 +296,12 @@ impl super::Shadow {
         // predates it — its next asking numbers it later, so it is copied
         // again then; two askings racing here both copy, and the stamp's
         // `max` never regresses either.
-        let mut stamp_pages: Vec<usize> = Vec::new();
-        let stale: Vec<Option<bool>> = {
+        let (stale, stamp_pages) = {
             let copied = self.copied.lock_or_poison();
-            let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
-            // Per page of the pieces: stale, and why.
-            let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
-            for page in first..=last {
-                let write = match writes.peek() {
-                    Some(&&(p, w)) if p == page => {
-                        writes.next();
-                        w
-                    }
-                    _ => 0,
-                };
-                let at = copied[page - base];
-                if at == 0 || write > at {
-                    stale.push(Some(at == 0));
-                    if (page * PAGE).max(start) >= span.0
-                        && ((page + 1) * PAGE).min(end) <= span.1
-                    {
-                        stamp_pages.push(page);
-                    }
-                } else {
-                    stale.push(None);
-                }
-            }
-            stale
+            decide(&copied, base, first, last, written, span, (start, end))
         };
         debug_assert!(
-            stamp_pages
-                .iter()
-                .all(|&p| stale[p - first].is_some()),
+            stamp_pages.iter().all(|&p| stale[p - first].is_some()),
             "only stale pages are stamped"
         );
         let mut bytes = 0;
@@ -258,47 +331,18 @@ impl super::Shadow {
                 }
             }
         }
-        // Stamp after the copies, never regressing a page another asking
-        // stamped meanwhile.
-        if !stamp_pages.is_empty() {
-            let mut copied = self.copied.lock_or_poison();
-            for page in stamp_pages {
-                let at = &mut copied[page - base];
-                *at = (*at).max(now);
-            }
-        }
+        // Stamp after the copies.
+        self.stamp(base, &stamp_pages, now);
         bytes
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     pub(super) fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            #[cfg(feature = "diagnostics")]
-            let asking = std::time::Instant::now();
-            let mut written = WATCH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-            let found = crate::watch::writes_into(from, to, &mut written);
-            if let Some(now) = found {
-                self.watched.store(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::watch::observe(from, to);
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let copied = self.copy_stale(from, to, now, &written);
-                WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
-                return copied;
-            }
-            WATCH_SCRATCH.with(|s| *s.borrow_mut() = written);
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        if let Some(copied) = self.with_written(from, to, to - from, |written, now| {
+            self.copy_stale(from, to, now, written)
+        }) {
+            return copied;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -330,51 +374,41 @@ impl super::Shadow {
         // the pages to stamp under the lock, copy with it let go, stamp
         // after. The stage-2 hole there applies here too.
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let mut stamp_pages: Vec<usize> = Vec::new();
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        {
+        let first = from / PAGE;
+        let (flags, stamp_pages) = {
             let copied = self.copied.lock_or_poison();
-            let mut writes = written.iter().peekable();
-            let mut run: Option<usize> = None;
-            for page in from / PAGE..=last {
-                let write = match writes.peek() {
-                    Some(&&(p, w)) if p == page => {
-                        writes.next();
-                        w
-                    }
-                    _ => 0,
-                };
-                let at = copied[page - base];
-                if at == 0 || write > at {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                        crate::regions::why(
-                            x,
-                            y,
-                            if at == 0 {
-                                crate::regions::Why::First
-                            } else {
-                                crate::regions::Why::Written
-                            },
-                        );
-                        crate::askwhy::said(y - x);
-                    }
-                    // A page only partly in the range is copied in part: it
-                    // stays unstamped for the rest.
-                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                        stamp_pages.push(page);
-                    }
-                    run.get_or_insert(page);
-                } else if let Some(first) = run.take() {
-                    runs.push((first, page));
-                }
-            }
-            // Cut to the range: next to it shaders may be writing the copy.
-            if let Some(first) = run {
-                runs.push((first, last + 1));
+            decide(
+                &copied,
+                base,
+                first,
+                last,
+                written,
+                (from, to),
+                (start, end),
+            )
+        };
+        // Diagnostics, from the flags with the copied lock dropped: the
+        // same per-page lines, in page order, before the copy loop (no
+        // copied -> regions/askwhy nesting any more).
+        #[cfg(feature = "diagnostics")]
+        for (i, flag) in flags.iter().enumerate() {
+            if let Some(never) = flag {
+                let page = first + i;
+                let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                crate::regions::why(
+                    x,
+                    y,
+                    if *never {
+                        crate::regions::Why::First
+                    } else {
+                        crate::regions::Why::Written
+                    },
+                );
+                crate::askwhy::said(y - x);
             }
         }
+        // Cut to the range: next to it shaders may be writing the copy.
+        let runs = runs_from(&flags, first);
         debug_assert!(
             stamp_pages
                 .iter()
@@ -385,13 +419,7 @@ impl super::Shadow {
         for (first, page) in runs {
             bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
         }
-        if !stamp_pages.is_empty() {
-            let mut copied = self.copied.lock_or_poison();
-            for page in stamp_pages {
-                let at = &mut copied[page - base];
-                *at = (*at).max(now);
-            }
-        }
+        self.stamp(base, &stamp_pages, now);
         bytes
     }
 

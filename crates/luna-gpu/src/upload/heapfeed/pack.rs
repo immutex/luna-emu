@@ -306,30 +306,11 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
         }
 
         // Recycle slab and span storage for zero steady-state allocations.
-        let mut recycle_pending = spans;
-        recycle_pending.clear();
-        let mut recycle_slab = slab;
-        recycle_slab.clear();
-        if recycle_slab.capacity() > SLAB_KEEP_CAP {
-            recycle_slab.shrink_to(SLAB_KEEP_CAP);
-        }
         let mut feed = feed();
-        if recycle_pending.capacity() > feed.spare_pending.capacity() {
-            feed.spare_pending = recycle_pending;
-        }
-        if recycle_slab.capacity() > feed.spare_slab.capacity() {
-            feed.spare_slab = recycle_slab;
-        }
+        feed.park_spares(Some(spans), slab);
     } else if slab.capacity() > 0 {
-        let mut recycle_slab = slab;
-        recycle_slab.clear();
-        if recycle_slab.capacity() > SLAB_KEEP_CAP {
-            recycle_slab.shrink_to(SLAB_KEEP_CAP);
-        }
         let mut feed = feed();
-        if recycle_slab.capacity() > feed.spare_slab.capacity() {
-            feed.spare_slab = recycle_slab;
-        }
+        feed.park_spares(None, slab);
     }
 
     if direct.is_empty() {

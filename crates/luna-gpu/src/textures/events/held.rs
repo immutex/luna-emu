@@ -101,6 +101,21 @@ pub(super) fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock_or_poison()
 }
 
+/// Takes the hold on `handle`, if any, ending it as `why` ([`Held::given_up`],
+/// with the count taken down): the mirror of the one-off endings outside
+/// [`hold`]'s batch sections ([`record_as_made`], [`not_held`],
+/// [`slot_freed`]). True where a hold was taken.
+pub(super) fn take_held(handle: u64, why: usize) -> bool {
+    if HOLDING.load(Relaxed) > 0
+        && let Some(h) = held().remove(&handle)
+    {
+        HOLDING.fetch_sub(1, Relaxed);
+        h.given_up(why);
+        return true;
+    }
+    false
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
     /// The slot keeps showing what it shows.

@@ -429,6 +429,47 @@ fn card_footprint_bytes(_d: &D3D12_RESOURCE_DESC, _to: u32) -> u64 {
     0
 }
 
+/// The shared publication tail of [`complete`]: `ops` are exchanged for
+/// `hosted` ([`exchange`]), its name is entered in the store where `enter`
+/// (a found change is already the store's, and passes `enter` false with
+/// its name and hashes), the texture shown before is released, an already
+/// computed plain image (`cpu_image`, pure) is kept where the record has
+/// none yet, and the shown trio is assigned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_shown(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    ops: Vec<Op>,
+    enter: bool,
+    name: Option<Name>,
+    hashes: Option<Arc<Hashes>>,
+    cpu_image: Option<CpuImage>,
+) {
+    exchange(handle, r, first, shape.clone(), hosted.clone(), ops);
+    let indexed = if enter {
+        match name {
+            Some(name) => store
+                .enter(name, r.key, &hosted, hashes.clone())
+                .then_some(name),
+            None => None,
+        }
+    } else {
+        name
+    };
+    if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
+        store.release(old_name, old);
+    }
+    if let Some(image) = cpu_image {
+        r.cpu_image = Some(image);
+    }
+    r.shown = Some((first, shape, hosted));
+    (r.shown_name, r.shown_hashes) = (indexed, hashes);
+}
+
 /// Publishes `c` once its own uploads and inherited copies cover every
 /// required piece. The drain makes the slots again after those copies.
 /// The prior texture loses its handle at the exchange ([`Store::release`]).
@@ -468,19 +509,19 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
             store.release(name, &hosted);
             return;
         }
-        exchange(
+        publish_shown(
+            store,
             handle,
             r,
             c.first,
-            shape.clone(),
-            hosted.clone(),
+            shape,
+            hosted,
             Vec::new(),
+            false,
+            Some(name),
+            c.found_hashes,
+            None,
         );
-        if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-            store.release(old_name, old);
-        }
-        r.shown = Some((c.first, shape, hosted));
-        (r.shown_name, r.shown_hashes) = (Some(name), c.found_hashes);
         return;
     }
     let layout = shape.layout();
@@ -573,22 +614,15 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
         add(CARD_COPIES, subresources.len() as u64);
         add(CARD_BYTES, copied_bytes);
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
-    let indexed = match c.name {
-        Some(name) => store
-            .enter(name, r.key, &hosted, hashes.clone())
-            .then_some(name),
-        _ => None,
+    let cpu_image = if r.range.cpu_read && r.cpu_image.is_none() {
+        cpu_image_of(c.cpu_slices, &shape)
+    } else {
+        None
     };
-    if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-        store.release(old_name, old);
-    }
-    if r.range.cpu_read && r.cpu_image.is_none() {
-        r.cpu_image = cpu_image_of(c.cpu_slices, &shape);
-    }
-    r.shown = Some((c.first, shape, hosted));
-    (r.shown_name, r.shown_hashes) = (indexed, hashes);
+    publish_shown(
+        store, handle, r, c.first, shape, hosted, ops, true, c.name, hashes, cpu_image,
+    );
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -733,7 +767,13 @@ pub(super) fn reserve_staged(len: usize, possible: bool) -> bool {
 /// by. Where it did not, the premise is said (`named`: the texture's
 /// address, `size`: its bytes' size). One gate for the detile thread
 /// ([`run_detile`]) and the placing thread's own detile ([`hand_out_loaded`]).
-pub(super) fn loaded_premise(shape: &Shape, d: &Detiled, mips: u32, named: usize, size: u64) -> bool {
+pub(super) fn loaded_premise(
+    shape: &Shape,
+    d: &Detiled,
+    mips: u32,
+    named: usize,
+    size: u64,
+) -> bool {
     let layout = shape.layout();
     let slices = if layout.desc.dimension == luna_formats::texture::Dimension::Tex3d {
         1
@@ -1169,14 +1209,21 @@ mod loaded_detile_tests {
     #[test]
     fn reserve_staged_takes_only_what_fits_and_only_when_possible() {
         let was = STAGED.load(Relaxed);
-        assert!(!reserve_staged(1 << 20, false), "impossible reserves nothing");
+        assert!(
+            !reserve_staged(1 << 20, false),
+            "impossible reserves nothing"
+        );
         assert_eq!(STAGED.load(Relaxed), was);
         let len = 1 << 20;
         if reserve_staged(len, true) {
             assert_eq!(STAGED.load(Relaxed), was + len, "the reserve stays taken");
             STAGED.fetch_sub(len, Relaxed);
         } else {
-            assert_eq!(STAGED.load(Relaxed), was, "a refused reserve leaves no trace");
+            assert_eq!(
+                STAGED.load(Relaxed),
+                was,
+                "a refused reserve leaves no trace"
+            );
         }
         assert_eq!(STAGED.load(Relaxed), was);
     }
@@ -1192,7 +1239,11 @@ mod loaded_detile_tests {
         let arena = arena.expect("an arena cut");
         crate::texevents::cancel_upload(Some(arena));
         let (_, _, _, again) = crate::texevents::upload_memory(512).expect("upload memory again");
-        assert_eq!(again, Some(arena), "the arena is cut from again after the discard");
+        assert_eq!(
+            again,
+            Some(arena),
+            "the arena is cut from again after the discard"
+        );
     }
 
     #[test]

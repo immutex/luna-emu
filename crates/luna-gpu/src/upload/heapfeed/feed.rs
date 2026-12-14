@@ -621,6 +621,27 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
     }
 
+    /// Parks spent slab/span storage as the spares the next send swaps
+    /// back in (the caller holds the feed lock): each is cleared (the slab
+    /// shrunk to [`SLAB_KEEP_CAP`]) and kept only where its capacity beats
+    /// the spare it would replace.
+    pub(super) fn park_spares(&mut self, pending: Option<Vec<Pending>>, slab: Vec<u8>) {
+        if let Some(mut pending) = pending {
+            pending.clear();
+            if pending.capacity() > self.spare_pending.capacity() {
+                self.spare_pending = pending;
+            }
+        }
+        let mut slab = slab;
+        slab.clear();
+        if slab.capacity() > SLAB_KEEP_CAP {
+            slab.shrink_to(SLAB_KEEP_CAP);
+        }
+        if slab.capacity() > self.spare_slab.capacity() {
+            self.spare_slab = slab;
+        }
+    }
+
     /// The queued copies, cut to what the card does not write now
     /// (`cards_own` at this moment: a flip since they were queued may have
     /// made ranges of theirs the card's), in order, draining them. Each

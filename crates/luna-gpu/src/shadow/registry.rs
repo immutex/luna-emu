@@ -154,7 +154,15 @@ pub(crate) fn kept_report(frames: f64) {
         "  title-buffer table scans stopped at their cap per frame (meets_registered 256 {}, insert bufobj 256 {}, \
          insert over 256 {}, insert kept-over 256 {}, insert over-taken 256 {}, holding 64 {}, holding_span 64 {}, \
          extent 64 {}, crossed 64 {})",
-        caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6], caps[7], caps[8]
+        caps[0],
+        caps[1],
+        caps[2],
+        caps[3],
+        caps[4],
+        caps[5],
+        caps[6],
+        caps[7],
+        caps[8]
     );
 }
 
@@ -251,6 +259,38 @@ pub(super) fn insert_entry<S>(
     }
 }
 
+/// The one 256-entry window below `end` that [`insert`]'s eviction scans
+/// share: `(past_cap, near)`, where `past_cap` says a 257th entry lay beyond
+/// the window (the [`CAP_HITS`] sites 1-4) and `near` is the window's first
+/// 256 entries ending past `start`, as `(key, end, taken, in_class)`.
+/// Entries past the window are invisible to every scan that uses it.
+pub(super) fn window_snapshot<S>(
+    map: &BTreeMap<(u64, usize), Entry<S>>,
+    end: u64,
+    start: u64,
+) -> (bool, Vec<((u64, usize), u64, bool, bool)>) {
+    let window: Vec<((u64, usize), u64, bool, bool)> = map
+        .range(..(end, 0))
+        .rev()
+        .take(257)
+        .map(|(k, e)| {
+            (
+                *k,
+                e.end,
+                e.taken,
+                e.object.as_ref().is_some_and(|o| o.in_class()),
+            )
+        })
+        .collect();
+    let past_cap = window.len() > 256;
+    let near = window
+        .into_iter()
+        .take(256)
+        .filter(|&(_, e, _, _)| e > start)
+        .collect();
+    (past_cap, near)
+}
+
 pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
@@ -264,20 +304,19 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let mut told = end;
     {
         let mut map = buffers_mut();
+        // One window snapshot for every scan below (and the cap counts at
+        // sites 1-4): the map does not change between them until the
+        // removals, which read only the snapshot's keys.
+        let (past_cap, near) = window_snapshot(&map, end, start);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = past_cap;
         // Another buffer registered over a buffer object in its class: its
         // entry is not the object's (counted, must be 0).
         #[cfg(feature = "diagnostics")]
-        if map.range(..(end, 0)).rev().nth(256).is_some() {
+        if past_cap {
             cap_hit(1);
         }
-        if !uploaded
-            && crate::bufobj::any()
-            && map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
-        {
+        if !uploaded && crate::bufobj::any() && near.iter().any(|&(_, _, _, in_class)| in_class) {
             crate::bufobj::registered_over(start as usize, len as usize);
         }
         if take.is_some() || uploaded {
@@ -289,31 +328,25 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             // never-refreshed bytes forever. Holder resolution prefers
             // non-taken entries (`holding_span`), so keeping both is safe.
             #[cfg(feature = "diagnostics")]
-            if map.range(..(end, 0)).rev().nth(256).is_some() {
+            if past_cap {
                 cap_hit(2);
             }
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| {
-                    e.end > start && (k.1 != resource || uploaded) && (uploaded || e.taken)
-                })
-                .map(|(k, _)| *k)
+            let over: Vec<(u64, usize)> = near
+                .iter()
+                .filter(|&&(k, _, taken, _)| (k.1 != resource || uploaded) && (uploaded || taken))
+                .map(|&(k, _, _, _)| k)
                 .collect();
             if take.is_some() {
                 // Diagnostic (sampled): title buffers this taken
                 // registration overlaps but does not replace.
                 #[cfg(feature = "diagnostics")]
-                if map.range(..(end, 0)).rev().nth(256).is_some() {
+                if past_cap {
                     cap_hit(3);
                 }
-                let kept_over: Vec<(u64, u64)> = map
-                    .range(..(end, 0))
-                    .rev()
-                    .take(256)
-                    .filter(|(k, e)| e.end > start && !e.taken && k.1 != resource)
-                    .map(|(k, e)| (k.0, e.end))
+                let kept_over: Vec<(u64, u64)> = near
+                    .iter()
+                    .filter(|&&(k, _, taken, _)| !taken && k.1 != resource)
+                    .map(|&(k, e, _, _)| (k.0, e))
                     .collect();
                 if !kept_over.is_empty() {
                     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -353,15 +386,13 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             // read recycled contents there (dispatch counts among them)
             // indefinitely. Let it go and untake its range.
             #[cfg(feature = "diagnostics")]
-            if map.range(..(end, 0)).rev().nth(256).is_some() {
+            if past_cap {
                 cap_hit(4);
             }
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| e.end > start && e.taken && k.1 != resource)
-                .map(|(k, _)| *k)
+            let over: Vec<(u64, usize)> = near
+                .iter()
+                .filter(|&&(k, _, taken, _)| taken && k.1 != resource)
+                .map(|&(k, _, _, _)| k)
                 .collect();
             static SAID: AtomicU64 = AtomicU64::new(0);
             for key in over {
@@ -529,7 +560,9 @@ pub(super) fn readback_ready<S: Clone>(
     shadow: &Option<S>,
     ready: impl Fn(&S) -> bool,
 ) -> Option<S> {
-    taken.then(|| shadow.as_ref().filter(|s| ready(s)).cloned()).flatten()
+    taken
+        .then(|| shadow.as_ref().filter(|s| ready(s)).cloned())
+        .flatten()
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -556,7 +589,9 @@ pub(crate) fn readback_written(start: u64) -> bool {
         else {
             return false;
         };
-        match readback_ready(entry.taken, &entry.shadow, |s: &Arc<Shadow>| s.readback.is_some()) {
+        match readback_ready(entry.taken, &entry.shadow, |s: &Arc<Shadow>| {
+            s.readback.is_some()
+        }) {
             Some(shadow) => shadow,
             None => {
                 entry.upload = true;
@@ -607,10 +642,22 @@ mod readback_ready_tests {
         // quiet window (the decision itself opens it never).
         for _ in 0..100 {
             let opened = OPENED.load(Ordering::Relaxed);
-            assert_eq!(readback_ready(true, &Some(7u32), is_seven), Some(7), "ready");
-            assert_eq!(readback_ready(true, &Some(3u32), is_seven), None, "not ready");
+            assert_eq!(
+                readback_ready(true, &Some(7u32), is_seven),
+                Some(7),
+                "ready"
+            );
+            assert_eq!(
+                readback_ready(true, &Some(3u32), is_seven),
+                None,
+                "not ready"
+            );
             assert_eq!(readback_ready(true, &None, is_seven), None, "no copy");
-            assert_eq!(readback_ready(false, &Some(7u32), is_seven), None, "not taken");
+            assert_eq!(
+                readback_ready(false, &Some(7u32), is_seven),
+                None,
+                "not taken"
+            );
             if OPENED.load(Ordering::Relaxed) == opened {
                 return;
             }

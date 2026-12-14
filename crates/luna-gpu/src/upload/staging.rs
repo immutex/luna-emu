@@ -100,13 +100,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging {
-            arenas: Vec::new(),
-            current: None,
-            align: 16,
-            name,
-            made,
-        }
+        Staging::new_aligned(name, made, 16)
     }
 
     /// As [`Staging::new`], aligning each arena piece to `align` bytes (a power of two).

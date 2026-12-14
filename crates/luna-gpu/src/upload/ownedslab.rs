@@ -120,16 +120,6 @@ impl Drop for Placed {
     }
 }
 
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-#[cfg_attr(not(test), allow(dead_code))]
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
-}
-
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
@@ -185,7 +175,10 @@ impl<H> SlabsState<H> {
             .iter()
             .filter(|slot| slot.as_ref().is_some_and(SlabHeap::empty))
             .count();
-        assert_eq!(actual, self.empty_count, "empty_count drifted from the heaps");
+        assert_eq!(
+            actual, self.empty_count,
+            "empty_count drifted from the heaps"
+        );
     }
 
     /// Finds the fullest existing heap that can fit `bytes`, returning
@@ -201,6 +194,9 @@ impl<H> SlabsState<H> {
                 }
                 continue;
             }
+            // Here and in `install_and_take`, `fresh` and the offsets handed
+            // out are sums of `bytes` values already rounded to ALIGN
+            // multiples by `place_in`, so no alignment rounding is needed.
             if h.fresh + bytes <= HEAP && best.as_ref().is_none_or(|b| remaining < b.0) {
                 best = Some((remaining, idx, h.fresh, false));
             }
@@ -304,9 +300,7 @@ impl<H> SlabsState<H> {
                 if empty_bytes <= max_empty {
                     break;
                 }
-                if self.heaps[idx]
-                    .as_ref()
-                    .is_some_and(SlabHeap::empty)
+                if self.heaps[idx].as_ref().is_some_and(SlabHeap::empty)
                     && let Some(h) = self.heaps[idx].take()
                 {
                     self.empty_count = self.empty_count.saturating_sub(1);
@@ -335,6 +329,48 @@ impl<H: Send> FreeSink for Mutex<SlabsState<H>> {
     }
 }
 
+/// A placement's tuple: the heap, the offset in it, whether the range was
+/// reused, and its [`Placed`] guard.
+fn placed<H>(
+    heap: H,
+    offset: u64,
+    needs_zero: bool,
+    counts: &'static Counts,
+    sink: SinkRef,
+    heap_id: usize,
+    bytes: u64,
+) -> (H, u64, bool, Placed) {
+    (
+        heap,
+        offset,
+        needs_zero,
+        Placed {
+            counts,
+            sink,
+            heap_id,
+            offset,
+            bytes,
+        },
+    )
+}
+
+/// [`placed`] for a fit in an existing heap, attempted once on `s` (the
+/// caller holds the slab lock). `find_fit` only returns the index of an
+/// installed heap, so the clone out of it cannot miss.
+fn try_placed<H: Clone + Send>(
+    s: &mut SlabsState<H>,
+    sink: SinkRef,
+    bytes: u64,
+    allow_reuse: bool,
+) -> Option<(H, u64, bool, Placed)> {
+    let (heap_id, offset, needs_zero) = s.find_fit(bytes, allow_reuse)?;
+    let heap = s.heaps[heap_id].as_ref()?.heap.clone();
+    let counts = s.counts;
+    Some(placed(
+        heap, offset, needs_zero, counts, sink, heap_id, bytes,
+    ))
+}
+
 fn place_in<H: Clone + Send>(
     state: &Mutex<SlabsState<H>>,
     sink: SinkRef,
@@ -349,20 +385,8 @@ fn place_in<H: Clone + Send>(
     let counts = {
         let mut s = state.lock_or_poison();
         let counts = s.counts;
-        if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
-            let heap = s.heaps[heap_id].as_ref()?.heap.clone();
-            return Some((
-                heap,
-                offset,
-                needs_zero,
-                Placed {
-                    counts,
-                    sink,
-                    heap_id,
-                    offset,
-                    bytes,
-                },
-            ));
+        if let Some(t) = try_placed(&mut s, sink.clone(), bytes, allow_reuse) {
+            return Some(t);
         }
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return None;
@@ -371,22 +395,10 @@ fn place_in<H: Clone + Send>(
     };
     let heap = make()?;
     let mut s = state.lock_or_poison();
-    if let Some((heap_id, offset, needs_zero)) = s.find_fit(bytes, allow_reuse) {
-        let existing = s.heaps[heap_id].as_ref()?.heap.clone();
+    if let Some(t) = try_placed(&mut s, sink.clone(), bytes, allow_reuse) {
         drop(s);
         drop(heap);
-        return Some((
-            existing,
-            offset,
-            needs_zero,
-            Placed {
-                counts,
-                sink,
-                heap_id,
-                offset,
-                bytes,
-            },
-        ));
+        return Some(t);
     }
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
         drop(s);
@@ -394,18 +406,7 @@ fn place_in<H: Clone + Send>(
         return None;
     }
     let (heap_id, offset) = s.install_and_take(heap.clone(), bytes);
-    Some((
-        heap,
-        offset,
-        false,
-        Placed {
-            counts,
-            sink,
-            heap_id,
-            offset,
-            bytes,
-        },
-    ))
+    Some(placed(heap, offset, false, counts, sink, heap_id, bytes))
 }
 
 static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS));
@@ -699,27 +700,6 @@ mod tests {
             state.empty_count = 0;
             state.assert_empty_count();
         }
-    }
-
-    #[test]
-    fn copies_are_placed_one_after_another_on_64_kib() {
-        assert_eq!(fit(0, 1), Some((0, ALIGN)));
-        assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
-        assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
-    }
-
-    #[test]
-    fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
-        assert_eq!(fit(u64::MAX - 1, ALIGN), None);
-    }
-
-    #[test]
-    fn the_largest_copy_fits_a_fresh_heap_many_times() {
-        const { assert!(LARGEST <= HEAP / 16) };
-        assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
     }
 
     #[test]

@@ -127,14 +127,37 @@ fn remove_range_set(set: &mut BTreeSet<usize>, range: &std::ops::Range<usize>) {
 }
 
 /// Drains every entry of `map` in `range`, in key order.
-fn drain_range<V>(
-    map: &mut BTreeMap<usize, V>,
-    range: std::ops::Range<usize>,
-) -> Vec<(usize, V)> {
+fn drain_range<V>(map: &mut BTreeMap<usize, V>, range: std::ops::Range<usize>) -> Vec<(usize, V)> {
     let keys: Vec<usize> = map.range(range).map(|(&b, _)| b).collect();
     keys.into_iter()
         .filter_map(|b| map.remove(&b).map(|v| (b, v)))
         .collect()
+}
+
+/// Gives up `block`'s guard (the caller holds the guards lock): out of
+/// `protected` and `clean`, its aliases released (counted in diagnostics).
+fn unprotect(g: &mut Guards, block: usize) {
+    if g.protected.remove(&block) {
+        g.clean.remove(&block);
+        // Its aliases elsewhere still show the old pages, read-only by us.
+        let _opened = release_aliases(g, block);
+        #[cfg(feature = "diagnostics")]
+        crate::vmcalls::aliases_released(_opened);
+    }
+}
+
+/// Forgets the links of alias block `a` to the guarded blocks in `shown`
+/// (the caller holds the guards lock and has taken `a` out of `alias`):
+/// each guarded block loses `a` from its alias set, empty sets going.
+fn forget_alias_links(g: &mut Guards, a: usize, shown: BTreeSet<usize>) {
+    for block in shown {
+        if let Some(set) = g.alias_of.get_mut(&block) {
+            set.remove(&a);
+            if set.is_empty() {
+                g.alias_of.remove(&block);
+            }
+        }
+    }
 }
 
 /// [`title_memory_remapped`] and [`title_memory_view_again`]: the views
@@ -166,23 +189,11 @@ pub(super) fn unguarded(at: usize, len: usize) {
         if !g.guarded_at.is_empty() {
             g.guarded_at.remove(&first);
         }
-        if g.protected.remove(&first) {
-            g.clean.remove(&first);
-            let _opened = release_aliases(&mut g, first);
-            #[cfg(feature = "diagnostics")]
-            crate::vmcalls::aliases_released(_opened);
-        }
+        unprotect(&mut g, first);
         if !g.alias.is_empty()
             && let Some(shown) = g.alias.remove(&first)
         {
-            for block in shown {
-                if let Some(set) = g.alias_of.get_mut(&block) {
-                    set.remove(&first);
-                    if set.is_empty() {
-                        g.alias_of.remove(&block);
-                    }
-                }
-            }
+            forget_alias_links(&mut g, first, shown);
         }
         return;
     }
@@ -193,23 +204,11 @@ pub(super) fn unguarded(at: usize, len: usize) {
     if !g.protected.is_empty() {
         let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
         for block in blocks {
-            g.protected.remove(&block);
-            g.clean.remove(&block);
-            // Its aliases elsewhere still show the old pages, read-only by us.
-            let _opened = release_aliases(&mut g, block);
-            #[cfg(feature = "diagnostics")]
-            crate::vmcalls::aliases_released(_opened);
+            unprotect(&mut g, block);
         }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
     for (a, blocks) in drain_range(&mut g.alias, range) {
-        for block in blocks {
-            if let Some(set) = g.alias_of.get_mut(&block) {
-                set.remove(&a);
-                if set.is_empty() {
-                    g.alias_of.remove(&block);
-                }
-            }
-        }
+        forget_alias_links(&mut g, a, blocks);
     }
 }

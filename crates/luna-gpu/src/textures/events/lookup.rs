@@ -272,10 +272,5 @@ pub(crate) fn not_shown(handle: u64) {
 /// The record at `handle` names a view that is not the registry's, or none:
 /// a hold of the slot for a registry texture is over.
 pub(crate) fn not_held(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_OTHER_VIEW);
-    }
+    take_held(handle, GAVE_UP_OTHER_VIEW);
 }
