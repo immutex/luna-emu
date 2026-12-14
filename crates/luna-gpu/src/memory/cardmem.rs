@@ -372,14 +372,25 @@ const fn is_low_vram_for_auto_drop(physical: u64, card_budget: u64) -> bool {
 }
 
 const MAX_DYNAMIC_STAGE: u32 = 4;
-const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
-const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
-const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
-const SOFT_OVER_TARGET_COOLDOWN: Duration = Duration::from_secs(6);
+/// Maximum stage reachable from soft over-target pressure (`used > target`,
+/// still `<= budget`): `1` (`max_tex_dim = 2048`). Visibly coarser caps
+/// (`1024` / `512` / `256`) are reserved for real budget / WDDM overrun so
+/// steady-state gameplay near `--card-budget` cannot cascade down to 256 px
+/// blurry textures.
+const MAX_SOFT_STAGE: u32 = 1;
+/// Maximum stage reachable when over `--card-budget` but still under the OS
+/// DXGI budget (`used > budget && used <= system`): `2` (`max_tex_dim = 1024`).
+/// Stages `3` (`512`) and `4` (`256`) are reserved for real WDDM budget
+/// overrun (`used > system`).
+const MAX_LOCAL_BUDGET_STAGE: u32 = 2;
+const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(3);
+const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(10);
+const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(10);
+const SOFT_OVER_TARGET_COOLDOWN: Duration = Duration::from_secs(15);
 const RECOVERY_HOLD: Duration = Duration::from_secs(15);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
-const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
-const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
+const RECOVERY_MARGIN_MIN: u64 = 256 << 20;
+const RECOVERY_MARGIN_MAX: u64 = 512 << 20;
 
 /// The tex-dim cap for a governor `stage` (`0..=4`): `0` healthy, then
 /// `2048`, `1024`, `512`, `256` — every stage distinct, so an escalation
@@ -442,16 +453,29 @@ impl DynamicGovernor {
         if f.used > f.budget {
             self.under_recovery_since = None;
             self.over_target_since.get_or_insert(now);
+            let hard_cap = if f.used > f.system {
+                MAX_DYNAMIC_STAGE
+            } else {
+                MAX_LOCAL_BUDGET_STAGE
+            };
+            if self.stage >= hard_cap {
+                self.over_budget_since = None;
+                return None;
+            }
             let since = *self.over_budget_since.get_or_insert(now);
-            if self.stage < MAX_DYNAMIC_STAGE
-                && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
+            if now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
                 && self.cooldown_elapsed(now, HARD_OVER_BUDGET_COOLDOWN)
             {
                 let old = self.stage;
                 self.stage += 1;
                 self.reset_sustained();
                 self.last_change = Some(now);
-                return Some((old, self.stage, "over DXGI budget"));
+                let reason = if f.used > f.system {
+                    "over DXGI budget"
+                } else {
+                    "over card budget"
+                };
+                return Some((old, self.stage, reason));
             }
             return None;
         }
@@ -459,7 +483,7 @@ impl DynamicGovernor {
             self.over_budget_since = None;
             self.under_recovery_since = None;
             let since = *self.over_target_since.get_or_insert(now);
-            if self.stage < MAX_DYNAMIC_STAGE
+            if self.stage < MAX_SOFT_STAGE
                 && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
                 && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
             {
@@ -473,8 +497,12 @@ impl DynamicGovernor {
         }
         self.over_budget_since = None;
         self.over_target_since = None;
-        let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
-        if f.used.saturating_add(recovery_margin) <= f.budget {
+        // Stages >= 2 (1024/512/256) relax back down as soon as VRAM stays at
+        // or under target; stage 1 (2048 -> uncapped) requires a modest
+        // 1/16 headroom margin (256..=512 MiB) to prevent ping-ponging.
+        let recovery_margin = (f.budget / 16).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
+        let can_recover = self.stage >= 2 || f.used.saturating_add(recovery_margin) <= f.budget;
+        if can_recover {
             if self.stage > 0 {
                 let since = *self.under_recovery_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECOVERY_HOLD
@@ -1322,16 +1350,59 @@ mod governor_tests {
     }
 
     #[test]
-    fn governor_steps_up_on_sustained_soft_over_target() {
+    fn governor_steps_up_on_sustained_soft_over_target_and_caps_at_stage_1() {
         let mut gov = DynamicGovernor::new();
         let t0 = Instant::now();
-        // used between target (budget - 1/16) and budget.
+        // used between target and budget (under real OS budget): may only step 0 -> 1 (2048 px),
+        // never avalanche down to 1024 / 512 / 256 px blurry textures.
         let soft = figs(8 << 30, (8 << 30) - (1 << 20));
         assert!(soft.used > soft.target() && soft.used <= soft.budget);
         assert_eq!(gov.step(soft, t0), None);
+        let t1 = t0 + SOFT_OVER_TARGET_HOLD;
         assert_eq!(
-            gov.step(soft, t0 + SOFT_OVER_TARGET_HOLD),
+            gov.step(soft, t1),
             Some((0, 1, "sustained over VRAM target"))
+        );
+        // Sustained soft pressure past hold + cooldown stays capped at stage 1.
+        assert_eq!(gov.step(soft, t1 + SOFT_OVER_TARGET_HOLD * 4), None);
+        assert_eq!(gov.stage, 1);
+    }
+
+    #[test]
+    fn governor_reserves_stages_3_and_4_for_real_os_budget_overrun() {
+        let mut gov = DynamicGovernor::new();
+        let t0 = Instant::now();
+        // Local --card-budget 6400 MB below OS DXGI budget 6880 MB.
+        let over_local = Figures {
+            budget: 6400 << 20,
+            system: 6880 << 20,
+            used: 6500 << 20,
+        };
+        assert_eq!(gov.step(over_local, t0), None);
+        let t1 = t0 + HARD_OVER_BUDGET_HOLD;
+        assert_eq!(gov.step(over_local, t1), Some((0, 1, "over card budget")));
+        let t2 = t1 + HARD_OVER_BUDGET_COOLDOWN;
+        assert_eq!(gov.step(over_local, t2), None);
+        let t3 = t2 + HARD_OVER_BUDGET_HOLD;
+        assert_eq!(gov.step(over_local, t3), Some((1, 2, "over card budget")));
+        // Still under OS system budget -> never drops to 512/256 px.
+        assert_eq!(
+            gov.step(over_local, t3 + HARD_OVER_BUDGET_COOLDOWN * 3),
+            None
+        );
+        assert_eq!(gov.stage, 2);
+
+        // Real OS DXGI budget overrun allows stages 3 and 4.
+        let over_os = Figures {
+            budget: 6400 << 20,
+            system: 6880 << 20,
+            used: 7000 << 20,
+        };
+        let t4 = t3 + HARD_OVER_BUDGET_COOLDOWN * 4;
+        assert_eq!(gov.step(over_os, t4), None);
+        assert_eq!(
+            gov.step(over_os, t4 + HARD_OVER_BUDGET_HOLD),
+            Some((2, 3, "over DXGI budget"))
         );
     }
 
@@ -1339,17 +1410,29 @@ mod governor_tests {
     fn governor_recovers_after_sustained_headroom() {
         let mut gov = DynamicGovernor::new();
         let t0 = Instant::now();
-        let calm = figs(8 << 30, 1 << 30);
-        gov.stage = 2;
-        // Well under budget but hold not yet elapsed.
-        assert_eq!(gov.step(calm, t0), None);
+        // Stage >= 2 recovers back toward 1 as soon as VRAM is at or under target
+        // (even without the 1/16 stage-1->0 margin).
+        let under_target = figs(6400 << 20, 6100 << 20);
+        assert!(under_target.used <= under_target.target());
+        gov.stage = 3;
+        assert_eq!(gov.step(under_target, t0), None);
+        let t1 = t0 + RECOVERY_HOLD;
         assert_eq!(
-            gov.step(calm, t0 + RECOVERY_HOLD),
-            Some((2, 1, "VRAM headroom recovered"))
+            gov.step(under_target, t1),
+            Some((3, 2, "VRAM headroom recovered"))
+        );
+        // Stage 1 -> 0 requires the reachable 1/16 margin (400 MiB on 6400 MiB -> <= 6000 MiB).
+        gov.stage = 1;
+        assert_eq!(gov.step(under_target, t1 + RECOVERY_HOLD * 2), None);
+        let calm = figs(6400 << 20, 5950 << 20);
+        let t2 = t1 + RECOVERY_HOLD * 3;
+        assert_eq!(gov.step(calm, t2), None);
+        assert_eq!(
+            gov.step(calm, t2 + RECOVERY_HOLD),
+            Some((1, 0, "VRAM headroom recovered"))
         );
         // Healthy figures at stage 0: nothing to recover, no step.
-        let mut gov = DynamicGovernor::new();
-        assert_eq!(gov.step(calm, t0 + RECOVERY_HOLD * 4), None);
+        assert_eq!(gov.step(calm, t2 + RECOVERY_HOLD * 4), None);
     }
 
     #[test]
