@@ -285,21 +285,36 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
-    /// Lists of ours just went to host queue `queue`: the clock's signal
-    /// goes behind them, and that queue's idle stretch, if one was under
-    /// way, ends here, with the card's if the other queue was idle too
-    /// ([`CARD_CLOCK_US`]).
-    pub(crate) fn card_sent(&self, queue: usize) {
+    /// Signals `card_clock`'s fence on `queue` while the caller already holds
+    /// the queue (`with_queue`), avoiding a second `graphics_queue_lock`
+    /// acquisition. Must be paired with [`Host::finish_card_sent`] after
+    /// releasing the queue lock (keeps `graphics_queue_lock` a strict leaf lock).
+    pub(super) fn signal_card_clock_locked(
+        &self,
+        queue: usize,
+        q: &ID3D12CommandQueue,
+    ) -> Option<u64> {
+        let clock = self.card_clock()?;
+        let val = clock.next_sent[queue].fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: our queue and the clock's fence; monotonic because GRAPHICS
+        // callers hold `graphics_queue_lock` and COMPUTE holds `submitted`.
+        let _ = unsafe { q.Signal(&clock.fences[queue], val) };
+        Some(val)
+    }
+
+    /// Completes [`Host::signal_card_clock_locked`] outside `graphics_queue_lock`,
+    /// publishing `val` to the card-clock watcher thread and ending any idle stretch.
+    pub(super) fn finish_card_sent(&self, queue: usize, val: Option<u64>) {
+        let Some(val) = val else {
+            return;
+        };
         let Some(clock) = self.card_clock() else {
             return;
         };
-        let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock_or_poison();
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = self.with_queue(queue, |q| unsafe {
-            q.Signal(&clock.fences[queue], state.sent[queue])
-        });
+        if val > state.sent[queue] {
+            state.sent[queue] = val;
+        }
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -309,6 +324,19 @@ impl Host {
         }
         drop(state);
         clock.sent[queue].notify_one();
+    }
+
+    /// Lists of ours just went to host queue `queue`: the clock's signal
+    /// goes behind them, and that queue's idle stretch, if one was under
+    /// way, ends here, with the card's if the other queue was idle too
+    /// ([`CARD_CLOCK_US`]).
+    pub(crate) fn card_sent(&self, queue: usize) {
+        if self.card_clock().is_none() {
+            return;
+        }
+        let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
+        let val = self.with_queue(queue, |q| self.signal_card_clock_locked(queue, q));
+        self.finish_card_sent(queue, val);
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -526,19 +554,19 @@ impl Host {
         crate::cardzones::layer(list, true, layer);
         record(list)?;
         crate::cardzones::layer_close(list);
-        crate::submitzones::host(|| -> windows::core::Result<()> {
+        let clock_val = crate::submitzones::host(|| -> windows::core::Result<Option<u64>> {
             // SAFETY: a closed list of ours on the graphics queue; the
             // caller guarantees the list and its buffers live for the run.
             unsafe {
                 list.Close()?;
                 let cmd: ID3D12CommandList = list.cast()?;
-                self.with_queue(crate::queues::GRAPHICS, |q| {
-                    q.ExecuteCommandLists(&[Some(cmd)])
-                });
-                Ok(())
+                Ok(self.with_queue(crate::queues::GRAPHICS, |q| {
+                    q.ExecuteCommandLists(&[Some(cmd)]);
+                    self.signal_card_clock_locked(crate::queues::GRAPHICS, q)
+                }))
             }
         })?;
-        self.card_sent(crate::queues::GRAPHICS);
+        self.finish_card_sent(crate::queues::GRAPHICS, clock_val);
         Ok(())
     }
 

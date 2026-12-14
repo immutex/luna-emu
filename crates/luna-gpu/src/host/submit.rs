@@ -530,14 +530,18 @@ impl Host {
             crate::cardzones::sending(self, queue);
         }
         // SAFETY: closed lists and our queue.
+        let mut clock_val = None;
         let value = send_range(submitted, queue, &self.signalled, lists, |lists, value| {
             self.with_queue(queue, |q| unsafe {
                 if !lists.is_empty() {
                     q.ExecuteCommandLists(lists);
                 }
-                q.Signal(&self.fences[queue], value)
+                q.Signal(&self.fences[queue], value)?;
+                clock_val = self.signal_card_clock_locked(queue, q);
+                Ok(())
             })
         })?;
+        self.finish_card_sent(queue, clock_val);
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -591,7 +595,7 @@ impl Host {
             // SAFETY: closed lists and our queue, all under one graphics-queue
             // hold (#5673: no pacer Present between copy wait, ExecuteCommandLists,
             // and their Signal).
-            send_groups_in_hold(
+            let done = send_groups_in_hold(
                 submitted,
                 queue,
                 &self.signalled,
@@ -607,15 +611,18 @@ impl Host {
                     Ok(())
                 },
             )
-            .map_err(HoldErr::Send)
+            .map_err(HoldErr::Send)?;
+            let clock_val = self.signal_card_clock_locked(queue, q);
+            Ok((done, clock_val))
         });
-        let (marks, trails, last) = match sent {
+        let ((marks, trails, last), clock_val) = match sent {
             Ok(done) => done,
             Err(HoldErr::CopyWait(e)) => fail(format_args!(
                 "a host queue could not be told to wait for the copy queue ({e})"
             )),
             Err(HoldErr::Send(e)) => return Err(e),
         };
+        self.finish_card_sent(queue, clock_val);
         for (start, end, mark) in trails {
             crate::host::trail_group(queue, start, end, mark);
         }
@@ -717,14 +724,31 @@ impl Host {
         }
     }
 
+    /// Whether `sends_signal` can safely defer publishing `sends_at` to
+    /// `send_groups`'s tail signal: true only on `GRAPHICS` when the compute
+    /// queue has never been signalled (so no concurrent compute work exists
+    /// that would need to overlap the upcoming graphics submission).
+    pub(super) fn should_defer_sends_signal(queue: usize, compute_signalled: u64) -> bool {
+        queue == crate::queues::GRAPHICS && compute_signalled == 0
+    }
+
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what every compute queue submission from here on goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
-    /// it.
-    pub(super) fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
+    /// it. When `queue == GRAPHICS` and async compute has never run
+    /// (`signalled[COMPUTE] == 0`), returns `true` so the caller publishes
+    /// `sends_at` from `send_groups`'s tail signal instead of burning a
+    /// separate `graphics_queue_lock` + `q.Signal` every submission.
+    pub(super) fn sends_signal(&self, submitted: &mut [u64; 2], queue: usize, late: bool) -> bool {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
-            return;
+            return false;
+        }
+        if Self::should_defer_sends_signal(
+            queue,
+            self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+        ) {
+            return true;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => self.sends_at.store(value, Ordering::Release),
@@ -732,6 +756,7 @@ impl Host {
                 "the sends to the graphics queue could not be followed by a signal ({e})"
             )),
         }
+        false
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -1080,11 +1105,14 @@ impl Host {
         value: u64,
     ) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
-        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+        let clock_val = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(fence, value)
+            queue.Signal(fence, value)?;
+            Ok::<_, windows::core::Error>(
+                self.signal_card_clock_locked(crate::queues::GRAPHICS, queue),
+            )
         })?;
-        self.card_sent(crate::queues::GRAPHICS);
+        self.finish_card_sent(crate::queues::GRAPHICS, clock_val);
         Ok(())
     }
 
@@ -1133,7 +1161,6 @@ impl Host {
                 &[list.list.cast().ok()],
             )
         });
-        self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!(
@@ -1777,7 +1804,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        let defer_sends_at = self.sends_signal(&mut submitted, queue, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -1823,7 +1850,6 @@ impl Host {
                 let copy_wait = self.take_copy_wait(queue);
                 self.send_groups(&mut submitted, queue, copy_wait, &lists, &ends)
             });
-            self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -1831,6 +1857,9 @@ impl Host {
                     "a submission sent ahead could not be followed by a signal ({e})"
                 )),
             };
+            if defer_sends_at {
+                self.sends_at.store(fence, Ordering::Release);
+            }
             let (closed, backs, writes) = late_tails(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add(
                 (prepared - started).saturating_sub(settled).as_micros() as u64,
@@ -1907,7 +1936,6 @@ impl Host {
                 let waited = self
                     .send_lists(&mut submitted, crate::queues::GRAPHICS, group)
                     .and_then(|value| {
-                        self.card_sent(crate::queues::GRAPHICS);
                         self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                     });
                 match waited {
@@ -3012,6 +3040,24 @@ mod send_range_tests {
             7,
             "other queue untouched"
         );
+    }
+
+    #[test]
+    fn sends_signal_defers_only_on_graphics_when_compute_is_idle() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        assert!(
+            super::Host::should_defer_sends_signal(GRAPHICS, 0),
+            "GRAPHICS with idle compute should defer sends_at to send_groups's tail fence"
+        );
+        assert!(
+            !super::Host::should_defer_sends_signal(GRAPHICS, 1),
+            "GRAPHICS must signal immediately once async compute is active so compute can overlap"
+        );
+        assert!(
+            !super::Host::should_defer_sends_signal(COMPUTE, 0),
+            "COMPUTE submissions must never defer a GRAPHICS sends_at signal"
+        );
+        assert!(!super::Host::should_defer_sends_signal(COMPUTE, 5));
     }
 }
 

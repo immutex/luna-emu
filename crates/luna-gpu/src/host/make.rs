@@ -254,6 +254,10 @@ impl Host {
                     fences: [fence()?, fence()?],
                     host: self.fences.clone(),
                     held_watched,
+                    next_sent: [
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    ],
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
                         idle: [Some(now); 2],
@@ -541,13 +545,14 @@ impl Host {
         match prefix {
             Some(out) => out.push(Some(closed)),
             None => {
-                crate::submitzones::host(|| {
+                let clock_val = crate::submitzones::host(|| {
                     // SAFETY: `closed` is a closed direct command list.
                     self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
-                        q.ExecuteCommandLists(&[Some(closed)])
-                    });
+                        q.ExecuteCommandLists(&[Some(closed)]);
+                        self.signal_card_clock_locked(crate::queues::GRAPHICS, q)
+                    })
                 });
-                self.card_sent(crate::queues::GRAPHICS);
+                self.finish_card_sent(crate::queues::GRAPHICS, clock_val);
             }
         }
         Ok(())
@@ -566,12 +571,13 @@ impl Host {
             return;
         }
         let lists = std::mem::take(prefix);
-        crate::submitzones::host(|| {
+        let clock_val = crate::submitzones::host(|| {
             // SAFETY: every element is a closed direct command list on GRAPHICS.
             self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
-                q.ExecuteCommandLists(&lists)
-            });
+                q.ExecuteCommandLists(&lists);
+                self.signal_card_clock_locked(crate::queues::GRAPHICS, q)
+            })
         });
-        self.card_sent(crate::queues::GRAPHICS);
+        self.finish_card_sent(crate::queues::GRAPHICS, clock_val);
     }
 }

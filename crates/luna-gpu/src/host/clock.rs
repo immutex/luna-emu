@@ -305,6 +305,10 @@ pub(super) struct CardClock {
     /// `diagnostics` feature or `tracing::Level::DEBUG` is enabled, since
     /// `CARD_CLOCK_US[3..6]` are logged only at `tracing::debug!`).
     pub(super) held_watched: bool,
+    /// Monotonic signal counter incremented under `graphics_queue_lock` (for
+    /// GRAPHICS) or `submitted` (for COMPUTE) so `q.Signal` can be fused into
+    /// an existing queue hold without taking `state` inside the queue lock.
+    pub(super) next_sent: [std::sync::atomic::AtomicU64; 2],
     pub(super) state: Mutex<ClockState>,
     /// Per queue: a signal was sent.
     pub(super) sent: [std::sync::Condvar; 2],
