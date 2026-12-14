@@ -313,12 +313,8 @@ mod tests {
                 mesh_stride: 0,
             })
             .expect("lower");
-            let mut dxil = l.dxil;
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                v.validate(&mut dxil).expect("DXIL validation failed");
-            }
+            let dxil = l.dxil;
+            validator::validate_or_ci_fail(&dxil, "perm lower_validated");
             HostShader {
                 stage: HwStage::Cs,
                 dxil,
@@ -682,6 +678,10 @@ mod tests {
                 ran += 1;
             }
             if ran == 0 {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "no SM 6.6 device ran any perm case in CI"
+                );
                 eprintln!("no SM 6.6 device; skipped");
             }
         }

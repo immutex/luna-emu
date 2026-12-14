@@ -128,12 +128,7 @@ fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
         (vertices, primitives)
     };
     let validate = |dxil: Vec<u8>, what: &str| {
-        use super::super::validator::Validator;
-        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
-            let mut copy = dxil;
-            v.validate(&mut copy)
-                .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e:?}"));
-        }
+        super::super::validator::validate_or_ci_fail(&dxil, what);
     };
 
     // 1. Waves of 64 (AMD): left as it is.

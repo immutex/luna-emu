@@ -1436,16 +1436,8 @@ mod int_image_load_tests {
         // FLAT (0x37) seg=2 (GLOBAL, bits 15:14), op=0x0C (load_dword), saddr=0x7D (NULL/off):
         // global_load_dword v0, v[1:2], off
         let global_load: [u32; 2] = [0x37 << 26 | 0x0C << 18 | 2 << 14, 0x7D << 16 | 1];
-        let mut dxil = emit_image_load_cs(&global_load);
-        #[cfg(windows)]
-        if let Some(path) = crate::emit::validator::Validator::default_path()
-            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
-        {
-            assert!(
-                val.validate(&mut dxil).is_ok(),
-                "hoisted memory() DXIL must validate"
-            );
-        }
+        let dxil = emit_image_load_cs(&global_load);
+        crate::emit::validator::validate_or_ci_fail(&dxil, "hoisted memory() DXIL");
 
         // Split FUNCTION_BLOCK records by terminators (RET=10, BR=11) into basic blocks
         // and verify URem (BINOP opcode 5) never appears on the hot non-faulting path.
@@ -1517,7 +1509,7 @@ mod int_image_load_tests {
         dyn_body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 256 + 2, 0));
         dyn_body.push(v_cndmask);
 
-        let mut dx_const = emit_image_load_cs(&const_body);
+        let dx_const = emit_image_load_cs(&const_body);
         let dx_dyn = emit_image_load_cs(&dyn_body);
         assert!(
             binops(&dx_const) + 5 < binops(&dx_dyn),
@@ -1525,15 +1517,7 @@ mod int_image_load_tests {
             binops(&dx_const),
             binops(&dx_dyn)
         );
-        #[cfg(windows)]
-        if let Some(path) = crate::emit::validator::Validator::default_path()
-            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
-        {
-            assert!(
-                val.validate(&mut dx_const).is_ok(),
-                "fast cmp_class DXIL must validate"
-            );
-        }
+        crate::emit::validator::validate_or_ci_fail(&dx_const, "fast cmp_class DXIL");
     }
 
     #[test]
@@ -1586,16 +1570,8 @@ mod int_image_load_tests {
         // Signed dynamic mad_i24 still uses AShr (opcode 9) for sign extension.
         assert!(count_op(&dx_mad_i24, 9) >= 2);
 
-        #[cfg(windows)]
-        if let Some(path) = crate::emit::validator::Validator::default_path()
-            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
-        {
-            for mut dx in [dx_u24_dyn, dx_u24_lit, dx_i24_lit, dx_mad_u24, dx_mad_i24] {
-                assert!(
-                    val.validate(&mut dx).is_ok(),
-                    "24-bit narrowed DXIL must validate"
-                );
-            }
+        for dx in [dx_u24_dyn, dx_u24_lit, dx_i24_lit, dx_mad_u24, dx_mad_i24] {
+            crate::emit::validator::validate_or_ci_fail(&dx, "24-bit narrowed DXIL");
         }
     }
 }
@@ -2069,16 +2045,8 @@ mod uav_fence_tests {
                 mesh_stride: 0,
             };
             let fixed = Fixed::new(&parts);
-            let mut dxil = lower(&parts).expect("lower").dxil;
-            #[cfg(windows)]
-            if let Some(path) = crate::emit::validator::Validator::default_path()
-                && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
-            {
-                assert!(
-                    val.validate(&mut dxil).is_ok(),
-                    "barrier-fenced CS DXIL must validate"
-                );
-            }
+            let dxil = lower(&parts).expect("lower").dxil;
+            crate::emit::validator::validate_or_ci_fail(&dxil, "barrier-fenced CS DXIL");
             (fixed.barrier_uav_fence, dxil)
         };
 

@@ -516,12 +516,7 @@ mod gpu {
                 raw: &[],
             };
             let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                let mut copy = shader.dxil.clone();
-                v.validate(&mut copy).expect("DXIL validation failed");
-            }
+            validator::validate_or_ci_fail(&shader.dxil, "build_cs_with_table_entry(emitted)");
             return shader;
         }
         let l = lower::lower(&lower::Parts {
@@ -554,12 +549,7 @@ mod gpu {
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
         };
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
+        validator::validate_or_ci_fail(&shader.dxil, "build_cs_with_table_entry");
         shader
     }
 
@@ -2283,12 +2273,7 @@ mod gpu {
         lower::TEST_HOST_WAVE.set(was);
         let shader = shader.expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
+        validator::validate_or_ci_fail(&shader.dxil, "mesh emit");
         super::super::shader::MESH_FOLDS.get() > folds_before
     }
 
@@ -2541,12 +2526,7 @@ mod gpu {
             0,
             "a mesh program is not widened"
         );
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
+        validator::validate_or_ci_fail(&shader.dxil, "mesh per_lane_skip");
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         (shader, handles)
     }
@@ -2953,12 +2933,7 @@ mod gpu {
             raw: &[],
         };
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
+        validator::validate_or_ci_fail(&shader.dxil, "build_two_view_cs");
         shader
     }
 
@@ -3234,6 +3209,7 @@ mod gpu {
         let mut wrong = Vec::new();
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
+        let mut any_device = false;
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             let host = match checked_device(warp) {
@@ -3244,6 +3220,7 @@ mod gpu {
                     continue;
                 }
             };
+            any_device = true;
             // (what the debug layer said of making the device, such as CheckFeatureSupport being
             // superseded under the Agility SDK, is not this program's)
             clear_debug_messages(&host);
@@ -3293,6 +3270,12 @@ mod gpu {
             assert!(
                 ran.contains(&"hardware"),
                 "LARP_TEST_GBV: the hardware backend did not run ({})",
+                skipped.join("; ")
+            );
+        } else {
+            assert!(
+                any_device || std::env::var_os("CI").is_none(),
+                "no SM 6.6 device available in CI ({})",
                 skipped.join("; ")
             );
         }
@@ -3944,13 +3927,7 @@ mod gpu {
 
         // 1. Uniform user-data counts (s8, s9): M1 activates -> deferred dynamic SetMeshOutputCounts!
         let (dyn_mesh, dyn_ops) = lower_mesh(8, 9);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = dyn_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("M1 dynamic deferred mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&dyn_mesh.dxil, "M1 dynamic deferred mesh shader");
         let cbuf_pos = dyn_ops
             .iter()
             .position(|o| o == "cbufferLoadLegacy.i32")
@@ -3983,13 +3960,7 @@ mod gpu {
 
         // 2. Non-uniform count (`s3` MergedWaveInfo): M1 MUST reject and fall back to static prologue!
         let (fb_mesh, fb_ops) = lower_mesh(3, 9);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = fb_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("M1 fallback mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&fb_mesh.dxil, "M1 fallback mesh shader");
         let fb_counts = fb_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
@@ -4207,13 +4178,7 @@ mod gpu {
         // 1. Standard GTA 6 mesh shader: pure group-uniform counts via MeshGroup (v5) +
         //    user data + v_cndmask_b32/v_readfirstlane_b32 `oob` (1,1)->(0,0) + Phase B!
         let (std_mesh, std_ops) = lower_gta6_mesh(false);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = std_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("GTA 6 M1 standard mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&std_mesh.dxil, "GTA 6 M1 standard mesh shader");
         let std_cbuf = std_ops
             .iter()
             .position(|o| o == "cbufferLoadLegacy.i32")
@@ -4247,13 +4212,7 @@ mod gpu {
         // 2. Multi-instance GTA 6 mesh shader: non-uniform `flat`-derived count cone
         //    with `tid == 0` guard -> M1 activates via Thread-0 LDS Broadcast + Phase A!
         let (inst_mesh, inst_ops) = lower_gta6_mesh(true);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = inst_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("GTA 6 M1 LDS-broadcast mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&inst_mesh.dxil, "GTA 6 M1 LDS-broadcast mesh shader");
         let inst_barrier = inst_ops
             .iter()
             .position(|o| o == "barrier")
@@ -4397,13 +4356,7 @@ mod gpu {
         // 1. Pure mesh shader: `add(prims_minus_1, 1)` hoists ABOVE `v_cos_f32` (`unary.f32`)
         //    AND emits `if (out_v == 0) ret void` early return (`dxil_ret_count >= 2`).
         let (pure_mesh, pure_ops) = lower_hoisted_mesh(false);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = pure_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("P4-1 hoisted pure mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&pure_mesh.dxil, "P4-1 hoisted pure mesh shader");
         let counts_pos = pure_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
@@ -4425,13 +4378,7 @@ mod gpu {
         // 2. Mesh shader with `Fields::Flat` `global_store_dword`:
         //    still hoists `setMeshOutputCounts`, but MUST disable early return (`rets == 1`)!
         let (store_mesh, store_ops) = lower_hoisted_mesh(true);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = store_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("P4-1 global_store mesh shader must pass DXIL validator");
-        }
+        validator::validate_or_ci_fail(&store_mesh.dxil, "P4-1 global_store mesh shader");
         let store_counts = store_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
@@ -4669,13 +4616,7 @@ mod gpu {
             slot_views: pl.slot_views,
             direct_constants: pl.direct_constants,
         };
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = partial_shader.dxil.clone();
-            v.validate(&mut copy)
-                .expect("partial_shader DXIL validation failed");
-        }
+        validator::validate_or_ci_fail(&partial_shader.dxil, "partial_shader");
 
         // 3. Execute BOTH shaders bit-exact on hardware GPU and WARP.
         let cases = [
@@ -4694,11 +4635,13 @@ mod gpu {
             [48u32, 0, 0, 0], // 0 of 48 lanes active (partial wave!) -> branch taken -> 0
         ];
         let partial_expected = [7u32, 7, 0];
+        let mut any_device = false;
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let host = match device(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
+            any_device = true;
             // These shaders are compiled for wave32 hosts (`WaveSize(32)`); skip adapters
             // (such as WARP, whose wave size is 4..16) that cannot run WaveSize(32) PSOs.
             let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -4728,6 +4671,10 @@ mod gpu {
                 "{label}: P4-4 partial-wave wave_wide(any=false) mismatch"
             );
         }
+        assert!(
+            any_device || std::env::var_os("CI").is_none(),
+            "no SM 6.6 device available in CI for P4-4 wave_wide test"
+        );
     }
 
     #[test]

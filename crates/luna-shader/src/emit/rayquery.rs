@@ -993,33 +993,19 @@ mod tests {
 
     #[test]
     fn ray_valid_emits_select_clamp_and_validates() {
-        let (mut shader, ops) = build_ray_valid_shader(true);
+        let (shader, ops) = build_ray_valid_shader(true);
         assert!(
             !ops.iter().any(|op| op == "binary.f32"),
             "must use ogt+select instead of FMax"
         );
-        #[cfg(windows)]
-        {
-            let explicit = validator::Validator::default_path();
-            if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
-                let mut val = validator::Validator::load(explicit.as_deref())
-                    .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
-                val.validate(&mut shader.dxil)
-                    .expect("dxil.dll should accept ray_valid shader");
-            }
-        }
-        #[cfg(not(windows))]
-        if let Ok(mut val) = validator::Validator::load(None) {
-            val.validate(&mut shader.dxil)
-                .expect("dxil.dll should accept ray_valid shader");
-        }
+        validator::validate_or_ci_fail(&shader.dxil, "ray_valid shader");
     }
 
     #[test]
     fn trace_ray_inline_receives_clamped_tmin_only_when_clamped() {
         for clamp_tmin in [true, false] {
             RECORDED_TRACE_TMIN.with(|slot| *slot.borrow_mut() = None);
-            let ((tmin, clamped_tmin, mut container), ops) = recording(|| {
+            let ((tmin, clamped_tmin, container), ops) = recording(|| {
                 let mut s = Shader::new(false);
                 s.threads = Some([1, 1, 1]);
                 s.user_data = 8;
@@ -1099,16 +1085,7 @@ mod tests {
                 "must not emit FMax"
             );
             assert!(!container.is_empty());
-            #[cfg(windows)]
-            {
-                let explicit = validator::Validator::default_path();
-                if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
-                    let mut val = validator::Validator::load(explicit.as_deref())
-                        .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
-                    val.validate(&mut container)
-                        .expect("dxil.dll should validate TraceRayInline shader");
-                }
-            }
+            validator::validate_or_ci_fail(&container, "TraceRayInline shader");
         }
     }
 
@@ -1493,6 +1470,10 @@ mod tests {
             ran += 1;
         }
         if ran == 0 {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no SM 6.6 device ran ray_valid GPU test in CI"
+            );
             eprintln!("no SM 6.6 device; skipped");
         }
     }

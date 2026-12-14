@@ -219,3 +219,25 @@ impl Drop for Validator {
         unsafe { release(self.object) };
     }
 }
+
+/// Validates a DXIL container with `dxil.dll` when available.
+///
+/// On Windows, fails loudly under `CI` when `dxil.dll` cannot be loaded so CI
+/// never silently skips validation; locally logs a skip instead.
+#[cfg(test)]
+pub(crate) fn validate_or_ci_fail(container: &[u8], what: &str) {
+    match Validator::load(Validator::default_path().as_deref()) {
+        Ok(mut v) => {
+            let mut copy = container.to_vec();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e}"));
+        }
+        Err(e) => {
+            assert!(
+                !cfg!(windows) || std::env::var_os("CI").is_none(),
+                "{what}: dxil.dll validator unavailable in CI: {e}"
+            );
+            eprintln!("{what}: dxil.dll unavailable ({e}); skipped");
+        }
+    }
+}

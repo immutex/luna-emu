@@ -3177,7 +3177,10 @@ mod fold_tests {
                 );
             }
         }
-        assert!(!inst_key_eq(&m.insts, &m.types, xf, yf), "swapped float add");
+        assert!(
+            !inst_key_eq(&m.insts, &m.types, xf, yf),
+            "swapped float add"
+        );
         let hashes: Vec<u64> = ids
             .iter()
             .map(|&id| inst_key_hash(&m.insts, &m.types, id).expect("bin keyable"))
@@ -4256,13 +4259,8 @@ mod fold_tests {
         };
         s.m.optimise(ALL);
         assert_eq!(s.m.insts[acc_phi_id as usize].ty, sf32);
-        let mut dxil = s.finish();
-        #[cfg(windows)]
-        if let Some(path) = crate::emit::validator::Validator::default_path() {
-            let mut v = crate::emit::validator::Validator::load(Some(&path))
-                .expect("Windows SDK dxil.dll validator should load");
-            v.validate(&mut dxil).unwrap();
-        }
+        let dxil = s.finish();
+        crate::emit::validator::validate_or_ci_fail(&dxil, "retype_float_phis");
     }
 
     fn k_mask(m: &mut Module) -> V {
