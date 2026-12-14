@@ -223,10 +223,8 @@ pub struct Setting {
 /// The title's quality levels offered in the file and menu. Its enum table
 /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
 /// `QUALITY_EXTRA` so they are named when read from the title without being
-/// offered as selectable choices. Mirrored by the catalog's own `QUALITY`
-/// (`luna_game::settings`); the two must agree, and the catalog's tests
-/// check the naming through this one.
-const QUALITY_CHOICES: &[Choice] = &[
+/// offered as selectable choices.
+pub const QUALITY: &[Choice] = &[
     Choice {
         text: "low",
         value: 0.0,
@@ -259,7 +257,7 @@ impl Setting {
     /// Text of a value this setting's field can carry in the title's own
     /// settings block even though it is not offered in [`Self::choices`].
     pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
-        if self.choices == QUALITY_CHOICES {
+        if self.choices == QUALITY {
             QUALITY_EXTRA
                 .iter()
                 .find(|c| (c.value - value).abs() < 1e-4)

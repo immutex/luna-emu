@@ -130,12 +130,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
             ));
         }
     }
+    let flag_str = |b: bool| if b { "1" } else { "0" };
     let profile = mouse::profile();
     out.push(entry(CONTROLS_SECTION, "profile", profile.as_str()));
     out.push(entry(
         CONTROLS_SECTION,
         "enabled",
-        if mouse::live_enabled() { "1" } else { "0" },
+        flag_str(mouse::live_enabled()),
     ));
     out.push(entry(
         CONTROLS_SECTION,
@@ -145,12 +146,12 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(
         CONTROLS_SECTION,
         "invert_y",
-        if mouse::look_invert_y() { "1" } else { "0" },
+        flag_str(mouse::look_invert_y()),
     ));
     out.push(entry(
         CONTROLS_SECTION,
         "wheel_invert",
-        if mouse::wheel_invert() { "1" } else { "0" },
+        flag_str(mouse::wheel_invert()),
     ));
     out.push(entry(
         CONTROLS_SECTION,
@@ -160,11 +161,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(
         CONTROLS_SECTION,
         "keyboard_driving",
-        if mouse::keyboard_driving_wanted() {
-            "1"
-        } else {
-            "0"
-        },
+        flag_str(mouse::keyboard_driving_wanted()),
     ));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
@@ -397,18 +394,17 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(p) => plan.controls.profile = Some(p),
                     None => bad(&mut plan),
                 },
-                "enabled" => match flag(&l.value) {
-                    Some(v) => plan.controls.enabled = Some(v),
-                    None => bad(&mut plan),
-                },
-                "invert_y" => match flag(&l.value) {
-                    Some(v) => plan.controls.invert_y = Some(v),
-                    None => bad(&mut plan),
-                },
-                "wheel_invert" => match flag(&l.value) {
-                    Some(v) => plan.controls.wheel_invert = Some(v),
-                    None => bad(&mut plan),
-                },
+                "enabled" | "invert_y" | "wheel_invert" | "keyboard_driving" => {
+                    match flag(&l.value) {
+                        Some(v) => match l.key.as_str() {
+                            "enabled" => plan.controls.enabled = Some(v),
+                            "invert_y" => plan.controls.invert_y = Some(v),
+                            "wheel_invert" => plan.controls.wheel_invert = Some(v),
+                            _ => plan.controls.keyboard_driving = Some(v),
+                        },
+                        None => bad(&mut plan),
+                    }
+                }
                 "sensitivity" => match l
                     .value
                     .parse::<f32>()
@@ -416,10 +412,6 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     .filter(|v| (mouse::MIN_SENS..=mouse::MAX_SENS).contains(v))
                 {
                     Some(v) => plan.controls.sensitivity = Some(v),
-                    None => bad(&mut plan),
-                },
-                "keyboard_driving" => match flag(&l.value) {
-                    Some(v) => plan.controls.keyboard_driving = Some(v),
                     None => bad(&mut plan),
                 },
                 "vehicle_auto_center" => match AutoCenterMode::parse(&l.value) {
@@ -461,19 +453,6 @@ impl Outcome {
         }
         note
     }
-}
-
-/// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
-/// painting), and not live DualSense controls (`ds_trigger_strength`,
-/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
-fn start_needs_restart(key: &str) -> bool {
-    extra::start_needs_restart(key)
-}
-
-#[cfg(test)]
-fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    extra::start_needs_restart_with_haptics(key, haptics_live)
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -569,7 +548,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         if extra::current(s, i) != v {
             extra::set_inner(s, i, v, true);
-            restart |= start_needs_restart(key);
+            restart |= extra::start_needs_restart(key);
         }
         applied += 1;
     }
@@ -1251,7 +1230,10 @@ mod tests {
 
         let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
         let (settings_a, settings_b) = (read(&dir_a, "settings.ini"), read(&dir_b, "settings.ini"));
-        let (menu_a, menu_b) = (read(&dir_a, "menu_style.ini"), read(&dir_b, "menu_style.ini"));
+        let (menu_a, menu_b) = (
+            read(&dir_a, "menu_style.ini"),
+            read(&dir_b, "menu_style.ini"),
+        );
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(settings_b, settings_a, "settings.ini differs");
         assert_eq!(menu_b, menu_a, "menu_style.ini differs");
@@ -1307,15 +1289,15 @@ mod tests {
 
     #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
-        assert!(!start_needs_restart("display_mode"));
-        assert!(!start_needs_restart("ds_trigger_strength"));
-        assert!(!start_needs_restart("panel_shown"));
-        assert!(!start_needs_restart("panel_anything"));
-        assert!(!start_needs_restart("ds_lightbar"));
-        assert!(!start_needs_restart("haptics_gain"));
-        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
-        assert!(start_needs_restart_with_haptics("ds_haptics", false));
-        assert!(start_needs_restart("advisor"));
+        assert!(!extra::start_needs_restart("display_mode"));
+        assert!(!extra::start_needs_restart("ds_trigger_strength"));
+        assert!(!extra::start_needs_restart("panel_shown"));
+        assert!(!extra::start_needs_restart("panel_anything"));
+        assert!(!extra::start_needs_restart("ds_lightbar"));
+        assert!(!extra::start_needs_restart("haptics_gain"));
+        assert!(!extra::start_needs_restart_with_haptics("ds_haptics", true));
+        assert!(extra::start_needs_restart_with_haptics("ds_haptics", false));
+        assert!(extra::start_needs_restart("advisor"));
     }
 
     #[test]

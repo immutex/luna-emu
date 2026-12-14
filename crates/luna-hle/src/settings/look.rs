@@ -250,40 +250,24 @@ fn tabs(s: &State) -> Vec<Tab> {
                     title,
                     items: keys
                         .iter()
-                        .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
+                        .filter_map(|&k| match k {
+                            "*style" => Some(Item::Style),
+                            "*see" => Some(Item::See),
+                            "*text" => Some(Item::Text),
+                            "*heap" => Some(Item::Heap),
+                            "*restart" => Some(Item::Restart),
+                            "*export" => Some(Item::Export),
+                            "*import" => Some(Item::Import),
+                            "*keyboard_driving" => Some(Item::KeyboardDriving),
+                            "*console" => Some(Item::Console),
+                            _ if k.starts_with('+') => {
+                                super::extra::start(&k[1..]).map(Item::Start)
                             }
-                            if k == "*see" {
-                                return Some(Item::See);
+                            _ => {
+                                let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                                placed[o] = true;
+                                Some(Item::Opt(o))
                             }
-                            if k == "*text" {
-                                return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
-                            Some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -332,7 +316,6 @@ fn t(key: &str) -> &str {
     luna_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
@@ -475,67 +458,42 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
-        match list.get(at) {
-            Some(Item::Export) => {
-                if act & CONFIRM != 0 {
-                    s.menu.note = Some(super::share::export(s));
+        let reset = act & RESET != 0;
+        let step = |now: usize, count: usize| {
+            if back {
+                (now + count - 1) % count
+            } else {
+                (now + 1) % count
+            }
+        };
+        match list.get(at).copied() {
+            Some(Item::Export) if act & CONFIRM != 0 => {
+                s.menu.note = Some(super::share::export(s));
+            }
+            Some(Item::Import) if act & CONFIRM != 0 => {
+                s.menu.note = Some(super::share::start_import(s));
+            }
+            Some(Item::Restart) if act & CONFIRM != 0 => {
+                if !armed {
+                    s.menu.note = Some(t("look.restart.again").to_owned());
+                } else if !super::extra::restart() {
+                    s.menu.note = Some(t("look.restart.failed").to_owned());
                 }
             }
-            Some(Item::Import) => {
-                if act & CONFIRM != 0 {
-                    s.menu.note = Some(super::share::start_import(s));
-                }
-            }
-            Some(Item::Restart) => {
-                if act & CONFIRM != 0 {
-                    if !armed {
-                        s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
-                        s.menu.note = Some(t("look.restart.failed").to_owned());
-                    }
-                }
-            }
-            Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
-                }
-            }
-            Some(Item::Text) => {
-                let now = TEXTS
-                    .iter()
-                    .position(|t| t.0 == text_size(s).0)
-                    .unwrap_or(0);
-                let n = TEXTS.len();
-                let to = if act & RESET != 0 {
-                    0
-                } else if back {
-                    (now + n - 1) % n
-                } else {
-                    (now + 1) % n
+            Some(Item::Heap) if !reset => {
+                let now = super::extra::asked().or(super::extra::heap().flatten());
+                let to = match now {
+                    Some(1024) if !back => 2048,
+                    Some(2048) if back => 1024,
+                    Some(mb @ (1024 | 2048)) => mb,
+                    _ if back => 2048,
+                    _ => 1024,
                 };
-                menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
-            }
-            Some(Item::Heap) => {
-                if act & RESET == 0 {
-                    let now = super::extra::asked().or(super::extra::heap().flatten());
-                    let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
-                        _ => {
-                            if back {
-                                2048
-                            } else {
-                                1024
-                            }
-                        }
-                    };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
-                    }
+                if Some(to) != now && !super::extra::set_heap(to) {
+                    s.menu.note = Some(t("look.heap.refused").to_owned());
                 }
             }
-            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
+            Some(Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
                 if act & CONFIRM != 0 {
                     super::extra::toggle_performance_preset(s);
                 } else if act & RIGHT != 0 {
@@ -544,71 +502,43 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     super::extra::restore_performance_preset(s);
                 }
             }
-            Some(&Item::Start(i)) if super::extra::fixed(i) => {
+            Some(Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
-            }
-            Some(&Item::Start(i)) => {
-                let o = &super::extra::STARTS[i];
-                let n = o.values.len();
-                let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 {
-                    super::extra::default_of(o)
-                } else if back {
-                    (now + n - 1) % n
-                } else {
-                    (now + 1) % n
-                };
-                super::extra::set(s, i, to);
-            }
-            Some(Item::See) => {
-                let now = menu::SEES
-                    .iter()
-                    .position(|&v| v == menu::see(s))
-                    .unwrap_or(2);
-                let count = menu::SEES.len();
-                let to = if act & RESET != 0 {
-                    menu::SEE_DEFAULT
-                } else {
-                    menu::SEES[if back {
-                        (now + count - 1) % count
-                    } else {
-                        (now + 1) % count
-                    }]
-                };
-                menu::set_see(s, to);
             }
             Some(Item::Console) if menu::console_fixed() => {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
-            Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
+            Some(Item::Opt(o)) if s.opts[o].env.is_some() => {
+                if let Some(var) = s.opts[o].def.env {
+                    s.menu.note = Some(luna_core::i18n::format("menu.note.fixed_by_env", &[&var]));
                 }
             }
-            Some(Item::KeyboardDriving) => {
-                let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { 0 } else { 1 - now };
-                if to != now {
-                    menu::set_keyboard_driving(s, to != 0);
+            Some(Item::Start(i)) => {
+                let o = &super::extra::STARTS[i];
+                let to = if reset {
+                    super::extra::default_of(o)
+                } else {
+                    step(super::extra::current(s, i), o.values.len())
+                };
+                super::extra::set(s, i, to);
+            }
+            Some(Item::See) if reset => menu::set_see(s, menu::SEE_DEFAULT),
+            Some(
+                item @ (Item::Style
+                | Item::Text
+                | Item::See
+                | Item::Console
+                | Item::KeyboardDriving
+                | Item::Opt(_)),
+            ) => {
+                if let Some((count, now)) = values_of(s, &item) {
+                    let to = if reset { 0 } else { step(now, count) };
+                    if !matches!(item, Item::KeyboardDriving) || to != now {
+                        set_to(s, item, to);
+                    }
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => {
-                    s.menu.note = Some(luna_core::i18n::format("menu.note.fixed_by_env", &[&var]))
-                }
-                None if act & RESET != 0 => menu::change(s, o, None),
-                None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
-                    let next = if back {
-                        (now + count - 1) % count
-                    } else {
-                        (now + 1) % count
-                    };
-                    menu::change(s, o, menu::pick(next));
-                }
-            },
-            None => {}
+            _ => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -636,6 +566,18 @@ enum Line {
         dim: bool,
         pending: bool,
     },
+}
+
+fn action_row(label_key: &str, value_key: &str) -> Line {
+    let value = t(value_key).to_owned();
+    Line::Row {
+        label: t(label_key).to_owned(),
+        values: vec![value.clone()],
+        value,
+        control: Control::Choice,
+        dim: false,
+        pending: false,
+    }
 }
 
 /// What the picture shows, read from the state under its lock, so that the
@@ -765,30 +707,9 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
-                Item::Export => Line::Row {
-                    label: t("look.share.export.label").to_owned(),
-                    value: t("look.share.export.value").to_owned(),
-                    values: vec![t("look.share.export.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
-                Item::Import => Line::Row {
-                    label: t("look.share.import.label").to_owned(),
-                    value: t("look.share.import.value").to_owned(),
-                    values: vec![t("look.share.import.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
-                Item::Restart => Line::Row {
-                    label: t("look.restart.label").to_owned(),
-                    value: t("look.restart.value").to_owned(),
-                    values: vec![t("look.restart.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
+                Item::Export => action_row("look.share.export.label", "look.share.export.value"),
+                Item::Import => action_row("look.share.import.label", "look.share.import.value"),
+                Item::Restart => action_row("look.restart.label", "look.restart.value"),
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();

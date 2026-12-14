@@ -725,16 +725,21 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
-        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
-            mouse::AutoCenterMode::Off => 0,
-            mouse::AutoCenterMode::Auto => 1,
-            mouse::AutoCenterMode::On => 2,
-        },
+        ControlRow::VehicleAutoCenter => AUTO_CENTER_MODES
+            .iter()
+            .position(|&m| m == mouse::vehicle_auto_center_mode())
+            .unwrap_or(0),
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
 }
+
+const AUTO_CENTER_MODES: [mouse::AutoCenterMode; 3] = [
+    mouse::AutoCenterMode::Off,
+    mouse::AutoCenterMode::Auto,
+    mouse::AutoCenterMode::On,
+];
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
@@ -768,7 +773,16 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     }
 }
 
+fn saved(label: &str, value: impl std::fmt::Display, path: std::path::PathBuf) -> String {
+    format!(
+        "{label} -> {value} ({})",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    )
+}
+
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+    let on = idx != 0;
+    let on_off = if on { "on" } else { "off" };
     let res = match row {
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
@@ -777,9 +791,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             }
             mouse::set_profile(p).map(|path| {
                 format!(
-                    "Controls profile -> {} ({}){}",
-                    p.label(),
-                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    "{}{}",
+                    saved("Controls profile", p.label(), path),
                     if p == mouse::Profile::Custom {
                         ": bindings kept."
                     } else {
@@ -789,70 +802,31 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             })
         }
         ControlRow::Enabled => {
-            let on = idx != 0;
-            mouse::set_live_enabled(on).map(|p| {
-                format!(
-                    "Mouse & keyboard -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mouse::set_live_enabled(on).map(|p| saved("Mouse & keyboard", on_off, p))
         }
         ControlRow::Sensitivity => {
             let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
-            mouse::set_sensitivity(sens).map(|p| {
-                format!(
-                    "Mouse sensitivity -> {sens:.2} ({})",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mouse::set_sensitivity(sens)
+                .map(|p| saved("Mouse sensitivity", format_args!("{sens:.2}"), p))
         }
-        ControlRow::InvertY => {
-            let on = idx != 0;
-            mouse::set_invert_y(on).map(|p| {
-                format!(
-                    "Invert mouse Y -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
+        ControlRow::InvertY => mouse::set_invert_y(on).map(|p| saved("Invert mouse Y", on_off, p)),
         ControlRow::WheelInvert => {
-            let on = idx != 0;
-            mouse::set_wheel_invert(on).map(|p| {
-                format!(
-                    "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mouse::set_wheel_invert(on).map(|p| saved("Invert wheel scroll", on_off, p))
         }
         ControlRow::VehicleAutoCenter => {
-            let mode = match idx {
-                0 => mouse::AutoCenterMode::Off,
-                1 => mouse::AutoCenterMode::Auto,
-                _ => mouse::AutoCenterMode::On,
-            };
-            mouse::set_vehicle_auto_center_mode(mode).map(|p| {
-                format!(
-                    "Vehicle auto-center -> {} ({})",
-                    mode.as_str(),
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            let mode = AUTO_CENTER_MODES[idx.min(AUTO_CENTER_MODES.len() - 1)];
+            mouse::set_vehicle_auto_center_mode(mode)
+                .map(|p| saved("Vehicle auto-center", mode.as_str(), p))
         }
-        ControlRow::KeyboardDriving => {
-            let on = idx != 0;
-            mouse::set_keyboard_driving(on).map(|p| {
-                let value = luna_core::i18n::text(if on {
-                    "menu.choice.on"
-                } else {
-                    "menu.choice.off"
-                });
-                let file = p.file_name().unwrap_or_default().to_string_lossy();
-                luna_core::i18n::format("controls.saved.keyboard_driving", &[&value, &file])
-            })
-        }
+        ControlRow::KeyboardDriving => mouse::set_keyboard_driving(on).map(|p| {
+            let value = luna_core::i18n::text(if on {
+                "menu.choice.on"
+            } else {
+                "menu.choice.off"
+            });
+            let file = p.file_name().unwrap_or_default().to_string_lossy();
+            luna_core::i18n::format("controls.saved.keyboard_driving", &[&value, &file])
+        }),
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
@@ -959,7 +933,10 @@ pub(super) fn change_inner(s: &mut State, o: usize, to: Pick, defer: bool) {
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = if defer {
-        format!("to be written to {} when the batch is flushed", s.path.display())
+        format!(
+            "to be written to {} when the batch is flushed",
+            s.path.display()
+        )
     } else {
         match save(&s.path, &s.file.text()) {
             Ok(()) => format!("written to {}", s.path.display()),

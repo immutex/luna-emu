@@ -546,13 +546,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 pub(super) fn set_inner(s: &mut State, i: usize, to: usize, defer: bool) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    let label = name(o.values[to].1);
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         luna_gpu::overlay::perf::set_size(luna_gpu::overlay::perf::Size::of(to as u32));
-        println!(
-            "settings       menu: panel_shown -> {}",
-            name(o.values[to].1)
-        );
+        println!("settings       menu: panel_shown -> {label}");
         return;
     }
     match o.store {
@@ -578,68 +576,58 @@ pub(super) fn set_inner(s: &mut State, i: usize, to: usize, defer: bool) {
                 _ => Err(format!("{} is not a Controls option", o.key)),
             };
             match result {
-                Ok(_) => println!("settings       menu: {} -> {}", o.key, name(o.values[to].1)),
+                Ok(_) => println!("settings       menu: {} -> {label}", o.key),
                 Err(e) => println!("settings       menu: controls.ini not written ({e})"),
             }
             return;
         }
     }
-    if o.key.starts_with("panel_") {
-        // At once: the panels read it at their next painting.
-        luna_gpu::overlay::panels::set(o.key, value);
-        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
-        return;
-    }
-    if o.key == "display_mode" {
-        // Also at once, as Alt+Enter does.
-        let now = luna_gpu::set_borderless(value == "borderless");
-        println!(
-            "settings       menu: display_mode -> {}{}",
-            name(o.values[to].1),
-            if now { "" } else { " at the next start" }
-        );
-        return;
-    }
-    if o.key == "ds_trigger_strength" {
-        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!(
-            "settings       menu: ds_trigger_strength -> {}",
-            name(o.values[to].1)
-        );
-        return;
-    }
-    if o.key == "ds_lightbar" {
-        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!(
-            "settings       menu: ds_lightbar -> {}",
-            name(o.values[to].1)
-        );
-        return;
-    }
-    if o.key == "ds_haptics" {
-        let now = crate::modules::gameinput::set_dualsense_haptics(value);
-        println!(
-            "settings       menu: ds_haptics -> {}{}",
-            name(o.values[to].1),
-            if now { "" } else { " at the next start" }
-        );
-        return;
-    }
-    if o.key == "haptics_gain" {
-        if let Ok(db) = value.parse::<f32>() {
-            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+    let suffix = match o.key {
+        k if k.starts_with("panel_") => {
+            // At once: the panels read it at their next painting.
+            luna_gpu::overlay::panels::set(k, value);
+            ""
         }
-        println!(
-            "settings       menu: haptics_gain -> {}",
-            name(o.values[to].1)
-        );
-        return;
-    }
-    println!(
-        "settings       menu: {} at the next start -> {}",
-        o.key,
-        name(o.values[to].1)
-    );
+        "display_mode" => {
+            // Also at once, as Alt+Enter does.
+            if luna_gpu::set_borderless(value == "borderless") {
+                ""
+            } else {
+                " at the next start"
+            }
+        }
+        "ds_trigger_strength" => {
+            crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+            ""
+        }
+        "ds_lightbar" => {
+            crate::modules::gameinput::set_dualsense_lightbar(
+                (value != "dynamic").then_some(value),
+            );
+            ""
+        }
+        "ds_haptics" => {
+            if crate::modules::gameinput::set_dualsense_haptics(value) {
+                ""
+            } else {
+                " at the next start"
+            }
+        }
+        "haptics_gain" => {
+            if let Ok(db) = value.parse::<f32>() {
+                crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+            }
+            ""
+        }
+        _ => {
+            println!(
+                "settings       menu: {} at the next start -> {label}",
+                o.key
+            );
+            return;
+        }
+    };
+    println!("settings       menu: {} -> {label}{suffix}", o.key);
 }
 
 /// Alt+Enter switched the window (`luna_gpu::on_alt_enter`): the display

@@ -87,16 +87,8 @@ pub fn initialize(explicit: Option<&str>) {
 /// Switches the active language at runtime (for example from the F10 settings menu).
 /// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
 pub fn set_language(tag: Option<&str>) {
-    let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
-        }
-        _ => system_languages()
-            .into_iter()
-            .find_map(|t| find_index(&t))
-            .unwrap_or(ENGLISH),
-    };
-    SELECTED.store(idx, Ordering::Release);
+    let system = std::iter::once_with(system_languages).flatten();
+    SELECTED.store(select_index(tag, None, system), Ordering::Release);
 }
 
 #[cfg(windows)]

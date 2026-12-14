@@ -26,16 +26,24 @@ pub(crate) fn live_enabled() -> bool {
     mnk_enabled()
 }
 
+fn set_bool_option(
+    key: &str,
+    on: bool,
+    set_field: impl FnOnce(&mut super::ini::LiveStore, bool),
+) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        set_field(s, on);
+        let val = if on { "1" } else { "0" };
+        s.entries.insert(key.to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, key, &[], val);
+    })
+}
+
 pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
         return Err("fixed by LARP_CONTROLS=pad".to_owned());
     }
-    mutate_and_save(|s| {
-        s.enabled = on;
-        let val = if on { "1" } else { "0" };
-        s.entries.insert("enabled".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
-    })
+    set_bool_option("enabled", on, |s, v| s.enabled = v)
 }
 
 pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
@@ -57,12 +65,7 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
 }
 
 pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        s.invert_y = on;
-        let val = if on { "1" } else { "0" };
-        s.entries.insert("invert_y".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
-    })
+    set_bool_option("invert_y", on, |s, v| s.invert_y = v)
 }
 
 pub(crate) fn wheel_invert() -> bool {
@@ -71,12 +74,7 @@ pub(crate) fn wheel_invert() -> bool {
 }
 
 pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        s.wheel_invert = on;
-        let val = if on { "1" } else { "0" };
-        s.entries.insert("wheel_invert".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
-    })
+    set_bool_option("wheel_invert", on, |s, v| s.wheel_invert = v)
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -92,11 +90,5 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
 /// Saves whether W/S should drive the vehicle throttle and brake. The hook
 /// reads this preference at title startup, so the setting takes effect after a restart.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        s.keyboard_driving = on;
-        let val = if on { "1" } else { "0" };
-        s.entries
-            .insert("keyboard_driving".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
-    })
+    set_bool_option("keyboard_driving", on, |s, v| s.keyboard_driving = v)
 }

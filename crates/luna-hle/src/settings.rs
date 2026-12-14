@@ -333,19 +333,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     } else {
         luna_core::config::env_var(var)?
     };
+    let choice_value = |key: &str| {
+        s.choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(key))
+            .map(|c| c.value)
+    };
+    let trimmed = text.trim();
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
-        Target::UpscalerScale => {
-            let t = text.trim();
-            s.choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value)
-                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
-        }
-        Target::Field { .. } => text
-            .trim()
+        Target::UpscalerScale => choice_value(trimmed).or_else(|| {
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (0.33..=1.0).contains(v))
+        }),
+        Target::Field { .. } => trimmed
             .parse::<u32>()
             .ok()
             .filter(|r| (1..=1000).contains(r))
@@ -353,73 +357,49 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`luna_gpu::dlss::wanted`).
-        Target::Upscaler | Target::FrameGenerator => match text.trim() {
+        Target::Upscaler | Target::FrameGenerator => match trimmed {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
-            t => s
-                .choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value),
+            t => choice_value(t),
         },
         // A strength from 0 to 1, or off.
-        Target::Sharpening => match text.trim() {
+        Target::Sharpening => match trimmed {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::UltimateUnlock => s
-            .choices
-            .iter()
-            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
-            .map(|c| c.value),
-        Target::Exposure => match text.trim() {
+        Target::UltimateUnlock
+        | Target::HudPlacement
+        | Target::HudScale
+        | Target::Reflex
+        | Target::Fov(_) => choice_value(trimmed),
+        Target::Exposure => match trimmed {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
-        // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s
-            .choices
-            .iter()
-            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
-            .map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
-        Target::FrameGeneration => match text.trim() {
+        Target::FrameGeneration => match trimmed {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
             "5" => Some(4.0),
             "6" => Some(5.0),
-            t => s
-                .choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value),
+            t => choice_value(t),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(key))
-                .map(|c| c.value)
-        }
+        Target::OutputSize { .. } => choice_value(output_size_alias(&text)),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson => match trimmed {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
-            t => s
-                .choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value),
+            t => choice_value(t),
         },
         Target::NvapiCvv
         | Target::HdrOutput
@@ -433,13 +413,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
-            let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
                 Some(-1.0)
             } else {
-                luna_core::i18n::language_tag(trimmed)
-                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
-                    .map(|c| c.value)
+                luna_core::i18n::language_tag(trimmed).and_then(choice_value)
             }
         }
     };

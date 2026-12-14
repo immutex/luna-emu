@@ -37,12 +37,7 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), named when read
 /// from the title by [`Setting::title_only_choice`] without being offered
 /// as selectable choices.
-const QUALITY: &[Choice] = &[
-    c("low", 0.0),
-    c("medium", 1.0),
-    c("high", 2.0),
-    c("ultra", 3.0),
-];
+const QUALITY: &[Choice] = luna_core::title::QUALITY;
 
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20),

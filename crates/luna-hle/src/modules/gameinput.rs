@@ -50,19 +50,6 @@ pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()
 }
 
-/// Stops rumble and releases DualSense adaptive trigger resistance on all open
-/// PlayStation pads before process exit (#875).
-pub fn stop_playstation_rumble() -> bool {
-    #[cfg(windows)]
-    {
-        playstation::stop_rumble()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
@@ -246,19 +233,20 @@ struct PadState {
 }
 
 impl PadState {
+    fn axes(&self) -> [f32; 6] {
+        [
+            self.left_trigger,
+            self.right_trigger,
+            self.left_x,
+            self.left_y,
+            self.right_x,
+            self.right_y,
+        ]
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
-        self.buttons != 0
-            || [
-                self.left_trigger,
-                self.right_trigger,
-                self.left_x,
-                self.left_y,
-                self.right_x,
-                self.right_y,
-            ]
-            .iter()
-            .any(|v| v.abs() > 0.25)
+        self.buttons != 0 || self.axes().iter().any(|v| v.abs() > 0.25)
     }
 }
 
@@ -513,15 +501,18 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
-    let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    let [lt, rt, lx, ly, rx, ry] = std::array::from_fn(|i| {
+        let k = keys.axes()[i];
+        if k != 0.0 { k } else { pad.axes()[i] }
+    });
     PadState {
         buttons: pad.buttons | keys.buttons,
-        left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
-        left_x: or(pad.left_x, keys.left_x),
-        left_y: or(pad.left_y, keys.left_y),
-        right_x: or(pad.right_x, keys.right_x),
-        right_y: or(pad.right_y, keys.right_y),
+        left_trigger: lt,
+        right_trigger: rt,
+        left_x: lx,
+        left_y: ly,
+        right_x: rx,
+        right_y: ry,
     }
 }
 
