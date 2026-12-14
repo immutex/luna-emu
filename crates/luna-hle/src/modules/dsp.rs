@@ -135,16 +135,6 @@ pub struct Stream {
 /// Blocks submitted while the stream's block before was still running.
 static LATE: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_AUDIO_ASYNC` (default on), as the one switch in `audio` reads it.
-fn asynchronous() -> bool {
-    super::audio::asynchronous()
-}
-
-/// Threads of ours for it (2).
-fn threads() -> usize {
-    2
-}
-
 struct Job {
     stream: *const Stream,
     /// The input copied (on our threads), or else the title's own.
@@ -161,9 +151,8 @@ unsafe impl Send for Job {}
 
 fn workers() -> &'static [Sender<Job>] {
     static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
-    WORKERS.get_or_init(|| {
-        super::audio::spawn_workers(threads(), "larp-dsp", std::sync::Arc::new(run) as _)
-    })
+    WORKERS
+        .get_or_init(|| super::audio::spawn_workers(2, "larp-dsp", std::sync::Arc::new(run) as _))
 }
 
 /// One block of work.
@@ -287,7 +276,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         })),
         id: IDS.fetch_add(1, Ordering::Relaxed),
-        asynchronous: convolution.is_some() && asynchronous(),
+        asynchronous: convolution.is_some() && super::audio::asynchronous(),
         in_flight: AtomicU32::new(0),
         convolution: Mutex::new(convolution),
         spare: Mutex::new(Vec::new()),
@@ -362,26 +351,16 @@ pub extern "system" fn XDspSubmitCommand(
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
-    if s.asynchronous {
-        if s.in_flight.fetch_add(1, Ordering::AcqRel) != 0 {
-            let late = LATE.fetch_add(1, Ordering::Relaxed);
-            if late < 5 {
-                tracing::warn!(
-                    ticket = next,
-                    "audio DSP: a block submitted while the stream's one before still runs on our threads (the title sees it late)"
-                );
-            }
+    if s.asynchronous && s.in_flight.fetch_add(1, Ordering::AcqRel) != 0 {
+        let late = LATE.fetch_add(1, Ordering::Relaxed);
+        if late < 5 {
+            tracing::warn!(
+                ticket = next,
+                "audio DSP: a block submitted while the stream's one before still runs on our threads (the title sees it late)"
+            );
         }
-        let workers = workers();
-        if workers.is_empty() {
-            // No pool: run here, in this stream's order, as a send would.
-            run(job);
-        } else if let Err(back) = workers[s.id as usize % workers.len()].send(job) {
-            run(back.0);
-        }
-    } else {
-        run(job);
     }
+    super::audio::dispatch_worker(s.asynchronous, s.id as usize, workers, run, job);
     S_OK
 }
 
@@ -693,7 +672,14 @@ mod tests {
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
-            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 8, 2, &mut dsp),
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                8,
+                2,
+                &mut dsp
+            ),
             S_OK
         );
         let ir: Vec<f32> = (0..4 * FFT_SIZE)
@@ -711,7 +697,10 @@ mod tests {
 
         // The synchronous reference, on its own stream.
         let (mut ref_status, mut ref_stream) = (std::ptr::null(), std::ptr::null_mut());
-        assert_eq!(XDspActivate(dsp, &desc, &mut ref_status, &mut ref_stream), S_OK);
+        assert_eq!(
+            XDspActivate(dsp, &desc, &mut ref_status, &mut ref_stream),
+            S_OK
+        );
         let mut reference = Vec::new();
         for (b, input) in inputs.iter().enumerate() {
             let mut output = vec![0.0f32; BLOCK_SIZE];
@@ -757,16 +746,25 @@ mod tests {
             if completed == 3 {
                 break;
             }
-            assert!(since.elapsed().as_secs() < 10, "completed stalled at {completed}");
+            assert!(
+                since.elapsed().as_secs() < 10,
+                "completed stalled at {completed}"
+            );
             std::thread::yield_now();
         }
         fence(Ordering::Acquire);
         // SAFETY: the stream's live status block.
         let status = unsafe { &*status };
-        assert_eq!((status.submitted, status.completed, status.result), (3, 3, S_OK));
+        assert_eq!(
+            (status.submitted, status.completed, status.result),
+            (3, 3, S_OK)
+        );
         for b in 0..3 {
             assert!(
-                outputs[b].iter().map(|v| v.to_bits()).eq(reference[b].iter().map(|v| v.to_bits())),
+                outputs[b]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(reference[b].iter().map(|v| v.to_bits())),
                 "block {b} differs from the synchronous reference or ran out of order"
             );
         }

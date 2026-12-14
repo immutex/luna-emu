@@ -20,12 +20,6 @@ fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
     }
 }
 
-#[inline(always)]
-fn ring_next(head: usize, len: usize) -> usize {
-    debug_assert!(head < len);
-    if head + 1 == len { 0 } else { head + 1 }
-}
-
 /// Scalar initial complex multiply: `dst = x * h` over `HALF_BINS`.
 #[inline]
 fn cmul_init_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
@@ -197,7 +191,6 @@ impl Ops {
 
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
-    num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
@@ -253,7 +246,6 @@ impl ConvolutionState {
         ring.resize_with(num_partitions, || Spectrum::ZERO);
         Some(Self {
             ir_partitions,
-            num_partitions,
             ring,
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
@@ -277,7 +269,7 @@ impl ConvolutionState {
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
-        let n = self.num_partitions;
+        let n = self.ir_partitions.len();
         let head = self.ring_head;
         self.ops
             .init(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
@@ -286,7 +278,7 @@ impl ConvolutionState {
             let ir_part = &self.ir_partitions[k];
             self.ops.mac(&mut self.fft_buf, x_part, ir_part);
         }
-        self.ring_head = ring_next(head, n);
+        self.ring_head = if head + 1 == n { 0 } else { head + 1 };
 
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
@@ -354,7 +346,7 @@ mod tests {
 
         let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
         let mut conv = ConvolutionState::from_desc(&desc).expect("1 valid partition remains");
-        assert_eq!(conv.num_partitions, 1);
+        assert_eq!(conv.ir_partitions.len(), 1);
 
         let mut impulse = vec![0.0f32; BLOCK_SIZE];
         impulse[0] = 1.0;
@@ -688,7 +680,11 @@ mod tests {
                 }
             }
 
-            self.ring_head = ring_next(head, self.num_partitions);
+            self.ring_head = if head + 1 == self.num_partitions {
+                0
+            } else {
+                head + 1
+            };
 
             self.fft_re[HALF_BINS] = 0.0;
             self.fft_im[HALF_BINS] = 0.0;

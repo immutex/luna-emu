@@ -100,6 +100,28 @@ pub(crate) fn spawn_workers<T: Send + 'static>(
         .collect()
 }
 
+/// Sends `job` to the worker shard for `key` when `asynchronous` is true and a
+/// pool is available, falling back to running `run(job)` inline otherwise.
+pub(crate) fn dispatch_worker<T: 'static>(
+    asynchronous: bool,
+    key: usize,
+    workers: impl FnOnce() -> &'static [std::sync::mpsc::Sender<T>],
+    run: impl FnOnce(T),
+    job: T,
+) {
+    if asynchronous {
+        let workers = workers();
+        if workers.is_empty() {
+            // No pool: run here, in this stream's order, as a send would.
+            run(job);
+        } else if let Err(back) = workers[key % workers.len()].send(job) {
+            run(back.0);
+        }
+    } else {
+        run(job);
+    }
+}
+
 /// Waits until nothing is in flight, at most 5 s; false (warned)
 /// when the wait ran out, so the caller keeps its memory/stream.
 pub(crate) fn wait_in_flight(in_flight: &AtomicU32, what: &str) -> bool {
@@ -282,8 +304,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        HEAP.lock_or_poison()
-            .rollback(apu, layout.size() as u32);
+        HEAP.lock_or_poison().rollback(apu, layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
@@ -885,6 +906,15 @@ trait WordAccess {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    fn channels(&self) -> usize {
+        1 + self.field(1, 29, 1) as usize
+    }
+
+    fn rate(&self) -> u32 {
+        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+        RATES[self.field(1, 27, 2) as usize]
+    }
+
     fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32);
 }
 
@@ -935,17 +965,6 @@ impl WordAccess for ContextWords {
     }
 }
 
-impl ContextWords {
-    fn channels(&self) -> usize {
-        1 + self.field(1, 29, 1) as usize
-    }
-
-    fn rate(&self) -> u32 {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        RATES[self.field(1, 27, 2) as usize]
-    }
-}
-
 /// Decode from a private snapshot without holding `ring`. Changes to
 /// cursor/error/input state are applied immediately, but only their bit
 /// fields are merged into the live words under the short ring lock.
@@ -978,14 +997,6 @@ impl<'a> DecoderContext<'a> {
     fn new(live: Context, ring: &'a Mutex<Taken>) -> Self {
         let words = live.snapshot(&lock(ring));
         Self { live, words, ring }
-    }
-
-    fn channels(&self) -> usize {
-        self.words.channels()
-    }
-
-    fn rate(&self) -> u32 {
-        self.words.rate()
     }
 }
 
@@ -1217,10 +1228,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let n1 = take - n0;
     let dst = pcm_bytes.as_chunks_mut::<2>().0;
     let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..take]
-        .iter_mut()
-        .zip(s0[..n0].iter().chain(&s1[..n1]))
-    {
+    for (dst_pair, &sample) in dst[..take].iter_mut().zip(s0[..n0].iter().chain(&s1[..n1])) {
         peak = peak.max(sample.saturating_abs());
         *dst_pair = sample.to_le_bytes();
     }

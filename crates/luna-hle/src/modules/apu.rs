@@ -202,21 +202,9 @@ struct Job {
 // memory, which lives until every queued command has run (disconnect waits).
 unsafe impl Send for Job {}
 
-/// `LARP_AUDIO_ASYNC` (default on), as the one switch in `audio` reads it.
-fn asynchronous() -> bool {
-    super::audio::asynchronous()
-}
-
-/// Threads of ours for it (4).
-fn threads() -> usize {
-    4
-}
-
 fn workers() -> &'static [Sender<Job>] {
     static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
-    WORKERS.get_or_init(|| {
-        super::audio::spawn_workers(threads(), "larp-apu", Arc::new(run) as _)
-    })
+    WORKERS.get_or_init(|| super::audio::spawn_workers(4, "larp-apu", Arc::new(run) as _))
 }
 
 thread_local! {
@@ -367,7 +355,7 @@ pub extern "system" fn XApuConnect(
         memory,
         layout,
         per_stream: input.commands_per_stream,
-        asynchronous: asynchronous(),
+        asynchronous: super::audio::asynchronous(),
         shared: Arc::new(Shared {
             event: event as usize,
             options: input.options,
@@ -486,17 +474,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
     drop(state);
-    if connection.asynchronous {
-        let workers = workers();
-        if workers.is_empty() {
-            // No pool: run here, in this stream's order, as a send would.
-            run(job);
-        } else if let Err(back) = workers[stream % workers.len()].send(job) {
-            run(back.0);
-        }
-    } else {
-        run(job);
-    }
+    super::audio::dispatch_worker(connection.asynchronous, stream, workers, run, job);
     S_OK
 }
 
@@ -660,11 +638,12 @@ impl Stream {
         // (checked against `room` above); the helpers store unaligned.
         // SAFETY: `give` was bounded by `room` above, for both layouts.
         unsafe {
-            if deinterleaved {
-                write_pcm_deinterleaved(output, converter.output.drain(..give * 2), chunk);
-            } else {
-                write_pcm_interleaved(output, converter.output.drain(..give * channels));
-            }
+            write_pcm(
+                output,
+                deinterleaved,
+                chunk,
+                converter.output.drain(..give * channels),
+            );
         }
         let left = converter.output.len() / channels;
         result.frames = give as u32;
@@ -732,13 +711,17 @@ struct Converter {
     dropped: u64,
 }
 
+fn sanitize_pitch(pitch: f32, fallback: f32) -> f32 {
+    if pitch.is_finite() {
+        pitch.clamp(*PITCHES.start(), *PITCHES.end())
+    } else {
+        fallback
+    }
+}
+
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
-        let start_pitch = if start_pitch.is_finite() {
-            start_pitch.clamp(*PITCHES.start(), *PITCHES.end())
-        } else {
-            1.0
-        };
+        let start_pitch = sanitize_pitch(start_pitch, 1.0);
         Converter {
             channels,
             start_pitch,
@@ -796,11 +779,7 @@ impl Converter {
         let channels = self.channels;
         let active = &self.input[self.input_head..];
         let frames = active.len() / channels;
-        let target = if target.is_finite() {
-            target.clamp(*PITCHES.start(), *PITCHES.end())
-        } else {
-            self.pitch
-        };
+        let target = sanitize_pitch(target, self.pitch);
         let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
         while (self.pos as usize) + 1 < frames && self.output.len() / channels < max_held {
             let i = self.pos as usize;
@@ -1011,15 +990,37 @@ fn process(
         // SAFETY: `bytes <= output_length` was checked above, and a
         // deinterleaved layout is the same total of bytes in planes.
         unsafe {
-            if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-                write_pcm_deinterleaved(output, kept.iter().copied(), frames);
-            } else {
-                write_pcm_interleaved(output, kept.iter().copied());
-            }
+            write_pcm(
+                output,
+                options & DEINTERLEAVED_OUTPUT != 0 && channels == 2,
+                frames,
+                kept.iter().copied(),
+            );
         }
     }
     result.frames = frames as u32;
     result.output_length = bytes as u32;
+}
+
+/// Writes PCM samples to `output` in either deinterleaved stereo (`chunk`
+/// frames between L and R planes) or interleaved layout.
+///
+/// # Safety
+/// Caller must ensure `output` has room for all samples in the chosen layout.
+unsafe fn write_pcm(
+    output: *mut u8,
+    deinterleaved: bool,
+    chunk: usize,
+    samples: impl Iterator<Item = f32>,
+) {
+    // SAFETY: forwarded from caller's buffer-size invariant.
+    unsafe {
+        if deinterleaved {
+            write_pcm_deinterleaved(output, samples, chunk);
+        } else {
+            write_pcm_interleaved(output, samples);
+        }
+    }
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
@@ -1208,7 +1209,11 @@ mod tests {
             (steps, c.pitch.to_bits(), c.pos.to_bits())
         };
         let positive = replay(0.01);
-        assert_eq!(positive, replay(-0.01), "a negative ramp is its absolute value");
+        assert_eq!(
+            positive,
+            replay(-0.01),
+            "a negative ramp is its absolute value"
+        );
         // And the replayed end pitch is target-clamped exactly.
         assert_eq!(positive.1, 1.5f32.to_bits());
 
@@ -1319,11 +1324,14 @@ mod tests {
         let _ = run(handle, (&raw const command).cast());
         let second = run(handle, (&raw const command).cast());
         assert_eq!((second.error, second.frames), (S_OK, 256));
-        assert_eq!({ second.output_length }, 256 * 4, "mono is never deinterleaved");
+        assert_eq!(
+            { second.output_length },
+            256 * 4,
+            "mono is never deinterleaved"
+        );
         // SAFETY: the output just written.
-        let pcm = unsafe {
-            std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 256)
-        };
+        let pcm =
+            unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 256) };
         for (i, &sample) in pcm.iter().enumerate() {
             assert_eq!(sample, (i % 200) as f32, "mono frame {i}");
         }
@@ -1363,7 +1371,11 @@ mod tests {
         // SAFETY: the misaligned output just written.
         let bytes = unsafe { std::slice::from_raw_parts(output, 256 * 4) };
         for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(f32::from_le_bytes(*chunk), (i % 200) as f32 * 0.5, "frame {i}");
+            assert_eq!(
+                f32::from_le_bytes(*chunk),
+                (i % 200) as f32 * 0.5,
+                "frame {i}"
+            );
         }
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
