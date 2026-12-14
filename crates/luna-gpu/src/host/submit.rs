@@ -1526,7 +1526,8 @@ impl Host {
         // Fast path: when no run in the batch discarded a texture, skip all
         // discard/access collection (zero locks, zero allocations).
         let any_discarded = runs.iter().any(|l| l.discarded());
-        let mut seen_discard = false;
+        let mut discarded_keys: FastSet<usize> = Default::default();
+        let mut seen_discard_pool = false;
         let mut run_scopes: Vec<RunScope> = Vec::with_capacity(runs.len());
         let mut behind_at: Option<usize> = None;
         let mut behind_textures: Vec<usize> = Vec::new();
@@ -1613,14 +1614,11 @@ impl Host {
                 // leave are the textures' from here.
                 if any_discarded {
                     discard_any = list.layouts_submitted_with_scope(
-                        seen_discard,
+                        &discarded_keys,
                         &mut discards,
                         &mut discard_pools,
                         &mut accesses,
                     );
-                    if discard_any || !discards.is_empty() {
-                        seen_discard = true;
-                    }
                 } else {
                     list.layouts_submitted();
                 }
@@ -1630,11 +1628,19 @@ impl Host {
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
             }
-            let entered_pools = if pushed_list && seen_discard {
+            let entered_pools = if pushed_list && seen_discard_pool {
                 list.entered_pooled_spans()
             } else {
                 Vec::new()
             };
+            if pushed_list {
+                for &(k, _) in &discards {
+                    discarded_keys.insert(k);
+                }
+                if !discard_pools.is_empty() {
+                    seen_discard_pool = true;
+                }
+            }
             run_scopes.push(RunScope {
                 start: run_start,
                 end: lists.len(),

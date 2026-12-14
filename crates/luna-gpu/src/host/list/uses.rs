@@ -280,21 +280,32 @@ impl HostList {
     /// submission splitting (`host::submit::group_ends`) under the same
     /// `entries` lock hold. Only called when at least one run in the batch
     /// discarded a texture (zero overhead on normal batches).
+    ///
+    /// `discarded_keys` holds every texture key discarded by earlier runs in
+    /// the same submission: only accesses to keys in `discarded_keys` can ever
+    /// overlap `group_ends`'s `pending` map, avoiding O(N²) `accesses` scans
+    /// and full `named` traversals over textures never discarded in this batch.
     pub(in crate::host) fn layouts_submitted_with_scope(
         &self,
-        collect_accesses: bool,
+        discarded_keys: &FastSet<usize>,
         discards: &mut Vec<(usize, super::submit::SubSet)>,
         discard_pools: &mut Vec<std::sync::Arc<crate::resource::PoolSpan>>,
         accesses: &mut Vec<(usize, super::submit::SubSet)>,
     ) -> bool {
         let mut found_discard = false;
+        let check_accesses = !discarded_keys.is_empty();
         {
             let entries = self.entries.lock_or_poison();
             for (copy, sub, layout) in entries.iter() {
                 copy.stated(*sub, *layout);
+                let is_discard = *layout == crate::barriers::LAYOUT_UNDEFINED;
                 let key = std::sync::Arc::as_ptr(copy) as usize;
+                let is_access = check_accesses && discarded_keys.contains(&key);
+                if !is_discard && !is_access {
+                    continue;
+                }
                 let set = super::submit::SubSet::from_range(copy.shape(), *sub);
-                if *layout == crate::barriers::LAYOUT_UNDEFINED {
+                if is_discard {
                     found_discard = true;
                     if let Some(span) = copy.pool_span()
                         && !discard_pools
@@ -305,16 +316,24 @@ impl HostList {
                     }
                     super::submit::push_scope_set(discards, key, set);
                 }
-                if collect_accesses {
+                if is_access {
                     super::submit::push_scope_set(accesses, key, set);
                 }
             }
         }
-        if collect_accesses {
+        if check_accesses {
             let named = self.named.lock_or_poison();
-            for (&key, entry) in named.iter() {
-                if entry.touched_whole {
-                    super::submit::push_scope_set(accesses, key, super::submit::SubSet::Whole);
+            if discarded_keys.len() <= named.len() {
+                for &key in discarded_keys {
+                    if named.get(&key).is_some_and(|entry| entry.touched_whole) {
+                        super::submit::push_scope_set(accesses, key, super::submit::SubSet::Whole);
+                    }
+                }
+            } else {
+                for (&key, entry) in named.iter() {
+                    if entry.touched_whole && discarded_keys.contains(&key) {
+                        super::submit::push_scope_set(accesses, key, super::submit::SubSet::Whole);
+                    }
                 }
             }
         }
