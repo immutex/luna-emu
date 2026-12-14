@@ -2347,6 +2347,81 @@ backed up as `luna.exe.prev-5b6d223c`). Next hardware run should verify
 drops in `discard` splits, timed `glock` acquisitions/wait, `execute`,
 `most` p99, `queue`, `preludes`, `land`, and `NotSent` gaps / card busy %.
 
+Thirteenth update (round 13: A/B analysis of `luna-profile-20261214-150832.log`
+vs `110409.log`, texture stability/blurriness & VRAM-reset fixes, and remaining
+queue-lock/recycle contention reduction — all `Cache: NONE`):
+(1) **A/B verification of round 12 (`150832` split at `20:02:30` DLSS Balanced
+-> Performance, heavy `>=4k draws`):**
+  - Balanced A/B (`n=768` vs old `n=838`): `discard` splits/frame **28.41 ->
+    6.85 (−75.9%)**, `most` p99 **4.78 -> 0.03 ms (−99.4%)**, `execute` med
+    **2.13 -> 1.57 ms (−26.3%)**, `lists of one submission` gap **0.89 ->
+    0.73 ms (−18.0%)**, `title_exec` med **7.84 -> 6.98 ms (−11.0%)**,
+    `glock_acqs`/frame **70.3 -> 43.9 (−37.6%)**, `preludes` med **0.76 ->
+    0.70 ms (−7.9%)**, Balanced FPS **25.5 -> 25.8 med / 29.6 -> 30.1 p90**
+    and frame p99 **50.80 -> 48.00 ms (−2.80 ms)**.
+  - DLSS Performance (`n=407`): **28.9 med / 31.9 p90 / 34.5 p99 fps** (GPU
+    gfx 27.47 ms = 36.4 fps GPU capacity vs 34.60 ms frame time, exposing
+    `NotSent` = 5.71 ms under elevated 2.4-core background PC load and
+    remaining ~40 `glock_acqs`/frame + `land` = 8.84 ms).
+(2) **Three root causes found in `150832.log`:**
+  - *Blurry/unstable textures (cause A — `DynamicGovernor`):* at `18:22:49`
+    (14 min in), soft over-target VRAM (`6,240 MB` vs `target = 6,200 MB`,
+    still `640 MB` below OS budget `6,880 MB`) cascaded `stage 0 -> 1 -> 2 ->
+    3 -> 4` (**`max_tex_dim = 256` px**) in 18 s and never recovered because
+    recovery demanded `used <= budget - 1024 MiB = 5,376 MB` (below steady
+    game baseline).
+  - *Blurry/unstable textures (cause B — `AutoDrop` Level 2):* at `19:38:51`
+    in a 95-draw menu (`used = 6,334 MB`), a 1-second WDDM budget dip
+    (`system` briefly `< 6,334 MB`, immediately back to `6,403 -> 6,896 MB`)
+    piggybacked on accumulated soft `over_streak >= 3` to jump `AutoDrop`
+    `1 -> 2` (quarter-resolution textures), which then stayed pinned for the
+    remaining 1h20m because recovery required `used <= 5,560 MB` and zero
+    stream refusals.
+  - *Upscaler mode-switch VRAM leak & 292–422 ms freezes:* cycling
+    `upscaler_mode` 6x (`20:02:30`–`20:03:42`) leaked `alias pool, shared`
+    **313 -> 631 -> 932 -> 982 -> 1,258 MB** (staying stuck at 631 MB = 2x)
+    and triggered 19 `regions` ERRORs (0 errors during 2h48m of normal play)
+    because `reclaim_for_frame_reset()` did not synchronously release DLSS FG,
+    hudless, freed `poolheap` layouts, or deferred `kept` descriptor-heap COM
+    refs.
+(3) **Five focused commits landed (all `Cache: NONE`):**
+  - `eebe4a4d` — cap `DynamicGovernor` soft over-target at Stage 1 (`2048px`),
+    local `--card-budget` overrun at Stage 2 (`1024px`), reserve Stages 3–4
+    (`512`/`256px`) for real OS DXGI overrun (`used > system`), widen hold/
+    cooldown timers, and fix recovery (`stages >= 2` recover at `used <=
+    target`; `1 -> 0` uses reachable `1/16` headroom `256..=512 MiB`); +6
+    `governor_tests`.
+  - `fd69178b` — synchronously release DLSS FG, hudless, freed `poolheap`
+    layouts, and retired/stale `kept` descriptor-heap COM refs during
+    `reclaim_for_frame_reset()` after GPU drain; +test
+    `frame_reset_reclaim_synchronously_drops_retired_release_entries`.
+  - `1e57fab5` — fuse `card_clock` fence signals into existing queue holds
+    (`send_groups`, `send_lists`, `run_own`, `finish_graphics_list`,
+    `flush_graphics_prefix`, `execute_prelude`) via monotonic `next_sent`
+    outside `clock.state` (keeping `graphics_queue_lock` a strict leaf lock)
+    and defer `sends_signal` to `send_groups`'s tail fence on `GRAPHICS` when
+    async compute is idle (`signalled[COMPUTE] == 0`); +test
+    `sends_signal_defers_only_on_graphics_when_compute_is_idle`.
+  - `3cf2887d` — require sustained OS budget overrun (`over_os_streak`) for
+    `AutoDrop` Level 2 (never jumping `1 -> 2` on a 1-tick WDDM dip) and
+    recover `2 -> 1` cleanly once `used <= target` (with `1/16` margin for
+    `1 -> 0`); +test
+    `auto_drop_ignores_single_wddm_dip_for_level_2_and_recovers_below_target`.
+  - `705a614d` — batch `HostList::release_into` scratch-chunk returns into one
+    `give_chunks` lock hold per landed submission in `list::recycle`; +test
+    `host_list_release_into_resets_scratch_cursor_without_leaving_chunks_behind`.
+(4) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 982 passed / 0
+failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,581,504 B, SHA256
+`E6E24F8460BB6AB5E3247AFC24BBF0F09537215E6A9DC0B8E9AF87BE140B09D7`, prior
+backed up as `luna.exe.prev-82130dc2`). Note on `HANDOFF.md` §5.1 (7 no-WHOLE
+tiled shadow programs): audited `pairs.rs` + `valuop.rs`/`valuhead.rs`
+(`console_lane`, `WAVE_READ_AT`, `v_permlanex16_b32`, `dpp`); no trivial
+lowering bug found — requires shader-corpus disassembly + hardware screenshot
+A/B (`Cache: FULL`) before enabling `Rule::LanePairs` on those 7 hashes.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
