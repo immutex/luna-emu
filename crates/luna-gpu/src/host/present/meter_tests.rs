@@ -159,18 +159,8 @@ fn alone(name: &str, body: impl FnOnce()) {
 fn start_alone(name: &str) {
     let path = module_path!();
     let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-        .env(ALONE, name)
-        .output()
-        .expect("the test binary started again");
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // One test run: a name that matches none passes with 0.
-    assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    crate::test_support::run_child_test(&format!("{path}::{name}"), &[], &[(ALONE, name)])
+        .unwrap_or_else(|said| panic!("{said}"));
 }
 
 /// A thread that bumps counters a Meter reads, as device tests of other
@@ -377,23 +367,12 @@ fn a_debug_second_leaves_the_host_uncreated() {
         );
         return;
     }
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([
-            "--exact",
-            "host::present::meter_tests::a_debug_second_leaves_the_host_uncreated",
-            "--test-threads=1",
-        ])
-        .env(UNCREATED_CHILD, "1")
-        .env("LARP_CARD_TIMES", "1")
-        .output()
-        .expect("the test binary started again");
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // One test run: a name that matches none passes with 0.
-    assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    crate::test_support::run_child_test(
+        "host::present::meter_tests::a_debug_second_leaves_the_host_uncreated",
+        &[],
+        &[(UNCREATED_CHILD, "1"), ("LARP_CARD_TIMES", "1")],
+    )
+    .unwrap_or_else(|said| panic!("{said}"));
 }
 
 /// The lines logged from the frame line on.

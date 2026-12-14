@@ -434,6 +434,10 @@ mod tests {
     #[test]
     fn avx2_cmul_and_cmac_match_scalar() {
         if !has_avx2_fma() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "AVX2/FMA must be available on x86_64 CI runners"
+            );
             return;
         }
         let mut rng = 0x1234_5678_9ABC_DEF0_u64;

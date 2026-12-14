@@ -169,30 +169,13 @@ mod switch_tests {
     /// Starts this test binary again for this test, with every switch set to
     /// `value`, and returns what it printed if it passed.
     fn child(value: &str, expect: &str) -> Result<(), String> {
-        let mut command =
-            std::process::Command::new(std::env::current_exe().expect("this test binary"));
-        command
-            .args([
-                "--exact",
-                "host::tests::switch_tests::set_switches_read_by_their_words",
-                "--test-threads=1",
-            ])
-            .env(EXPECT, expect);
-        for name in SWITCHES {
-            command.env(name, value);
-        }
-        let out = command.output().expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        if out.status.success() && said.contains("1 passed;") {
-            Ok(())
-        } else {
-            Err(said)
-        }
+        let mut envs: Vec<(&str, &str)> = vec![(EXPECT, expect)];
+        envs.extend(SWITCHES.iter().map(|&name| (name, value)));
+        crate::test_support::run_child_test(
+            "host::tests::switch_tests::set_switches_read_by_their_words",
+            &[],
+            &envs,
+        )
     }
 
     /// `=0`, `off`, `false`, `no` and an empty value leave the switches
@@ -235,27 +218,11 @@ mod timing_switch_tests {
     /// tried in a process of its own), and returns what it printed if it
     /// did not pass.
     fn child(value: &str, expect: &str) -> Result<(), String> {
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args([
-                "--exact",
-                "host::tests::timing_switch_tests::timing_reads_its_words",
-                "--test-threads=1",
-            ])
-            .env(EXPECT, expect)
-            .env("LARP_GPU_TIMING", value)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        if out.status.success() && said.contains("1 passed;") {
-            Ok(())
-        } else {
-            Err(said)
-        }
+        crate::test_support::run_child_test(
+            "host::tests::timing_switch_tests::timing_reads_its_words",
+            &[],
+            &[(EXPECT, expect), ("LARP_GPU_TIMING", value)],
+        )
     }
 
     /// `LARP_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
@@ -813,6 +780,10 @@ mod fault_address_tests {
     #[ignore = "requires a D3D12 device"]
     fn gpu_upload_uav_heap_supports_lead_and_aliased_grid_placement() {
         let Some(host) = super::host() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "D3D12 host unavailable in CI"
+            );
             return;
         };
         const LEAD: u64 = 2 << 16;
@@ -897,6 +868,10 @@ mod fault_address_tests {
     #[ignore = "requires a D3D12 device"]
     fn ownedslab_gpu_upload_placement_maps_and_is_gpu_visible() {
         let Some(host) = super::host() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "D3D12 host unavailable in CI"
+            );
             return;
         };
         if !host.gpu_upload_supported() {

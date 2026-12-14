@@ -38,6 +38,7 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [dev-dependencies]
+luna-core = { workspace = true, features = ["test-support"] }
 luna-shader = { workspace = true, features = ["host"] }
 
 [features]

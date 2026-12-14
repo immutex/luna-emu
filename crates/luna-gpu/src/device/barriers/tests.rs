@@ -215,6 +215,10 @@ fn warp_accepts_shader_resource_copy_bracket_round_trip() {
     let (device, _alloc, list7) = match setup {
         Ok(s) => s,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "WARP ID3D12Device10/List7 unavailable in CI: {e}"
+            );
             eprintln!("WARP ID3D12Device10/List7 unavailable ({e}): skipped");
             return;
         }
@@ -309,6 +313,10 @@ fn warp_executes_split_discard_scopes_cleanly() {
     let (device, queue, fence) = match setup {
         Ok(s) => s,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "WARP ID3D12Device10/queue unavailable in CI: {e}"
+            );
             eprintln!("WARP ID3D12Device10/queue unavailable ({e}): skipped");
             return;
         }
@@ -355,6 +363,10 @@ fn warp_executes_split_discard_scopes_cleanly() {
         make_tex(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
         make_tex(D3D12_BARRIER_LAYOUT_COPY_DEST),
     ) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP textures unavailable in CI"
+        );
         eprintln!("WARP textures unavailable: skipped");
         return;
     };
@@ -371,10 +383,18 @@ fn warp_executes_split_discard_scopes_cleanly() {
         }
     };
     let Ok((alloc1, list1)) = make_list(&device) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP lists unavailable in CI"
+        );
         eprintln!("WARP lists unavailable: skipped");
         return;
     };
     let Ok((alloc2, list2)) = make_list(&device) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "WARP lists unavailable in CI"
+        );
         eprintln!("WARP lists unavailable: skipped");
         return;
     };
@@ -645,6 +665,10 @@ fn warp_debug_layer_names_fused_discard_scope() {
         let mut debug: Option<ID3D12Debug> = None;
         let layer = D3D12GetDebugInterface(&mut debug);
         let Some(layer) = (layer.is_ok()).then_some(debug).flatten() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "D3D12 debug layer unavailable in CI"
+            );
             eprintln!("debug layer unavailable: skipped");
             return;
         };
@@ -679,6 +703,10 @@ fn warp_debug_layer_names_fused_discard_scope() {
     let (device, queue, _alloc1, list1, _alloc2, list2) = match setup {
         Ok(s) => s,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "WARP setup unavailable in CI: {e}"
+            );
             eprintln!("WARP setup unavailable ({e}): skipped");
             return;
         }
@@ -926,6 +954,10 @@ fn warp_accepts_scoped_enhanced_twin_barriers() {
     let (device, _alloc, list7) = match setup {
         Ok(s) => s,
         Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "WARP ID3D12Device10/List7 unavailable in CI: {e}"
+            );
             eprintln!("WARP ID3D12Device10/List7 unavailable ({e}): skipped");
             return;
         }

@@ -740,7 +740,7 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
 #[cfg(test)]
 mod tests {
     use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     #[test]
     fn accepts_flat_dll_names() {
@@ -803,25 +803,8 @@ mod tests {
         }
     }
 
-    /// A fresh directory under the system temp folder, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("luna-title-dll-{label}-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(label: &str) -> luna_core::test_support::TempDir {
+        luna_core::test_support::TempDir::new("luna-title-dll", label)
     }
 
     /// A file symlink at `link` to `target`, or `None` where this account
@@ -846,9 +829,9 @@ mod tests {
 
     #[test]
     fn title_dll_symlink_resolving_outside_the_folder_is_skipped() {
-        let base = TempDir::new("escape");
-        let title = base.0.join("title");
-        let outside = base.0.join("outside");
+        let base = temp_dir("escape");
+        let title = base.join("title");
+        let outside = base.join("outside");
         std::fs::create_dir_all(&title).expect("create title dir");
         std::fs::create_dir_all(&outside).expect("create outside dir");
         std::fs::write(title.join("own.dll"), b"MZ").expect("write own.dll");

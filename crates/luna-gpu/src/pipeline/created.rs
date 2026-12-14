@@ -1744,15 +1744,7 @@ mod tests {
 
     #[test]
     fn drawn_pipeline_keys_save_deduplicate_and_reload() {
-        let dir = std::env::temp_dir().join(format!(
-            "larp-drawn-keys-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = luna_core::test_support::TempDir::new("larp-drawn-keys-test", "save");
         let noted = Mutex::new(Some(Noted {
             drawn: HashSet::from(["aaa".to_owned(), "bbb".to_owned()]),
             fresh_drawn: vec!["aaa".to_owned(), "bbb".to_owned()],
@@ -1781,7 +1773,6 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2083,21 +2074,8 @@ mod tests {
 mod seed_tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        // As `TestDir` (#1783): the count keeps two folders made in one
-        // clock tick on other threads apart.
-        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "larp-seed-{tag}-{}-{}-{seq}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> luna_core::test_support::TempDir {
+        luna_core::test_support::TempDir::new("larp-seed", tag)
     }
 
     fn stored_short(container: &[u8]) -> u64 {
@@ -2216,7 +2194,6 @@ mod seed_tests {
             if name == "wrong-tags" || name == "empty" {
                 assert_eq!((seeded.whole, seeded.shaders_whole), (0, 0));
             }
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2264,7 +2241,6 @@ mod seed_tests {
             let disk = disk.unwrap();
             assert!(disk.seed.is_none(), "{grown}: checked once");
             assert_eq!(disk.keys.len(), after.len(), "{grown}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2360,7 +2336,6 @@ mod seed_tests {
                 [b.container_vec(), a.container_vec()],
                 "mode={mode}: A written again"
             );
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2383,7 +2358,6 @@ mod seed_tests {
         }
         // An unknown short hash finds nothing (and indexes harmlessly).
         assert!(load_shader_bytes_in(&path, 0xdead_beef).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2405,7 +2379,6 @@ mod seed_tests {
         // Resuming at the boundary finds no more whole records.
         assert_eq!(index_shaders_from(&path, whole, &mut at).unwrap(), whole);
         assert_eq!(at.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2418,14 +2391,12 @@ mod seed_tests {
         let disk = Mutex::new(None);
         assert!(seed_like_listed(&dir, &disk).is_err());
         assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
 
         let dir = temp_dir("unreadable-shaders");
         std::fs::create_dir_all(dir.join(SHADERS_FILE)).unwrap();
         assert!(container_bytes_in(&dir).is_err());
         assert!(seed_like_listed(&dir, &disk).is_err());
         assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
 
         // A key file that does not read: no seed, the save reads it all.
         let dir = temp_dir("unreadable-quads");
@@ -2433,7 +2404,6 @@ mod seed_tests {
         std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
         assert!(!seed_like_listed(&dir, &disk).unwrap());
         assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
 
         // Missing files are no error: nothing listed, nothing stored.
         let dir = temp_dir("missing");
@@ -2443,7 +2413,6 @@ mod seed_tests {
             visit_listed(&list_bytes_in(&dir).unwrap(), |_| panic!("no record")),
             0
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2472,6 +2441,5 @@ mod seed_tests {
         assert!(!seed_into(&empty, &dir, other()));
         drop(held);
         assert!(empty.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

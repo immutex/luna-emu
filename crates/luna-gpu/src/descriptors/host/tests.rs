@@ -842,23 +842,12 @@ fn the_host_takes_every_null_view_description() {
     // So this runs in a process of its own.
     const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args([
-                "--exact",
-                "descriptor::host::tests::the_host_takes_every_null_view_description",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        crate::test_support::run_child_test(
+            "descriptor::host::tests::the_host_takes_every_null_view_description",
+            &["--ignored"],
+            &[(CHILD, "1")],
+        )
+        .unwrap_or_else(|said| panic!("{said}"));
         return;
     }
     // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.

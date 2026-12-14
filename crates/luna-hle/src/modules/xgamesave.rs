@@ -1609,6 +1609,36 @@ mod crash_tests {
         println!("FINISHED");
     }
 
+    /// Spawns `crash_child` with piped stdout so the parent can kill it on
+    /// `"STOPPED"` (streaming-kill semantics cannot share `run_child_test`).
+    fn run_crash_step(root: &Path, op: &str, stop: usize) -> bool {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::xgamesave::crash_tests::crash_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("XGAMESAVE_TEST_CHILD", root)
+            .env("XGAMESAVE_TEST_OP", op)
+            .env("XGAMESAVE_TEST_STOP", stop.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut finished = false;
+        for line in out.lines() {
+            let line = line.unwrap();
+            if line.contains("STOPPED") {
+                break;
+            }
+            finished |= line.contains("FINISHED");
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        finished
+    }
+
     /// Kills a process in the middle of an update (and of a deletion) at
     /// every step: what is left is the whole old container or the whole
     /// new one.
@@ -1627,30 +1657,7 @@ mod crash_tests {
                     update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
                     S_OK
                 );
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "modules::xgamesave::crash_tests::crash_child",
-                        "--nocapture",
-                    ])
-                    .args(["--test-threads=1"])
-                    .env("XGAMESAVE_TEST_CHILD", &root)
-                    .env("XGAMESAVE_TEST_OP", op)
-                    .env("XGAMESAVE_TEST_STOP", stop.to_string())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let out = std::io::BufReader::new(child.stdout.take().unwrap());
-                let mut finished = false;
-                for line in out.lines() {
-                    let line = line.unwrap();
-                    if line.contains("STOPPED") {
-                        break;
-                    }
-                    finished |= line.contains("FINISHED");
-                }
-                let _ = child.kill();
-                child.wait().unwrap();
+                let finished = run_crash_step(&root, op, stop);
                 let left = state(&root);
                 let _ = std::fs::remove_dir_all(&root);
                 if left == old_state() {

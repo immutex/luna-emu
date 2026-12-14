@@ -21,6 +21,8 @@ serde_json.workspace = true
 [features]
 # Lets `LARP_LOG` enable debug and trace output.
 diagnostics = []
+# Exposes shared test helpers (`test_support::TempDir`) to workspace dev-dependencies.
+test-support = []
 
 [lints]
 workspace = true

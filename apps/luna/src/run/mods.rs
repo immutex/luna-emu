@@ -1051,6 +1051,10 @@ mod fg_choice_tests {
     #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
         if luna_core::config::env_var_os("MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "MFG_UNLOCKER_DLL must not be set in CI"
+            );
             return;
         }
         let cands = mfg_candidates();

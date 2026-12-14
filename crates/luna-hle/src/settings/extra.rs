@@ -955,6 +955,10 @@ mod tests {
                 .position(|o| o.key == "display_mode")
                 .expect("display_mode"),
         ) {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "LARP_DISPLAY_MODE must not be set in CI"
+            );
             return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
         }
         let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
@@ -998,6 +1002,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let i = start("sensitivity").expect("sensitivity start");
         if fixed(i) {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "LARP_MOUSE_SENS must not be set in CI"
+            );
             return; // LARP_MOUSE_SENS set where the tests run: the row is fixed
         }
         let to = STARTS[i]

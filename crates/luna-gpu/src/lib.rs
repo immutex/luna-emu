@@ -188,6 +188,8 @@ pub mod signature;
 #[cfg(feature = "diagnostics")]
 #[path = "diag/skinstat.rs"]
 mod skinstat;
+#[cfg(test)]
+mod test_support;
 pub mod textures;
 pub(crate) use textures::heap as texheap;
 pub use textures::{events as texevents, mips, streamed};

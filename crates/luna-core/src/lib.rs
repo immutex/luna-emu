@@ -15,6 +15,8 @@ pub mod pad;
 pub mod policy;
 pub mod retry;
 pub mod switch;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod title;
 
 pub use config::Config;

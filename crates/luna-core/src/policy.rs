@@ -302,32 +302,11 @@ mod tests {
     #[cfg(windows)]
     mod junction_tail {
         use super::*;
+        use crate::test_support::TempDir;
         use std::process::Command;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct TempDir(PathBuf);
-
-        impl TempDir {
-            fn new(label: &str) -> Self {
-                static NEXT: AtomicUsize = AtomicUsize::new(0);
-                let n = NEXT.fetch_add(1, Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!(
-                    "luna-policy-junction-{label}-{}-{n}",
-                    std::process::id()
-                ));
-                std::fs::create_dir_all(&dir).expect("create temp dir");
-                Self(dir)
-            }
-
-            fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+        fn temp_dir(label: &str) -> TempDir {
+            TempDir::new("luna-policy-junction", label)
         }
 
         fn marked_repo(base: &Path) -> PathBuf {
@@ -360,7 +339,7 @@ mod tests {
 
         #[test]
         fn dangling_junction_tail_into_marked_repo_is_rejected() {
-            let base = TempDir::new("dangling-in");
+            let base = temp_dir("dangling-in");
             let repo = marked_repo(base.path());
             let target = repo.join("newdir");
             std::fs::create_dir_all(&target).expect("create junction target");
@@ -394,7 +373,7 @@ mod tests {
 
         #[test]
         fn dangling_junction_tail_outside_repo_is_allowed() {
-            let base = TempDir::new("dangling-out");
+            let base = temp_dir("dangling-out");
             let cache = base.path().join("cache");
             std::fs::create_dir_all(&cache).expect("create cache dir");
             let target = base.path().join("outside-newdir");

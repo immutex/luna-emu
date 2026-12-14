@@ -559,6 +559,10 @@ fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain device creation on the default adapter.
     if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "D3D12 device unavailable in CI"
+        );
         eprintln!("no D3D12 device: skipped");
         return;
     }
