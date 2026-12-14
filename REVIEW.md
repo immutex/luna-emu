@@ -2290,6 +2290,63 @@ across all 2,297 windows while `StripCopies` remained med 25 / p90 52 /
 max 254 — inspect why `Built::stripped` is not hitting on replaced
 stages.
 
+Twelfth update (round 12: GPU-utilization & CPU submit/recycle bottleneck
+pass from `luna-profile-20261214-110409.log`, Cache: NONE):
+(1) **Forensic findings (heavy >=4k draws, n=838):** GPU graphics queue
+34.25 ms vs 39.15 ms total frame time (93% heavy / 91% gameplay busy).
+Between-lists idle gaps totaled 5.40 ms med (8.95 ms p90): `NotSent`
+3.43 ms (p90 6.53 ms), `SentNotBegun` 1.09 ms, `lists of one submission`
+0.89 ms, timestamp read-back overhead 0.67 ms (absent in non-profile
+play). All 52 CPU groups reported `SERIAL=0` (not core-bound), while the
+submitting thread + `larp-land` suffered severe lock/split churn: 28.41
+discard splits/frame (`ends-at-write` 0.00, `copyback-behind` 0.00) drove
+~65–70 `graphics_queue_lock` acquisitions/frame (`glock wait` 704 µs med /
+1,236 µs p90 / 2,716 µs p99 / 6.29 ms max; `execute` 2.13 ms med / 7.74 ms
+max), `LATE_MOST = 256` stalled heavy 213-list frames at 1.2 frames in
+flight (`most` p99 4.78 ms / max 8.53 ms while dynamic single slots peaked
+at 12.4% and staged at 8.0%), `detach()` took 426 spare-pool locks and 213
+`Vec` allocations/frame (`queue` 1.07 ms med / 1.99 ms p90 / 7.15 ms max),
+`recycle()` released dynamic slots one range at a time (`land` 8.44 ms med
+/ 10.80 ms p90, contending on `SHADER_HEAPS` + `HostHeap::next` with all
+52 recording threads), and `layouts_submitted_with_scope` did O(N²)
+`accesses` scans over ~100 textures × 213 lists/frame (`preludes` 0.76 ms).
+`StripHits == 0` traced to `stage_list_memo` catching repeated identical
+binds before `StrippedCache` plus replaced stages hitting the `viewed`/
+`reach` uncached branch or single-use transient tables (not a cache bug).
+(2) **Six focused commits landed (all `Cache: NONE`):**
+  - `50022595` — single-hold `Host::send_groups` combining `take_copy_wait`
+    + all split `ExecuteCommandLists` + tail `Signal` under one
+    `graphics_queue_lock` hold, skipping redundant `q.Signal` calls on
+    scope-only discard/copyback splits (`GroupEnd { at, signal }`); +test
+    `mixed_discard_and_ends_at_write_align_signal_groups_with_marks`.
+  - `bf32d880` — exact alias-pool 64 KiB heap-tile footprint (`PoolSpan`
+    with coalesced sorted tile runs) on `HostTexture` and `HostList`,
+    eliminating false discard splits between disjoint alias-pool textures;
+    +test `pooled_unsynced_reentry_splits_only_when_heap_tiles_overlap`.
+  - `ac8e488f` — raise `LATE_MOST` from 256 to 512 (comfortably inside
+    `IDLE_MOST = 1024`, ~2.4 heavy frames overlap, eliminating `most`
+    mid-frame stalls).
+  - `c278aa85` — batch `detach()` `IDLE`/`SPARE_STATES` pops into two lock
+    holds per submission and replace per-list `seen` `Vec<usize>` with
+    `order` slices; +2 tests in `detach_batch_tests`.
+  - `7698e1d8` — `give_back_many` (with `count_ones()` fast path when
+    `kept.is_empty()`) + `HostHeap::release_many` + `release_dynamic_many`
+    across `State::clear`, `Drop`, `tables_done`, and whole-batch
+    `recycle()` (preserving release-before-`held`-drop order); +test
+    `give_back_many_releases_multiple_ranges_with_and_without_kept`.
+  - `936d5a4a` — filter `layouts_submitted_with_scope` against
+    `discarded_keys` (iterating the smaller of `discarded_keys` vs `named`)
+    and gate `entered_pooled_spans()` on `seen_discard_pool`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 978 passed / 0
+failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,566,144 B, SHA256
+`82130DC2E458FAAD7428075B93429D24E17C9C98E3331EC364114B632FF2D2E6`, prior
+backed up as `luna.exe.prev-5b6d223c`). Next hardware run should verify
+drops in `discard` splits, timed `glock` acquisitions/wait, `execute`,
+`most` p99, `queue`, `preludes`, `land`, and `NotSent` gaps / card busy %.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
