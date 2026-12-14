@@ -27,8 +27,31 @@ static KEY_STATE: [AtomicU64; WORD_COUNT] = [
     AtomicU64::new(0),
 ];
 
+/// Rising-edge key presses not yet observed by the 8 ms poll's [`snapshot`].
+/// A fast key tap (press + release between polls) clears `KEY_STATE` on key-up
+/// while staying latched here for one snapshot so `Taps` never misses it.
+static LATCHED_KEYS: [AtomicU64; WORD_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while the dedicated raw-input thread owns keyboard `WM_INPUT`
+/// (`RIM_TYPEKEYBOARD`), decoupling key detection from the title's
+/// once-per-frame `PeekMessage` loop.
+static RAW_KEYBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+const RI_KEY_BREAK: u16 = 0x01;
+const RI_KEY_E0: u16 = 0x02;
+const RI_KEY_E1: u16 = 0x04;
+
+#[cfg(not(test))]
+pub(super) fn set_raw_keyboard_active(active: bool) {
+    RAW_KEYBOARD_ACTIVE.store(active, Ordering::Release);
+}
 
 fn key_bit(vk: u8) -> Option<(usize, u64)> {
     if !(FIRST_VK..=LAST_VK).contains(&vk) || (0x10..=0x12).contains(&vk) {
@@ -69,8 +92,9 @@ fn window_belongs_to_process(hwnd: HWND) -> bool {
 fn clear_locked() {
     ACTIVE.store(false, Ordering::Release);
 
-    for word in &KEY_STATE {
+    for (word, latched) in KEY_STATE.iter().zip(&LATCHED_KEYS) {
         word.store(0, Ordering::Relaxed);
+        latched.store(0, Ordering::Relaxed);
     }
 }
 
@@ -116,13 +140,54 @@ fn ensure_synced() {
     ACTIVE.store(true, Ordering::Release);
 }
 
+/// Pure step for [`snapshot`]: merges `latched` rising edges into `held`,
+/// reconciles any bit currently set in `held` (and not freshly latched) against
+/// `is_physically_down`, and returns `(reported, stale_to_clear)`.
+fn reconcile_snapshot(
+    mut held: [u64; WORD_COUNT],
+    latched: [u64; WORD_COUNT],
+    mut is_physically_down: impl FnMut(u8) -> bool,
+) -> ([u64; WORD_COUNT], [u64; WORD_COUNT]) {
+    let mut stale = [0u64; WORD_COUNT];
+    for index in 0..WORD_COUNT {
+        let mut check = held[index] & !latched[index];
+        while check != 0 {
+            let bit_pos = check.trailing_zeros();
+            let mask = 1u64 << bit_pos;
+            check &= !mask;
+            let vk = (index * 64 + bit_pos as usize) as u8;
+            if !is_physically_down(vk) {
+                held[index] &= !mask;
+                stale[index] |= mask;
+            }
+        }
+        held[index] |= latched[index];
+    }
+    (held, stale)
+}
+
 pub(super) fn snapshot() -> [u64; WORD_COUNT] {
     ensure_synced();
 
-    let mut words = [0u64; WORD_COUNT];
+    let mut held = [0u64; WORD_COUNT];
+    let mut latched = [0u64; WORD_COUNT];
 
-    for (index, state) in KEY_STATE.iter().enumerate() {
-        words[index] = state.load(Ordering::Relaxed);
+    for index in 0..WORD_COUNT {
+        held[index] = KEY_STATE[index].load(Ordering::Acquire);
+        latched[index] = LATCHED_KEYS[index].swap(0, Ordering::AcqRel);
+    }
+
+    // Reconcile only the handful of keys currently marked held (0-4 typical,
+    // never 247) so missed key-ups (e.g. dual-Shift or modal dialogs) never
+    // stick, while preserving unread fast taps latched since the last poll.
+    let (mut words, stale) = reconcile_snapshot(held, latched, |vk| {
+        // SAFETY: plain async key state query for a single VK.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    });
+    for (state, clear) in KEY_STATE.iter().zip(stale) {
+        if clear != 0 {
+            state.fetch_and(!clear, Ordering::Relaxed);
+        }
     }
 
     // Preserve current state for keys that Windows may consume itself.
@@ -137,7 +202,7 @@ pub(super) fn snapshot() -> [u64; WORD_COUNT] {
 fn normalize_vk(vk: u8, scan: u8, extended: bool, mapped: u8) -> Option<u8> {
     let normalized = match vk {
         0x10 => {
-            if (0xA0..=0xA5).contains(&mapped) {
+            if (0xA0..=0xA1).contains(&mapped) {
                 mapped
             } else {
                 match scan {
@@ -148,7 +213,7 @@ fn normalize_vk(vk: u8, scan: u8, extended: bool, mapped: u8) -> Option<u8> {
             }
         }
         0x11 => {
-            if (0xA0..=0xA5).contains(&mapped) {
+            if (0xA2..=0xA3).contains(&mapped) {
                 mapped
             } else if extended {
                 0xA3
@@ -157,7 +222,7 @@ fn normalize_vk(vk: u8, scan: u8, extended: bool, mapped: u8) -> Option<u8> {
             }
         }
         0x12 => {
-            if (0xA0..=0xA5).contains(&mapped) {
+            if (0xA4..=0xA5).contains(&mapped) {
                 mapped
             } else if extended {
                 0xA5
@@ -169,6 +234,74 @@ fn normalize_vk(vk: u8, scan: u8, extended: bool, mapped: u8) -> Option<u8> {
     };
 
     key_bit(normalized).map(|_| normalized)
+}
+
+/// Normalizes a Win32 `RAWKEYBOARD` packet (`vkey`, `make_code`, `flags`) into
+/// our `0x08..=0xFE` VK domain, resolving left/right modifiers and discarding
+/// fake/overrun packets (`0xFF`, `E0` fake shifts).
+fn normalize_raw_vk(vkey: u16, make_code: u16, flags: u16, mapped: u8) -> Option<u8> {
+    if vkey == 0xFF || vkey == 0 {
+        return None;
+    }
+    let e0 = (flags & RI_KEY_E0) != 0;
+    let e1 = (flags & RI_KEY_E1) != 0;
+    let vk = u8::try_from(vkey).ok()?;
+    // Windows emits synthetic E0-prefixed Shift packets around PrintScreen/NumLock.
+    if vk == 0x10 && e0 {
+        return None;
+    }
+    // Pause arrives as E1 + 0x1D (Ctrl make code) with VKey 0x13 (VK_PAUSE).
+    if e1 && vk == 0x11 {
+        return None;
+    }
+    let scan = (make_code & 0xFF) as u8;
+    normalize_vk(vk, scan, e0, mapped).or_else(|| {
+        // Never drop a Shift key whose scancode wasn't 0x2A/0x36 on exotic boards.
+        (vk == 0x10).then_some(0xA0)
+    })
+}
+
+fn record_key_edge(vk: u8, down: bool) {
+    let Some((index, mask)) = key_bit(vk) else {
+        return;
+    };
+    if down {
+        let prev = KEY_STATE[index].fetch_or(mask, Ordering::AcqRel);
+        if prev & mask == 0 {
+            LATCHED_KEYS[index].fetch_or(mask, Ordering::Release);
+        }
+    } else {
+        KEY_STATE[index].fetch_and(!mask, Ordering::Release);
+    }
+}
+
+/// Processes a `RAWKEYBOARD` packet from the dedicated raw-input thread in real
+/// time, independent of the title's once-per-frame `PeekMessage` loop.
+#[cfg(not(test))]
+pub(super) fn raw_keyboard_event(vkey: u16, make_code: u16, flags: u16) {
+    let mapped = if vkey == 0x10 {
+        // SAFETY: plain scan-code mapping query.
+        (unsafe { MapVirtualKeyW(u32::from(make_code & 0xFF), MAPVK_VSC_TO_VK_EX) }) as u8
+    } else {
+        0
+    };
+    let Some(vk) = normalize_raw_vk(vkey, make_code, flags, mapped) else {
+        return;
+    };
+    let down = (flags & RI_KEY_BREAK) == 0;
+    if down {
+        if !window_belongs_to_process(unsafe { wm::GetForegroundWindow() }) {
+            focus_lost_if_active();
+            return;
+        }
+        ensure_synced();
+        if ACTIVE.load(Ordering::Acquire) {
+            record_key_edge(vk, true);
+        }
+    } else {
+        // Always process releases so keys never stick across focus transitions.
+        record_key_edge(vk, false);
+    }
 }
 
 fn message_vk(wparam: usize, lparam: isize) -> Option<u8> {
@@ -190,33 +323,30 @@ fn message_vk(wparam: usize, lparam: isize) -> Option<u8> {
 }
 
 fn update_key(wparam: usize, lparam: isize, down: bool) {
+    // When the dedicated raw-input thread owns keyboard input, it already
+    // tracks keys in real time; avoid re-injecting stale queued WM_KEYDOWN
+    // messages from the title's once-per-frame PeekMessage pump.
+    if RAW_KEYBOARD_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let Some(vk) = message_vk(wparam, lparam) else {
         return;
     };
-
-    let Some((index, mask)) = key_bit(vk) else {
-        return;
-    };
-
+    if down && !ACTIVE.load(Ordering::Acquire) {
+        ensure_synced();
+    }
     let _guard = KEYBOARD_LOCK.lock_or_poison();
 
-    if !ACTIVE.load(Ordering::Acquire) {
+    if down && !ACTIVE.load(Ordering::Acquire) {
         return;
     }
 
-    // Ignore synthetic PostMessage key events that do not reflect
-    // the actual asynchronous keyboard state.
-    let physical_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-
-    if physical_down != down {
-        return;
-    }
-
-    if down {
-        KEY_STATE[index].fetch_or(mask, Ordering::Relaxed);
-    } else {
-        KEY_STATE[index].fetch_and(!mask, Ordering::Relaxed);
-    }
+    // Do NOT filter against live `GetAsyncKeyState` here: at 25-30 FPS, a fast
+    // tap is often physically released before the title pumps `WM_KEYDOWN`,
+    // and checking `GetAsyncKeyState` silently discarded those taps (and
+    // dropped rapid double-tap `WM_KEYUP`s). `record_key_edge` latches the
+    // rising edge for one poll, and `snapshot()` reconciles stuck holds.
+    record_key_edge(vk, down);
 }
 
 pub(super) fn handle_window_message(message: u32, wparam: usize, lparam: isize) {
@@ -315,5 +445,44 @@ mod tests {
         words.fill(0);
 
         assert_eq!(held_vks(words).count(), 0);
+    }
+
+    #[test]
+    fn reconcile_snapshot_preserves_latched_fast_tap_and_clears_stuck_hold() {
+        let mut held = [0u64; WORD_COUNT];
+        let mut latched = [0u64; WORD_COUNT];
+        // 'E' (0x45) was tapped and already released before snapshot -> only in latched.
+        set_word(&mut latched, b'E', true);
+        // 'W' (0x57) is physically still held.
+        set_word(&mut held, b'W', true);
+        // 'Q' (0x51) missed its key-up -> in held, not latched, not physically down.
+        set_word(&mut held, b'Q', true);
+
+        let (reported, stale) = reconcile_snapshot(held, latched, |vk| vk == b'W');
+        assert_eq!(held_vks(reported).collect::<Vec<_>>(), vec![b'E', b'W']);
+        assert_eq!(held_vks(stale).collect::<Vec<_>>(), vec![b'Q']);
+    }
+
+    #[test]
+    fn raw_keyboard_normalization_resolves_modifiers_and_drops_fake_packets() {
+        assert_eq!(normalize_raw_vk(0xFF, 0, 0, 0), None);
+        assert_eq!(normalize_raw_vk(0x00, 0, 0, 0), None);
+        // Fake E0-prefixed Shift around PrintScreen / NumLock.
+        assert_eq!(normalize_raw_vk(0x10, 0x2A, RI_KEY_E0, 0), None);
+        // Real Left / Right Shift, Ctrl, Alt.
+        assert_eq!(normalize_raw_vk(0x10, 0x2A, 0, 0), Some(0xA0));
+        assert_eq!(normalize_raw_vk(0x10, 0x36, 0, 0), Some(0xA1));
+        assert_eq!(normalize_raw_vk(0x11, 0x1D, 0, 0), Some(0xA2));
+        assert_eq!(normalize_raw_vk(0x11, 0x1D, RI_KEY_E0, 0), Some(0xA3));
+        assert_eq!(normalize_raw_vk(0x12, 0x38, 0, 0), Some(0xA4));
+        assert_eq!(normalize_raw_vk(0x12, 0x38, RI_KEY_E0, 0), Some(0xA5));
+        // E1 Ctrl prefix for Pause is ignored; Pause VK itself passes through.
+        assert_eq!(normalize_raw_vk(0x11, 0x1D, RI_KEY_E1, 0), None);
+        assert_eq!(normalize_raw_vk(0x13, 0x45, 0, 0), Some(0x13));
+        // Ordinary key with break flag still normalizes so key-up clears it.
+        assert_eq!(
+            normalize_raw_vk(u16::from(b'E'), 0x12, RI_KEY_BREAK, 0),
+            Some(b'E')
+        );
     }
 }

@@ -1,10 +1,223 @@
 use super::*;
 
-pub(super) static RAW_DX: AtomicI32 = AtomicI32::new(0);
-pub(super) static RAW_DY: AtomicI32 = AtomicI32::new(0);
-pub(super) static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-pub(super) static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
+/// accumulated and drained indivisibly without diagonal tearing.
+pub(super) struct AtomicPair(AtomicU64);
+
+impl AtomicPair {
+    pub(super) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn pack(dx: i32, dy: i32) -> u64 {
+        u64::from(dx as u32) | (u64::from(dy as u32) << 32)
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> (i32, i32) {
+        (bits as u32 as i32, (bits >> 32) as u32 as i32)
+    }
+
+    pub(super) fn add(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let (cx, cy) = Self::unpack(cur);
+            let next = Self::pack(cx.wrapping_add(dx), cy.wrapping_add(dy));
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load(&self) -> (i32, i32) {
+        Self::unpack(self.0.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(super) fn store(&self, dx: i32, dy: i32) {
+        self.0.store(Self::pack(dx, dy), Ordering::Release);
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Latched mouse button state: low 5 bits (`MB_LEFT..MB_X2`) track live holds,
+/// bits `8..13` latch unread press edges across hitches/polls (`TAP_KEEP_US`)
+/// so quick clicks between 8 ms polls are never dropped, and `poll` reconciles
+/// holds with the OS physical state so releases outside the window never stick.
+pub(super) struct MouseButtonLatch {
+    bits: AtomicU32,
+    pressed_at: [AtomicU64; 5],
+}
+
+const MB_MASK: u32 = 0x1F;
+const MB_EDGE_SHIFT: u32 = 8;
+const MB_TAP_KEEP_US: u64 = 500_000;
+
+impl MouseButtonLatch {
+    pub(super) const fn new() -> Self {
+        Self {
+            bits: AtomicU32::new(0),
+            pressed_at: [const { AtomicU64::new(0) }; 5],
+        }
+    }
+
+    pub(super) fn note(&self, mask: u32, down: bool, now_us: u64) {
+        let mask = mask & MB_MASK;
+        if mask == 0 {
+            return;
+        }
+        if down {
+            let mut m = mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.pressed_at[idx].store(now_us, Ordering::Relaxed);
+            }
+            self.bits
+                .fetch_or(mask | (mask << MB_EDGE_SHIFT), Ordering::Release);
+        } else {
+            // Release clears only the held bit; any unread click edge stays latched
+            // until the 8 ms poll consumes it (or MB_TAP_KEEP_US expires).
+            self.bits.fetch_and(!mask, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn held_live(&self) -> u32 {
+        self.bits.load(Ordering::Acquire) & MB_MASK
+    }
+
+    /// Consumes unread press edges and optionally reconciles held bits against
+    /// `physical` (`Some(mask)` from `GetAsyncKeyState`, or `None` in mock tests).
+    pub(super) fn poll(&self, physical: Option<u32>, now_us: u64) -> u32 {
+        let raw = if let Some(phys) = physical {
+            let keep = !MB_MASK | (phys & MB_MASK);
+            let _ = self.bits.fetch_and(keep, Ordering::Relaxed);
+            let taken = self
+                .bits
+                .fetch_and(!(MB_MASK << MB_EDGE_SHIFT), Ordering::AcqRel);
+            (phys & MB_MASK) | (taken & (MB_MASK << MB_EDGE_SHIFT))
+        } else {
+            self.bits
+                .fetch_and(!(MB_MASK << MB_EDGE_SHIFT), Ordering::AcqRel)
+        };
+        let mut out = raw & MB_MASK;
+        let mut pending = (raw >> MB_EDGE_SHIFT) & MB_MASK & !out;
+        while pending != 0 {
+            let idx = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if now_us.saturating_sub(self.pressed_at[idx].load(Ordering::Relaxed)) <= MB_TAP_KEEP_US
+            {
+                out |= 1 << idx;
+            }
+        }
+        out
+    }
+
+    pub(super) fn clear(&self) {
+        self.bits.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_bits(&self) -> u32 {
+        self.bits.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_raw_bits(&self, bits: u32) {
+        self.bits.store(bits, Ordering::Release);
+    }
+}
+
+/// 120-unit Win32 `WHEEL_DELTA` remainder + queued notch counter: fast spins
+/// queue multiple notches (emitted one per poll so `Taps` delivers each notch)
+/// and precision wheels accumulate sub-notch deltas cleanly without over-firing.
+pub(super) struct WheelNotches {
+    state: Mutex<(i32, i32)>,
+}
+
+const WHEEL_UNIT: i32 = 120;
+const WHEEL_MAX_QUEUED: i32 = 16;
+
+impl WheelNotches {
+    pub(super) const fn new() -> Self {
+        Self {
+            state: Mutex::new((0, 0)),
+        }
+    }
+
+    pub(super) fn add_delta(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let mut g = self.state.lock_or_poison();
+        // Reversing scroll direction discards stale sub-notch remainder.
+        if (g.0 > 0 && delta < 0) || (g.0 < 0 && delta > 0) {
+            g.0 = 0;
+        }
+        let total = g.0.saturating_add(delta);
+        let notches = total / WHEEL_UNIT;
+        g.0 = total % WHEEL_UNIT;
+        if notches != 0 {
+            g.1 =
+                g.1.saturating_add(notches)
+                    .clamp(-WHEEL_MAX_QUEUED, WHEEL_MAX_QUEUED);
+        }
+    }
+
+    /// Pops at most one notch (`+1` or `-1`) per poll so rapid multi-notch spins
+    /// feed distinct pulses into `Taps` instead of collapsing into one press.
+    pub(super) fn take_notch(&self) -> i32 {
+        let mut g = self.state.lock_or_poison();
+        if g.1 > 0 {
+            g.1 -= 1;
+            1
+        } else if g.1 < 0 {
+            g.1 += 1;
+            -1
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        *self.state.lock_or_poison() = (0, 0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (i32, i32) {
+        *self.state.lock_or_poison()
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore(&self, saved: (i32, i32)) {
+        *self.state.lock_or_poison() = saved;
+    }
+}
+
+pub(super) static RAW_DELTA: AtomicPair = AtomicPair::new();
+pub(super) static WHEEL_NOTCHES: WheelNotches = WheelNotches::new();
+pub(super) static MOUSE_BUTTONS: MouseButtonLatch = MouseButtonLatch::new();
 pub(super) static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// True while the dedicated `HWND_MESSAGE` raw-input thread owns mouse `WM_INPUT`
+/// (`RIDEV_INPUTSINK`), decoupling raw mouse reports from the title's once-per-frame
+/// `PeekMessage` loop.
+pub(super) static RAW_THREAD_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 pub(super) static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]

@@ -1258,7 +1258,6 @@ impl State {
         } else {
             PadState::default()
         };
-        let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1266,7 +1265,10 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            // Keep tap latching active whenever KB/M mapping is active (not
+            // only while mouse-captured), so menu/map/keyboard-only quick taps
+            // are never dropped between 30 FPS title reads.
+            let keys = self.taps[slot].poll(typed, mapped && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -2080,7 +2082,11 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
+                let mode = super::playstation::mode();
+                let xinput_any = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                if mode == super::playstation::Mode::Off
+                    || (mode == super::playstation::Mode::Auto && xinput_any)
+                {
                     self.ps_cache.clear();
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
@@ -2113,6 +2119,10 @@ mod host {
                 ACTIVITY.observe(slot, &ps_pad, now());
                 if ps_pad.pressed() {
                     note_input(LastInput::PlayStationPad);
+                    if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                        HOST_PAD_USED.store(true, Ordering::Relaxed);
+                        tracing::debug!(slot, "input: first activity on a PlayStation HID pad");
+                    }
                 }
                 return Some(ps_pad);
             }

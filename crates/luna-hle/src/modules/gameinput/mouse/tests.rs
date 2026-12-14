@@ -685,67 +685,156 @@ fn vk_name_round_trips_with_parse_vk() {
 #[test]
 fn parse_vk_aliases_pin_every_name() {
     let aliases: &[(&str, u8)] = &[
-        ("Mouse1", 0x01), ("LMB", 0x01), ("LeftMouse", 0x01),
-        ("Mouse2", 0x02), ("RMB", 0x02), ("RightMouse", 0x02),
-        ("Mouse3", 0x04), ("MMB", 0x04),
-        ("Mouse4", 0x05), ("XButton1", 0x05),
-        ("Mouse5", 0x06), ("XButton2", 0x06),
-        ("Space", 0x20), ("Spacebar", 0x20),
+        ("Mouse1", 0x01),
+        ("LMB", 0x01),
+        ("LeftMouse", 0x01),
+        ("Mouse2", 0x02),
+        ("RMB", 0x02),
+        ("RightMouse", 0x02),
+        ("Mouse3", 0x04),
+        ("MMB", 0x04),
+        ("Mouse4", 0x05),
+        ("XButton1", 0x05),
+        ("Mouse5", 0x06),
+        ("XButton2", 0x06),
+        ("Space", 0x20),
+        ("Spacebar", 0x20),
         ("Shift", 0x10),
-        ("LShift", 0xA0), ("Left_Shift", 0xA0), ("LeftShift", 0xA0),
-        ("RShift", 0xA1), ("Right_Shift", 0xA1), ("RightShift", 0xA1),
-        ("Ctrl", 0x11), ("Control", 0x11),
-        ("LCtrl", 0xA2), ("LControl", 0xA2), ("Left_Ctrl", 0xA2), ("LeftCtrl", 0xA2),
-        ("RCtrl", 0xA3), ("RControl", 0xA3), ("Right_Ctrl", 0xA3), ("RightCtrl", 0xA3),
-        ("Alt", 0x12), ("Menu", 0x12),
-        ("LAlt", 0xA4), ("LMenu", 0xA4), ("Left_Alt", 0xA4), ("LeftAlt", 0xA4),
-        ("RAlt", 0xA5), ("RMenu", 0xA5), ("Right_Alt", 0xA5), ("RightAlt", 0xA5),
+        ("LShift", 0xA0),
+        ("Left_Shift", 0xA0),
+        ("LeftShift", 0xA0),
+        ("RShift", 0xA1),
+        ("Right_Shift", 0xA1),
+        ("RightShift", 0xA1),
+        ("Ctrl", 0x11),
+        ("Control", 0x11),
+        ("LCtrl", 0xA2),
+        ("LControl", 0xA2),
+        ("Left_Ctrl", 0xA2),
+        ("LeftCtrl", 0xA2),
+        ("RCtrl", 0xA3),
+        ("RControl", 0xA3),
+        ("Right_Ctrl", 0xA3),
+        ("RightCtrl", 0xA3),
+        ("Alt", 0x12),
+        ("Menu", 0x12),
+        ("LAlt", 0xA4),
+        ("LMenu", 0xA4),
+        ("Left_Alt", 0xA4),
+        ("LeftAlt", 0xA4),
+        ("RAlt", 0xA5),
+        ("RMenu", 0xA5),
+        ("Right_Alt", 0xA5),
+        ("RightAlt", 0xA5),
         ("Tab", 0x09),
-        ("Enter", 0x0D), ("Return", 0x0D),
-        ("Esc", 0x1B), ("Escape", 0x1B),
-        ("Backspace", 0x08), ("Back", 0x08),
-        ("Up", 0x26), ("Arrow_Up", 0x26),
-        ("Down", 0x28), ("Arrow_Down", 0x28),
-        ("Left", 0x25), ("Arrow_Left", 0x25),
-        ("Right", 0x27), ("Arrow_Right", 0x27),
-        ("CapsLock", 0x14), ("Caps", 0x14),
-        ("Insert", 0x2D), ("Ins", 0x2D),
-        ("Delete", 0x2E), ("Del", 0x2E),
-        ("Home", 0x24), ("End", 0x23),
-        ("PageUp", 0x21), ("PgUp", 0x21),
-        ("PageDown", 0x22), ("PgDn", 0x22),
-        ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73), ("F5", 0x74), ("F6", 0x75),
-        ("F7", 0x76), ("F8", 0x77), ("F9", 0x78), ("F10", 0x79), ("F11", 0x7A), ("F12", 0x7B),
-        ("Num0", 0x60), ("Numpad0", 0x60),
-        ("Num1", 0x61), ("Numpad1", 0x61),
-        ("Num2", 0x62), ("Numpad2", 0x62),
-        ("Num3", 0x63), ("Numpad3", 0x63),
-        ("Num4", 0x64), ("Numpad4", 0x64),
-        ("Num5", 0x65), ("Numpad5", 0x65),
-        ("Num6", 0x66), ("Numpad6", 0x66),
-        ("Num7", 0x67), ("Numpad7", 0x67),
-        ("Num8", 0x68), ("Numpad8", 0x68),
-        ("Num9", 0x69), ("Numpad9", 0x69),
-        ("NumMultiply", 0x6A), ("NumpadMultiply", 0x6A), ("Num*", 0x6A),
-        ("NumAdd", 0x6B), ("NumpadAdd", 0x6B), ("NumPlus", 0x6B), ("Num+", 0x6B),
-        ("NumSubtract", 0x6D), ("NumpadSubtract", 0x6D), ("NumMinus", 0x6D), ("Num-", 0x6D),
-        ("NumDecimal", 0x6E), ("NumpadDecimal", 0x6E), ("Num.", 0x6E),
-        ("NumDivide", 0x6F), ("NumpadDivide", 0x6F), ("Num/", 0x6F),
-        ("Minus", 0xBD), ("-", 0xBD),
-        ("Equals", 0xBB), ("Plus", 0xBB), ("=", 0xBB),
-        ("Comma", 0xBC), (",", 0xBC),
-        ("Period", 0xBE), ("Dot", 0xBE), (".", 0xBE),
-        ("Slash", 0xBF), ("/", 0xBF),
-        ("Semicolon", 0xBA), (";", 0xBA),
-        ("LBracket", 0xDB), ("[", 0xDB),
-        ("RBracket", 0xDD), ("]", 0xDD),
-        ("Backslash", 0xDC), ("\\", 0xDC),
-        ("Grave", 0xC0), ("Tilde", 0xC0), ("`", 0xC0),
-        ("Quote", 0xDE), ("'", 0xDE),
+        ("Enter", 0x0D),
+        ("Return", 0x0D),
+        ("Esc", 0x1B),
+        ("Escape", 0x1B),
+        ("Backspace", 0x08),
+        ("Back", 0x08),
+        ("Up", 0x26),
+        ("Arrow_Up", 0x26),
+        ("Down", 0x28),
+        ("Arrow_Down", 0x28),
+        ("Left", 0x25),
+        ("Arrow_Left", 0x25),
+        ("Right", 0x27),
+        ("Arrow_Right", 0x27),
+        ("CapsLock", 0x14),
+        ("Caps", 0x14),
+        ("Insert", 0x2D),
+        ("Ins", 0x2D),
+        ("Delete", 0x2E),
+        ("Del", 0x2E),
+        ("Home", 0x24),
+        ("End", 0x23),
+        ("PageUp", 0x21),
+        ("PgUp", 0x21),
+        ("PageDown", 0x22),
+        ("PgDn", 0x22),
+        ("F1", 0x70),
+        ("F2", 0x71),
+        ("F3", 0x72),
+        ("F4", 0x73),
+        ("F5", 0x74),
+        ("F6", 0x75),
+        ("F7", 0x76),
+        ("F8", 0x77),
+        ("F9", 0x78),
+        ("F10", 0x79),
+        ("F11", 0x7A),
+        ("F12", 0x7B),
+        ("Num0", 0x60),
+        ("Numpad0", 0x60),
+        ("Num1", 0x61),
+        ("Numpad1", 0x61),
+        ("Num2", 0x62),
+        ("Numpad2", 0x62),
+        ("Num3", 0x63),
+        ("Numpad3", 0x63),
+        ("Num4", 0x64),
+        ("Numpad4", 0x64),
+        ("Num5", 0x65),
+        ("Numpad5", 0x65),
+        ("Num6", 0x66),
+        ("Numpad6", 0x66),
+        ("Num7", 0x67),
+        ("Numpad7", 0x67),
+        ("Num8", 0x68),
+        ("Numpad8", 0x68),
+        ("Num9", 0x69),
+        ("Numpad9", 0x69),
+        ("NumMultiply", 0x6A),
+        ("NumpadMultiply", 0x6A),
+        ("Num*", 0x6A),
+        ("NumAdd", 0x6B),
+        ("NumpadAdd", 0x6B),
+        ("NumPlus", 0x6B),
+        ("Num+", 0x6B),
+        ("NumSubtract", 0x6D),
+        ("NumpadSubtract", 0x6D),
+        ("NumMinus", 0x6D),
+        ("Num-", 0x6D),
+        ("NumDecimal", 0x6E),
+        ("NumpadDecimal", 0x6E),
+        ("Num.", 0x6E),
+        ("NumDivide", 0x6F),
+        ("NumpadDivide", 0x6F),
+        ("Num/", 0x6F),
+        ("Minus", 0xBD),
+        ("-", 0xBD),
+        ("Equals", 0xBB),
+        ("Plus", 0xBB),
+        ("=", 0xBB),
+        ("Comma", 0xBC),
+        (",", 0xBC),
+        ("Period", 0xBE),
+        ("Dot", 0xBE),
+        (".", 0xBE),
+        ("Slash", 0xBF),
+        ("/", 0xBF),
+        ("Semicolon", 0xBA),
+        (";", 0xBA),
+        ("LBracket", 0xDB),
+        ("[", 0xDB),
+        ("RBracket", 0xDD),
+        ("]", 0xDD),
+        ("Backslash", 0xDC),
+        ("\\", 0xDC),
+        ("Grave", 0xC0),
+        ("Tilde", 0xC0),
+        ("`", 0xC0),
+        ("Quote", 0xDE),
+        ("'", 0xDE),
     ];
     for &(name, vk) in aliases {
         assert_eq!(parse_vk(name), Some(vk), "{name}");
-        assert_eq!(parse_vk(&name.to_ascii_lowercase()), Some(vk), "{name} lower");
+        assert_eq!(
+            parse_vk(&name.to_ascii_lowercase()),
+            Some(vk),
+            "{name} lower"
+        );
     }
     // The canonical name of each code is the table's, and parses back.
     for &(name, vk) in aliases {
@@ -1558,9 +1647,9 @@ struct CaptureStateReset {
     menu_capture: u8,
     mouse_buttons: u32,
     right_stick_mouse_active: bool,
-    raw_dx: i32,
-    raw_dy: i32,
-    wheel_accum: i32,
+    raw_delta: (i32, i32),
+    wheel_notches: (i32, i32),
+    raw_thread_mouse_active: bool,
 }
 
 #[cfg(windows)]
@@ -1584,11 +1673,11 @@ impl CaptureStateReset {
             map_released: MAP_RELEASED.load(Ordering::Relaxed),
             menu_open: crate::settings::is_open(),
             menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
-            mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
+            mouse_buttons: MOUSE_BUTTONS.raw_bits(),
             right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-            raw_dx: RAW_DX.load(Ordering::Relaxed),
-            raw_dy: RAW_DY.load(Ordering::Relaxed),
-            wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+            raw_delta: RAW_DELTA.load(),
+            wheel_notches: WHEEL_NOTCHES.snapshot(),
+            raw_thread_mouse_active: RAW_THREAD_MOUSE_ACTIVE.load(Ordering::Relaxed),
         };
         MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
         REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -1596,14 +1685,14 @@ impl CaptureStateReset {
         crate::settings::set_menu_open_for_test(false);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         CAPTURED.store(false, Ordering::Relaxed);
+        RAW_THREAD_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
         *RAW_INPUT_HWND.lock_or_poison() = 0;
         CAPTURE_HWND.store(0, Ordering::Relaxed);
         set_thread_hidden_by_hwnd_for_test(0);
-        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        MOUSE_BUTTONS.clear();
         RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
-        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        RAW_DELTA.clear();
+        WHEEL_NOTCHES.clear();
         saved
     }
 }
@@ -1615,6 +1704,7 @@ impl Drop for CaptureStateReset {
             let _ = luna_gpu::on_presenter_message(self.prev_presenter_handler);
         }
         CAPTURED.store(self.captured, Ordering::Relaxed);
+        RAW_THREAD_MOUSE_ACTIVE.store(self.raw_thread_mouse_active, Ordering::Relaxed);
         *RAW_INPUT_HWND.lock_or_poison() = self.raw_input_hwnd;
         CAPTURE_HWND.store(self.capture_hwnd, Ordering::Relaxed);
         set_thread_hidden_by_hwnd_for_test(self.thread_hidden_by_hwnd);
@@ -1623,11 +1713,10 @@ impl Drop for CaptureStateReset {
         MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
         crate::settings::set_menu_open_for_test(self.menu_open);
         MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
-        MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+        MOUSE_BUTTONS.set_raw_bits(self.mouse_buttons);
         RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-        RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-        RAW_DY.store(self.raw_dy, Ordering::Relaxed);
-        WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+        RAW_DELTA.store(self.raw_delta.0, self.raw_delta.1);
+        WHEEL_NOTCHES.restore(self.wheel_notches);
     }
 }
 
@@ -1834,7 +1923,7 @@ fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardow
     assert!(mouse_captured());
     assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
     assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
-    assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+    assert_eq!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
     assert_eq!(
         MockOsGuard::take_ops(),
         vec![
@@ -1851,14 +1940,14 @@ fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardow
         1,
         0,
     ));
-    assert_ne!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+    assert_ne!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
     assert!(!luna_gpu::dispatch_presenter_message(
         presenter_hwnd,
         wm::WM_LBUTTONUP,
         0,
         0,
     ));
-    assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+    assert_eq!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
     assert!(MockOsGuard::take_ops().is_empty());
 
     // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
@@ -2346,7 +2435,7 @@ fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_ow
     assert_eq!(capture_hwnd(), HWND_A);
     assert_eq!(raw_input_hwnd(), HWND_A);
     assert_eq!(thread_hidden_by_hwnd(), HWND_A);
-    assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+    assert_eq!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
     assert_eq!(
         MockOsGuard::take_ops(),
         vec![MockOsOp::RegisterRaw(HWND_B), MockOsOp::RegisterRaw(HWND_B)]
@@ -2354,8 +2443,7 @@ fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_ow
 
     // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
     MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_DELTA.clear();
 
     assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
     assert!(!handle_window_message(
@@ -2364,13 +2452,11 @@ fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_ow
         0,
         0xCAFE,
     ));
-    assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-    assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+    assert_eq!(RAW_DELTA.load(), (0, 0));
 
     // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
     assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-    assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-    assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+    assert_eq!(RAW_DELTA.load(), (18, -11));
 
     // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
     assert!(!set_capture(hwnd_a, false));
@@ -2651,4 +2737,132 @@ fn the_radial_wheel_leaves_the_lean_to_the_camera() {
             "no lean with the wheel open, non-gameplay camera ({vk:#x})"
         );
     }
+}
+
+#[test]
+fn mouse_button_latch_preserves_quick_click_and_reconciles_stuck_hold() {
+    let latch = MouseButtonLatch::new();
+    // Press and release between polls -> quick click survives one poll, then clears.
+    latch.note(MB_LEFT, true, 10_000);
+    latch.note(MB_LEFT, false, 14_000);
+    assert_eq!(latch.held_live(), 0);
+    assert_eq!(latch.poll(Some(0), 18_000), MB_LEFT);
+    assert_eq!(latch.poll(Some(0), 26_000), 0);
+    // Stale click older than 500 ms expires cleanly.
+    latch.note(MB_RIGHT, true, 100_000);
+    latch.note(MB_RIGHT, false, 105_000);
+    assert_eq!(latch.poll(Some(0), 700_000), 0);
+    // Stuck held button (missed WM_LBUTTONUP outside window) reconciles via physical mask.
+    latch.note(MB_MIDDLE, true, 800_000);
+    assert_eq!(latch.poll(Some(MB_MIDDLE), 808_000), MB_MIDDLE);
+    assert_eq!(latch.poll(Some(0), 816_000), 0);
+    assert_eq!(latch.held_live(), 0);
+}
+
+#[test]
+fn wheel_notches_accumulate_sub_notches_and_emit_multi_notch_spins_one_by_one() {
+    let w = WheelNotches::new();
+    // Sub-notch precision wheel ticks accumulate until reaching 120.
+    w.add_delta(60);
+    assert_eq!(w.take_notch(), 0);
+    w.add_delta(60);
+    assert_eq!(w.take_notch(), 1);
+    assert_eq!(w.take_notch(), 0);
+    // Fast 3-notch spin emits 3 separate polls so Taps does not collapse them.
+    w.add_delta(-360);
+    assert_eq!(
+        [
+            w.take_notch(),
+            w.take_notch(),
+            w.take_notch(),
+            w.take_notch()
+        ],
+        [-1, -1, -1, 0]
+    );
+    // Reversing direction drops stale sub-notch remainder.
+    w.add_delta(80);
+    w.add_delta(-120);
+    assert_eq!(w.take_notch(), -1);
+    assert_eq!(w.take_notch(), 0);
+}
+
+#[test]
+fn driving_overrides_honor_mouse_button_rebound_triggers() {
+    let mut b = build_bindings(&preset_entries(Profile::Classic));
+    b.left_trigger_vk = 0x05; // Mouse4
+    b.right_trigger_vk = 0x06; // Mouse5
+    let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+    apply_driving_overrides(
+        &b,
+        &[],
+        MB_X1 | MB_X2,
+        false,
+        false,
+        &mut buttons,
+        &mut lt,
+        &mut rt,
+        &mut ly,
+    );
+    assert_eq!(lt, 1.0);
+    assert_eq!(rt, 1.0);
+}
+
+#[cfg(windows)]
+#[test]
+fn double_click_and_dpi_change_messages_are_handled_while_captured() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let _guard = MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mock = MockOsGuard::install();
+    let _reset = CaptureStateReset::save_and_reset(false);
+
+    let hwnd = 0x7001usize as windows_sys::Win32::Foundation::HWND;
+    assert!(set_capture(hwnd, true));
+    let _ = MockOsGuard::take_ops();
+
+    // WM_LBUTTONDBLCLK latches MB_LEFT instead of silently dropping rapid second clicks.
+    assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDBLCLK, 1, 0));
+    assert_ne!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
+    assert!(!handle_window_message(hwnd, wm::WM_LBUTTONUP, 0, 0));
+    assert_eq!(MOUSE_BUTTONS.held_live() & MB_LEFT, 0);
+
+    // WM_DPICHANGED (0x02E0) re-clips to the new DPI client center.
+    assert!(!handle_window_message(hwnd, 0x02E0, 0, 0));
+    assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(0x7001)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn raw_device_owner_distinguishes_ours_other_and_unregistered() {
+    use windows_sys::Win32::UI::Input::RAWINPUTDEVICE;
+    let ours = 0x1111usize as *mut std::ffi::c_void;
+    let other = 0x2222usize as *mut std::ffi::c_void;
+    let list = [
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: 0,
+            hwndTarget: ours,
+        },
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: 0,
+            hwndTarget: other,
+        },
+    ];
+    assert_eq!(
+        raw_device_owner(&list, 0x01, 0x02, ours),
+        RawDeviceOwner::Ours
+    );
+    assert_eq!(
+        raw_device_owner(&list, 0x01, 0x06, ours),
+        RawDeviceOwner::Other(0x2222)
+    );
+    assert_eq!(
+        raw_device_owner(&list, 0x01, 0x05, ours),
+        RawDeviceOwner::Unregistered
+    );
 }

@@ -103,10 +103,6 @@ const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
 const PULSE_MAX_US: u64 = 150_000;
 
-fn var_is(name: &str, value: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v.trim() == value)
-}
-
 /// What the mouse does on the world map (`LARP_MAP_MOUSE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MapMouse {
@@ -151,8 +147,18 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 pub(crate) fn wheel_only() -> bool {
     *ON && *MODE == MapMouse::Wheel
 }
-static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
-static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
+fn env_is_one(suffix: &str) -> Option<bool> {
+    luna_core::config::env_var_result(suffix)
+        .ok()
+        .map(|v| v.trim() == "1")
+}
+
+static WHEEL_INVERT_ENV: LazyLock<Option<bool>> = LazyLock::new(|| env_is_one("MAP_WHEEL_INVERT"));
+static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| env_is_one("MAP_DRAG_INVERT") == Some(true));
+
+fn map_wheel_inverted() -> bool {
+    WHEEL_INVERT_ENV.unwrap_or_else(crate::modules::gameinput::mouse::wheel_invert)
+}
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
     luna_core::config::env_var_result("MAP_DRAG_SENS")
         .ok()
@@ -1003,7 +1009,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 queue_drag(dx, dy, prev_norm, norm);
             }
         }
-        wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK | wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => {
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
@@ -1014,7 +1020,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 last_norm: norm,
                 dragged: false,
             });
-            if message == wm::WM_LBUTTONDOWN {
+            if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK) {
                 if !ui.swallow_lmb {
                     ui.lmb = held;
                 }
@@ -1038,19 +1044,19 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 ui.push(Press::X, now);
             }
         }
-        wm::WM_RBUTTONDOWN => {
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
             if !ui.swallow_rmb {
                 ui.push(Press::B, now);
             }
         }
         wm::WM_RBUTTONUP => ui.swallow_rmb = false,
-        wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONDBLCLK => match (wparam >> 16) & 0xffff {
             1 => ui.push(Press::LeftShoulder, now),
             2 => ui.push(Press::RightShoulder, now),
             _ => {}
         },
         wm::WM_MOUSEWHEEL => {
-            let delta = wheel_delta(wparam, *WHEEL_INVERT);
+            let delta = wheel_delta(wparam, map_wheel_inverted());
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);

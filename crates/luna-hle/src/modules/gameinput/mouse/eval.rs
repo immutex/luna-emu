@@ -176,8 +176,18 @@ pub(super) fn apply_driving_overrides(
             *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
             *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
         } else {
-            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            let trig_left: f32 = if bound_vk_held(keys, mb, cfg.left_trigger_vk) {
+                1.0
+            } else {
+                0.0
+            };
+            let trig_right: f32 = if bound_vk_held(keys, mb, cfg.right_trigger_vk) {
+                1.0
+            } else {
+                0.0
+            };
+            *left_trigger = trig_left.max(on_any(&cfg.move_down));
+            *right_trigger = trig_right.max(on_any(&cfg.move_up));
             if (mb & MB_LEFT) != 0 {
                 *buttons |= RIGHT_SHOULDER;
             }

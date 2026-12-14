@@ -46,12 +46,16 @@ pub(super) fn map_route(wheel_only: bool, message: u32) -> MapRoute {
         message,
         wm::WM_MOUSEMOVE
             | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONDBLCLK
             | wm::WM_LBUTTONUP
             | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONDBLCLK
             | wm::WM_RBUTTONUP
             | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONDBLCLK
             | wm::WM_MBUTTONUP
             | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONDBLCLK
             | wm::WM_MOUSEWHEEL
     );
     MapRoute {
@@ -148,7 +152,20 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && matches!(
+            message,
+            wm::WM_MOUSEMOVE
+                | wm::WM_INPUT
+                | wm::WM_LBUTTONDOWN
+                | wm::WM_LBUTTONDBLCLK
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_RBUTTONDBLCLK
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_MBUTTONDBLCLK
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_XBUTTONDBLCLK
+                | wm::WM_MOUSEWHEEL
+        )
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
@@ -161,17 +178,25 @@ pub fn handle_window_message(
         && matches!(
             message,
             wm::WM_LBUTTONDOWN
+                | wm::WM_LBUTTONDBLCLK
                 | wm::WM_RBUTTONDOWN
+                | wm::WM_RBUTTONDBLCLK
                 | wm::WM_MBUTTONDOWN
+                | wm::WM_MBUTTONDBLCLK
                 | wm::WM_XBUTTONDOWN
+                | wm::WM_XBUTTONDBLCLK
                 | wm::WM_MOUSEWHEEL
         )
     {
         super::super::note_input(super::super::LastInput::KeyboardMouse);
     }
 
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    let now = super::super::now();
+
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_DISPLAYCHANGE | WM_DPICHANGED | WM_EXITSIZEMOVE => {
             if owns_capture(target) {
                 os_clip_center(hwnd);
             }
@@ -228,7 +253,7 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_LBUTTONDOWN => {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
             if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
@@ -239,44 +264,44 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            MOUSE_BUTTONS.note(MB_LEFT, true, now);
             false
         }
         wm::WM_LBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+                MOUSE_BUTTONS.note(MB_LEFT, false, now);
             }
             false
         }
-        wm::WM_RBUTTONDOWN => {
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                MOUSE_BUTTONS.note(MB_RIGHT, true, now);
             }
             false
         }
         wm::WM_RBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+                MOUSE_BUTTONS.note(MB_RIGHT, false, now);
             }
             false
         }
-        wm::WM_MBUTTONDOWN => {
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => {
             if REBIND_CAPTURING.load(Ordering::Relaxed) {
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                MOUSE_BUTTONS.note(MB_MIDDLE, true, now);
             }
             false
         }
         wm::WM_MBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+                MOUSE_BUTTONS.note(MB_MIDDLE, false, now);
             }
             false
         }
-        wm::WM_XBUTTONDOWN => {
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONDBLCLK => {
             let hi = (wparam >> 16) as u16;
             if REBIND_CAPTURING.load(Ordering::Relaxed) {
                 if hi == 1 {
@@ -289,9 +314,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    MOUSE_BUTTONS.note(MB_X1, true, now);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    MOUSE_BUTTONS.note(MB_X2, true, now);
                 }
             }
             false
@@ -300,22 +325,22 @@ pub fn handle_window_message(
             let hi = (wparam >> 16) as u16;
             if !is_captured() || owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                    MOUSE_BUTTONS.note(MB_X1, false, now);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                    MOUSE_BUTTONS.note(MB_X2, false, now);
                 }
             }
             false
         }
         wm::WM_MOUSEWHEEL => {
-            if owns_capture(target) {
+            if owns_capture(target) && !RAW_THREAD_MOUSE_ACTIVE.load(Ordering::Acquire) {
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
                 } else {
                     i32::from(delta)
                 };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                WHEEL_NOTCHES.add_delta(signed);
             }
             false
         }
@@ -385,13 +410,12 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
+            if RAW_THREAD_MOUSE_ACTIVE.load(Ordering::Acquire) || !owns_capture(target) {
                 return false;
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                RAW_DELTA.add(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }

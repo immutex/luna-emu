@@ -170,6 +170,35 @@ pub(super) fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: 
     }
 }
 
+/// Reads live physical mouse buttons via `GetAsyncKeyState` so button holds
+/// released outside the client area reconcile cleanly on every poll while
+/// latched fast clicks still survive. Returns `None` in unit tests so tests
+/// remain independent of the developer's physical mouse.
+fn physical_mouse_buttons() -> Option<u32> {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let mut mask = 0u32;
+        for (vk, bit) in [
+            (0x01, MB_LEFT),
+            (0x02, MB_RIGHT),
+            (0x04, MB_MIDDLE),
+            (0x05, MB_X1),
+            (0x06, MB_X2),
+        ] {
+            // SAFETY: plain async key query for a single mouse VK.
+            if unsafe { GetAsyncKeyState(vk) } < 0 {
+                mask |= bit;
+            }
+        }
+        Some(mask)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        None
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -182,7 +211,8 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        let physical = physical_mouse_buttons();
+        MOUSE_BUTTONS.poll(physical, super::super::now())
     } else {
         0
     };
@@ -233,7 +263,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = WHEEL_NOTCHES.take_notch();
     buttons |= wheel_scroll_buttons(
         wheel,
         wheel_open,
@@ -332,8 +362,9 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (raw_dx, raw_dy) = RAW_DELTA.take();
+    let dx = raw_dx as f32;
+    let dy = raw_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
@@ -357,6 +388,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_y = stronger(left_y, my);
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
+        reset_look_filter();
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.

@@ -10,19 +10,14 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(crate) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
-    WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    RAW_DELTA.clear();
+    WHEEL_NOTCHES.clear();
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
-    let mut f = LOOK_FILTER.lock_or_poison();
-    f.vx = 0.0;
-    f.vy = 0.0;
-    f.last = None;
-    f.last_motion = None;
+    reset_look_filter();
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
@@ -35,12 +30,20 @@ pub fn look_sensitivity() -> f32 {
 
 /// Runtime camera look: `look_sensitivity()` times `ads_sensitivity` while
 /// aiming a weapon. Used by `mnk_pad` and the direct mouse camera.
+/// Checks live mouse RMB release immediately when RMB is the hard aim trigger
+/// so ADS sensitivity does not lag by up to 8 ms after releasing right-click.
 pub fn camera_look_sensitivity() -> f32 {
-    effective_look_sensitivity(
-        look_sensitivity(),
-        ads_multiplier(),
-        ARMED_AIMING.load(Ordering::Relaxed),
-    )
+    let mut aiming = ARMED_AIMING.load(Ordering::Relaxed);
+    if aiming && CAPTURED.load(Ordering::Relaxed) {
+        let cfg = load_config();
+        if !super::eval::is_mouse_vk(cfg.left_trigger_vk)
+            && cfg.left_trigger_vk == 0
+            && (MOUSE_BUTTONS.held_live() & MB_RIGHT) == 0
+        {
+            aiming = false;
+        }
+    }
+    effective_look_sensitivity(look_sensitivity(), ads_multiplier(), aiming)
 }
 
 /// `base`, times `ads_mult` while aiming a weapon (`ads_sensitivity`).

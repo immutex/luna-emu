@@ -14,6 +14,17 @@ pub(super) static LOOK_FILTER: Mutex<LookFilter> = Mutex::new(LookFilter {
     last_motion: None,
 });
 
+/// Clears the right-stick velocity filter so switching from direct camera look
+/// back to the weapon wheel / right-stick mouse starts clean with no stale `dt`
+/// or decaying drift tail.
+pub(super) fn reset_look_filter() {
+    let mut f = LOOK_FILTER.lock_or_poison();
+    f.vx = 0.0;
+    f.vy = 0.0;
+    f.last = None;
+    f.last_motion = None;
+}
+
 /// Converts raw mouse counts into a responsive right-stick vector using Darner's
 /// velocity-filtered radial deadzone-clear curve (`0.24 + 0.76 * len.min(1.0)`).
 /// Clearing the game's ~0.24 right-stick deadzone radially preserves exact aim

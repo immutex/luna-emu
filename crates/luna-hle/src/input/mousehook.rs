@@ -20,7 +20,7 @@
 
 use luna_core::LockOrPoison as _;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -47,12 +47,146 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
-/// A second look camera that asks within this time gets the same motion.
+/// Discard an inactive burst of mouse motion after 100 ms. This is an input
+/// freshness limit, not a minimum camera frame rate (continuous raw motion
+/// across a slow render frame is preserved up to [`MINIGAME_LOCK_US`]).
+const STALE_US: u64 = 100_000;
+/// If `look_pull` has not run for this long while captured in-world, the title
+/// has locked the gameplay camera (menus, map, or locked-camera minigames).
+const MINIGAME_LOCK_US: u64 = 250_000;
+/// A second look camera that asks within this time (or on the same engine tick)
+/// gets the same motion.
 const BLEND_US: u64 = 1_500;
+/// Maximum wall-time span for two cameras sharing the same `ENGINE_TIME_MS` tick.
+const SAME_TICK_MAX_US: u64 = 50_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
+/// accumulated and drained atomically without diagonal tearing.
+struct AtomicPair(AtomicU64);
+
+impl AtomicPair {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn pack(dx: i32, dy: i32) -> u64 {
+        u64::from(dx as u32) | (u64::from(dy as u32) << 32)
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> (i32, i32) {
+        (bits as u32 as i32, (bits >> 32) as u32 as i32)
+    }
+
+    fn add(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let (cx, cy) = Self::unpack(cur);
+            let next = Self::pack(cx.wrapping_add(dx), cy.wrapping_add(dy));
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Tracks accumulated raw counts alongside the last motion packet timestamp so
+/// a slow render frame (> 100 ms) does not discard continuous active mouse aim,
+/// while stale pre-pause motion and minigame camera locks are still dropped.
+struct LookMotion {
+    counts: AtomicPair,
+    last_motion_us: AtomicU64,
+}
+
+impl LookMotion {
+    const fn new() -> Self {
+        Self {
+            counts: AtomicPair::new(),
+            last_motion_us: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, dx: i32, dy: i32, now: u64) {
+        if dx != 0 || dy != 0 {
+            self.last_motion_us.store(now, Ordering::Relaxed);
+            self.counts.add(dx, dy);
+        }
+    }
+
+    fn take(&self, last_look: u64, now: u64) -> Option<(i32, i32)> {
+        let counts = self.counts.take();
+        if last_look == 0 {
+            return None;
+        }
+        let gap = now.saturating_sub(last_look);
+        if gap >= MINIGAME_LOCK_US
+            || (gap > STALE_US
+                && now.saturating_sub(self.last_motion_us.load(Ordering::Relaxed)) > STALE_US)
+        {
+            return None;
+        }
+        Some(counts)
+    }
+
+    fn clear(&self) {
+        self.counts.clear();
+    }
+}
+
+#[inline]
+fn same_tick(last_us: u64, now: u64, last_ms: u32, engine_ms: u32) -> bool {
+    let dt = now.saturating_sub(last_us);
+    dt < BLEND_US || (engine_ms != 0 && engine_ms == last_ms && dt < SAME_TICK_MAX_US)
+}
+
+/// Tracks whether every `LookInputBlock` in the current engine tick had camera
+/// look disabled (e.g. locked-camera minigames such as hotwiring, lockpicking,
+/// or fishing). Any live block cancels the lock immediately.
+struct TickLock {
+    start_us: u64,
+    start_ms: u32,
+    all_locked: bool,
+    locked: bool,
+}
+
+impl TickLock {
+    const NEW: Self = Self {
+        start_us: 0,
+        start_ms: 0,
+        all_locked: false,
+        locked: false,
+    };
+
+    fn record(&mut self, now: u64, engine_ms: u32, block_locked: bool) -> bool {
+        if self.start_us == 0 || !same_tick(self.start_us, now, self.start_ms, engine_ms) {
+            self.locked = self.all_locked;
+            self.start_us = now;
+            self.start_ms = engine_ms;
+            self.all_locked = true;
+        }
+        self.all_locked &= block_locked;
+        self.locked &= block_locked;
+        self.locked
+    }
+}
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -61,13 +195,15 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// True when every `LookInputBlock` in the latest tick disabled camera look.
+static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
+static TICK_LOCK: Mutex<TickLock> = Mutex::new(TickLock::NEW);
+/// Mouse counts not yet given to the camera (atomic `(dx, dy)` + timestamp).
+static CAM_MOTION: LookMotion = LookMotion::new();
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// `(block, when_us, engine_ms, dx, dy)` of the last hand-out, for a second camera.
+static BLEND_LATCH: Mutex<(usize, u64, u32, i32, i32)> = Mutex::new((0, 0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -205,48 +341,58 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAM_MOTION.add(dx, dy, now_us());
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    let mut latch = BLEND_LATCH.lock_or_poison();
+    *latch = (0, 0, 0, 0, 0);
+    CAM_MOTION.clear();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera lately, its `LookInputBlock` has look enabled,
+/// and no weapon / radio wheel is open. Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if BASE.load(Ordering::Relaxed) == 0
+        || mouse::right_stick_mouse_active()
+        || LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed)
+    {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0 && now_us().saturating_sub(last) < MINIGAME_LOCK_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// The motion since the last hand-out; repeated for a second camera asking on
+/// the same engine tick (or within [`BLEND_US`]). Stale pre-pause bursts and
+/// locked-camera minigame gaps are dropped so the view does not jump afterwards.
+fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock_or_poison();
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+    let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
+    if block != last_block && last_block != 0 && same_tick(last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0, 0)
-    } else {
-        (dx, dy)
+    let Some((dx, dy)) = CAM_MOTION.take(last, now) else {
+        *latch = (0, 0, 0, 0, 0);
+        return (0, 0);
     };
-    *latch = (block, now, dx, dy);
+    *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
+}
+
+/// Whether `look_pull` disabled camera look on this `LookInputBlock`:
+/// `[block + 0x34c] == 0`, `[block + 0x20..+0x28] == (0, 0)`, or
+/// `[block + 0x30..+0x38] == (0, 0)`.
+fn block_look_disabled(head: &[u8; 0x38], count: u32) -> bool {
+    let at_f32 = |off: usize| f32::from_le_bytes(head[off..off + 4].try_into().unwrap());
+    let (s20, s24) = (at_f32(0x20), at_f32(0x24));
+    let (s30, s34) = (at_f32(0x30), at_f32(0x34));
+    count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -267,6 +413,34 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    let base = BASE.load(Ordering::Relaxed);
+    let now_ms = if base != 0 {
+        title_word::<u32>(base + ENGINE_TIME_MS).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut head = [0u8; 0x38];
+    if !copy_from_title(block as usize, &mut head) {
+        return;
+    }
+    let block_count = title_word::<u32>((block as usize).saturating_add(0x34c)).unwrap_or(1);
+    let block_locked = block_look_disabled(&head, block_count);
+    let locked = TICK_LOCK
+        .lock_or_poison()
+        .record(now_us(), now_ms, block_locked);
+    if LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked {
+        tracing::debug!(
+            locked,
+            "mouse camera: LookInputBlock camera-look lock state changed"
+        );
+    }
+    if block_locked {
+        if locked {
+            clear_motion();
+        }
+        return;
+    }
+
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -276,25 +450,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let (dx, dy) = take_motion(block as usize, now_ms);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
-        // The block's head is read from a snapshot (its zooms and current
-        // deltas): a block that cannot be copied is left alone, where the
-        // direct reads would have faulted. The writes below stay direct:
-        // the title reads the deltas out of its own block.
+        // The block's head was read from a snapshot above: only the delta and
+        // freshness writes below touch the title's live `LookInputBlock`.
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        // filled `+0x00..+0x38`.
         unsafe {
-            let mut head = [0u8; 0x38];
-            if !copy_from_title(block as usize, &mut head) {
-                return;
-            }
             let at_f32 = |off: usize| f32::from_le_bytes(head[off..off + 4].try_into().unwrap());
             let zoom_x = at_f32(0x30);
             let zoom_y = at_f32(0x34);
@@ -319,7 +486,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = title_word::<u32>(base + ENGINE_TIME_MS).unwrap_or(0);
             (block as *mut u8)
                 .add(0x8c)
                 .cast::<f32>()
@@ -392,15 +558,9 @@ fn comp_visible_from(base: usize, comp: &[u8], vtbl: &[u8]) -> bool {
         }
 }
 
-/// Whether the HUD component `hash` is shown: its pointer from a
-/// snapshot of the manager's table, then its state from snapshots of
-/// the component and its vtable (each pointer checked before its copy).
-fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
-    let Some(comp) = with_snapshot(entries as usize, count * 16, |table| hud_comp_ptr(table, hash))
-        .flatten()
-    else {
-        return false;
-    };
+/// Checks whether a HUD component at pointer `comp` is visible, copying only
+/// the component (0x40 B) and its vtable (0x30 B).
+fn comp_ptr_visible(base: usize, comp: u64) -> bool {
     if !ptr_ok(comp) {
         return false;
     }
@@ -418,7 +578,8 @@ fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool 
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
+/// (`hud_quick_select`), and no pause or shop menu. Snapshots the HUD table
+/// once per check (instead of three separate 64 KiB copies).
 pub fn is_radial_wheel_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -435,13 +596,22 @@ pub fn is_radial_wheel_active() -> bool {
     {
         return false;
     }
-    if let Some((entries, count)) = hud_table(base) {
-        if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-            || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+    if let Some((entries, count)) = hud_table(base)
+        && let Some((pause_ptr, shop_ptr, quick_ptr)) =
+            with_snapshot(entries as usize, count * 16, |table| {
+                (
+                    hud_comp_ptr(table, HUD_PAUSE_MENU),
+                    hud_comp_ptr(table, HUD_SHOP_MENU),
+                    hud_comp_ptr(table, HUD_QUICK_SELECT),
+                )
+            })
+    {
+        if pause_ptr.is_some_and(|p| comp_ptr_visible(base, p))
+            || shop_ptr.is_some_and(|p| comp_ptr_visible(base, p))
         {
             return false;
         }
-        return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        return quick_ptr.is_some_and(|p| comp_ptr_visible(base, p));
     }
     false
 }
@@ -489,8 +659,9 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HUD_STD_STATE_VFN, comp_visible_from, copy_from_title, hud_comp_ptr, hud_table_from,
-        parse_direct_camera,
+        AtomicPair, HUD_STD_STATE_VFN, LookMotion, MINIGAME_LOCK_US, STALE_US, TickLock,
+        block_look_disabled, comp_visible_from, copy_from_title, hud_comp_ptr, hud_table_from,
+        parse_direct_camera, same_tick,
     };
 
     /// A null address and a wrapping or non-canonical copy read nothing.
@@ -537,12 +708,18 @@ mod tests {
         vtbl[0x28..0x30].copy_from_slice(&((base + HUD_STD_STATE_VFN) as u64).to_le_bytes());
         assert!(comp_visible_from(base, &comp, &vtbl), "shown component");
         comp[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
-        assert!(!comp_visible_from(base, &comp, &vtbl), "bit 0 alone: hidden");
+        assert!(
+            !comp_visible_from(base, &comp, &vtbl),
+            "bit 0 alone: hidden"
+        );
         comp[0x34..0x38].copy_from_slice(&0u32.to_le_bytes());
         assert!(comp_visible_from(base, &comp, &vtbl), "neither bit: shown");
         comp[0x3a] = 1;
         assert!(!comp_visible_from(base, &comp, &vtbl), "not the std state");
-        assert!(!comp_visible_from(base, &comp[..8], &vtbl), "short snapshot");
+        assert!(
+            !comp_visible_from(base, &comp[..8], &vtbl),
+            "short snapshot"
+        );
     }
 
     #[test]
@@ -558,5 +735,66 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn atomic_pair_accumulates_negative_and_positive_deltas_indivisibly() {
+        let pair = AtomicPair::new();
+        pair.add(10, -25);
+        pair.add(-15, 30);
+        assert_eq!(pair.take(), (-5, 5));
+        assert_eq!(pair.take(), (0, 0));
+    }
+
+    #[test]
+    fn look_motion_preserves_active_aim_across_slow_frame_and_drops_stale_or_minigame_lock() {
+        let m = LookMotion::new();
+        // Normal frame (16 ms gap).
+        m.add(12, -4, 1_016_000);
+        assert_eq!(m.take(1_000_000, 1_016_000), Some((12, -4)));
+        // Slow render frame (160 ms gap > STALE_US, < MINIGAME_LOCK_US), but
+        // mouse kept moving recently -> must NOT drop active aim.
+        m.add(30, 8, 1_150_000);
+        assert_eq!(m.take(1_000_000, 1_160_000), Some((30, 8)));
+        // Same 160 ms gap, but last motion was > STALE_US ago -> stale burst dropped.
+        m.add(50, 0, 1_010_000);
+        assert_eq!(m.take(1_000_000, 1_160_000), None);
+        // Minigame / menu gap >= MINIGAME_LOCK_US -> always dropped.
+        m.add(10, 10, 1_000_000 + MINIGAME_LOCK_US - 1_000);
+        assert_eq!(m.take(1_000_000, 1_000_000 + MINIGAME_LOCK_US), None);
+        // First look ever (last_look == 0) -> dropped.
+        m.add(5, 5, 100);
+        assert_eq!(m.take(0, 100), None);
+        let _ = STALE_US;
+    }
+
+    #[test]
+    fn tick_lock_requires_every_block_in_tick_to_disable_look() {
+        let mut t = TickLock::NEW;
+        // Tick 100: secondary block locked, primary block live -> unlocked.
+        assert!(!t.record(10_000, 100, true));
+        assert!(!t.record(10_500, 100, false));
+        // Tick 116: all blocks locked; confirmed on next tick (132).
+        assert!(!t.record(26_000, 116, true));
+        assert!(t.record(42_000, 132, true));
+        // Live block immediately cancels the lock.
+        assert!(!t.record(42_500, 132, false));
+        // `same_tick` matches engine_ms within 50 ms even past 1.5 ms wall time.
+        assert!(same_tick(10_000, 15_000, 100, 100));
+        assert!(!same_tick(10_000, 15_000, 100, 116));
+    }
+
+    #[test]
+    fn block_look_disabled_detects_zero_count_or_zero_scales() {
+        let mut head = [0u8; 0x38];
+        let set_f32 = |buf: &mut [u8; 0x38], off: usize, v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        set_f32(&mut head, 0x20, 1.0);
+        set_f32(&mut head, 0x30, 1.0);
+        assert!(!block_look_disabled(&head, 1));
+        assert!(block_look_disabled(&head, 0));
+        set_f32(&mut head, 0x30, 0.0);
+        assert!(block_look_disabled(&head, 1));
     }
 }
