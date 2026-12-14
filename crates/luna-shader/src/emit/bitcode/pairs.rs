@@ -100,23 +100,12 @@ impl Module {
         }
     }
 
-    /// Rewrites the module (one written for waves of 64 lanes, see the module notes) for
-    /// host waves of 32 whose threads each run console lanes `n` and `n + 32`.
-    ///
-    /// `counter`: a dword of group memory (the array and the index) from which the host waves
-    /// of a group take their console wave's number, with the mode of the group barrier that
-    /// orders it; none for a group of one console wave. A GPU need not give a host wave
-    /// consecutive thread indices, so the waves count themselves: every thread zeroes the
-    /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
-    /// found. In the entry block, which every thread runs.
-    pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
-        let own = counter.map(|c| c.0);
-        if (0..self.globals.len())
-            .any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
-        {
-            return Err(MEMORY);
-        }
+    /// The varying values and per-lane regions of this module, to a fixpoint: a
+    /// region's values and the values joined behind it vary, which can make more
+    /// branches per-lane. Returns the reverse postorder with them.
+    fn lane_regions(
+        &self,
+    ) -> Result<(Vec<usize>, Vec<bool>, Vec<Option<usize>>, HashMap<usize, usize>), Why> {
         let (rpo, preds, _) = self.dominators();
         let n = self.blocks.len();
         let count = self.insts.len();
@@ -238,10 +227,16 @@ impl Module {
                 break;
             }
         }
+        Ok((rpo, var, head, join))
+    }
 
-        // what the rewrite cannot carry
+    /// Refuses what the rewrite cannot carry, in `rpo` order: a store or atomic,
+    /// a barrier or unknown wave/thread operation, a wave operation inside a
+    /// per-lane region, a reduction it does not combine, then a ballot read
+    /// other than by its dwords (`ballots` is only contains-checked, below).
+    fn check_pairing(&self, rpo: &[usize], head: &[Option<usize>]) -> Result<(), Why> {
         let mut ballots: HashSet<u32> = HashSet::new();
-        for &b in &rpo {
+        for &b in rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
                 if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
@@ -311,7 +306,7 @@ impl Module {
                 }
             }
         }
-        for &b in &rpo {
+        for &b in rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
                 let mut bad = false;
@@ -324,6 +319,28 @@ impl Module {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Rewrites the module (one written for waves of 64 lanes, see the module notes) for
+    /// host waves of 32 whose threads each run console lanes `n` and `n + 32`.
+    ///
+    /// `counter`: a dword of group memory (the array and the index) from which the host waves
+    /// of a group take their console wave's number, with the mode of the group barrier that
+    /// orders it; none for a group of one console wave. A GPU need not give a host wave
+    /// consecutive thread indices, so the waves count themselves: every thread zeroes the
+    /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
+    /// found. In the entry block, which every thread runs.
+    pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
+        // (no group memory but the counter's)
+        let own = counter.map(|c| c.0);
+        if (0..self.globals.len())
+            .any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
+        {
+            return Err(MEMORY);
+        }
+        let (rpo, var, head, join) = self.lane_regions()?;
+        self.check_pairing(&rpo, &head)?;
 
         // The thread's two lanes and their console thread indices, at the top of the entry
         // block.

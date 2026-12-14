@@ -243,7 +243,12 @@ fn is_i1_and(m: &Module, i: u32) -> Option<(V, V)> {
     }
 }
 
-fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool {
+/// Whether instruction `i` is a `bin`/`cast` of the kinds [`can_propagate`]
+/// and [`is_poison_free_value`] both let demand/poison-freedom pass through:
+/// float `add`/`sub`/`mul`/`sdiv`/`urem`, integer arithmetic and bit
+/// operations, and widening/narrowing/float/bit casts. The one table both
+/// readers share.
+fn propagates_bin_cast(m: &Module, i: u32) -> bool {
     let inst = &m.insts[i as usize];
     match &inst.op {
         Op::Bin(op, _, _) => match m.types[inst.ty.0 as usize] {
@@ -262,6 +267,16 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
             cast,
             Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::UiToFp | Cast::SiToFp | Cast::Bitcast
         ),
+        _ => false,
+    }
+}
+
+fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool {
+    let inst = &m.insts[i as usize];
+    match &inst.op {
+        // First, though disjoint from the arms below (`bin`/`cast` are neither
+        // `cmp`/`extract`/`select` nor `call`), so it takes no arm from them.
+        _ if propagates_bin_cast(m, i) => true,
         Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => true,
         Op::Call(f, args) => {
             if effects[*f as usize] != Effect::Pure {
@@ -306,32 +321,13 @@ pub(super) fn is_poison_free_value(m: &Module, v: V, depth: u8) -> bool {
                     }
                     args.iter().all(|&a| is_poison_free_value(m, a, depth - 1))
                 }
-                Op::Bin(op, a, b) => {
-                    let pure = match m.types[inst.ty.0 as usize] {
-                        TypeDef::Float | TypeDef::Double => {
-                            matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
-                        }
-                        TypeDef::Int(_) => {
-                            matches!(
-                                op,
-                                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor
-                            )
-                        }
-                        _ => false,
-                    };
-                    pure && is_poison_free_value(m, *a, depth - 1)
+                Op::Bin(_, a, b) => {
+                    propagates_bin_cast(m, id)
+                        && is_poison_free_value(m, *a, depth - 1)
                         && is_poison_free_value(m, *b, depth - 1)
                 }
-                Op::Cast(cast, x) => {
-                    matches!(
-                        cast,
-                        Cast::Trunc
-                            | Cast::ZExt
-                            | Cast::SExt
-                            | Cast::UiToFp
-                            | Cast::SiToFp
-                            | Cast::Bitcast
-                    ) && is_poison_free_value(m, *x, depth - 1)
+                Op::Cast(_, x) => {
+                    propagates_bin_cast(m, id) && is_poison_free_value(m, *x, depth - 1)
                 }
                 Op::Cmp(_, a, b) => {
                     is_poison_free_value(m, *a, depth - 1) && is_poison_free_value(m, *b, depth - 1)
@@ -380,12 +376,11 @@ fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool 
 
 impl Module {
     /// Monotone guarded-demand simplification over `select` chains and `and` guards.
-    pub(super) fn simplify_guarded_uses(&mut self) -> bool {
+    pub(super) fn simplify_guarded_uses(&mut self, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
         let tree = self.dominator_tree();
-        let effects = self.effects();
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for &b in &tree.order {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -418,7 +413,7 @@ impl Module {
 
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     push(
                         &mut demand,
                         &mut in_work,
@@ -441,7 +436,7 @@ impl Module {
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
-                let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                let sd = if is_poison_free_cone(self, effects, second, 8) {
                     arm_true(&self.insts, d, first)
                 } else {
                     d
@@ -479,7 +474,7 @@ impl Module {
                     }
                 }
                 op => {
-                    let prop = if can_propagate(self, &self.funcs, &effects, i) {
+                    let prop = if can_propagate(self, &self.funcs, effects, i) {
                         d
                     } else {
                         Facts::NONE
@@ -555,7 +550,7 @@ impl Module {
                     } else {
                         (false, b2, a)
                     };
-                    let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                    let sd = if is_poison_free_cone(self, effects, second, 8) {
                         arm_true(&self.insts, d, first)
                     } else {
                         d
@@ -590,7 +585,7 @@ impl Module {
                         }
                     }
                     _ => {
-                        if !d.known() || !can_propagate(self, &self.funcs, &effects, i) {
+                        if !d.known() || !can_propagate(self, &self.funcs, effects, i) {
                             continue;
                         }
                         let mut op = self.insts[i as usize].op.clone();

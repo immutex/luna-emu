@@ -265,16 +265,8 @@ impl Module {
         }
         for blk in &mut self.blocks {
             blk.body.retain(|&id| repl[id as usize].is_none());
-            if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
-            }
         }
-        let (blocks, insts) = (&self.blocks, &mut self.insts);
-        for blk in blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
-            }
-        }
+        apply_repl(&mut self.blocks, &mut self.insts, &repl, None);
         true
     }
 }

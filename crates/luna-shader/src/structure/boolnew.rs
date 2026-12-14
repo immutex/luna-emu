@@ -48,16 +48,10 @@ impl super::Bools {
 
     /// A table with the nodes and variables of `self`, without its memo of results.
     pub(super) fn same_nodes(&self) -> Self {
-        Bools {
-            nodes: self.nodes.clone(),
-            unique: self.unique.clone(),
-            memo: vec![[u32::MAX; 4]; MEMO_MIN],
-            memo_stored: 0,
-            atoms: self.atoms.clone(),
-            born: self.born.clone(),
-            ids: self.ids.clone(),
-            overflow: self.overflow,
-        }
+        let mut b = self.clone();
+        b.memo = vec![[u32::MAX; 4]; MEMO_MIN];
+        b.memo_stored = 0;
+        b
     }
 
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this

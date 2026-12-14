@@ -35,7 +35,7 @@ pub(crate) use build::build_on;
 pub(crate) use effects::operand_reads;
 pub(crate) use leftovers::Left;
 pub(crate) use leftovers::left;
-pub(crate) use order::{dominates, idoms, irreducible_edge, reverse_postorder};
+pub(crate) use order::{dominates, idoms, irreducible_edge, reverse_postorder, rpo_index};
 pub(crate) use regset::NONE;
 pub(crate) use rename::{inst_of, rebuilt, thread_edges};
 pub(crate) use strip::{

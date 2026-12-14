@@ -116,32 +116,17 @@ impl super::Bools {
     }
 
     pub(crate) fn implies(&self, a: Bool, b: Bool) -> bool {
-        if a == Bool::FALSE || b == Bool::TRUE || a == b {
-            return true;
-        }
-        if a == Bool::TRUE || b == Bool::FALSE {
-            return false;
-        }
         let mut seen: Set<(Bool, Bool)> = Set::default();
-        self.implies_with(a, b, &mut seen)
+        seen.clear();
+        self.pair_in(PairMode::Implies, a, b, &mut seen)
     }
 
     pub(super) fn implies_with(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
-        if a == Bool::FALSE || b == Bool::TRUE || a == b {
-            return true;
-        }
-        if a == Bool::TRUE || b == Bool::FALSE {
-            return false;
-        }
         seen.clear();
-        self.implies_in(a, b, seen)
-    }
-
-    pub(super) fn implies_in(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
         self.pair_in(PairMode::Implies, a, b, seen)
     }
 
-    /// The shared search of [`Self::implies_in`] and [`Self::disjoint_in`]: split
+    /// The shared search of [`Self::implies_with`] and [`Self::disjoint_with`]: split
     /// both functions at their top variable and ask the question of both cofactors.
     fn pair_in(
         &self,
@@ -181,22 +166,7 @@ impl super::Bools {
     }
 
     pub(super) fn disjoint_with(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
-        if a == Bool::FALSE || b == Bool::FALSE {
-            return true;
-        }
-        if a == Bool::TRUE || b == Bool::TRUE || a == b {
-            return false;
-        }
         seen.clear();
-        self.disjoint_in(a, b, seen)
-    }
-
-    pub(super) fn disjoint_in(
-        &self,
-        a: Bool,
-        b: Bool,
-        seen: &mut Set<(Bool, Bool)>,
-    ) -> bool {
         self.pair_in(PairMode::Disjoint, a, b, seen)
     }
 }

@@ -1059,12 +1059,8 @@ impl Module {
     pub fn single_latches(&mut self) {
         let analysis = self.dominators();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
-        if split {
-            let analysis = self.dominators();
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
-        } else {
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
-        }
+        let analysis = if split { self.dominators() } else { analysis };
+        self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
     }
 
     /// A block that branches back to two loop headers (the inner loop's,

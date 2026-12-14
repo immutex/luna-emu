@@ -1208,14 +1208,14 @@ impl Module {
                             match (fa, fb) {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
                                 (None, Some(mb)) => self
-                                    .fmin_operand_max_abs_f32(args[1], next, visiting)
+                                    .fmaxmin_operand_max_abs_f32(args[1], next, visiting, 36)
                                     .or_else(|| {
                                         let mut max_vis = Vec::new();
                                         self.max_val_f32(args[1], next, &mut max_vis).map(f64::abs)
                                     })
                                     .map(|ua| mb.max(ua)),
                                 (Some(ma), None) => self
-                                    .fmin_operand_max_abs_f32(args[2], next, visiting)
+                                    .fmaxmin_operand_max_abs_f32(args[2], next, visiting, 36)
                                     .or_else(|| {
                                         let mut max_vis = Vec::new();
                                         self.max_val_f32(args[2], next, &mut max_vis).map(f64::abs)
@@ -1231,14 +1231,14 @@ impl Module {
                             match (fa, fb) {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
                                 (None, Some(mb)) => self
-                                    .fmax_operand_max_abs_f32(args[1], next, visiting)
+                                    .fmaxmin_operand_max_abs_f32(args[1], next, visiting, 35)
                                     .or_else(|| {
                                         let mut min_vis = Vec::new();
                                         self.min_val_f32(args[1], next, &mut min_vis).map(f64::abs)
                                     })
                                     .map(|la| mb.max(la)),
                                 (Some(ma), None) => self
-                                    .fmax_operand_max_abs_f32(args[2], next, visiting)
+                                    .fmaxmin_operand_max_abs_f32(args[2], next, visiting, 35)
                                     .or_else(|| {
                                         let mut min_vis = Vec::new();
                                         self.min_val_f32(args[2], next, &mut min_vis).map(f64::abs)
@@ -1288,7 +1288,15 @@ impl Module {
         }
     }
 
-    fn fmax_operand_max_abs_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+    /// `max_abs_f32` of an operand of `v` where `v` is `dx.op.binary.f32`
+    /// `code` (FMax 35 / FMin 36): either operand's bound, first operand first.
+    fn fmaxmin_operand_max_abs_f32(
+        &self,
+        v: V,
+        depth: u32,
+        visiting: &mut Vec<u32>,
+        code: i64,
+    ) -> Option<f64> {
         if depth == 0 {
             return None;
         }
@@ -1298,26 +1306,7 @@ impl Module {
         if let Op::Call(f, args) = &self.insts[idx as usize].op
             && self.funcs[*f as usize].name == "dx.op.binary.f32"
             && args.len() == 3
-            && self.int_value(args[0]) == Some(35)
-        {
-            return self
-                .max_abs_f32(args[1], depth - 1, visiting)
-                .or_else(|| self.max_abs_f32(args[2], depth - 1, visiting));
-        }
-        None
-    }
-
-    fn fmin_operand_max_abs_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
-        if depth == 0 {
-            return None;
-        }
-        let V::Inst(idx) = v else {
-            return None;
-        };
-        if let Op::Call(f, args) = &self.insts[idx as usize].op
-            && self.funcs[*f as usize].name == "dx.op.binary.f32"
-            && args.len() == 3
-            && self.int_value(args[0]) == Some(36)
+            && self.int_value(args[0]) == Some(code)
         {
             return self
                 .max_abs_f32(args[1], depth - 1, visiting)

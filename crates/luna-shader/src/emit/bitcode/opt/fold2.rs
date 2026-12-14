@@ -26,6 +26,38 @@ impl Module {
             )
     }
 
+    /// Absorption of `a`/`b` under `op` (`same`): `a <op> (a <same> b)` is the
+    /// inner bin, `a <op> (a <cross> b)` is `a`, and either of them with the
+    /// other's negation is `not_val`. Checks in that order.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_absorb(
+        &mut self,
+        a: V,
+        b: V,
+        same: Bin,
+        cross: Bin,
+        ty: Ty,
+        bits: u32,
+        not_val: u64,
+    ) -> Option<V> {
+        if self.bin_op_is(b, same, a) {
+            return Some(b);
+        }
+        if self.bin_op_is(a, same, b) {
+            return Some(a);
+        }
+        if self.bin_op_is_guarded(b, cross, a) {
+            return Some(a);
+        }
+        if self.bin_op_is_guarded(a, cross, b) {
+            return Some(b);
+        }
+        if self.is_not_of(b, a, mask(bits)) || self.is_not_of(a, b, mask(bits)) {
+            return Some(self.k(ty, bits, not_val));
+        }
+        None
+    }
+
     /// Whether `v` is `target ^ all` (either operand order).
     fn is_not_of(&self, v: V, target: V, all: u64) -> bool {
         if self.is_undef(target) {
@@ -115,45 +147,9 @@ impl Module {
                 None
             }
             // Absorption: `a & (a & b) == a & b`, `a & (a | b) == a`, `a & !a == 0`.
-            (Bin::And, _, _) => {
-                let all = mask(bits);
-                if self.bin_op_is(b, Bin::And, a) {
-                    return Some(b);
-                }
-                if self.bin_op_is(a, Bin::And, b) {
-                    return Some(a);
-                }
-                if self.bin_op_is_guarded(b, Bin::Or, a) {
-                    return Some(a);
-                }
-                if self.bin_op_is_guarded(a, Bin::Or, b) {
-                    return Some(b);
-                }
-                if self.is_not_of(b, a, all) || self.is_not_of(a, b, all) {
-                    return Some(self.k(ty, bits, 0));
-                }
-                None
-            }
+            (Bin::And, _, _) => self.fold_absorb(a, b, Bin::And, Bin::Or, ty, bits, 0),
             // Absorption: `a | (a | b) == a | b`, `a | (a & b) == a`, `a | !a == all`.
-            (Bin::Or, _, _) => {
-                let all = mask(bits);
-                if self.bin_op_is(b, Bin::Or, a) {
-                    return Some(b);
-                }
-                if self.bin_op_is(a, Bin::Or, b) {
-                    return Some(a);
-                }
-                if self.bin_op_is_guarded(b, Bin::And, a) {
-                    return Some(a);
-                }
-                if self.bin_op_is_guarded(a, Bin::And, b) {
-                    return Some(b);
-                }
-                if self.is_not_of(b, a, all) || self.is_not_of(a, b, all) {
-                    return Some(self.k(ty, bits, all));
-                }
-                None
-            }
+            (Bin::Or, _, _) => self.fold_absorb(a, b, Bin::Or, Bin::And, ty, bits, mask(bits)),
             // A shift right over a packed pair drops the low-only half, and a shift
             // back that drops no bit the shift there kept cancels cleanly.
             (Bin::LShr, _, Some(s)) if bits == 32 && s > 0 && s < 32 => {

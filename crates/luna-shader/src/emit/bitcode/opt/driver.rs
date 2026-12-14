@@ -5,9 +5,12 @@ impl Module {
     pub(crate) fn optimise(&mut self, passes: u32) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | COALESCE) != 0)
             .then(|| self.effects());
+        let facts = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE) != 0)
+            .then(|| self.func_facts());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
+            let facts = facts.as_ref().expect("facts computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -20,12 +23,12 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                 }
-                changed |= self.merge(passes, effects, &mut tree);
+                changed |= self.merge(passes, effects, facts, &mut tree);
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.split_i64_pair_eq();
                     changed |= self.retype_float_phis();
-                    changed |= self.simplify_guarded_uses();
+                    changed |= self.simplify_guarded_uses(effects);
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -53,19 +56,19 @@ impl Module {
                 }
             }
         }
-        if passes & COALESCE != 0 && self.coalesce_raw_loads() {
-            dead_clean = false;
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                let effects = effects.as_deref().expect("effects computed");
-                self.merge(passes, effects, &mut None);
-            }
-        }
         if passes & COALESCE != 0 {
             let effects = effects.as_deref().expect("effects computed");
-            if self.coalesce_raw_loads_i32(effects) {
+            let facts = facts.as_ref().expect("facts computed");
+            if self.coalesce_raw_loads(effects, facts) {
                 dead_clean = false;
                 if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                    self.merge(passes, effects, &mut None);
+                    self.merge(passes, effects, facts, &mut None);
+                }
+            }
+            if self.coalesce_raw_loads_i32(effects, facts) {
+                dead_clean = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    self.merge(passes, effects, facts, &mut None);
                 }
             }
         }

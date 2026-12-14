@@ -335,6 +335,9 @@ impl Module {
                             None
                         }
                     };
+                    let finite_nonneg = |m: &Self, v: V| {
+                        m.is_provably_finite_f32(v, 6) && m.is_provably_nonneg_f32(v, 6)
+                    };
                     // Each rule below gives the select's own value, the sign of a zero
                     // product included: a finite or nonzero factor alone does not, as
                     // `-3 * 0` is -0 where the select gives +0. (Upstream 236f4d10.)
@@ -345,13 +348,7 @@ impl Module {
                         if self.is_provably_nonzero_finite_f32(z_arg) {
                             return Some(f);
                         }
-                        let fin_a = self.is_provably_finite_f32(ma, 6);
-                        let fin_b = self.is_provably_finite_f32(mb, 6);
-                        if fin_a
-                            && fin_b
-                            && self.is_provably_nonneg_f32(ma, 6)
-                            && self.is_provably_nonneg_f32(mb, 6)
-                        {
+                        if finite_nonneg(self, ma) && finite_nonneg(self, mb) {
                             return Some(f);
                         }
                     } else if let V::Inst(oi) = c
@@ -366,13 +363,7 @@ impl Module {
                         if nz_a && nz_b {
                             return Some(f);
                         }
-                        let fin_a = self.is_provably_finite_f32(ma, 6);
-                        let fin_b = self.is_provably_finite_f32(mb, 6);
-                        if fin_a
-                            && fin_b
-                            && self.is_provably_nonneg_f32(ma, 6)
-                            && self.is_provably_nonneg_f32(mb, 6)
-                        {
+                        if finite_nonneg(self, ma) && finite_nonneg(self, mb) {
                             return Some(f);
                         }
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
@@ -458,19 +449,21 @@ impl Module {
                         {
                             let to_mask = mask(to);
                             let inner = match self.insts[y as usize].op {
-                                Op::Bin(Bin::And, v, m)
+                                // `x` as the masked value first (the mask in `y`, then in `x`).
+                                Op::Bin(Bin::And, x, y) => {
                                     if self
-                                        .int_k(m)
-                                        .is_some_and(|(_, k)| k & to_mask == to_mask) =>
-                                {
-                                    Some(v)
-                                }
-                                Op::Bin(Bin::And, m, v)
-                                    if self
-                                        .int_k(m)
-                                        .is_some_and(|(_, k)| k & to_mask == to_mask) =>
-                                {
-                                    Some(v)
+                                        .int_k(y)
+                                        .is_some_and(|(_, k)| k & to_mask == to_mask)
+                                    {
+                                        Some(x)
+                                    } else if self
+                                        .int_k(x)
+                                        .is_some_and(|(_, k)| k & to_mask == to_mask)
+                                    {
+                                        Some(y)
+                                    } else {
+                                        None
+                                    }
                                 }
                                 Op::Bin(Bin::Or | Bin::Xor, a, b) => {
                                     if self.low_zero_bits(b) >= to {
@@ -659,6 +652,19 @@ impl Module {
 
         let mut mutated = vec![false; n_insts];
         let mut changed = false;
+        // The operand of a `bin` of `arm` that is not `arm`, where it and `arm`'s
+        // partner are defined (`other` first, definedness last). Its result is a
+        // plain `V`, so no borrow of `self` reaches the mutations below.
+        let guarded_other = |m: &Self, x: V, y: V, arm: V| -> Option<V> {
+            let other = if x == arm {
+                Some(y)
+            } else if y == arm {
+                Some(x)
+            } else {
+                None
+            };
+            other.filter(|o| !m.is_undef(*o))
+        };
 
         for b in 0..self.blocks.len() {
             if !reached[b] {
@@ -707,24 +713,14 @@ impl Module {
                     && self.insts[u as usize].ty == ty
                     && c_doms_u(u)
                     && let Op::Bin(Bin::And, x, y) = self.insts[u as usize].op
+                    && let Some(other) = guarded_other(self, x, y, t)
                 {
-                    let other = if x == t {
-                        Some(y)
-                    } else if y == t {
-                        Some(x)
-                    } else {
-                        None
-                    };
-                    if let Some(other) = other
-                        && !self.is_undef(other)
-                    {
-                        self.insts[u as usize].op = Op::Bin(Bin::Or, c, other);
-                        self.insts[id as usize].op = Op::Bin(Bin::And, t, V::Inst(u));
-                        mutated[u as usize] = true;
-                        mutated[id as usize] = true;
-                        changed = true;
-                        continue;
-                    }
+                    self.insts[u as usize].op = Op::Bin(Bin::Or, c, other);
+                    self.insts[id as usize].op = Op::Bin(Bin::And, t, V::Inst(u));
+                    mutated[u as usize] = true;
+                    mutated[id as usize] = true;
+                    changed = true;
+                    continue;
                 }
 
                 // Pattern 2: `select(c, u, a)` where single-use `u = or(a, b)` ->
@@ -737,23 +733,13 @@ impl Module {
                     && self.insts[u as usize].ty == ty
                     && c_doms_u(u)
                     && let Op::Bin(Bin::Or, x, y) = self.insts[u as usize].op
+                    && let Some(other) = guarded_other(self, x, y, f)
                 {
-                    let other = if x == f {
-                        Some(y)
-                    } else if y == f {
-                        Some(x)
-                    } else {
-                        None
-                    };
-                    if let Some(other) = other
-                        && !self.is_undef(other)
-                    {
-                        self.insts[u as usize].op = Op::Bin(Bin::And, c, other);
-                        self.insts[id as usize].op = Op::Bin(Bin::Or, f, V::Inst(u));
-                        mutated[u as usize] = true;
-                        mutated[id as usize] = true;
-                        changed = true;
-                    }
+                    self.insts[u as usize].op = Op::Bin(Bin::And, c, other);
+                    self.insts[id as usize].op = Op::Bin(Bin::Or, f, V::Inst(u));
+                    mutated[u as usize] = true;
+                    mutated[id as usize] = true;
+                    changed = true;
                 }
             }
         }

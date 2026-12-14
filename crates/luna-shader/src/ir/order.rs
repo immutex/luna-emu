@@ -32,6 +32,15 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     post
 }
 
+/// Each block's position in `order` (`usize::MAX` for a block `order` omits).
+pub(crate) fn rpo_index(n: usize, order: &[usize]) -> Vec<usize> {
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    index
+}
+
 /// Recomputes every block's predecessors from the exits.
 pub(super) fn link(blocks: &mut [Block]) {
     for block in blocks.iter_mut() {
@@ -132,10 +141,7 @@ pub(super) fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderErr
     let limit = 4 * blocks.len() + 64;
     loop {
         let order = reverse_postorder(blocks);
-        let mut index = vec![usize::MAX; blocks.len()];
-        for (i, &b) in order.iter().enumerate() {
-            index[b] = i;
-        }
+        let index = rpo_index(blocks.len(), &order);
         let Some((from, _)) = irreducible_edge(blocks, &order, &index) else {
             return Ok(());
         };

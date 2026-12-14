@@ -1107,12 +1107,13 @@ mod tests {
             kept.optimise(ALL);
             let mut fresh = tests::build_random_module(seed);
             let effects = fresh.effects();
+            let facts = fresh.func_facts();
             let mut dead_clean = false;
             for _ in 0..4 {
-                let mut changed = fresh.merge(ALL, &effects, &mut None);
+                let mut changed = fresh.merge(ALL, &effects, &facts, &mut None);
                 changed |= fresh.split_i64_pair_eq();
                 changed |= fresh.retype_float_phis();
-                changed |= fresh.simplify_guarded_uses();
+                changed |= fresh.simplify_guarded_uses(&effects);
                 let pruned = fresh.prune();
                 changed |= pruned;
                 if changed {
@@ -1133,9 +1134,9 @@ mod tests {
                     break;
                 }
             }
-            if fresh.coalesce_raw_loads() {
+            if fresh.coalesce_raw_loads(&effects, &facts) {
                 dead_clean = false;
-                fresh.merge(ALL, &effects, &mut None);
+                fresh.merge(ALL, &effects, &facts, &mut None);
             }
             if !dead_clean {
                 fresh.drop_dead_insts(&effects);

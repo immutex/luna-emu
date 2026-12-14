@@ -8,10 +8,7 @@ use super::types::*;
 pub(super) fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
     let n = blocks.len();
     let order = reverse_postorder(blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
-    }
+    let index = rpo_index(n, &order);
     let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
     for &q in &order {
         for h in blocks[q].exit.successors() {
@@ -70,10 +67,7 @@ pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
     let n = p.blocks.len();
     let all = loops(&p.blocks);
     let order = reverse_postorder(&p.blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
-    }
+    let index = rpo_index(n, &order);
     let size = |l: &(usize, Vec<bool>)| l.1.iter().filter(|&&x| x).count();
     // per block: its innermost loop
     let inner: Vec<Option<usize>> = (0..n)
@@ -154,10 +148,7 @@ pub(super) fn unfit(p: &Program) -> Vec<usize> {
         return Vec::new();
     }
     let order = reverse_postorder(&p.blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
-    }
+    let index = rpo_index(n, &order);
     let idom = idoms(&p.blocks, &order, &index);
     let ways = ways(p);
     let mut bad = Vec::new();
@@ -264,6 +255,207 @@ pub(super) fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     }
 }
 
+/// Whether `inst` is a scalar-to-scalar move (`s_mov_b32` / `s_mov_b64` of
+/// scalar registers only, one dword read per dword written).
+fn is_scalar_mov(inst: &Inst) -> bool {
+    matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+        && inst.reads.len() == inst.writes.len()
+        && inst
+            .reads
+            .iter()
+            .chain(&inst.writes)
+            .all(|r| matches!(r.0, Reg::S(_)))
+}
+
+// Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
+// keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
+// when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
+// mosaic slabs on the water surface, Issue #24).
+fn stalls(p: &Program, n: usize, b: usize, target: usize, first: usize, inside: &[bool]) -> bool {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
+    type State = (usize, usize, Facts);
+    let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+        let mut dwords = inst
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1))
+            .peekable();
+        dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+    };
+    let Some(branch) = p.blocks[b].insts.last() else {
+        return false;
+    };
+    let mut facts: Facts = Default::default();
+    facts
+        .0
+        .extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
+    if facts.0.is_empty() {
+        return false;
+    }
+    let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
+        let block = &p.blocks[x];
+        let at = block.preds.iter().position(|&q| q == from);
+        let merged: Vec<(Value, bool, Option<bool>)> = block
+            .phis
+            .iter()
+            .map(|phi| match at.and_then(|at| phi.args.get(at)) {
+                Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
+                None => (phi.value, false, None),
+            })
+            .collect();
+        let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
+            if empty {
+                facts.0.insert(v);
+            } else {
+                facts.0.remove(&v);
+            }
+            match scc {
+                Some(s) => {
+                    facts.1.insert(v, s);
+                }
+                None => {
+                    facts.1.remove(&v);
+                }
+            }
+        };
+        for (v, empty, scc) in merged {
+            set(&mut facts, v, empty, scc);
+        }
+        for inst in &block.insts {
+            let name = inst.name();
+            let none = empty_mask(inst, &facts, EXEC);
+            let mut empty = vec![false; inst.writes.len()];
+            let mut scc = None;
+            if is_scalar_mov(inst) {
+                for (e, r) in empty.iter_mut().zip(&inst.reads) {
+                    *e = facts.0.contains(&r.1);
+                }
+            } else if none && name.contains("saveexec") {
+                let narrows =
+                    name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                    *e = match w.0 {
+                        Reg::S(_) if exec(w) => narrows,
+                        Reg::S(_) => true,
+                        _ => false,
+                    };
+                }
+                scc = narrows.then_some(false);
+            } else if none && name.starts_with("v_cmp") {
+                empty.fill(true);
+            }
+            for (e, w) in empty.into_iter().zip(&inst.writes) {
+                set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
+            }
+        }
+        let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
+        match block.exit {
+            Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+            Exit::Branch { taken, not_taken } => {
+                let decided = block.insts.last().and_then(|last| match last.name() {
+                    "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
+                    "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                    "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
+                    "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
+                    name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                        last.read(Reg::Scc).and_then(|v| facts.1.get(&v)).map(|&s| {
+                            if s == (name == "s_cbranch_scc1") {
+                                taken
+                            } else {
+                                not_taken
+                            }
+                        })
+                    }
+                    _ => None,
+                });
+                match decided {
+                    Some(t) => (true, on(t, facts).into_iter().collect()),
+                    None => (
+                        false,
+                        on(taken, facts.clone())
+                            .into_iter()
+                            .chain(on(not_taken, facts))
+                            .collect(),
+                    ),
+                }
+            }
+            Exit::End | Exit::Indirect => (false, Vec::new()),
+        }
+    };
+    let decided_cycle = |start: State| -> bool {
+        let mut seen: HashSet<State> = HashSet::new();
+        let mut work = vec![start];
+        let mut budget = 20_000u32;
+        while let Some(start) = work.pop() {
+            if !seen.insert(start.clone()) {
+                continue;
+            }
+            let mut chain = vec![start.clone()];
+            let mut at = start;
+            loop {
+                budget -= 1;
+                if budget == 0 {
+                    return false;
+                }
+                let (decided, next) = step(at);
+                if !decided {
+                    work.extend(next);
+                    break;
+                }
+                let Some(next) = next.into_iter().next() else {
+                    break;
+                };
+                if chain.contains(&next) {
+                    return true;
+                }
+                if !seen.insert(next.clone()) {
+                    break;
+                }
+                chain.push(next.clone());
+                at = next;
+            }
+        }
+        false
+    };
+    let any_cycle = |start: State| -> bool {
+        let mut visiting = HashSet::new();
+        let mut finished = HashSet::new();
+        let mut work = vec![(false, start)];
+        let mut budget = 20_000u32;
+        while let Some((leaving, state)) = work.pop() {
+            if leaving {
+                visiting.remove(&state);
+                finished.insert(state);
+                continue;
+            }
+            if finished.contains(&state) {
+                continue;
+            }
+            if budget == 0 || !visiting.insert(state.clone()) {
+                return true;
+            }
+            budget -= 1;
+            let (_, next) = step(state.clone());
+            work.push((true, state));
+            work.extend(next.into_iter().map(|s| (false, s)));
+        }
+        false
+    };
+    let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
+        p.blocks[x].insts.iter().any(|i| {
+            i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
+        })
+    });
+    let start: State = (first, b, facts);
+    // A loop that provably never ends for a wave with no lane is always guarded. The
+    // second test (a region that reads lanes and has any loop at all) is a cautious one
+    // that also holds for loops bounded by scalar counters, which end on any wave; it is
+    // left out under `stall_guard_off`.
+    decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -309,14 +501,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     for block in &p.blocks {
         for inst in &block.insts {
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.reads.len() == inst.writes.len()
-                && inst
-                    .reads
-                    .iter()
-                    .chain(&inst.writes)
-                    .all(|r| matches!(r.0, Reg::S(_)))
-            {
+            if is_scalar_mov(inst) {
                 copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
             }
         }
@@ -345,201 +530,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
-    // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
-    // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
-    // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
-    // mosaic slabs on the water surface, Issue #24).
-    let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
-        type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
-        type State = (usize, usize, Facts);
-        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
-            let mut dwords = inst
-                .reads
-                .iter()
-                .filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1))
-                .peekable();
-            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
-        };
-        let Some(branch) = p.blocks[b].insts.last() else {
-            return false;
-        };
-        let mut facts: Facts = Default::default();
-        facts
-            .0
-            .extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
-        if facts.0.is_empty() {
-            return false;
-        }
-        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
-            let block = &p.blocks[x];
-            let at = block.preds.iter().position(|&q| q == from);
-            let merged: Vec<(Value, bool, Option<bool>)> = block
-                .phis
-                .iter()
-                .map(|phi| match at.and_then(|at| phi.args.get(at)) {
-                    Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
-                    None => (phi.value, false, None),
-                })
-                .collect();
-            let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
-                if empty {
-                    facts.0.insert(v);
-                } else {
-                    facts.0.remove(&v);
-                }
-                match scc {
-                    Some(s) => {
-                        facts.1.insert(v, s);
-                    }
-                    None => {
-                        facts.1.remove(&v);
-                    }
-                }
-            };
-            for (v, empty, scc) in merged {
-                set(&mut facts, v, empty, scc);
-            }
-            for inst in &block.insts {
-                let name = inst.name();
-                let none = empty_mask(inst, &facts, EXEC);
-                let mut empty = vec![false; inst.writes.len()];
-                let mut scc = None;
-                if matches!(name, "s_mov_b32" | "s_mov_b64")
-                    && inst.reads.len() == inst.writes.len()
-                    && inst
-                        .reads
-                        .iter()
-                        .chain(&inst.writes)
-                        .all(|r| matches!(r.0, Reg::S(_)))
-                {
-                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
-                        *e = facts.0.contains(&r.1);
-                    }
-                } else if none && name.contains("saveexec") {
-                    let narrows =
-                        name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
-                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
-                        *e = match w.0 {
-                            Reg::S(_) if exec(w) => narrows,
-                            Reg::S(_) => true,
-                            _ => false,
-                        };
-                    }
-                    scc = narrows.then_some(false);
-                } else if none && name.starts_with("v_cmp") {
-                    empty.fill(true);
-                }
-                for (e, w) in empty.into_iter().zip(&inst.writes) {
-                    set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
-                }
-            }
-            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
-            match block.exit {
-                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
-                Exit::Branch { taken, not_taken } => {
-                    let decided = block.insts.last().and_then(|last| match last.name() {
-                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
-                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
-                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
-                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
-                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                            last.read(Reg::Scc).and_then(|v| facts.1.get(&v)).map(|&s| {
-                                if s == (name == "s_cbranch_scc1") {
-                                    taken
-                                } else {
-                                    not_taken
-                                }
-                            })
-                        }
-                        _ => None,
-                    });
-                    match decided {
-                        Some(t) => (true, on(t, facts).into_iter().collect()),
-                        None => (
-                            false,
-                            on(taken, facts.clone())
-                                .into_iter()
-                                .chain(on(not_taken, facts))
-                                .collect(),
-                        ),
-                    }
-                }
-                Exit::End | Exit::Indirect => (false, Vec::new()),
-            }
-        };
-        let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
-            let mut work = vec![start];
-            let mut budget = 20_000u32;
-            while let Some(start) = work.pop() {
-                if !seen.insert(start.clone()) {
-                    continue;
-                }
-                let mut chain = vec![start.clone()];
-                let mut at = start;
-                loop {
-                    budget -= 1;
-                    if budget == 0 {
-                        return false;
-                    }
-                    let (decided, next) = step(at);
-                    if !decided {
-                        work.extend(next);
-                        break;
-                    }
-                    let Some(next) = next.into_iter().next() else {
-                        break;
-                    };
-                    if chain.contains(&next) {
-                        return true;
-                    }
-                    if !seen.insert(next.clone()) {
-                        break;
-                    }
-                    chain.push(next.clone());
-                    at = next;
-                }
-            }
-            false
-        };
-        let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
-            let mut work = vec![(false, start)];
-            let mut budget = 20_000u32;
-            while let Some((leaving, state)) = work.pop() {
-                if leaving {
-                    visiting.remove(&state);
-                    finished.insert(state);
-                    continue;
-                }
-                if finished.contains(&state) {
-                    continue;
-                }
-                if budget == 0 || !visiting.insert(state.clone()) {
-                    return true;
-                }
-                budget -= 1;
-                let (_, next) = step(state.clone());
-                work.push((true, state));
-                work.extend(next.into_iter().map(|s| (false, s)));
-            }
-            false
-        };
-        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-            p.blocks[x].insts.iter().any(|i| {
-                i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
-            })
-        });
-        let start: State = (first, b, facts);
-        // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
-    };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -598,7 +588,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        if stalls(b, target, first, &inside) {
+        if stalls(p, n, b, target, first, &inside) {
             return None;
         }
         Some(inside)

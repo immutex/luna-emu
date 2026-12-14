@@ -69,8 +69,8 @@ mod simplify;
 mod usage;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
-    V, for_each_operand, pred, successors,
+    Attr, Bin, Block, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty,
+    TypeDef, V, for_each_operand, pred, successors,
 };
 use crate::emit::lower::host_max_wave;
 use crate::emit::shader::{
@@ -349,10 +349,19 @@ impl InstSet {
     }
 }
 
-/// Precomputed per-function flags for [`Module::merge`]'s [`FIXED`] pass so
-/// instruction loops compare integer IDs instead of matching `dx.op.` strings.
-struct FixedFuncs {
+/// Per-function facts computed once per [`Module::optimise`] ([`Module::func_facts`])
+/// so instruction loops compare integer IDs instead of matching `dx.op.`
+/// strings: buffer loads for [`FIXED`], raw loads for the raw-load reuse in
+/// `merge`, the store-name vec [`Module::stores_to_buffers`] scans with
+/// (its boolean itself is still recomputed per call), and the raw-load /
+/// heap / annotate / binding function ids the coalescing passes look up.
+struct FuncFacts {
     buf_load: Vec<bool>,
+    raw_load: Vec<bool>,
+    store: Vec<bool>,
+    raw_f32: Option<u32>,
+    raw_i32: Option<u32>,
+    heap: Option<u32>,
     annotate: Option<u32>,
     binding: Option<u32>,
 }
@@ -515,6 +524,31 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
         }
     }
     v
+}
+
+/// The tail sweep of a replacement pass, fused per block: a block's
+/// `CondBr` condition resolved, then every operand of its phis and body
+/// resolved (`reached`, when given, keeps unreached blocks out). Callers
+/// retain whatever the pass drops before calling. `repl` must be sized to
+/// `insts` ([`resolve`] indexes it): a caller that only resizes `repl` when
+/// it first replaces must guard the call on having done so.
+fn apply_repl(
+    blocks: &mut [Block],
+    insts: &mut [Inst],
+    repl: &[Option<V>],
+    reached: Option<&[bool]>,
+) {
+    for (b, blk) in blocks.iter_mut().enumerate() {
+        if reached.is_some_and(|r| !r[b]) {
+            continue;
+        }
+        if let Some(Term::CondBr(c, t, f)) = blk.term {
+            blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+        }
+        for &i in blk.phis.iter().chain(&blk.body) {
+            map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+        }
+    }
 }
 
 /// Replaces every value `op` reads by `f` of it: [`super::map_operands`] with

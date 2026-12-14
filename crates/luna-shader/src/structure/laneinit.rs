@@ -9,10 +9,7 @@ impl<'a> super::Lanes<'a> {
     pub(super) fn new(p: &'a Program) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
-        let mut index = vec![usize::MAX; blocks.len()];
-        for (i, &b) in order.iter().enumerate() {
-            index[b] = i;
-        }
+        let index = crate::ir::rpo_index(blocks.len(), &order);
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());

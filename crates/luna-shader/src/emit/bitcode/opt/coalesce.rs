@@ -73,7 +73,7 @@ impl Module {
     /// [`COALESCE`]: merges contiguous provably non-wrapping intra-block scalar
     /// `rawBufferLoad.f32` calls (`mask = 1`, `align = 4`) on the same
     /// `(handle, base, shift)` into wide `mask = 3/7/15` loads.
-    pub(super) fn coalesce_raw_loads(&mut self) -> bool {
+    pub(super) fn coalesce_raw_loads(&mut self, effects: &[Effect], facts: &FuncFacts) -> bool {
         #[derive(Clone, Copy)]
         struct RawLoadInfo {
             inst: u32,
@@ -86,15 +86,9 @@ impl Module {
             clamped: bool,
         }
 
-        let effects = self.effects();
-        // The f32 raw-load function by id, as the i32 form below precomputes
-        // its own: candidate calls then compare ids, not names.
-        let Some(raw_load_f32_fn) = self
-            .funcs
-            .iter()
-            .position(|f| f.name == "dx.op.rawBufferLoad.f32")
-            .map(|i| i as u32)
-        else {
+        // The f32 raw-load function by id (`facts`, as the i32 form below):
+        // candidate calls then compare ids, not names.
+        let Some(raw_load_f32_fn) = facts.raw_f32 else {
             return false;
         };
         let scan = self.raw_use_scan();
@@ -226,7 +220,7 @@ impl Module {
             let mut seg_start = 0usize;
             while seg_start < body.len() {
                 let mut seg_end = seg_start;
-                while seg_end < body.len() && self.class(&effects, body[seg_end]) != Effect::Writes
+                while seg_end < body.len() && self.class(effects, body[seg_end]) != Effect::Writes
                 {
                     seg_end += 1;
                 }
@@ -322,7 +316,7 @@ impl Module {
                                 if op_pos < min_pos || !seen_dep.insert(op) {
                                     continue;
                                 }
-                                if self.class(&effects, op) != Effect::Pure
+                                if self.class(effects, op) != Effect::Pure
                                     || matches!(self.insts[op as usize].op, Op::Phi(_))
                                 {
                                     can_hoist = false;
@@ -425,7 +419,7 @@ impl Module {
     fn coalesce_handle_kind(
         &self,
         h: V,
-        ff: &FixedFuncs,
+        ff: &FuncFacts,
         heap_fn: Option<u32>,
     ) -> Option<CoalesceHandle> {
         let annotated = self.call_args(h, ff.annotate?)?;
@@ -525,21 +519,15 @@ impl Module {
     /// Guarded same-BB post-clamp coalescing of adjacent scalar
     /// `rawBufferLoad.i32(mask=1)` calls on provably non-straddling handles
     /// into 2/3/4-dword vector loads (`mask = 3/7/15`) with true alignment.
-    pub(super) fn coalesce_raw_loads_i32(&mut self, effects: &[Effect]) -> bool {
-        let Some(raw_load_i32_fn) = self
-            .funcs
-            .iter()
-            .position(|f| f.name == "dx.op.rawBufferLoad.i32")
-            .map(|i| i as u32)
-        else {
+    pub(super) fn coalesce_raw_loads_i32(
+        &mut self,
+        effects: &[Effect],
+        facts: &FuncFacts,
+    ) -> bool {
+        let Some(raw_load_i32_fn) = facts.raw_i32 else {
             return false;
         };
-        let ff = self.fixed_funcs();
-        let heap_fn = self
-            .funcs
-            .iter()
-            .position(|f| f.name == "dx.op.createHandleFromHeap")
-            .map(|i| i as u32);
+        let heap_fn = facts.heap;
         let n_insts = self.insts.len();
         let scan = self.raw_use_scan();
 
@@ -661,7 +649,7 @@ impl Module {
                 {
                     continue;
                 }
-                let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn) else {
+                let Some(kind) = self.coalesce_handle_kind(args[1], facts, heap_fn) else {
                     continue;
                 };
                 let orig_align = self.int_k(args[5]).map_or(4, |(_, a)| a as u32);

@@ -153,12 +153,17 @@ impl Module {
         }
     }
 
-    pub(super) fn const_f32(&self, v: V) -> Option<f32> {
+    /// The bits of `v` where it is an `f32` constant.
+    pub(super) fn f32_const_bits(&self, v: V) -> Option<u32> {
         let V::Const(c) = v else { return None };
         match self.consts[c as usize].1 {
-            Const::Float(bits) => Some(f32::from_bits(bits)),
+            Const::Float(bits) => Some(bits),
             _ => None,
         }
+    }
+
+    pub(super) fn const_f32(&self, v: V) -> Option<f32> {
+        self.f32_const_bits(v).map(f32::from_bits)
     }
 
     /// Whether `v` is a strictly positive, normal, finite `f32` constant
@@ -166,11 +171,8 @@ impl Module {
     /// never negative, never `±Inf`, and never `NaN`.
     pub(super) fn is_pos_normal_f32_const(&self, v: V) -> bool {
         matches!(
-            v,
-            V::Const(c) if matches!(
-                self.consts[c as usize].1,
-                Const::Float(bits) if (0x0080_0000..0x7f80_0000).contains(&bits)
-            )
+            self.f32_const_bits(v),
+            Some(bits) if (0x0080_0000..0x7f80_0000).contains(&bits)
         )
     }
 
@@ -178,17 +180,15 @@ impl Module {
     /// (`f32::MIN_POSITIVE <= |k| <= f32::MAX`).
     pub(super) fn is_nonzero_normal_f32_const(&self, v: V) -> bool {
         matches!(
-            v,
-            V::Const(c) if matches!(
-                self.consts[c as usize].1,
-                Const::Float(bits) if (0x0080_0000..0x7f80_0000).contains(&(bits & 0x7fff_ffff))
-            )
+            self.f32_const_bits(v),
+            Some(bits) if (0x0080_0000..0x7f80_0000).contains(&(bits & 0x7fff_ffff))
         )
     }
 
-    /// Whether `v` is the exact `+0.0f32` constant (`0x0000_0000`, never `-0.0`).
+    /// Whether `v` is the exact `+0.0f32` constant (`0x0000_0000`, never `-0.0`):
+    /// bits exactly zero, so `-0.0` (which `const_f32` also reads as `0.0`) is not it.
     pub(super) fn is_pos_zero_f32_const(&self, v: V) -> bool {
-        matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Float(0)))
+        self.f32_const_bits(v) == Some(0)
     }
 
     /// Computes conservative, sound [`FloatNonNeg`] properties of an `f32` SSA

@@ -110,10 +110,57 @@ impl<'a> super::Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let (left, revived, leaks) = self.finish_sites(&sites, &joined, cond, execs);
+        if !sites.is_empty() && self.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        Ok(Structured {
+            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            highs: self
+                .masks
+                .keys()
+                .filter(|(lo, hi)| lo != hi)
+                .map(|&(lo, hi)| (hi, lo))
+                .collect(),
+            paired_masks: if self.p.wave64 {
+                self.masks
+            } else {
+                Map::default()
+            },
+            active: self.active,
+            wide: self.wide,
+            wave_any: self.wave_any,
+            scc_some: self
+                .scc_lane
+                .iter()
+                .filter(|(scc, _)| !self.scc_every.contains(scc))
+                .map(|(&scc, &m)| (scc, m))
+                .collect(),
+            phi_masks,
+            left,
+            revived,
+            leaks,
+            bools: self.b,
+            exits,
+            guards,
+            reach: cond.to_vec(),
+        })
+    }
+
+    /// The `left`/`revived`/`leaks` of the stripped-form sites: what each site's
+    /// region hands on, in site order (the same BDD operations in the same order).
+    fn finish_sites(
+        &mut self,
+        sites: &[crate::ir::Left],
+        joined: &[(Value, usize, Vec<Bool>)],
+        cond: &[Bool],
+        execs: &[Vec<Option<Bool>>],
+    ) -> (HashMap<usize, Bool>, HashSet<(usize, usize)>, HashSet<usize>) {
+        let blocks = &self.p.blocks;
         let mut left = HashMap::new();
         let mut revived = HashSet::new();
         let mut leaks = HashSet::new();
-        for site in &sites {
+        for site in sites {
             let Some(gone) = self.left[site.block] else {
                 continue;
             };
@@ -203,40 +250,7 @@ impl<'a> super::Lanes<'a> {
             }
             left.insert(site.block, self.b.given(gone, cond[site.block]));
         }
-        if !sites.is_empty() && self.b.overflow {
-            return Err(TOO_LARGE);
-        }
-        Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            highs: self
-                .masks
-                .keys()
-                .filter(|(lo, hi)| lo != hi)
-                .map(|&(lo, hi)| (hi, lo))
-                .collect(),
-            paired_masks: if self.p.wave64 {
-                self.masks
-            } else {
-                Map::default()
-            },
-            active: self.active,
-            wide: self.wide,
-            wave_any: self.wave_any,
-            scc_some: self
-                .scc_lane
-                .iter()
-                .filter(|(scc, _)| !self.scc_every.contains(scc))
-                .map(|(&scc, &m)| (scc, m))
-                .collect(),
-            phi_masks,
-            left,
-            revived,
-            leaks,
-            bools: self.b,
-            exits,
-            guards,
-            reach: cond.to_vec(),
-        })
+        (left, revived, leaks)
     }
 
     pub(super) fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
