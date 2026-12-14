@@ -27,6 +27,9 @@ impl<'a> super::Lower<'a> {
                 .iter()
                 .find(|inst| inst.writes.iter().any(|&(_, w)| w == val))
         };
+        let def_is = |val: Value, name: &str| -> Option<&Inst> {
+            find_def(val).filter(|inst| inst.name() == name)
+        };
         let vdst_val = |inst: &Inst| -> Option<Value> {
             let Fields::Valu(v) = &inst.fields else {
                 return None;
@@ -135,6 +138,29 @@ impl<'a> super::Lower<'a> {
         let unordered_pair_eq = |a: FArg, b: FArg, x: FArg, y: FArg| -> bool {
             (a == x && b == y) || (a == y && b == x)
         };
+        let args3 = |inst: &Inst, a: FArg, b: FArg, c: FArg| -> bool {
+            farg_of(inst, 0) == Some(a)
+                && farg_of(inst, 1) == Some(b)
+                && farg_of(inst, 2) == Some(c)
+        };
+        // The operand that is not `t`, plain (no abs/neg): in `x`'s branch when
+        // both match, `y` is the one taken, as the inline checks did.
+        let other_plain = |x: FArg, y: FArg, t: FArg| -> Option<Value> {
+            let other = if x == t {
+                y
+            } else if y == t {
+                x
+            } else {
+                return None;
+            };
+            let FArg::Val(v, false, false) = other else {
+                return None;
+            };
+            Some(v)
+        };
+        let pair_eq_sign = |a: FArg, b: FArg, x: FArg, y: FArg| -> bool {
+            unordered_pair_eq(a, b, neg_arg(x), y) || unordered_pair_eq(a, b, x, neg_arg(y))
+        };
 
         let Some(FArg::Val(q1_val, false, false)) = farg_of(fixup, 0) else {
             return false;
@@ -143,12 +169,9 @@ impl<'a> super::Lower<'a> {
             return false;
         };
 
-        let Some(fmas) = find_def(q1_val) else {
+        let Some(fmas) = def_is(q1_val, "v_div_fmas_f32").filter(|inst| plain_valu(inst)) else {
             return false;
         };
-        if fmas.name() != "v_div_fmas_f32" || !plain_valu(fmas) {
-            return false;
-        }
         let (
             Some(FArg::Val(rem_val, false, false)),
             Some(FArg::Val(rcp_val, false, false)),
@@ -160,55 +183,32 @@ impl<'a> super::Lower<'a> {
         let Some(vcc_val) = fmas.read(Reg::S(crate::ir::VCC)) else {
             return false;
         };
-        let Some(scale_den) = find_def(vcc_val) else {
+        let Some(scale_den) = def_is(vcc_val, "v_div_scale_f32").filter(|inst| plain_valu(inst))
+        else {
             return false;
         };
-        if scale_den.name() != "v_div_scale_f32" || !plain_valu(scale_den) {
-            return false;
-        }
-        if farg_of(scale_den, 0) != Some(den)
-            || farg_of(scale_den, 1) != Some(den)
-            || farg_of(scale_den, 2) != Some(num)
-        {
+        if !args3(scale_den, den, den, num) {
             return false;
         }
         let Some(den_s) = vdst_val(scale_den).map(peel_mov) else {
             return false;
         };
 
-        let Some(q0) = find_def(q0_val) else {
+        let Some(q0) = def_is(q0_val, "v_mul_f32").filter(|inst| plain_valu(inst)) else {
             return false;
         };
-        if q0.name() != "v_mul_f32" || !plain_valu(q0) {
-            return false;
-        }
         let (Some(m0), Some(m1)) = (farg_of(q0, 0), farg_of(q0, 1)) else {
             return false;
         };
         let rcp_arg = FArg::Val(rcp_val, false, false);
-        let num_s = if m0 == rcp_arg {
-            let FArg::Val(v, false, false) = m1 else {
-                return false;
-            };
-            v
-        } else if m1 == rcp_arg {
-            let FArg::Val(v, false, false) = m0 else {
-                return false;
-            };
-            v
-        } else {
+        let Some(num_s) = other_plain(m0, m1, rcp_arg) else {
             return false;
         };
-        let Some(scale_num) = find_def(num_s) else {
+        let Some(scale_num) = def_is(num_s, "v_div_scale_f32").filter(|inst| plain_valu(inst))
+        else {
             return false;
         };
-        if scale_num.name() != "v_div_scale_f32" || !plain_valu(scale_num) {
-            return false;
-        }
-        if farg_of(scale_num, 0) != Some(num)
-            || farg_of(scale_num, 1) != Some(den)
-            || farg_of(scale_num, 2) != Some(num)
-        {
+        if !args3(scale_num, num, den, num) {
             return false;
         }
 
@@ -223,9 +223,7 @@ impl<'a> super::Lower<'a> {
         }
         let den_s_arg = FArg::Val(den_s, false, false);
         let q0_arg = FArg::Val(q0_val, false, false);
-        if !unordered_pair_eq(r0, r1, neg_arg(den_s_arg), q0_arg)
-            && !unordered_pair_eq(r0, r1, den_s_arg, neg_arg(q0_arg))
-        {
+        if !pair_eq_sign(r0, r1, den_s_arg, q0_arg) {
             return false;
         }
 
@@ -245,17 +243,7 @@ impl<'a> super::Lower<'a> {
                 return false;
             };
             let prev_arg = FArg::Val(prev, false, false);
-            let err_val = if a == prev_arg {
-                let FArg::Val(v, false, false) = b else {
-                    return false;
-                };
-                v
-            } else if b == prev_arg {
-                let FArg::Val(v, false, false) = a else {
-                    return false;
-                };
-                v
-            } else {
+            let Some(err_val) = other_plain(a, b, prev_arg) else {
                 return false;
             };
             let Some(err) = find_def(err_val) else {
@@ -267,9 +255,7 @@ impl<'a> super::Lower<'a> {
             if e2 != FArg::Bits(1.0f32.to_bits()) {
                 return false;
             }
-            if !unordered_pair_eq(e0, e1, neg_arg(den_s_arg), prev_arg)
-                && !unordered_pair_eq(e0, e1, den_s_arg, neg_arg(prev_arg))
-            {
+            if !pair_eq_sign(e0, e1, den_s_arg, prev_arg) {
                 return false;
             }
             cur_rcp = prev;

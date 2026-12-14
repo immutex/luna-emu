@@ -114,6 +114,34 @@ struct MeshUniformMemo {
     visiting_branch: HashSet<usize>,
 }
 
+/// The defining instruction of `v` (`None` for a phi: phis are in
+/// `def_block` but never in `insts[].writes`, so the search misses them).
+fn def_inst_of<'a>(
+    p: &'a Program,
+    fixed: &Fixed<'a>,
+    v: Value,
+) -> Option<(usize, usize, &'a Inst)> {
+    if fixed.phi_at.contains_key(&v) {
+        return None;
+    }
+    let &b = fixed.def_block.get(&v)?;
+    p.blocks[b]
+        .insts
+        .iter()
+        .enumerate()
+        .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))
+        .map(|(i, inst)| (b, i, inst))
+}
+
+fn const_operand(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(k) => crate::resource::inline(k),
+        Operand::Literal(lit) => Some(lit),
+        Operand::Scalar { code: NULL, .. } => Some(0),
+        _ => None,
+    }
+}
+
 fn operand_is_group_uniform(
     ctx: &MeshUniformCtx<'_>,
     inst: &Inst,
@@ -168,6 +196,27 @@ fn operand_is_group_uniform(
     }
 }
 
+/// All of `ops` group-uniform: stops at the first failure without
+/// evaluating later operands (memo evolution), keeps the cyclic bits
+/// folded from earlier operands, discards the failing operand's.
+fn ops_uniform<'a>(
+    ctx: &MeshUniformCtx<'_>,
+    inst: &Inst,
+    ops: impl Iterator<Item = &'a Operand>,
+    memo: &mut MeshUniformMemo,
+    depth: u32,
+) -> (bool, bool) {
+    let mut cyclic = false;
+    for op in ops {
+        let (ok, cyc) = operand_is_group_uniform(ctx, inst, op, memo, depth);
+        if !ok {
+            return (false, cyclic);
+        }
+        cyclic |= cyc;
+    }
+    (true, cyclic)
+}
+
 fn mask_op_is_group_uniform(
     ctx: &MeshUniformCtx<'_>,
     inst: &Inst,
@@ -196,15 +245,7 @@ fn lane_cmp_is_group_uniform(
     if depth == 0 || ctx.bad.contains_key(&v) {
         return (false, false);
     }
-    let Some(&db) = ctx.fixed.def_block.get(&v) else {
-        return (false, false);
-    };
-    let Some((di, inst)) = ctx.p.blocks[db]
-        .insts
-        .iter()
-        .enumerate()
-        .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))
-    else {
+    let Some((db, di, inst)) = def_inst_of(ctx.p, ctx.fixed, v) else {
         return (false, false);
     };
     let Fields::Valu(valu) = &inst.fields else {
@@ -395,248 +436,209 @@ fn value_is_group_uniform(
             }
         }
         (p_ok, p_cyc)
-    } else if let Some(&db) = ctx.fixed.def_block.get(&v) {
-        if let Some((di, inst)) = ctx.p.blocks[db]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))
-        {
-            let name = inst.name();
-            let reg_ok = inst.writes.iter().any(|&(r, w)| {
-                w == v
-                    && matches!(
-                        r,
-                        Reg::Scc
-                            | Reg::V(_)
-                            | Reg::S(0..=105)
-                            | Reg::S(108..=123)
-                            | Reg::S(crate::ir::M0)
-                            | Reg::S(crate::ir::PARKED..=u8::MAX)
-                    )
-            });
-            let mut i_ok = reg_ok;
-            let mut i_cyc = false;
-            if i_ok && let Some(g) = ctx.st.guards[db][di] {
-                let (g_ok, g_cyc) = bool_is_group_uniform(ctx, g, memo, depth - 1);
-                i_ok = g_ok;
-                i_cyc |= g_cyc;
-            }
-            let check_old_dst = |memo: &mut MeshUniformMemo, i_ok: &mut bool, i_cyc: &mut bool| {
-                for &(wr, wv) in &inst.writes {
-                    if wv == v
-                        && matches!(wr, Reg::V(_))
-                        && let Some(old) = inst.read(wr)
-                    {
-                        let (o_ok, o_cyc) = value_is_group_uniform(ctx, old, memo, depth - 1);
-                        if !o_ok {
-                            *i_ok = false;
-                            return;
-                        }
-                        *i_cyc |= o_cyc;
-                    }
-                }
-            };
-            if i_ok {
-                match &inst.fields {
-                    Fields::Sop { src, .. } => {
-                        if matches!(
-                            name,
-                            "s_getreg_b32" | "s_memtime" | "s_memrealtime" | "s_getpc_b64"
-                        ) || src.iter().any(|o| matches!(*o, Operand::Const(251 | 252)))
-                        {
-                            i_ok = false;
-                        } else {
-                            for &(r, rv) in &inst.reads {
-                                if matches!(
-                                    r,
-                                    Reg::V(_)
-                                        | Reg::S(EXEC)
-                                        | Reg::S(127)
-                                        | Reg::S(crate::ir::VCC)
-                                        | Reg::S(107)
-                                ) {
-                                    i_ok = false;
-                                    break;
-                                }
-                                let (r_ok, r_cyc) =
-                                    value_is_group_uniform(ctx, rv, memo, depth - 1);
-                                if !r_ok {
-                                    i_ok = false;
-                                    break;
-                                }
-                                i_cyc |= r_cyc;
-                            }
-                        }
-                    }
-                    Fields::Smem { base, soffset, .. } => {
-                        if ctx.res.waterfall.loads.contains(&(db, di))
-                            || !(name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
-                        {
-                            i_ok = false;
-                        } else {
-                            for op in [base, soffset] {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, op, memo, depth - 1);
-                                if !o_ok {
-                                    i_ok = false;
-                                    break;
-                                }
-                                i_cyc |= o_cyc;
-                            }
-                        }
-                    }
-                    Fields::Valu(valu) => {
-                        if valu.dpp.is_some() || valu.sdwa.is_some() {
-                            i_ok = false;
-                        } else if name == "v_readfirstlane_b32" {
-                            if ctx.res.waterfall.reads.contains(&v) {
-                                i_ok = false;
-                            } else if let Some(src0) = valu.src.first() {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, src0, memo, depth - 1);
-                                i_ok = o_ok;
-                                i_cyc |= o_cyc;
-                            } else {
-                                i_ok = false;
-                            }
-                        } else if name == "v_cndmask_b32" || name.contains("_co_ci_") {
-                            if valu.src.len() < 3 {
-                                i_ok = false;
-                            } else {
-                                for op in &valu.src[..2] {
-                                    let (o_ok, o_cyc) =
-                                        operand_is_group_uniform(ctx, inst, op, memo, depth - 1);
-                                    if !o_ok {
-                                        i_ok = false;
-                                        break;
-                                    }
-                                    i_cyc |= o_cyc;
-                                }
-                                if i_ok {
-                                    let (m_ok, m_cyc) = mask_op_is_group_uniform(
-                                        ctx,
-                                        inst,
-                                        &valu.src[2],
-                                        memo,
-                                        depth - 1,
-                                    );
-                                    i_ok = m_ok;
-                                    i_cyc |= m_cyc;
-                                }
-                                if i_ok
-                                    && (ctx.st.guards[db][di].is_some()
-                                        || super::super::made::partial(name))
-                                {
-                                    check_old_dst(memo, &mut i_ok, &mut i_cyc);
-                                }
-                            }
-                        } else if name.starts_with("v_mbcnt")
-                            || name.starts_with("v_interp_")
-                            || name.starts_with("v_cmpx")
-                            || name.contains("lane")
-                            || name.contains("movrel")
-                            || name.contains("dpp")
-                            || name.contains("swizzle")
-                            || name.contains("permute")
-                            || name.starts_with("v_div_fmas_")
-                        {
-                            i_ok = false;
-                        } else {
-                            for op in &valu.src {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, op, memo, depth - 1);
-                                if !o_ok {
-                                    i_ok = false;
-                                    break;
-                                }
-                                i_cyc |= o_cyc;
-                            }
-                            if i_ok
-                                && (ctx.st.guards[db][di].is_some()
-                                    || super::super::made::partial(name)
-                                    || name.contains("mac_")
-                                    || (name.starts_with("v_dot") && name.contains("c_"))
-                                    || name == "v_swap_b32")
-                            {
-                                check_old_dst(memo, &mut i_ok, &mut i_cyc);
-                            }
-                        }
-                    }
-                    Fields::Buffer {
-                        addr,
-                        rsrc,
-                        soffset,
-                        offen,
-                        idxen,
-                        lds,
-                        tfe,
-                        ..
-                    } => {
-                        if *lds
-                            || *tfe
-                            || ctx.res.waterfall.loads.contains(&(db, di))
-                            || !(name.starts_with("buffer_load_")
-                                || name.starts_with("tbuffer_load_"))
-                        {
-                            i_ok = false;
-                        } else {
-                            for op in [rsrc, soffset] {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, op, memo, depth - 1);
-                                if !o_ok {
-                                    i_ok = false;
-                                    break;
-                                }
-                                i_cyc |= o_cyc;
-                            }
-                            if i_ok && (*offen || *idxen) {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, addr, memo, depth - 1);
-                                i_ok = o_ok;
-                                i_cyc |= o_cyc;
-                            }
-                            if i_ok
-                                && (ctx.st.guards[db][di].is_some()
-                                    || super::super::made::partial(name))
-                            {
-                                check_old_dst(memo, &mut i_ok, &mut i_cyc);
-                            }
-                        }
-                    }
-                    Fields::Flat {
-                        addr, saddr, lds, ..
-                    } => {
-                        if *lds
-                            || ctx.res.waterfall.loads.contains(&(db, di))
-                            || !name.starts_with("global_load_")
-                        {
-                            i_ok = false;
-                        } else {
-                            for op in [addr, saddr].into_iter().flatten() {
-                                let (o_ok, o_cyc) =
-                                    operand_is_group_uniform(ctx, inst, op, memo, depth - 1);
-                                if !o_ok {
-                                    i_ok = false;
-                                    break;
-                                }
-                                i_cyc |= o_cyc;
-                            }
-                            if i_ok
-                                && (ctx.st.guards[db][di].is_some()
-                                    || super::super::made::partial(name))
-                            {
-                                check_old_dst(memo, &mut i_ok, &mut i_cyc);
-                            }
-                        }
-                    }
-                    _ => i_ok = false,
-                }
-            }
-            (i_ok, i_cyc)
-        } else {
-            (false, false)
+    } else if let Some((db, di, inst)) = def_inst_of(ctx.p, ctx.fixed, v) {
+        let name = inst.name();
+        let reg_ok = inst.writes.iter().any(|&(r, w)| {
+            w == v
+                && matches!(
+                    r,
+                    Reg::Scc
+                        | Reg::V(_)
+                        | Reg::S(0..=105)
+                        | Reg::S(108..=123)
+                        | Reg::S(crate::ir::M0)
+                        | Reg::S(crate::ir::PARKED..=u8::MAX)
+                )
+        });
+        let mut i_ok = reg_ok;
+        let mut i_cyc = false;
+        if i_ok && let Some(g) = ctx.st.guards[db][di] {
+            let (g_ok, g_cyc) = bool_is_group_uniform(ctx, g, memo, depth - 1);
+            i_ok = g_ok;
+            i_cyc |= g_cyc;
         }
+        let check_old_dst = |memo: &mut MeshUniformMemo, i_ok: &mut bool, i_cyc: &mut bool| {
+            for &(wr, wv) in &inst.writes {
+                if wv == v
+                    && matches!(wr, Reg::V(_))
+                    && let Some(old) = inst.read(wr)
+                {
+                    let (o_ok, o_cyc) = value_is_group_uniform(ctx, old, memo, depth - 1);
+                    if !o_ok {
+                        *i_ok = false;
+                        return;
+                    }
+                    *i_cyc |= o_cyc;
+                }
+            }
+        };
+        if i_ok {
+            let needs_old_dst =
+                ctx.st.guards[db][di].is_some() || super::super::made::partial(name);
+            match &inst.fields {
+                Fields::Sop { src, .. } => {
+                    if matches!(
+                        name,
+                        "s_getreg_b32" | "s_memtime" | "s_memrealtime" | "s_getpc_b64"
+                    ) || src.iter().any(|o| matches!(*o, Operand::Const(251 | 252)))
+                    {
+                        i_ok = false;
+                    } else {
+                        for &(r, rv) in &inst.reads {
+                            if matches!(
+                                r,
+                                Reg::V(_)
+                                    | Reg::S(EXEC)
+                                    | Reg::S(127)
+                                    | Reg::S(crate::ir::VCC)
+                                    | Reg::S(107)
+                            ) {
+                                i_ok = false;
+                                break;
+                            }
+                            let (r_ok, r_cyc) = value_is_group_uniform(ctx, rv, memo, depth - 1);
+                            if !r_ok {
+                                i_ok = false;
+                                break;
+                            }
+                            i_cyc |= r_cyc;
+                        }
+                    }
+                }
+                Fields::Smem { base, soffset, .. } => {
+                    if ctx.res.waterfall.loads.contains(&(db, di))
+                        || !(name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                    {
+                        i_ok = false;
+                    } else {
+                        let (o_ok, o_cyc) =
+                            ops_uniform(ctx, inst, [base, soffset].into_iter(), memo, depth - 1);
+                        i_ok = o_ok;
+                        i_cyc |= o_cyc;
+                    }
+                }
+                Fields::Valu(valu) => {
+                    if valu.dpp.is_some() || valu.sdwa.is_some() {
+                        i_ok = false;
+                    } else if name == "v_readfirstlane_b32" {
+                        if ctx.res.waterfall.reads.contains(&v) {
+                            i_ok = false;
+                        } else if let Some(src0) = valu.src.first() {
+                            let (o_ok, o_cyc) =
+                                operand_is_group_uniform(ctx, inst, src0, memo, depth - 1);
+                            i_ok = o_ok;
+                            i_cyc |= o_cyc;
+                        } else {
+                            i_ok = false;
+                        }
+                    } else if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                        if valu.src.len() < 3 {
+                            i_ok = false;
+                        } else {
+                            let (o_ok, o_cyc) =
+                                ops_uniform(ctx, inst, valu.src[..2].iter(), memo, depth - 1);
+                            i_ok = o_ok;
+                            i_cyc |= o_cyc;
+                            if i_ok {
+                                let (m_ok, m_cyc) = mask_op_is_group_uniform(
+                                    ctx,
+                                    inst,
+                                    &valu.src[2],
+                                    memo,
+                                    depth - 1,
+                                );
+                                i_ok = m_ok;
+                                i_cyc |= m_cyc;
+                            }
+                            if i_ok && needs_old_dst {
+                                check_old_dst(memo, &mut i_ok, &mut i_cyc);
+                            }
+                        }
+                    } else if name.starts_with("v_mbcnt")
+                        || name.starts_with("v_interp_")
+                        || name.starts_with("v_cmpx")
+                        || name.contains("lane")
+                        || name.contains("movrel")
+                        || name.contains("dpp")
+                        || name.contains("swizzle")
+                        || name.contains("permute")
+                        || name.starts_with("v_div_fmas_")
+                    {
+                        i_ok = false;
+                    } else {
+                        let (o_ok, o_cyc) =
+                            ops_uniform(ctx, inst, valu.src.iter(), memo, depth - 1);
+                        i_ok = o_ok;
+                        i_cyc |= o_cyc;
+                        if i_ok
+                            && (needs_old_dst
+                                || name.contains("mac_")
+                                || (name.starts_with("v_dot") && name.contains("c_"))
+                                || name == "v_swap_b32")
+                        {
+                            check_old_dst(memo, &mut i_ok, &mut i_cyc);
+                        }
+                    }
+                }
+                Fields::Buffer {
+                    addr,
+                    rsrc,
+                    soffset,
+                    offen,
+                    idxen,
+                    lds,
+                    tfe,
+                    ..
+                } => {
+                    if *lds
+                        || *tfe
+                        || ctx.res.waterfall.loads.contains(&(db, di))
+                        || !(name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_"))
+                    {
+                        i_ok = false;
+                    } else {
+                        let (o_ok, o_cyc) =
+                            ops_uniform(ctx, inst, [rsrc, soffset].into_iter(), memo, depth - 1);
+                        i_ok = o_ok;
+                        i_cyc |= o_cyc;
+                        if i_ok && (*offen || *idxen) {
+                            let (o_ok, o_cyc) =
+                                operand_is_group_uniform(ctx, inst, addr, memo, depth - 1);
+                            i_ok = o_ok;
+                            i_cyc |= o_cyc;
+                        }
+                        if i_ok && needs_old_dst {
+                            check_old_dst(memo, &mut i_ok, &mut i_cyc);
+                        }
+                    }
+                }
+                Fields::Flat {
+                    addr, saddr, lds, ..
+                } => {
+                    if *lds
+                        || ctx.res.waterfall.loads.contains(&(db, di))
+                        || !name.starts_with("global_load_")
+                    {
+                        i_ok = false;
+                    } else {
+                        let (o_ok, o_cyc) = ops_uniform(
+                            ctx,
+                            inst,
+                            [addr, saddr].into_iter().flatten(),
+                            memo,
+                            depth - 1,
+                        );
+                        i_ok = o_ok;
+                        i_cyc |= o_cyc;
+                        if i_ok && needs_old_dst {
+                            check_old_dst(memo, &mut i_ok, &mut i_cyc);
+                        }
+                    }
+                }
+                _ => i_ok = false,
+            }
+        }
+        (i_ok, i_cyc)
     } else {
         (false, false)
     };
@@ -698,6 +700,25 @@ fn eval_bool_assign(st: &Structured, b: Bool, atoms: &[Atom], assign: u32) -> bo
 /// or non-alloc `s_sendmsg` / `s_sendmsghalt` anywhere in the program.
 /// (`Fields::Ds` LDS writes are threadgroup-local and discarded on `ret void`.)
 fn mesh_has_external_side_effects(p: &Program) -> bool {
+    const PURE: &[&str] = &[
+        "buffer_load",
+        "tbuffer_load",
+        "image_load",
+        "image_sample",
+        "image_gather",
+        "image_get",
+        "image_bvh",
+        "global_load",
+        "flat_load",
+        "scratch_load",
+        "s_load",
+        "s_buffer_load",
+        "s_memtime",
+        "s_memrealtime",
+        "s_dcache",
+        "s_gl1",
+        "s_atc",
+    ];
     p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
         let name = inst.name();
         match &inst.fields {
@@ -705,23 +726,7 @@ fn mesh_has_external_side_effects(p: &Program) -> bool {
             | Fields::Image { .. }
             | Fields::Flat { .. }
             | Fields::Smem { .. } => {
-                let is_pure_read_or_cache = name.starts_with("buffer_load")
-                    || name.starts_with("tbuffer_load")
-                    || name.starts_with("image_load")
-                    || name.starts_with("image_sample")
-                    || name.starts_with("image_gather")
-                    || name.starts_with("image_get")
-                    || name.starts_with("image_bvh")
-                    || name.starts_with("global_load")
-                    || name.starts_with("flat_load")
-                    || name.starts_with("scratch_load")
-                    || name.starts_with("s_load")
-                    || name.starts_with("s_buffer_load")
-                    || name.starts_with("s_memtime")
-                    || name.starts_with("s_memrealtime")
-                    || name.starts_with("s_dcache")
-                    || name.starts_with("s_gl1")
-                    || name.starts_with("s_atc");
+                let is_pure_read_or_cache = PURE.iter().any(|prefix| name.starts_with(prefix));
                 !is_pure_read_or_cache
                     || name.contains("store")
                     || name.contains("atomic")
@@ -738,6 +743,25 @@ fn mesh_has_external_side_effects(p: &Program) -> bool {
 
 const MAX_MESH_CONE_DEPTH: u8 = 8;
 const MAX_MESH_CONE_OPS: usize = 16;
+
+/// The compare predicate for a two-letter op (`eq`, `lg`, ...). `"ne"` is
+/// Lane-only: no `s_cmp_ne_*`/`s_cmpk_ne_*` opcode exists, so the Uniform
+/// caller (which passes `&op[..2]` of its op) can never yield it.
+fn cmp_pred(op: &str, signed: bool) -> Option<u8> {
+    match op {
+        "eq" => Some(pred::EQ),
+        "ne" | "lg" => Some(pred::NE),
+        "lt" if signed => Some(pred::SLT),
+        "le" if signed => Some(pred::SLE),
+        "gt" if signed => Some(pred::SGT),
+        "ge" if signed => Some(pred::SGE),
+        "lt" => Some(pred::IULT),
+        "le" => Some(pred::IULE),
+        "gt" => Some(pred::IUGT),
+        "ge" => Some(pred::IUGE),
+        _ => None,
+    }
+}
 
 struct MeshConeBuilder<'a> {
     p: &'a Program,
@@ -793,30 +817,33 @@ impl<'a> MeshConeBuilder<'a> {
         id
     }
 
-    fn def_inst(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
-        if self.fixed.phi_at.contains_key(&v) {
-            return None;
+    /// Charges one cone op against the budget (`false` when spent out).
+    fn spend_op(&mut self) -> bool {
+        if self.ops >= MAX_MESH_CONE_OPS {
+            return false;
         }
-        let &b = self.fixed.def_block.get(&v)?;
-        self.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))
-            .map(|(i, inst)| (b, i, inst))
+        self.ops += 1;
+        true
     }
 
-    fn const_op(op: &Operand) -> Option<u32> {
-        match *op {
-            Operand::Const(k) => crate::resource::inline(k),
-            Operand::Literal(lit) => Some(lit),
-            Operand::Scalar { code: NULL, .. } => Some(0),
-            _ => None,
+    fn try_bin(
+        &mut self,
+        inst: &Inst,
+        a_op: &Operand,
+        b_op: &Operand,
+        depth: u8,
+        node: impl FnOnce(usize, usize) -> MeshExprNode,
+    ) -> Option<usize> {
+        if !self.spend_op() {
+            return None;
         }
+        let a = self.operand_to_expr(inst, a_op, depth)?;
+        let b = self.operand_to_expr(inst, b_op, depth)?;
+        Some(self.push_expr(node(a, b)))
     }
 
     fn operand_to_expr(&mut self, inst: &Inst, op: &Operand, depth: u8) -> Option<usize> {
-        if let Some(k) = Self::const_op(op) {
+        if let Some(k) = const_operand(op) {
             return Some(self.push_expr(MeshExprNode::Const(k)));
         }
         match *op {
@@ -874,7 +901,7 @@ impl<'a> MeshConeBuilder<'a> {
     }
 
     fn try_expand_val(&mut self, v: Value, depth: u8) -> Option<usize> {
-        let (db, di, inst) = self.def_inst(v)?;
+        let (db, di, inst) = def_inst_of(self.p, self.fixed, v)?;
         if self.st.guards[db][di].is_some() {
             return None;
         }
@@ -901,10 +928,9 @@ impl<'a> MeshConeBuilder<'a> {
                 }
                 "s_addk_i32" if src.len() == 1 => {
                     let k = i32::from((*imm)? as i16) as u32;
-                    if self.ops >= MAX_MESH_CONE_OPS {
+                    if !self.spend_op() {
                         return None;
                     }
-                    self.ops += 1;
                     let a = self.operand_to_expr(inst, &src[0], depth + 1)?;
                     let b = self.push_expr(MeshExprNode::Const(k));
                     Some(self.push_expr(MeshExprNode::Bin(Bin::Add, a, b)))
@@ -914,13 +940,7 @@ impl<'a> MeshConeBuilder<'a> {
                 | "s_max_u32" | "s_bfe_u32"
                     if src.len() == 2 =>
                 {
-                    if self.ops >= MAX_MESH_CONE_OPS {
-                        return None;
-                    }
-                    self.ops += 1;
-                    let a = self.operand_to_expr(inst, &src[0], depth + 1)?;
-                    let b = self.operand_to_expr(inst, &src[1], depth + 1)?;
-                    let node = match name {
+                    self.try_bin(inst, &src[0], &src[1], depth + 1, |a, b| match name {
                         "s_add_u32" | "s_add_i32" => MeshExprNode::Bin(Bin::Add, a, b),
                         "s_sub_u32" | "s_sub_i32" => MeshExprNode::Bin(Bin::Sub, a, b),
                         "s_and_b32" => MeshExprNode::Bin(Bin::And, a, b),
@@ -932,14 +952,12 @@ impl<'a> MeshConeBuilder<'a> {
                         "s_max_u32" => MeshExprNode::MaxU32(a, b),
                         "s_bfe_u32" => MeshExprNode::SBfeU32(a, b),
                         _ => unreachable!(),
-                    };
-                    Some(self.push_expr(node))
+                    })
                 }
                 "s_cselect_b32" if src.len() == 2 => {
-                    if self.ops >= MAX_MESH_CONE_OPS {
+                    if !self.spend_op() {
                         return None;
                     }
-                    self.ops += 1;
                     let scc_v = inst.read(Reg::Scc)?;
                     let cond = self.build_atom(Atom::Uniform(scc_v), depth + 1)?;
                     let a = self.operand_to_expr(inst, &src[0], depth + 1)?;
@@ -965,30 +983,28 @@ impl<'a> MeshConeBuilder<'a> {
                     | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_min_u32" | "v_max_u32"
                         if valu.src.len() == 2 =>
                     {
-                        if self.ops >= MAX_MESH_CONE_OPS {
-                            return None;
-                        }
-                        self.ops += 1;
-                        let a = self.operand_to_expr(inst, &valu.src[0], depth + 1)?;
-                        let b = self.operand_to_expr(inst, &valu.src[1], depth + 1)?;
-                        let node = match name {
-                            "v_add_nc_u32" => MeshExprNode::Bin(Bin::Add, a, b),
-                            "v_sub_nc_u32" => MeshExprNode::Bin(Bin::Sub, a, b),
-                            "v_and_b32" => MeshExprNode::Bin(Bin::And, a, b),
-                            "v_or_b32" => MeshExprNode::Bin(Bin::Or, a, b),
-                            "v_lshlrev_b32" => MeshExprNode::Shift(Bin::Shl, b, a),
-                            "v_lshrrev_b32" => MeshExprNode::Shift(Bin::LShr, b, a),
-                            "v_min_u32" => MeshExprNode::MinU32(a, b),
-                            "v_max_u32" => MeshExprNode::MaxU32(a, b),
-                            _ => unreachable!(),
-                        };
-                        Some(self.push_expr(node))
+                        self.try_bin(
+                            inst,
+                            &valu.src[0],
+                            &valu.src[1],
+                            depth + 1,
+                            |a, b| match name {
+                                "v_add_nc_u32" => MeshExprNode::Bin(Bin::Add, a, b),
+                                "v_sub_nc_u32" => MeshExprNode::Bin(Bin::Sub, a, b),
+                                "v_and_b32" => MeshExprNode::Bin(Bin::And, a, b),
+                                "v_or_b32" => MeshExprNode::Bin(Bin::Or, a, b),
+                                "v_lshlrev_b32" => MeshExprNode::Shift(Bin::Shl, b, a),
+                                "v_lshrrev_b32" => MeshExprNode::Shift(Bin::LShr, b, a),
+                                "v_min_u32" => MeshExprNode::MinU32(a, b),
+                                "v_max_u32" => MeshExprNode::MaxU32(a, b),
+                                _ => unreachable!(),
+                            },
+                        )
                     }
                     "v_cndmask_b32" if valu.src.len() >= 3 => {
-                        if self.ops >= MAX_MESH_CONE_OPS {
+                        if !self.spend_op() {
                             return None;
                         }
-                        self.ops += 1;
                         let Operand::Scalar { code, .. } = valu.src[2] else {
                             return None;
                         };
@@ -1005,10 +1021,9 @@ impl<'a> MeshConeBuilder<'a> {
                             && !valu.src.is_empty()
                             && !self.res.waterfall.reads.contains(&v) =>
                     {
-                        if self.ops >= MAX_MESH_CONE_OPS {
+                        if !self.spend_op() {
                             return None;
                         }
-                        self.ops += 1;
                         let a = self.operand_to_expr(inst, &valu.src[0], depth + 1)?;
                         Some(self.push_expr(MeshExprNode::ReadFirstLane(a)))
                     }
@@ -1035,10 +1050,9 @@ impl<'a> MeshConeBuilder<'a> {
             self.bool_memo.insert(b, cond);
             return Some(cond);
         }
-        if self.ops >= MAX_MESH_CONE_OPS {
+        if !self.spend_op() {
             return None;
         }
-        self.ops += 1;
         let lo_id = self.build_bool(lo, depth)?;
         let hi_id = self.build_bool(hi, depth)?;
         let id = self.push_bool(MeshBoolNode::Ite(cond, lo_id, hi_id));
@@ -1058,7 +1072,7 @@ impl<'a> MeshConeBuilder<'a> {
                 let mut expanded = None;
                 if depth < MAX_MESH_CONE_DEPTH
                     && self.ops < MAX_MESH_CONE_OPS
-                    && let Some((db, di, inst)) = self.def_inst(u)
+                    && let Some((db, di, inst)) = def_inst_of(self.p, self.fixed, u)
                     && self.st.guards[db][di].is_none()
                     && inst.write(Reg::Scc) == Some(u)
                     && let Fields::Sop { src, imm, .. } = &inst.fields
@@ -1068,20 +1082,7 @@ impl<'a> MeshConeBuilder<'a> {
                         && (op.ends_with("_u32") || op.ends_with("_i32"))
                     {
                         let signed = op.ends_with("_i32");
-                        let cmp_pred = match &op[..2] {
-                            "eq" => Some(pred::EQ),
-                            "lg" => Some(pred::NE),
-                            "gt" if signed => Some(pred::SGT),
-                            "ge" if signed => Some(pred::SGE),
-                            "lt" if signed => Some(pred::SLT),
-                            "le" if signed => Some(pred::SLE),
-                            "gt" => Some(pred::IUGT),
-                            "ge" => Some(pred::IUGE),
-                            "lt" => Some(pred::IULT),
-                            "le" => Some(pred::IULE),
-                            _ => None,
-                        };
-                        if let Some(p) = cmp_pred {
+                        if let Some(p) = cmp_pred(&op[..2], signed) {
                             let saved_ops = self.ops;
                             self.ops += 1;
                             let pair = if name.starts_with("s_cmpk_") {
@@ -1124,7 +1125,7 @@ impl<'a> MeshConeBuilder<'a> {
                 // A DPP compare cannot be answered by `atom()` either
                 // (the `lane_fail` it records): refuse the cone here so
                 // the static prologue fallback runs instead of a fatal.
-                if let Some((_, _, inst)) = self.def_inst(lv)
+                if let Some((_, _, inst)) = def_inst_of(self.p, self.fixed, lv)
                     && let Fields::Valu(valu) = &inst.fields
                     && inst.name().starts_with("v_cmp_")
                     && valu.dpp.is_some()
@@ -1134,7 +1135,7 @@ impl<'a> MeshConeBuilder<'a> {
                 let mut expanded = None;
                 if depth < MAX_MESH_CONE_DEPTH
                     && self.ops < MAX_MESH_CONE_OPS
-                    && let Some((db, di, inst)) = self.def_inst(lv)
+                    && let Some((db, di, inst)) = def_inst_of(self.p, self.fixed, lv)
                     && self.st.guards[db][di].is_none()
                     && let Fields::Valu(valu) = &inst.fields
                     && valu.dpp.is_none()
@@ -1148,20 +1149,7 @@ impl<'a> MeshConeBuilder<'a> {
                     && matches!(ty, "u32" | "i32")
                 {
                     let signed = ty == "i32";
-                    let cmp_pred = match op {
-                        "eq" => Some(pred::EQ),
-                        "ne" | "lg" => Some(pred::NE),
-                        "lt" if signed => Some(pred::SLT),
-                        "le" if signed => Some(pred::SLE),
-                        "gt" if signed => Some(pred::SGT),
-                        "ge" if signed => Some(pred::SGE),
-                        "lt" => Some(pred::IULT),
-                        "le" => Some(pred::IULE),
-                        "gt" => Some(pred::IUGT),
-                        "ge" => Some(pred::IUGE),
-                        _ => None,
-                    };
-                    if let Some(p) = cmp_pred {
+                    if let Some(p) = cmp_pred(op, signed) {
                         let saved_ops = self.ops;
                         self.ops += 1;
                         let pair = self
@@ -1410,26 +1398,8 @@ pub(super) fn find_mesh_alloc(
     }
     // Extract `(verts, prims)` from `s_sendmsg(GS_ALLOC_REQ)`'s `m0` input.
     let m0_val = p.blocks[alloc_blk].insts[alloc_idx].read(Reg::S(crate::ir::M0))?;
-    let def_inst = |v: Value| -> Option<(usize, usize, &Inst)> {
-        if fixed.phi_at.contains_key(&v) {
-            return None;
-        }
-        let &b = fixed.def_block.get(&v)?;
-        p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))
-            .map(|(i, inst)| (b, i, inst))
-    };
-    let const_op = |op: &Operand| -> Option<u32> {
-        match op {
-            Operand::Const(k) => crate::resource::inline(*k),
-            Operand::Literal(lit) => Some(*lit),
-            Operand::Scalar { code: NULL, .. } => Some(0),
-            _ => None,
-        }
-    };
+    let def_inst = |v: Value| def_inst_of(p, fixed, v);
+    let const_op = const_operand;
     let peel_mov = |mut v: Value| -> MeshCountSrc {
         for _ in 0..4 {
             let Some((_, _, inst)) = def_inst(v) else {
@@ -2005,42 +1975,28 @@ pub(super) fn find_mesh_alloc(
                     if valu.dpp.is_some() || valu.sdwa.is_some() || valu.src.len() != 2 {
                         return None;
                     }
-                    let lt_hold = match cmp.name() {
-                        "v_cmp_gt_u32" => {
-                            prim_src_matches(cmp, &valu.src[0], prims)
-                                && matches!(
-                                    src_of_op(cmp, &valu.src[1]),
-                                    Some(MeshCountSrc::Value(t)) if is_mesh_thread(t)
-                                )
-                        }
-                        "v_cmp_lt_u32" => {
-                            matches!(
-                                src_of_op(cmp, &valu.src[0]),
-                                Some(MeshCountSrc::Value(t)) if is_mesh_thread(t)
-                            ) && prim_src_matches(cmp, &valu.src[1], prims)
-                        }
-                        _ => false,
+                    // `(prim_first, holds)`: whether `prims` is src0 (the
+                    // thread src is the other), and the atom's truth value
+                    // for `flat < prims`.
+                    let (prim_first, holds) = match cmp.name() {
+                        "v_cmp_gt_u32" => (true, true),
+                        "v_cmp_lt_u32" => (false, true),
+                        "v_cmp_le_u32" => (true, false),
+                        "v_cmp_ge_u32" => (false, false),
+                        _ => return None,
                     };
-                    if lt_hold {
-                        return Some((pos, true));
-                    }
-                    let ge_hold = match cmp.name() {
-                        "v_cmp_le_u32" => {
-                            prim_src_matches(cmp, &valu.src[0], prims)
-                                && matches!(
-                                    src_of_op(cmp, &valu.src[1]),
-                                    Some(MeshCountSrc::Value(t)) if is_mesh_thread(t)
-                                )
-                        }
-                        "v_cmp_ge_u32" => {
-                            matches!(
-                                src_of_op(cmp, &valu.src[0]),
-                                Some(MeshCountSrc::Value(t)) if is_mesh_thread(t)
-                            ) && prim_src_matches(cmp, &valu.src[1], prims)
-                        }
-                        _ => false,
+                    let thread_matches = |op: &Operand| {
+                        matches!(
+                            src_of_op(cmp, op),
+                            Some(MeshCountSrc::Value(t)) if is_mesh_thread(t)
+                        )
                     };
-                    ge_hold.then_some((pos, false))
+                    let ok = if prim_first {
+                        prim_src_matches(cmp, &valu.src[0], prims) && thread_matches(&valu.src[1])
+                    } else {
+                        thread_matches(&valu.src[0]) && prim_src_matches(cmp, &valu.src[1], prims)
+                    };
+                    ok.then_some((pos, holds))
                 });
                 let Some((cmp_pos, cmp_holds)) = found_cmp else {
                     return false;
