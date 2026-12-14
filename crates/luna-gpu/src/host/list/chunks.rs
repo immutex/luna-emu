@@ -50,9 +50,9 @@ unsafe impl Send for Chunk {}
 /// bytes), the one in use and the bytes used in it.
 #[derive(Default)]
 pub(crate) struct Scratch {
-    pub(super) chunks: Vec<(Chunk, u64)>,
-    pub(super) current: usize,
-    pub(super) used: u64,
+    pub(in crate::host) chunks: Vec<(Chunk, u64)>,
+    pub(in crate::host) current: usize,
+    pub(in crate::host) used: u64,
 }
 
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.

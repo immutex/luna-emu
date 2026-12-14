@@ -192,6 +192,7 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
 
     let mut states = Vec::with_capacity(lists.len());
     let mut to_idle = Vec::with_capacity(lists.len());
+    let mut scratch_chunks = Vec::new();
     let mut projected = IDLE.lock_or_poison().0.len();
     for (
         i,
@@ -219,7 +220,7 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
             }
             continue;
         }
-        host.release();
+        host.release_into(&mut scratch_chunks);
         if projected >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -229,6 +230,7 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
         to_idle.push((host, bytes));
         projected += 1;
     }
+    crate::host::give_chunks(scratch_chunks);
     if !states.is_empty() {
         let mut spare = SPARE_STATES.lock_or_poison();
         for state in states {

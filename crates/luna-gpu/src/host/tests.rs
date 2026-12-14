@@ -596,6 +596,23 @@ pub(crate) mod pix_test_support {
     }
 
     #[test]
+    fn host_list_release_into_resets_scratch_cursor_without_leaving_chunks_behind() {
+        let (host_list, _log) = mock_host_list();
+        {
+            let mut scratch = host_list.scratch.lock().unwrap();
+            scratch.current = 3;
+            scratch.used = 4096;
+        }
+        let mut batched = Vec::new();
+        host_list.release_into(&mut batched);
+        let scratch = host_list.scratch.lock().unwrap();
+        assert_eq!(scratch.current, 0);
+        assert_eq!(scratch.used, 0);
+        assert!(scratch.chunks.is_empty());
+        assert!(batched.is_empty());
+    }
+
+    #[test]
     fn host_list_clear_reuses_small_containers_and_shrinks_oversized_ones() {
         let (host_list, _log) = mock_host_list();
 

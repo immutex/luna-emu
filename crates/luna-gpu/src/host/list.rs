@@ -284,6 +284,7 @@ use chunks::BudgetBuffers;
 pub(super) use chunks::SCRATCH_ON_CARD;
 #[cfg(test)]
 pub(crate) use chunks::Spare;
+pub(crate) use chunks::give_chunks;
 pub(super) use chunks::{Counted, Scratch, trim_host_list_spares};
 pub(crate) use deferred::{Deferred, KEEP_BYTES, Reuse};
 pub(crate) use plane::compile;

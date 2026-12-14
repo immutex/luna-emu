@@ -156,7 +156,7 @@ impl HostList {
         );
     }
 
-    /// [`HostList::reset`] for a list given back ([`HostList::release`]) or
+    /// [`HostList::reset`] for a list given back ([`HostList::release_into`]) or
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
@@ -165,17 +165,26 @@ impl HostList {
         }
     }
 
-    /// Once the list's last submission finished, with the list closed: what
-    /// it kept for its commands goes, as at [`HostList::reset`], and its
-    /// recording, its prelude's and its list behind's give their
-    /// allocators back. It stays closed and holds nothing to run
-    /// ([`HostList::released`]) until it is opened again.
+    #[cfg(test)]
     pub(crate) fn release(&self) {
-        self.clear();
+        self.clear_impl(None);
         *self.leases.lock_or_poison() = [None, None, None];
     }
 
-    /// Whether the list was given back ([`HostList::release`]) and not
+    /// Once the list's last submission finished, with the list closed: what
+    /// it kept for its commands goes, as at [`HostList::reset`], and its
+    /// recording, its prelude's and its list behind's give their
+    /// allocators back. Appends scratch chunks into `chunks_out` so a batch
+    /// recycler (`crate::list::recycle`) returns every landed list's chunks
+    /// in one [`give_chunks`] lock hold instead of one per list. It stays
+    /// closed and holds nothing to run ([`HostList::released`]) until it is
+    /// opened again.
+    pub(crate) fn release_into(&self, chunks_out: &mut Vec<(Chunk, u64)>) {
+        self.clear_impl(Some(chunks_out));
+        *self.leases.lock_or_poison() = [None, None, None];
+    }
+
+    /// Whether the list was given back ([`HostList::release_into`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
@@ -226,6 +235,10 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     pub(crate) fn clear(&self) {
+        self.clear_impl(None);
+    }
+
+    fn clear_impl(&self, chunks_out: Option<&mut Vec<(Chunk, u64)>>) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
@@ -324,7 +337,10 @@ impl HostList {
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
-            give_chunks(std::mem::take(&mut scratch.chunks));
+            match chunks_out {
+                Some(out) => out.append(&mut scratch.chunks),
+                None => give_chunks(std::mem::take(&mut scratch.chunks)),
+            }
         }
     }
 }
