@@ -192,6 +192,17 @@ impl BlobIndex {
         self.names.lock_or_poison().contains(name)
     }
 
+    /// Marks appends sticky-failed for the run and says so once.
+    fn fail_append(&self, e: &std::io::Error) {
+        if !self.append_failed.swap(true, Relaxed) {
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: an entry is not added to the names' index"
+            );
+        }
+    }
+
     /// Adds `name` to the index and to [`INDEX_FILE`], if it is new. The
     /// names' lock is not held over the file: a lookup by a worker waits
     /// for no disk call.
@@ -214,13 +225,7 @@ impl BlobIndex {
             {
                 Ok(file) => *appending = Some(file),
                 Err(e) => {
-                    if !self.append_failed.swap(true, Relaxed) {
-                        tracing::warn!(
-                            error = %e,
-                            path = %self.file.display(),
-                            "pipeline blobs: an entry is not added to the names' index"
-                        );
-                    }
+                    self.fail_append(&e);
                     return;
                 }
             }
@@ -235,13 +240,7 @@ impl BlobIndex {
             // Drop the handle: a failed append's file position is not
             // trusted, and the sticky flag above ends appends for good.
             *appending = None;
-            if !self.append_failed.swap(true, Relaxed) {
-                tracing::warn!(
-                    error = %e,
-                    path = %self.file.display(),
-                    "pipeline blobs: an entry is not added to the names' index"
-                );
-            }
+            self.fail_append(&e);
         }
     }
 
@@ -848,9 +847,18 @@ pub(crate) fn prepare_host() {
     );
 }
 
-/// Host pipelines made, and created from their blobs, since the start.
-pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
-pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Host pipelines made without a blob since the start: the sums of the
+/// per-kind [`Counts::without`] counts (incremented at the same creation
+/// sites the removed `MADE` counter was).
+pub(crate) fn made() -> u64 {
+    COUNTS.without.iter().map(Timed::n).sum()
+}
+
+/// Host pipelines created from their blobs since the start: the sums of
+/// the per-kind [`Counts::with_blob`] counts (likewise for `LOADED`).
+pub(crate) fn loaded() -> u64 {
+    COUNTS.with_blob.iter().map(Timed::n).sum()
+}
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -1122,9 +1130,9 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
-    /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
-    written: AtomicU64,
+    /// Entries written, their bytes (header included; the count is
+    /// [`Counts::write`]'s attempts less [`Counts::write_failed`]); writes
+    /// that failed; `GetCachedBlob` calls that failed.
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
@@ -1149,7 +1157,6 @@ struct Counts {
 static COUNTS: Counts = Counts {
     absent: AtomicU64::new(0),
     damaged: AtomicU64::new(0),
-    written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
@@ -1254,7 +1261,6 @@ fn pipeline_in<T>(
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LAST_BLOB_SIZE.with(|size| size.set(blob.len() as u64));
-                    LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1300,7 +1306,6 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
-    MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -1480,7 +1485,6 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
             COUNTS
                 .written_bytes
                 .fetch_add((HEADER + blob.len()) as u64, Relaxed);
@@ -1507,7 +1511,7 @@ pub(crate) fn save_soon() {
     if now < LAST.load(Relaxed) + 20_000 {
         return;
     }
-    let written = COUNTS.written.load(Relaxed);
+    let written = COUNTS.write.n();
     if !super::created::waiting() && !super::manifest::waiting() && WRITTEN.load(Relaxed) == written
     {
         return;
@@ -1566,7 +1570,10 @@ fn say(at: &str) {
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,
-        written = COUNTS.written.load(Relaxed),
+        written = COUNTS
+            .write
+            .n()
+            .saturating_sub(COUNTS.write_failed.load(Relaxed)),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),

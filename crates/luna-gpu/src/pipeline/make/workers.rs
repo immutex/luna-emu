@@ -403,10 +403,7 @@ pub(super) fn workers() -> bool {
                             // A panic in make must complete the pending as
                             // refused: without this, `done` is never set and
                             // the asking title thread waits forever.
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make())).is_err() {
-                                tracing::error!(pipeline = %p.key, "pipeline make panicked; completing it as refused so waiters wake");
-                                p.finish_with(None);
-                            }
+                            p.make_or_refuse();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself

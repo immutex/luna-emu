@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::{Shader, Translated, TranslationKind};
 use crate::host::host;
 
 #[cfg(test)]
@@ -162,6 +162,21 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// One input element's fields as `[semantic_index, format, input_slot,
+/// aligned_byte_offset, input_slot_class, instance_data_step_rate]`, the
+/// records [`GraphicsState::set_input_layout`] takes (its name excluded:
+/// it points into the title's strings).
+pub(crate) fn element_fields(e: &D3D12_INPUT_ELEMENT_DESC) -> [u32; 6] {
+    [
+        e.SemanticIndex,
+        e.Format.0 as u32,
+        e.InputSlot,
+        e.AlignedByteOffset,
+        e.InputSlotClass.0 as u32,
+        e.InstanceDataStepRate,
+    ]
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -215,21 +230,11 @@ impl GraphicsState {
                         layout.pInputElementDescs,
                         layout.NumElements as usize,
                     );
-                    self.names = elements
+                    let names = elements
                         .iter()
                         .map(|e| CStr::from_ptr(e.SemanticName.0.cast()).to_owned())
                         .collect();
-                    self.inputs = elements
-                        .iter()
-                        .zip(&self.names)
-                        .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                            SemanticName: PCSTR(name.as_ptr().cast()),
-                            Format: DXGI_FORMAT(
-                                crate::resource::pc_format(e.Format.0 as u32) as i32
-                            ),
-                            ..*e
-                        })
-                        .collect();
+                    self.set_input_layout(names, elements.iter().map(element_fields));
                 }
                 13 => {
                     self.strip_cut =
@@ -421,11 +426,11 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
-    /// It runs the translation that reads every table constant view through the
-    /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
-    pub(crate) lists: bool,
+    /// Which of its program's translations the stage runs: its quad mask
+    /// variant, the one reading every table constant view through the
+    /// lists (its pipeline's root SRVs of them passed 64 dwords), or its
+    /// own (`TranslationKind`).
+    pub(crate) kind: TranslationKind,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -759,7 +764,7 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        translation(&self.shader, self.quad, self.lists)
+        translation(&self.shader, self.kind)
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -859,6 +864,21 @@ impl PartsDraft {
             sample_mask: u32::MAX,
             quad_stage: false,
         }
+    }
+
+    /// The graphics fields every graphics kind (mesh and ordinary) takes
+    /// from the state `g`: its render targets and depth format, its sample
+    /// count, the title's own sample mask (not a quad variant's all-enabled
+    /// local), and whether a made quad stage stands in for the pixel stage.
+    fn apply_graphics_fields(&mut self, g: &GraphicsState, quad_stage: bool) {
+        self.rts = (
+            g.targets.NumRenderTargets,
+            std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
+        );
+        self.dsv_format = g.depth_format.0 as u32;
+        self.samples = g.samples.Count.max(1);
+        self.sample_mask = g.sample_mask;
+        self.quad_stage = quad_stage;
     }
 
     fn made(self) -> HostPipeline {
@@ -980,21 +1000,31 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Each stage, and which of its program's translations it runs.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, TranslationKind::Plain)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, TranslationKind::Plain),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, TranslationKind::Plain),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
+            stages.extend(find("pixel").map(|ps| {
+                (
+                    ps,
+                    D3D12_SHADER_VISIBILITY_PIXEL,
+                    if quad {
+                        TranslationKind::Quad
+                    } else {
+                        TranslationKind::Plain
+                    },
+                )
+            }));
             stages.extend(
                 quad_stage
                     .as_ref()
-                    .map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)),
+                    .map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, TranslationKind::Plain)),
             );
             stages
         };
@@ -1004,8 +1034,8 @@ impl HostPipeline {
                 shaders,
             );
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad, false)?;
+        for &(s, _, kind) in &stages {
+            translation(s, kind)?;
         }
         let host = host()?;
         // The adapter does not change for the process: `Host::is_amd`
@@ -1017,7 +1047,7 @@ impl HostPipeline {
         let picked: Vec<&Translated> = stages
             .iter()
             .zip(&bound)
-            .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
+            .map(|(&(s, _, _), b)| translation(s, b.kind))
             .collect::<Option<_>>()?;
         // Each stage's DXIL, held or reloaded from the shader cache once
         // shed after warmup (`Shader::dxil_bytes`); the guard sheds again
@@ -1025,18 +1055,18 @@ impl HostPipeline {
         let dxils: Vec<Option<Arc<[u8]>>> = stages
             .iter()
             .zip(&bound)
-            .map(|(&(s, _, quad), b)| s.dxil_bytes(quad, b.lists))
+            .map(|(&(s, _, _), b)| s.dxil_bytes(b.kind))
             .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        struct ShedAfter<'a>(Vec<(&'a Arc<Shader>, bool, bool)>);
+        struct ShedAfter<'a>(Vec<(&'a Arc<Shader>, TranslationKind)>);
         impl Drop for ShedAfter<'_> {
             fn drop(&mut self) {
                 if super::warmup_shed_active() {
-                    for &(s, quad, lists) in &self.0 {
-                        let _ = s.shed_dxil_if_safe(quad, lists);
+                    for &(s, kind) in &self.0 {
+                        let _ = s.shed_dxil_if_safe(kind);
                     }
                 }
             }
@@ -1045,33 +1075,10 @@ impl HostPipeline {
             stages
                 .iter()
                 .zip(&bound)
-                .map(|(&(s, _, quad), b)| (s, quad, b.lists))
+                .map(|(&(s, _, _), b)| (s, b.kind))
                 .collect(),
         );
-        let mut samplers = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places = Vec::new();
-        for (translated, &(_, visibility, _)) in picked.iter().zip(&stages) {
-            let t = &translated.host;
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
-            }
-        }
+        let (samplers, places) = static_samplers(&host.device, &picked, &stages);
         // (Each stage keeps its root SRVs of table constant views within its share,
         // `luna_shader::emit::DirectConstant`; past 64 `bindings` read them through the lists,
         // so only stages that passed 64 before they had them still pass.)
@@ -1217,16 +1224,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let mut draft = PartsDraft::new(false, true, pso, root, bound, format!("{shaders:?}"));
-            draft.rts = (
-                g.targets.NumRenderTargets,
-                std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
-            );
-            draft.dsv_format = g.depth_format.0 as u32;
-            draft.samples = g.samples.Count.max(1);
-            // The title's mask, not the local `sample_mask` (the quad
-            // variant's, all enabled).
-            draft.sample_mask = g.sample_mask;
-            draft.quad_stage = quad_stage.is_some();
+            draft.apply_graphics_fields(g, quad_stage.is_some());
             return Some(draft.made());
         }
 
@@ -1236,44 +1234,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let ps = picked.get(1);
-            let vs = dxils[0].as_deref().unwrap_or(&[]);
-            // The rect geometry stage factorizes through signatures:
-            // `rect_list_gs` parses the translated VS/PS DXIL and builds
-            // only from the VS output signature (OSG1) and the PS input
-            // signature (ISG1, for a declared primitive id), so equal
-            // signatures give equal stages. The cache key need only be
-            // finer than that factorization, never coarser: the VS/PS
-            // full hashes (the same container gives the same signature)
-            // plus the pixel quad-variant bit (it selects a different
-            // translated PS, whose ISG1 may differ). Replaced stages are
-            // never cached or served from the cache: a replacement's DXIL
-            // varies by name, beyond those hashes.
-            let replaced = picked[0].replaced || ps.is_some_and(|t| t.replaced);
-            let key = (
-                stages[0].0.full_hash,
-                stages.get(1).map(|(shader, _, _)| shader.full_hash),
-                stages.get(1).is_some_and(|&(_, _, quad)| quad),
-            );
-            let cached = (!replaced)
-                .then(|| rect_gs_cache().read_or_poison().get(&key).cloned())
-                .flatten();
-            if let Some(cached) = cached {
-                rect_gs = Some(cached);
-            } else {
-                match luna_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
-                    Ok(gs) => {
-                        let gs: Arc<[u8]> = Arc::from(gs);
-                        if !replaced {
-                            remember_rect_gs(key, gs.clone());
-                        }
-                        rect_gs = Some(gs);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back")
-                    }
-                }
-            }
+            rect_gs = rect_geometry(&picked, &stages, &dxils, shaders);
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1390,16 +1351,7 @@ impl HostPipeline {
         draft.inputs = inputs;
         draft.input_ranges = input_ranges;
         draft.rects = rect_gs.is_some();
-        draft.rts = (
-            g.targets.NumRenderTargets,
-            std::array::from_fn(|i| g.targets.RTFormats[i].0 as u32),
-        );
-        draft.dsv_format = g.depth_format.0 as u32;
-        draft.samples = g.samples.Count.max(1);
-        // The title's mask, not the local `sample_mask` (the quad
-        // variant's, all enabled).
-        draft.sample_mask = g.sample_mask;
-        draft.quad_stage = quad_stage.is_some();
+        draft.apply_graphics_fields(g, quad_stage.is_some());
         draft.state = {
             let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
             let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1430,6 +1382,41 @@ impl HostPipeline {
         };
         Some(draft.made())
     }
+}
+
+/// The static sampler descriptions of `picked`'s stages (by their
+/// visibilities in `stages`), and where the driver keeps them
+/// (`super::samplers`): the places naming their own static samplers in
+/// the root blob.
+fn static_samplers(
+    device: &ID3D12Device,
+    picked: &[&Translated],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, TranslationKind)],
+) -> (Vec<D3D12_STATIC_SAMPLER_DESC>, Vec<u8>) {
+    let mut samplers = Vec::new();
+    let mut places = Vec::new();
+    for (translated, &(_, visibility, _)) in picked.iter().zip(stages) {
+        let t = &translated.host;
+        places.extend(super::samplers::places(device, &t.static_samplers));
+        for (n, s) in t.static_samplers.iter().enumerate() {
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: visibility,
+            });
+        }
+    }
+    (samplers, places)
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a
@@ -1728,6 +1715,57 @@ type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
 type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
 const RECT_GS_CACHE_LIMIT: usize = 4096;
 
+/// The geometry stage completing a rectangle pipeline's three vertices
+/// into each rectangle, made from its stages' DXIL (`picked`, `dxils`) or
+/// from the cache; `None` where it cannot be made (the draws fall back).
+fn rect_geometry(
+    picked: &[&Translated],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, TranslationKind)],
+    dxils: &[Option<Arc<[u8]>>],
+    shaders: &[Arc<Shader>],
+) -> Option<Arc<[u8]>> {
+    let ps = picked.get(1);
+    let vs = dxils[0].as_deref().unwrap_or(&[]);
+    // The rect geometry stage factorizes through signatures:
+    // `rect_list_gs` parses the translated VS/PS DXIL and builds
+    // only from the VS output signature (OSG1) and the PS input
+    // signature (ISG1, for a declared primitive id), so equal
+    // signatures give equal stages. The cache key need only be
+    // finer than that factorization, never coarser: the VS/PS
+    // full hashes (the same container gives the same signature)
+    // plus the pixel quad-variant bit (it selects a different
+    // translated PS, whose ISG1 may differ). Replaced stages are
+    // never cached or served from the cache: a replacement's DXIL
+    // varies by name, beyond those hashes.
+    let replaced = picked[0].replaced || ps.is_some_and(|t| t.replaced);
+    let key = (
+        stages[0].0.full_hash,
+        stages.get(1).map(|(shader, _, _)| shader.full_hash),
+        stages
+            .get(1)
+            .is_some_and(|&(_, _, kind)| kind == TranslationKind::Quad),
+    );
+    let cached = (!replaced)
+        .then(|| rect_gs_cache().read_or_poison().get(&key).cloned())
+        .flatten();
+    if let Some(cached) = cached {
+        return Some(cached);
+    }
+    match luna_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
+        Ok(gs) => {
+            let gs: Arc<[u8]> = Arc::from(gs);
+            if !replaced {
+                remember_rect_gs(key, gs.clone());
+            }
+            Some(gs)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
+            None
+        }
+    }
+}
+
 fn rect_gs_cache() -> &'static RectGsCache {
     static CACHE: OnceLock<RectGsCache> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -1834,13 +1872,11 @@ unsafe impl Sync for SharedRootWithBytes {}
 
 /// A stage's translation: its program's quad mask variant, the one that reads
 /// every table constant view through the lists, or its own.
-fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
-    if quad {
-        s.quad_translated()
-    } else if lists {
-        s.lists_translated()
-    } else {
-        s.translated()
+fn translation(s: &Shader, kind: TranslationKind) -> Option<&Translated> {
+    match kind {
+        TranslationKind::Quad => s.quad_translated(),
+        TranslationKind::Lists => s.lists_translated(),
+        TranslationKind::Plain => s.translated(),
     }
 }
 
@@ -1849,7 +1885,7 @@ fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
 /// the stages with root SRVs of table constant views read those through the
 /// lists instead, as before they had them: a pipeline that fit then still fits.
 fn bindings(
-    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, TranslationKind)],
     hoist: bool,
 ) -> Option<(
     Vec<D3D12_ROOT_PARAMETER1>,
@@ -1866,7 +1902,7 @@ fn bindings(
 
 /// [`bindings`] with the stages `lists` names reading through the lists.
 fn bindings_as(
-    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, TranslationKind)],
     lists: &[bool],
     hoist: bool,
 ) -> Option<(
@@ -1885,9 +1921,9 @@ fn bindings_as(
         let wanted = stages
             .iter()
             .zip(lists)
-            .map(|(&(shader, visibility, quad), &lists)| {
+            .map(|(&(shader, visibility, kind), &lists)| {
                 Some((
-                    translation(shader, quad, lists)?.host.user_data_dwords(),
+                    translation(shader, kind.with_lists(lists))?.host.user_data_dwords(),
                     visibility,
                 ))
             })
@@ -1896,8 +1932,9 @@ fn bindings_as(
     } else {
         vec![None; stages.len()]
     };
-    for (k, (&(shader, visibility, quad), &lists)) in stages.iter().zip(lists).enumerate() {
-        let translated = translation(shader, quad, lists)?;
+    for (k, (&(shader, visibility, base_kind), &lists)) in stages.iter().zip(lists).enumerate() {
+        let kind = base_kind.with_lists(lists);
+        let translated = translation(shader, kind)?;
         let t = &translated.host;
         let mut stage = Stage {
             shader: shader.clone(),
@@ -1912,8 +1949,7 @@ fn bindings_as(
                 && u64::from_str_radix(&shader.hash, 16)
                     .is_ok_and(luna_shader::emit::sites::listed),
             heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-            quad,
-            lists,
+            kind,
             plan: Plan::of(translated),
         };
         let dwords = t.user_data_dwords();
@@ -3022,15 +3058,18 @@ mod direct_tests {
         let vs = shader("vertex", user_data(40), luna_shader::emit::host::stub_ps());
         let (params, _ranges, bound) = bindings(
             &[
-                (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
-                (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false),
+                (&vs, D3D12_SHADER_VISIBILITY_VERTEX, TranslationKind::Plain),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL, TranslationKind::Plain),
             ],
             false,
         )
         .expect("translated");
         assert_eq!(root_dwords(&params), 40 + 1);
         assert_eq!(
-            bound.iter().map(|s| s.lists).collect::<Vec<_>>(),
+            bound
+                .iter()
+                .map(|s| s.kind == TranslationKind::Lists)
+                .collect::<Vec<_>>(),
             [false, true]
         );
         assert!(
@@ -3041,13 +3080,13 @@ mod direct_tests {
         let vs = shader("vertex", user_data(32), luna_shader::emit::host::stub_ps());
         let (params, _ranges, bound) = bindings(
             &[
-                (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
-                (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false),
+                (&vs, D3D12_SHADER_VISIBILITY_VERTEX, TranslationKind::Plain),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL, TranslationKind::Plain),
             ],
             false,
         )
         .expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
-        assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
+        assert!(bound[1].kind != TranslationKind::Lists && bound[1].plan.direct.len() == 15);
     }
 }

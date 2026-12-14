@@ -268,12 +268,10 @@ fn contains_batch_in(mode: Mode, entries: &Entries, keys: &[&str], out: &mut [bo
 /// active in [`Mode::On`] and contains an entry for `key`. Takes the
 /// manifest lock at most once for the whole batch.
 pub(crate) fn contains_batch(keys: &[&str], out: &mut [bool]) {
-    debug_assert_eq!(keys.len(), out.len());
-    out.fill(false);
-    let Some(loaded) = MANIFEST.get() else { return };
-    if loaded.mode != Mode::On || keys.is_empty() {
+    let Some(loaded) = MANIFEST.get() else {
+        out.fill(false);
         return;
-    }
+    };
     let state = state(loaded);
     contains_batch_in(loaded.mode, &state.entries, keys, out);
 }

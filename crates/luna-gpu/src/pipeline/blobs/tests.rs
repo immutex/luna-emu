@@ -649,12 +649,18 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let store = disk(&scratch.0, A);
     let driver = Driver::default();
     let (before_from_blob, before_compiled) = in_play_counts();
+    // `made`/`loaded` are derived from the per-kind counts: other tests
+    // creating pipelines on other threads only raise them, so these are
+    // floors, not exact deltas.
+    let (made_before, loaded_before) = (made(), loaded());
 
     // No entry yet: compiled without one, its blob kept for the next.
     in_play(|| driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
     in_play(|| driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
+    assert!(made() > made_before, "the compiled creation counts as made");
+    assert!(loaded() > loaded_before, "the blob creation counts as loaded");
 
     let (from_blob, compiled) = in_play_counts();
     assert_eq!(compiled.n, before_compiled.n + 1);
@@ -666,6 +672,7 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+    assert!(loaded() >= loaded_before + 2, "and the outside one as loaded");
 }
 
 /// The folder `identity` keeps its entries in, made with one entry of

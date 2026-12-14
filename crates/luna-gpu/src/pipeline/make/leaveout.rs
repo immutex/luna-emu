@@ -7,12 +7,11 @@ use super::*;
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 pub(super) fn say_drained() {
-    use super::super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::super::blobs::in_play_counts();
         tracing::debug!(
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
+            made = super::super::blobs::made(),
+            loaded = super::super::blobs::loaded(),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             created_in_play = from_blob.n + compiled.n,
             created_in_play_from_blob = from_blob.n,

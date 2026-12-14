@@ -63,6 +63,29 @@ pub(crate) const TRANSLATION_DONE: u8 = 2;
 pub(crate) static TRANSLATION_DONE_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Which translation of a shader a stage runs: its own, its quad mask
+/// variant, or the one reading every table constant view through the
+/// lists. A stage that is both quad and lists-promoted runs quad (the
+/// precedence the old `(quad, lists)` pair had); the kind never enters a
+/// cache key or a name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TranslationKind {
+    Plain,
+    Quad,
+    Lists,
+}
+
+impl TranslationKind {
+    /// This kind with a lists promotion applied or not: quad still wins.
+    pub(crate) fn with_lists(self, lists: bool) -> Self {
+        match (self, lists) {
+            (Self::Quad, _) => Self::Quad,
+            (_, true) => Self::Lists,
+            (kind, false) => kind,
+        }
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -188,8 +211,12 @@ pub(crate) fn shed_dxil() {
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
-        for (quad, lists) in [(false, false), (true, false), (false, true)] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad, lists) {
+        for kind in [
+            TranslationKind::Plain,
+            TranslationKind::Quad,
+            TranslationKind::Lists,
+        ] {
+            if let Some(bytes) = s.shed_dxil_if_safe(kind) {
                 count += 1;
                 freed += bytes;
             }
@@ -427,27 +454,23 @@ impl Shader {
 
     /// Host DXIL bytecode for pipeline creation: returns the held buffer,
     /// or reloads it from the on-disk shader cache once shed (without
-    /// re-pinning). `quad`/`lists` name the translation slot, as
+    /// re-pinning). `kind` names the translation slot, as
     /// `host::translation` picks it. A replaced translation is never shed,
     /// so its held bytes are always the ones returned here.
-    pub(crate) fn dxil_bytes(&self, quad: bool, lists: bool) -> Option<Arc<[u8]>> {
-        let t = if quad {
-            self.quad_translated()?
-        } else if lists {
-            self.lists_translated()?
-        } else {
-            self.translated()?
+    pub(crate) fn dxil_bytes(&self, kind: TranslationKind) -> Option<Arc<[u8]>> {
+        let t = match kind {
+            TranslationKind::Quad => self.quad_translated()?,
+            TranslationKind::Lists => self.lists_translated()?,
+            TranslationKind::Plain => self.translated()?,
         };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
         let container = self.bytes_for_translation("dxil reload")?;
-        let reloaded = if quad {
-            crate::shader_cache::host_shader_quad_masked(&container)
-        } else if lists {
-            crate::shader_cache::host_shader_with_lists(&container)
-        } else {
-            crate::shader_cache::host_shader(&container)
+        let reloaded = match kind {
+            TranslationKind::Quad => crate::shader_cache::host_shader_quad_masked(&container),
+            TranslationKind::Lists => crate::shader_cache::host_shader_with_lists(&container),
+            TranslationKind::Plain => crate::shader_cache::host_shader(&container),
         };
         match reloaded {
             Ok(host) => Some(Arc::from(host.dxil)),
@@ -455,8 +478,8 @@ impl Shader {
                 tracing::warn!(
                     stage = self.stage,
                     hash = %self.hash,
-                    quad,
-                    lists,
+                    quad = kind == TranslationKind::Quad,
+                    lists = kind == TranslationKind::Lists,
                     error = %e,
                     "shader: shed DXIL could not be reloaded from shader cache"
                 );
@@ -469,17 +492,15 @@ impl Shader {
     /// they can be safely reloaded from the on-disk shader cache
     /// (non-synthetic, non-replaced). Returns bytes freed; `KEPT[2]/[3]`
     /// are decremented here instead of in `Drop`, exactly once.
-    pub(crate) fn shed_dxil_if_safe(&self, quad: bool, lists: bool) -> Option<u64> {
+    pub(crate) fn shed_dxil_if_safe(&self, kind: TranslationKind) -> Option<u64> {
         if self.container.len == 0 || !shed_dxil_enabled() || !crate::shader_cache::cache_present()
         {
             return None;
         }
-        let slot = if quad {
-            &self.quad
-        } else if lists {
-            &self.lists
-        } else {
-            &self.translated
+        let slot = match kind {
+            TranslationKind::Quad => &self.quad,
+            TranslationKind::Lists => &self.lists,
+            TranslationKind::Plain => &self.translated,
         };
         let t = slot.get()?.as_ref()?;
         if t.replaced {
@@ -851,7 +872,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`luna_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+    let first_dxil = first.dxil_bytes(TranslationKind::Plain)?;
     let mut host = match luna_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -1189,10 +1210,9 @@ pub(crate) fn making() -> u64 {
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
-    use std::sync::atomic::Ordering::Relaxed;
     [
-        blobs::MADE.load(Relaxed),
-        blobs::LOADED.load(Relaxed),
+        blobs::made(),
+        blobs::loaded(),
         make::making_now(),
         make::waiting(),
     ]

@@ -303,7 +303,7 @@ impl Pending {
             !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let always_keep = compute || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad || world;
-        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+        let keep_resident = always_keep || (guarded && !commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -322,12 +322,21 @@ impl Pending {
                 .is_some_and(super::super::blobs::on_disk),
         );
         let skip = decision == super::super::manifest::Warm::Skip;
-        let warmed = warm_or_make(
-            skip,
-            || {
-                forget_described();
-                let (made, passed) = super::super::blobs::unless_on_disk(warming, host);
-                let name = super::super::blobs::take_last_name();
+        // One describing closure for both of `warm_or_make`'s makings: with
+        // `pass_over`, through `unless_on_disk` (and the manifest verify);
+        // without, the plain make `warm_or_make` falls back to. Both forget
+        // what the last description left first, and taking the last name
+        // unconditionally discards only what that forget (or the next
+        // `pipeline_in`'s reset) would discard anyway.
+        let describe = |pass_over: bool| {
+            forget_described();
+            let (made, passed) = if pass_over {
+                super::super::blobs::unless_on_disk(warming, host)
+            } else {
+                (host(), false)
+            };
+            let name = super::super::blobs::take_last_name();
+            if pass_over {
                 let checked = match (decision, expected.as_deref()) {
                     (super::super::manifest::Warm::Verify, Some(expected)) => {
                         super::super::manifest::verified(&self.key, expected, name.as_deref())
@@ -343,22 +352,20 @@ impl Pending {
                 } else if !checked {
                     super::super::manifest::forget(&self.key);
                 }
-                (made, passed)
-            },
+            } else if made.is_some() {
+                super::super::manifest::note(
+                    &self.key,
+                    name,
+                    super::super::samplers::take_run_own(),
+                );
+            }
+            (made, passed)
+        };
+        let warmed = warm_or_make(
+            skip,
+            || describe(true),
             || self.release_if_unasked(keep_resident),
-            || {
-                forget_described();
-                let made = host();
-                if made.is_some() {
-                    let name = super::super::blobs::take_last_name();
-                    super::super::manifest::note(
-                        &self.key,
-                        name,
-                        super::super::samplers::take_run_own(),
-                    );
-                }
-                made
-            },
+            || describe(false).0,
         );
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
@@ -564,10 +571,10 @@ impl Pending {
         Some(bytes)
     }
 
-    /// [`make`](Pending::make) with the worker loop's panic guard: a
-    /// panic anywhere in the make completes the pending as refused, so
-    /// a title thread waiting in `ready` wakes instead of hanging (or
-    /// the process aborting across the draw hook).
+    /// [`make`](Pending::make) with the panic guard shared by the worker
+    /// loop and `make_here`: a panic anywhere in the make completes the
+    /// pending as refused, so a title thread waiting in `ready` wakes
+    /// instead of hanging (or the process aborting across the draw hook).
     pub(super) fn make_or_refuse(&self) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make())).is_err() {
             tracing::error!(pipeline = %self.key, "pipeline make panicked; completing it as refused so waiters wake");
@@ -588,21 +595,11 @@ impl Pending {
     }
 
     pub(super) fn try_defer(&self) -> bool {
-        let mut cur = self.translation_defers.load(Ordering::Relaxed);
-        loop {
-            if cur >= MAX_TRANSLATION_DEFERS {
-                return false;
-            }
-            match self.translation_defers.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.translation_defers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < MAX_TRANSLATION_DEFERS).then_some(cur + 1)
+            })
+            .is_ok()
     }
 
     /// Whether what a draw or dispatch with it would have written can be

@@ -129,8 +129,8 @@ pub(super) fn progress() {
     let spawned = std::thread::Builder::new().name("luna-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
-        let mut batch_made_from = super::super::blobs::MADE.load(Ordering::Relaxed);
-        let mut batch_loaded_from = super::super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_made_from = super::super::blobs::made();
+        let mut batch_loaded_from = super::super::blobs::loaded();
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
@@ -166,8 +166,8 @@ pub(super) fn progress() {
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
-            let compiled = super::super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
-            let loaded = super::super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
+            let compiled = super::super::blobs::made().saturating_sub(batch_made_from);
+            let loaded = super::super::blobs::loaded().saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
@@ -187,9 +187,9 @@ pub(super) fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::super::blobs::LOADED.load(Ordering::Relaxed),
+                        loaded_with_blob = super::super::blobs::loaded(),
                         skipped_with_blob = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::super::blobs::MADE.load(Ordering::Relaxed),
+                        created_without_blob = super::super::blobs::made(),
                         manifest_skipped = super::super::manifest::SKIPPED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::super::TRANSLATION_NS[1])),
@@ -213,8 +213,8 @@ pub(super) fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::super::blobs::LOADED.load(Ordering::Relaxed);
+                    batch_made_from = super::super::blobs::made();
+                    batch_loaded_from = super::super::blobs::loaded();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }

@@ -82,8 +82,7 @@ pub(super) static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
 
 /// Library loads and compiles so far.
 pub(super) fn made_so_far() -> u64 {
-    super::super::blobs::MADE.load(Ordering::Relaxed)
-        + super::super::blobs::LOADED.load(Ordering::Relaxed)
+    super::super::blobs::made() + super::super::blobs::loaded()
 }
 
 /// Episodes under a second, and their milliseconds (said in the
@@ -98,6 +97,15 @@ pub(super) static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 /// [`BLOCKED_US`] in ms, for the log.
 pub(super) fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
+}
+
+/// Requeues `p` at the head of the queue if it was released/evicted back
+/// to `NOT_QUEUED` with no maker coming and is not done (the ask CAS raced
+/// the release): without it a waiter would sleep forever.
+fn requeue_if_stranded(p: &Arc<Pending>) {
+    if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && !p.is_done() {
+        super::workers::start_classified(p, REQUESTED, p.is_resident_candidate());
+    }
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
@@ -140,12 +148,8 @@ pub(super) fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
-        // Lost-requeue guard: released/evicted back to NOT_QUEUED with
-        // no maker coming (the ask CAS raced the release) would sleep
-        // forever below — put it back at the head of the queue first.
-        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && !p.is_done() {
-            super::workers::start_classified(p, REQUESTED, p.is_resident_candidate());
-        }
+        // Lost-requeue guard: put it back at the head of the queue first.
+        requeue_if_stranded(p);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
@@ -161,9 +165,7 @@ pub(super) fn wait_for(p: &Arc<Pending>, frame: u64) {
                     .wait_timeout(held, Duration::from_secs(1))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
-                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && !p.is_done() {
-                    super::workers::start_classified(p, REQUESTED, p.is_resident_candidate());
-                }
+                requeue_if_stranded(p);
                 if started.elapsed() >= said {
                     said *= 2;
                     tracing::warn!(
@@ -419,15 +421,13 @@ pub(super) fn claim(p: &Pending) -> bool {
 /// ([`super::super::blobs::in_play`]).
 pub(super) fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::blobs::in_play(|| p.make())
-    }));
+    // The panic guard is inside `in_play` ([`Pending::make_or_refuse`]): on a
+    // panic it completes as refused there (`finish_with`/`store_made` count
+    // nothing in play), the `in_play` restore runs as it returns, and only
+    // then is `HERE_NOW` decremented below.
+    super::super::blobs::in_play(|| p.make_or_refuse());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    if made.is_err() {
-        tracing::error!(pipeline = %p.key, "pipeline make panicked; completing it as refused so waiters wake");
-        p.finish_with(None);
-    }
     finished();
 }
 

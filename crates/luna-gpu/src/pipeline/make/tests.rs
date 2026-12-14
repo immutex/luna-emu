@@ -1965,7 +1965,7 @@ fn pop_graphics_skips_a_shader_still_compiling_until_its_worker_is_done() {
     let popped = queue.pop_with_cap(0, 2).unwrap();
     assert!(Arc::ptr_eq(&popped.pending, &first));
     let shared_key = Arc::as_ptr(&shared) as usize;
-    assert!(queue.compiling_keys.contains(&shared_key));
+    assert!(queue.compiling.contains_key(&shared_key));
 
     // Worker 0 is still making `first`: the other pipeline sharing its
     // shader is skipped for the one with a fresh shader.
@@ -1974,7 +1974,7 @@ fn pop_graphics_skips_a_shader_still_compiling_until_its_worker_is_done() {
 
     // Done releases the key (started stays: sequencing is not redone).
     queue.done(0);
-    assert!(!queue.compiling_keys.contains(&shared_key));
+    assert!(!queue.compiling.contains_key(&shared_key));
     assert!(queue.started.contains(&shared_key));
     let popped = queue.pop_with_cap(1, 2).unwrap();
     assert!(Arc::ptr_eq(&popped.pending, &second));

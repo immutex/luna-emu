@@ -275,6 +275,133 @@ fn quad_retry_after_a_partial_line_keeps_the_next_batch_readable() {
     assert!(read_key_file(dir, QUADS_FILE).contains(key));
 }
 
+#[test]
+fn quad_failure_puts_back_unshipped_keys_but_not_the_shipped_creation() {
+    let scratch = TestDir::new();
+    let dir = scratch.0.as_path();
+    let good = super::super::shader("compute", b"quad fault good");
+    let bad = bad_shader();
+    let key_of = |s: &Arc<Shader>| {
+        super::super::make::key_of_described(std::iter::once((s.stage, s.hash.as_str())), "")
+    };
+    let body_of = |s: &Arc<Shader>| {
+        let mut record = Record::new(false);
+        record.shader(s);
+        record.body()
+    };
+    let good_key = key_of(&good);
+    let bad_key = key_of(&bad);
+    let noted = Mutex::new(Some(Noted {
+        fresh: vec![
+            (good_key.clone(), body_of(&good)),
+            (bad_key.clone(), body_of(&bad)),
+        ],
+        fresh_shaders: vec![Arc::clone(&good), Arc::clone(&bad)],
+        fresh_quads: vec![good_key.clone(), bad_key.clone()],
+        fresh_drawn: vec![good_key.clone(), bad_key.clone()],
+        ..Noted::default()
+    }));
+    let mut disk = None;
+    let quads_path = dir.join(QUADS_FILE);
+    fs::create_dir(&quads_path).unwrap();
+    assert!(save_to(dir, &mut disk, &noted, append_shaders)
+        .unwrap()
+        .is_err());
+    {
+        // The good creation shipped to the list before the quads were
+        // attempted: not put back. Its quad (and drawn) key did not ship,
+        // so it is put back ahead of the held bad creation's keys.
+        let noted = noted.lock().unwrap();
+        let noted = noted.as_ref().unwrap();
+        assert_eq!(noted.fresh_shaders.len(), 1);
+        assert_eq!(noted.fresh_shaders[0].hash, bad.hash);
+        assert_eq!(noted.fresh.len(), 1);
+        assert_eq!(noted.fresh[0].0, bad_key);
+        assert_eq!(noted.fresh_quads, [good_key.as_str(), bad_key.as_str()]);
+        assert_eq!(noted.fresh_drawn, [good_key.as_str(), bad_key.as_str()]);
+    }
+    let saved = disk.as_ref().unwrap();
+    assert!(saved.keys.contains(&good_key) && !saved.keys.contains(&bad_key));
+    assert!(saved.quads.is_empty());
+    let recipes = fs::read(dir.join(FILE)).unwrap();
+    let (listed, _) = parse(&recipes);
+    assert_eq!(listed.len(), 1);
+
+    fs::remove_dir(&quads_path).unwrap();
+    assert_eq!(
+        save_to(dir, &mut disk, &noted, append_shaders)
+            .unwrap()
+            .unwrap(),
+        (0, 1),
+        "the retry ships no creation it already shipped"
+    );
+    assert_eq!(
+        read_key_file(dir, QUADS_FILE),
+        HashSet::from([good_key.clone()])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(),
+        format!("{good_key}\n")
+    );
+    let noted = noted.lock().unwrap();
+    let noted = noted.as_ref().unwrap();
+    assert_eq!(noted.fresh.len(), 1);
+    assert_eq!(noted.fresh[0].0, bad_key);
+    assert_eq!(noted.fresh_quads, [bad_key.as_str()]);
+    assert_eq!(noted.fresh_drawn, [bad_key.as_str()]);
+}
+
+#[test]
+fn drawn_failure_puts_back_only_the_drawn_keys() {
+    let scratch = TestDir::new();
+    let dir = scratch.0.as_path();
+    let good = super::super::shader("compute", b"drawn fault good");
+    let key = super::super::make::key_of_described(
+        std::iter::once((good.stage, good.hash.as_str())),
+        "",
+    );
+    let mut record = Record::new(false);
+    record.shader(&good);
+    let noted = Mutex::new(Some(Noted {
+        fresh: vec![(key.clone(), record.body())],
+        fresh_shaders: vec![Arc::clone(&good)],
+        fresh_quads: vec![key.clone()],
+        fresh_drawn: vec![key.clone()],
+        ..Noted::default()
+    }));
+    let mut disk = None;
+    let drawn_path = dir.join(DRAWN_FILE);
+    fs::create_dir(&drawn_path).unwrap();
+    assert!(save_to(dir, &mut disk, &noted, append_shaders)
+        .unwrap()
+        .is_err());
+    {
+        // The creation and its quad key shipped before the drawn keys were
+        // attempted: only the drawn key is put back.
+        let noted = noted.lock().unwrap();
+        let noted = noted.as_ref().unwrap();
+        assert!(noted.fresh_shaders.is_empty());
+        assert!(noted.fresh.is_empty());
+        assert!(noted.fresh_quads.is_empty());
+        assert_eq!(noted.fresh_drawn, [key.as_str()]);
+    }
+    let saved = disk.as_ref().unwrap();
+    assert!(saved.keys.contains(&key) && saved.quads.contains(&key));
+
+    fs::remove_dir(&drawn_path).unwrap();
+    assert_eq!(
+        save_to(dir, &mut disk, &noted, append_shaders)
+            .unwrap()
+            .unwrap(),
+        (0, 1)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(),
+        format!("{key}\n")
+    );
+    assert_eq!(fs::read_to_string(dir.join(QUADS_FILE)).unwrap(), format!("{key}\n"));
+}
+
 /// A shader whose container bytes are neither held nor stored.
 fn bad_shader() -> Arc<Shader> {
     Arc::new(Shader {

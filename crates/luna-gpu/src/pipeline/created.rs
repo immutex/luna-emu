@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
-use super::host::GraphicsState;
+use super::host::{GraphicsState, element_fields};
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
@@ -132,14 +132,7 @@ impl Record {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
                     data.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     data.extend_from_slice(name);
-                    for field in [
-                        e.SemanticIndex,
-                        e.Format.0 as u32,
-                        e.InputSlot,
-                        e.AlignedByteOffset,
-                        e.InputSlotClass.0 as u32,
-                        e.InstanceDataStepRate,
-                    ] {
+                    for field in element_fields(e) {
                         data.extend_from_slice(&field.to_le_bytes());
                     }
                 }
@@ -630,6 +623,38 @@ fn record_fits(body: &[u8], held: &HashSet<String>) -> bool {
 static SHADER_AT: Mutex<Option<(Option<std::path::PathBuf>, u64, HashMap<u64, (u64, u32)>)>> =
     Mutex::new(None);
 
+/// Streams complete container records from `reader` (positioned at the
+/// first length, `whole` bytes into its file), hashing each in place and
+/// visiting it as `(hash, offset of its bytes, its length)`; returns how
+/// far whole records go. A torn record (EOF mid-length or mid-container)
+/// ends the stream at the last whole record, as does a clean EOF; any
+/// other read error is returned. Tag/start handling stays in the callers.
+fn stream_containers(
+    reader: &mut impl BufRead,
+    mut whole: u64,
+    mut visit: impl FnMut(blake3::Hash, u64, u32),
+) -> io::Result<u64> {
+    let mut length = [0; 4];
+    while read_complete(reader, &mut length)? {
+        let len = u32::from_le_bytes(length);
+        let mut left = len as usize;
+        let mut hash = blake3::Hasher::new();
+        while left > 0 {
+            let bytes = reader.fill_buf()?;
+            let count = left.min(bytes.len());
+            if count == 0 {
+                return Ok(whole);
+            }
+            hash.update(&bytes[..count]);
+            reader.consume(count);
+            left -= count;
+        }
+        visit(hash.finalize(), whole + 4, len);
+        whole += 4 + u64::from(len);
+    }
+    Ok(whole)
+}
+
 /// Indexes the containers of [`SHADERS_FILE`] from `start` (0: the file's
 /// beginning) into `at`; returns how far whole records go.
 fn index_shaders_from(
@@ -649,25 +674,9 @@ fn index_shaders_from(
         file.seek(SeekFrom::Start(whole))?;
     }
     let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-    let mut length = [0; 4];
-    while read_complete(&mut reader, &mut length)? {
-        let len = u32::from_le_bytes(length);
-        let mut left = len as usize;
-        let mut hash = blake3::Hasher::new();
-        while left > 0 {
-            let bytes = reader.fill_buf()?;
-            let count = left.min(bytes.len());
-            if count == 0 {
-                return Ok(whole);
-            }
-            hash.update(&bytes[..count]);
-            reader.consume(count);
-            left -= count;
-        }
-        at.insert(short_hash(hash.finalize()), (whole + 4, len));
-        whole += 4 + u64::from(len);
-    }
-    Ok(whole)
+    stream_containers(&mut reader, whole, |hash, offset, len| {
+        at.insert(short_hash(hash), (offset, len));
+    })
 }
 
 fn read_container_at(path: &Path, offset: u64, len: u32) -> Option<Vec<u8>> {
@@ -761,135 +770,169 @@ fn save_to(
     {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
-        if let Some(noted) = noted.lock_or_poison().as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
-            noted.fresh.extend::<Vec<_>>(new);
-            noted.fresh_quads.extend(new_quads);
-            noted.fresh_drawn.extend(new_drawn);
-        }
-    };
-    // A seed's boundaries and hashes are the files' at the start: read the
-    // files instead if they changed since, rather than cut what another
-    // instance appended off at them, or leave out what a replaced file no
-    // longer holds ([`Disk::seeded`]).
-    if disk
-        .as_ref()
-        .is_some_and(|seeded| !seeded.still_seeded(dir))
-    {
-        *disk = None;
+    /// What a save puts back aside on its one exit: each field the set the
+    /// stages have left for it, `held` the creations naming a shader the
+    /// append could not resolve. Once the creations have shipped to the
+    /// list (`shipped`, mirroring the arms below), only the held ones are
+    /// put back; before that, the creations standing here are.
+    struct Backlog {
+        shaders: Vec<Arc<Shader>>,
+        creations: Vec<(String, Vec<u8>)>,
+        held: Vec<(String, Vec<u8>)>,
+        quads: Vec<String>,
+        drawn: Vec<String>,
+        shipped: bool,
     }
-    if let Some(seeded) = disk.as_mut() {
-        seeded.seed = None;
-    }
-    let disk = match disk {
-        Some(disk) => disk,
-        slot => match Disk::read(dir) {
-            Ok(index) => slot.insert(index),
-            Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
-                return Some(Err(error));
+    impl Backlog {
+        fn put_back(self, noted: &Mutex<Option<Noted>>) {
+            let creations = if self.shipped {
+                self.held
+            } else {
+                self.creations
+            };
+            if let Some(noted) = noted.lock_or_poison().as_mut() {
+                noted.fresh_shaders.extend::<Vec<_>>(self.shaders);
+                noted.fresh.extend::<Vec<_>>(creations);
+                noted.fresh_quads.extend(self.quads);
+                noted.fresh_drawn.extend(self.drawn);
             }
-        },
-    };
-    let (new_shaders, stored_shaders): (Vec<_>, Vec<_>) = fresh_shaders
-        .into_iter()
-        .partition(|s| !disk.shaders.contains(&s.hash));
-    for shader in &stored_shaders {
-        shader.mark_persisted();
+        }
     }
-    let new: Vec<_> = fresh
-        .into_iter()
-        .filter(|(key, _)| !disk.keys.contains(key))
-        .collect();
-    let new_quads: Vec<_> = fresh_quads
-        .into_iter()
-        .filter(|key| !disk.quads.contains(key))
-        .collect();
-    let new_drawn = fresh_drawn;
-    // Shaders the append could not resolve (see `append_shaders`): put
-    // back, with the creations naming them (held below), never published.
-    let mut failed_shaders: Vec<Arc<Shader>> = Vec::new();
-    if !new_shaders.is_empty() {
-        match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
-            Ok((whole, saved)) => {
-                disk.shaders_whole = whole;
-                disk.shaders.extend(saved.iter().map(|s| s.hash.clone()));
-                for shader in &saved {
-                    shader.mark_persisted();
+    let mut backlog = Backlog {
+        shaders: fresh_shaders,
+        creations: fresh,
+        held: Vec::new(),
+        quads: fresh_quads,
+        drawn: fresh_drawn,
+        shipped: false,
+    };
+    let result: io::Result<(usize, usize)> = 'save: {
+        // A seed's boundaries and hashes are the files' at the start: read the
+        // files instead if they changed since, rather than cut what another
+        // instance appended off at them, or leave out what a replaced file no
+        // longer holds ([`Disk::seeded`]).
+        if disk
+            .as_ref()
+            .is_some_and(|seeded| !seeded.still_seeded(dir))
+        {
+            *disk = None;
+        }
+        if let Some(seeded) = disk.as_mut() {
+            seeded.seed = None;
+        }
+        let disk = match disk {
+            Some(disk) => disk,
+            slot => match Disk::read(dir) {
+                Ok(index) => slot.insert(index),
+                Err(error) => break 'save Err(error),
+            },
+        };
+        let (new_shaders, stored_shaders): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut backlog.shaders)
+                .into_iter()
+                .partition(|s| !disk.shaders.contains(&s.hash));
+        for shader in &stored_shaders {
+            shader.mark_persisted();
+        }
+        backlog.shaders = new_shaders;
+        backlog.creations = std::mem::take(&mut backlog.creations)
+            .into_iter()
+            .filter(|(key, _)| !disk.keys.contains(key))
+            .collect();
+        backlog.quads = std::mem::take(&mut backlog.quads)
+            .into_iter()
+            .filter(|key| !disk.quads.contains(key))
+            .collect();
+        // Shaders the append could not resolve (see `append_shaders`): put
+        // back, with the creations naming them (held below), never published.
+        if !backlog.shaders.is_empty() {
+            match append_shaders(
+                &dir.join(SHADERS_FILE),
+                disk.shaders_whole,
+                &backlog.shaders,
+            ) {
+                Ok((whole, saved)) => {
+                    disk.shaders_whole = whole;
+                    disk.shaders.extend(saved.iter().map(|s| s.hash.clone()));
+                    for shader in &saved {
+                        shader.mark_persisted();
+                    }
+                    let saved: HashSet<&str> = saved.iter().map(|s| s.hash.as_str()).collect();
+                    backlog.shaders = std::mem::take(&mut backlog.shaders)
+                        .into_iter()
+                        .filter(|s| !saved.contains(s.hash.as_str()))
+                        .collect();
                 }
-                let saved: HashSet<&str> = saved.iter().map(|s| s.hash.as_str()).collect();
-                failed_shaders = new_shaders
-                    .into_iter()
-                    .filter(|s| !saved.contains(s.hash.as_str()))
-                    .collect();
-            }
-            Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
-                return Some(Err(e));
+                Err(e) => break 'save Err(e),
             }
         }
-    }
-    // Only creations naming a shader the append could not resolve are
-    // held (with their quad/drawn keys) for a later save.
-    let failed_hashes: HashSet<String> = failed_shaders.iter().map(|s| s.hash.clone()).collect();
-    let (new, held): (Vec<_>, Vec<_>) = new
-        .into_iter()
-        .partition(|(_, body)| record_fits(body, &failed_hashes));
-    let held_keys: HashSet<&str> = held.iter().map(|(key, _)| key.as_str()).collect();
-    let (held_quads, new_quads): (Vec<_>, Vec<_>) = new_quads
-        .into_iter()
-        .partition(|key| held_keys.contains(key.as_str()));
-    let (held_drawn, publish_drawn): (Vec<_>, Vec<_>) = new_drawn
-        .into_iter()
-        .partition(|key| held_keys.contains(key.as_str()));
-    let mut new_drawn = publish_drawn;
-    if !new.is_empty() {
-        match append(
-            &dir.join(FILE),
-            disk.whole,
-            TAG,
-            new.iter().map(|(_, body)| body.as_slice()),
-        ) {
-            Ok(whole) => disk.whole = whole,
-            Err(e) => {
-                let mut back = new;
-                back.extend(held);
-                let mut back_quads = new_quads;
-                back_quads.extend(held_quads);
-                let mut back_drawn = new_drawn;
-                back_drawn.extend(held_drawn);
-                put_back(failed_shaders, back, back_quads, back_drawn);
-                return Some(Err(e));
+        // Only creations naming a shader the append could not resolve are
+        // held (with their quad/drawn keys) for a later save.
+        let failed_hashes: HashSet<String> =
+            backlog.shaders.iter().map(|s| s.hash.clone()).collect();
+        let (new, held): (Vec<_>, Vec<_>) = std::mem::take(&mut backlog.creations)
+            .into_iter()
+            .partition(|(_, body)| record_fits(body, &failed_hashes));
+        backlog.creations = new;
+        backlog.held = held;
+        let held_keys: HashSet<&str> =
+            backlog.held.iter().map(|(key, _)| key.as_str()).collect();
+        let (held_quads, new_quads): (Vec<_>, Vec<_>) = std::mem::take(&mut backlog.quads)
+            .into_iter()
+            .partition(|key| held_keys.contains(key.as_str()));
+        backlog.quads = new_quads;
+        let (held_drawn, publish_drawn): (Vec<_>, Vec<_>) = std::mem::take(&mut backlog.drawn)
+            .into_iter()
+            .partition(|key| held_keys.contains(key.as_str()));
+        backlog.drawn = publish_drawn;
+        if !backlog.creations.is_empty() {
+            match append(
+                &dir.join(FILE),
+                disk.whole,
+                TAG,
+                backlog.creations.iter().map(|(_, body)| body.as_slice()),
+            ) {
+                Ok(whole) => disk.whole = whole,
+                Err(e) => {
+                    backlog.creations.append(&mut backlog.held);
+                    backlog.quads.extend(held_quads);
+                    backlog.drawn.extend(held_drawn);
+                    break 'save Err(e);
+                }
             }
         }
-    }
-    let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
-    if !new_quads.is_empty() {
-        match append_quads(&dir.join(QUADS_FILE), &new_quads) {
-            Ok(()) => disk.quads.extend(new_quads),
-            Err(e) => {
-                let mut back_quads = new_quads;
-                back_quads.extend(held_quads);
-                let mut back_drawn = new_drawn;
-                back_drawn.extend(held_drawn);
-                put_back(failed_shaders, held, back_quads, back_drawn);
-                return Some(Err(e));
+        let count = backlog.creations.len();
+        disk.keys.extend(
+            std::mem::take(&mut backlog.creations)
+                .into_iter()
+                .map(|(key, _)| key),
+        );
+        backlog.shipped = true;
+        if !backlog.quads.is_empty() {
+            match append_quads(&dir.join(QUADS_FILE), &backlog.quads) {
+                Ok(()) => disk.quads.extend(std::mem::take(&mut backlog.quads)),
+                Err(e) => {
+                    backlog.quads.extend(held_quads);
+                    backlog.drawn.extend(held_drawn);
+                    break 'save Err(e);
+                }
             }
         }
-    }
-    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
-        if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
-            let mut back_drawn = new_drawn;
-            back_drawn.extend(held_drawn);
-            put_back(failed_shaders, held, held_quads, back_drawn);
-            return Some(Err(e));
+        backlog.quads = held_quads;
+        if backlog.drawn.iter().any(|key| !disk.drawn.contains(key)) {
+            // `append_drawn` retains only the unknown keys in place, before
+            // it writes: on error that mutated vector is the one put back.
+            if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut backlog.drawn) {
+                backlog.drawn.extend(held_drawn);
+                break 'save Err(e);
+            }
+            disk.drawn.extend(std::mem::take(&mut backlog.drawn));
         }
-        disk.drawn.extend(new_drawn);
-    }
-    put_back(failed_shaders, held, held_quads, held_drawn);
-    Some(Ok((count, disk.keys.len())))
+        backlog.drawn = held_drawn;
+        Ok((count, disk.keys.len()))
+    };
+    backlog.put_back(noted);
+    Some(result)
 }
 
 fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
@@ -938,25 +981,13 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
         return Ok((shaders, 0));
     }
-    let mut whole = SHADERS_TAG.len() as u64;
-    let mut length = [0; 4];
-    while read_complete(&mut reader, &mut length)? {
-        let len = u32::from_le_bytes(length);
-        let mut left = len as usize;
-        let mut hash = blake3::Hasher::new();
-        while left > 0 {
-            let bytes = reader.fill_buf()?;
-            let count = left.min(bytes.len());
-            if count == 0 {
-                return Ok((shaders, whole));
-            }
-            hash.update(&bytes[..count]);
-            reader.consume(count);
-            left -= count;
-        }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
-        whole += 4 + u64::from(len);
-    }
+    let whole = stream_containers(
+        &mut reader,
+        SHADERS_TAG.len() as u64,
+        |hash, _, _| {
+            shaders.insert(hash.to_hex()[..16].to_owned());
+        },
+    )?;
     Ok((shaders, whole))
 }
 
@@ -1467,7 +1498,7 @@ pub(crate) struct ListedRead {
 /// Reads the stored containers and the list in `dir`, hands each record whose
 /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
 /// first save. An error other than a missing file is returned.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn read_listed(
     dir: &Path,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
