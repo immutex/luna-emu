@@ -15,6 +15,14 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Drains this state's dynamic descriptor ranges into `out` so a batch
+    /// recycler (`crate::list::recycle`) can release all landed lists' dynamic
+    /// slots in one lock hold before clearing each state's `held` resources.
+    pub(crate) fn take_dynamic_into(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        out.extend_from_slice(&self.dynamic);
+        self.dynamic.clear();
+    }
+
     /// Clears this state for spare-state reuse.
     pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();
@@ -112,9 +120,7 @@ impl State {
         if *dropped_here != 0 {
             DROPPED.fetch_add(std::mem::take(dropped_here), Ordering::Relaxed);
         }
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_many(dynamic);
         // The holds `set_heaps` took on the title heaps go with them.
         for &h in heaps.iter() {
             if h != 0 {

@@ -40,7 +40,7 @@ pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
+/// [`release_dynamic_many`] over its use of one.
 pub(super) static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> =
     std::sync::RwLock::new(Vec::new());
 
@@ -221,14 +221,38 @@ pub(crate) fn unmake_shown(
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back a batch of `(heap, first, n)` dynamic slot ranges under a single
+/// `SHADER_HEAPS` read lock and one `HostHeap::next` lock per distinct live heap.
+pub(crate) fn release_dynamic_many(entries: &[(usize, u32, u32)]) {
+    let Some(&(first_heap, _, _)) = entries.first() else {
+        return;
+    };
     let heaps = SHADER_HEAPS.read_or_poison();
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    if entries.iter().all(|&(h, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            host.release_many(entries.iter().map(|&(_, first, n)| (first, n)));
+        }
+        return;
+    }
+    let mut seen: Vec<usize> = Vec::with_capacity(4);
+    for &(heap, _, _) in entries {
+        if seen.contains(&heap) {
+            continue;
+        }
+        seen.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_many(
+                entries
+                    .iter()
+                    .filter(|&&(h, _, _)| h == heap)
+                    .map(|&(_, first, n)| (first, n)),
+            );
+        }
     }
 }

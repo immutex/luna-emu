@@ -71,7 +71,7 @@ pub use shaderheaps::view_slot_freeing;
 #[cfg(test)]
 use shaderheaps::{SAMPLERS, SHADER_VISIBLE};
 pub(crate) use shaderheaps::{
-    mirror_now, release_dynamic, remake, shader_slot, structure_address, structure_view_at,
+    mirror_now, release_dynamic_many, remake, shader_slot, structure_address, structure_view_at,
     unmake_shown, view_slot_returning,
 };
 #[cfg(test)]

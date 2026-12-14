@@ -31,12 +31,14 @@ mod validate;
 
 pub(crate) use memo::find_in_list;
 #[cfg(test)]
+use nullview::give_back;
+#[cfg(test)]
 use nullview::{
     Channels, NULL_SIG_TEX_UAV, NULL_UAV_DIMENSIONS, channels, null_buffer_view_desc, null_desc,
     null_like_desc, null_uav_buffer_desc, null_uav_desc, null_view_desc,
 };
 use nullview::{
-    NullDesc, give_back, null_buffer_view, null_desc_of_sig, null_kind_of_sig, null_sig,
+    NullDesc, give_back_many, null_buffer_view, null_desc_of_sig, null_kind_of_sig, null_sig,
     null_uav_buffer_raw, null_uav_format, null_uav_raw_buffer_desc, unordered_format, write_null,
 };
 pub(super) use nullview::{null_for, null_for_retired, null_view};

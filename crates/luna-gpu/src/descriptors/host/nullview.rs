@@ -439,12 +439,69 @@ pub(super) fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// and returns what they kept, for the caller to retire; `given` is told,
 /// under `next`'s lock, how many of them were taken.
 ///
+/// Gives back `ranges` of `(at, n)` dynamic slots (offsets from `base`)
+/// under a single lock of `next`, emptying any host resources kept in `kept`
+/// for slots that were taken, and invokes `given` with the updated bitset and
+/// total count of previously-taken slots released (when at least one in-bounds
+/// range was touched).
+///
 /// A list's slots keep nothing (the list holds what they show): what
 /// another user of the slots kept goes here, not when the slot is next
 /// written. It is taken while the slots still read taken and `next` is
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
+pub(super) fn give_back_many<T>(
+    next: &Mutex<(u32, Vec<u64>)>,
+    kept: &[Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    ranges: impl IntoIterator<Item = (u32, u32)>,
+    given: impl FnOnce(&[u64], u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut guard = next.lock_or_poison();
+    let mut count = 0u32;
+    let mut touched = false;
+    let no_kept = kept.is_empty();
+    for (at, n) in ranges {
+        let end = at.saturating_add(n).min(dynamic) as usize;
+        let at = at as usize;
+        if at < end && at / 64 < guard.1.len() {
+            touched = true;
+            for wi in at / 64..=(end - 1) / 64 {
+                let base_word = wi * 64;
+                let (lo, hi) = (base_word.max(at), (base_word + 64).min(end));
+                let mask = super::freerun::range_mask(lo, hi, base_word);
+                let mut taken = guard.1[wi] & mask;
+                if no_kept {
+                    count += taken.count_ones();
+                } else {
+                    while taken != 0 {
+                        let idx = base_word + taken.trailing_zeros() as usize;
+                        count += 1;
+                        let index = (base as usize).saturating_add(idx);
+                        if let Some(slot) = kept.get(index)
+                            && let Some(resource) = slot.lock_or_poison().take()
+                        {
+                            old.push(resource);
+                        }
+                        taken &= taken - 1;
+                    }
+                }
+                guard.1[wi] &= !mask;
+            }
+        }
+    }
+    if touched {
+        given(&guard.1, count);
+    }
+    drop(guard);
+    old
+}
+
+/// Gives back one `(at, n)` range of dynamic slots ([`give_back_many`]).
+#[cfg(test)]
 pub(super) fn give_back<T>(
     next: &Mutex<(u32, Vec<u64>)>,
     kept: &[Mutex<Option<T>>],
@@ -454,32 +511,5 @@ pub(super) fn give_back<T>(
     n: u32,
     given: impl FnOnce(&[u64], u32),
 ) -> Vec<T> {
-    let mut old = Vec::new();
-    let mut guard = next.lock_or_poison();
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    let at = at as usize;
-    if at < end && at / 64 < guard.1.len() {
-        let mut count = 0u32;
-        for wi in at / 64..=(end - 1) / 64 {
-            let base_word = wi * 64;
-            let (lo, hi) = (base_word.max(at), (base_word + 64).min(end));
-            let mask = super::freerun::range_mask(lo, hi, base_word);
-            let mut taken = guard.1[wi] & mask;
-            while taken != 0 {
-                let idx = base_word + taken.trailing_zeros() as usize;
-                count += 1;
-                let index = (base as usize).saturating_add(idx);
-                if let Some(slot) = kept.get(index)
-                    && let Some(resource) = slot.lock_or_poison().take()
-                {
-                    old.push(resource);
-                }
-                taken &= taken - 1;
-            }
-            guard.1[wi] &= !mask;
-        }
-        given(&guard.1, count);
-    }
-    drop(guard);
-    old
+    give_back_many(next, kept, base, dynamic, [(at, n)], given)
 }

@@ -3,32 +3,29 @@ use super::stores::*;
 use super::*;
 
 impl super::HostHeap {
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
+    /// Gives back a batch of `(first, n)` dynamic slot ranges under a single
+    /// `self.next` lock hold.
+    pub(crate) fn release_many(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
         let kept = if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
             self.kept.as_slice()
         } else {
             &[]
         };
-        let old = give_back(
+        let base = self.dynamic_base;
+        let old = give_back_many(
             &self.next,
             kept,
-            self.dynamic_base,
+            base,
             self.dynamic,
-            at,
-            n,
+            ranges
+                .into_iter()
+                .filter_map(|(first, n)| first.checked_sub(base).map(|at| (at, n))),
             |bitset, given| {
                 self.free
                     .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
                 // `too_long` (the shortest run that found no free slots)
                 // is reset only where a run of that length is free again,
-                // checked here under the lock `give_back` already holds:
+                // checked here under the lock `give_back_many` already holds:
                 // resetting it on every give-back made alternating
                 // release/failing-search patterns rescan the whole ring
                 // under the lock each time.
@@ -83,7 +80,7 @@ impl super::HostHeap {
     /// Whether slot `index` keeps nothing itself: a slot past the title's.
     /// What a list's single slot shows is held by the list, and what
     /// another user kept in the slot went when the slot was given back
-    /// ([`HostHeap::release`]).
+    /// ([`HostHeap::release_many`]).
     pub(crate) fn held_by_lists(&self, index: u32) -> bool {
         index >= self.count
     }

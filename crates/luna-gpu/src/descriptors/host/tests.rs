@@ -1247,6 +1247,38 @@ fn give_back_counts_and_empties_only_taken_slots() {
     assert!(old.is_empty());
 }
 
+#[test]
+fn give_back_many_releases_multiple_ranges_with_and_without_kept() {
+    // Fast path (`kept.is_empty()`): counts via popcnt across multiple words and ranges.
+    let next = Mutex::new((0u32, vec![0b1101_0011u64, 0b0010_0101u64]));
+    let empty_kept: [Mutex<Option<u32>>; 0] = [];
+    let mut count = 0;
+    let old = give_back_many(
+        &next,
+        &empty_kept,
+        0,
+        128,
+        [(0, 2), (4, 4), (64, 3), (69, 1), (4, 4)],
+        |_, given| count = given,
+    );
+    assert!(old.is_empty());
+    assert_eq!(count, 2 + 3 + 2 + 1);
+    assert_eq!(next.lock().unwrap().1, [0, 0]);
+
+    // Kept path: empties only taken slots across multiple ranges in one lock hold.
+    let next = Mutex::new((0u32, vec![0b10110u64]));
+    let kept: Vec<Mutex<Option<u32>>> = (0..8).map(|i| Mutex::new(Some(i))).collect();
+    let mut count = 0;
+    let old = give_back_many(&next, &kept, 2, 5, [(0, 2), (2, 3)], |_, given| {
+        count = given;
+    });
+    assert_eq!(count, 3);
+    assert_eq!(old, vec![3, 4, 6]);
+    assert_eq!(*kept[2].lock().unwrap(), Some(2));
+    assert_eq!(*kept[5].lock().unwrap(), Some(5));
+    assert_eq!(next.lock().unwrap().1, [0]);
+}
+
 /// Only a sampler's records are taken for one in a heap of views.
 #[test]
 fn only_sampler_records_are_samplers_in_a_heap_of_views() {

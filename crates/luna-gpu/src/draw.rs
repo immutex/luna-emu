@@ -925,9 +925,7 @@ impl Drop for State {
                 crate::object::release(h as This);
             }
         }
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
         if self.drawn_here != 0 {
             DRAWN.fetch_add(self.drawn_here, Ordering::Relaxed);
         }
@@ -970,9 +968,8 @@ impl State {
                 tracing::warn!("descriptor tables: a list ran again after they were given back")
             });
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next

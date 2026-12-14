@@ -177,7 +177,19 @@ pub(super) fn spare_list() -> Option<crate::host::HostList> {
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
+    // Release all landed lists' dynamic descriptor slots in a single
+    // `SHADER_HEAPS` + `HostHeap::next` lock hold BEFORE clearing each state's
+    // `held` resources (preserving State::clear's drop order while cutting
+    // thousands of per-range mutex acquisitions per frame down to one).
+    let mut dynamic_batch = Vec::new();
+    for detached in &mut lists {
+        if let Some(state) = detached._state.as_mut() {
+            state.take_dynamic_into(&mut dynamic_batch);
+        }
+    }
+    crate::descriptor::release_dynamic_many(&dynamic_batch);
+
     let mut states = Vec::with_capacity(lists.len());
     let mut to_idle = Vec::with_capacity(lists.len());
     let mut projected = IDLE.lock_or_poison().0.len();
