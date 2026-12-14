@@ -301,7 +301,7 @@ fn of(place: Place) -> Zone {
         Place::Sync => at!("submit: waited-for submission"),
         Place::Queue => at!("the title's ExecuteCommandLists"),
         Place::Join => at!("execute_late: join the line"),
-        Place::Most => at!("execute_late: the wait under 256 lists"),
+        Place::Most => at!("execute_late: the wait under 512 lists"),
         Place::Land => at!("land: lists reset"),
         Place::Release => at!("release_held"),
         Place::Present => at!("the title's present"),

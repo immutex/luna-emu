@@ -1,13 +1,12 @@
 /// The most host lists in the air before the submitting thread waits for
 /// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, in three runs;
-/// 32 settled the flights three times a
-/// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-pub(crate) const LATE_MOST: usize = 256;
+/// 256 still stalled heavy 213-list gameplay frames at 1.2 frames in flight,
+/// hitting 0.74 ms p90 / 4.78 ms p99 / 8.53 ms max in `most` while dynamic
+/// single slots peaked at 12.4% and staged slots at 8.0%; 512 lets ~2.4
+/// heavy frames overlap comfortably within `IDLE_MOST = 1024`): their dynamic
+/// descriptor slots, upload memory and scratch chunks are held until then.
+pub(crate) const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
