@@ -419,9 +419,11 @@ pub(crate) enum N {
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
     /// Binds whose replaced-stage table list was rebuilt stripped of
-    /// packed shifts (`crate::draw`'s `strip_shifts`): sizes the
-    /// stripped-list cache that would amortize them.
+    /// packed shifts (`crate::draw`'s `StrippedCache` miss / custom path).
     StripCopies,
+    /// Binds of a replaced stage that reused a cached stripped table list
+    /// (`crate::draw`'s `StrippedCache::Placed` hit).
+    StripHits,
     /// Roots missing at a bind (`crate::draw`'s `stage_lists`): a stage
     /// names a root with no table bound there (skipped).
     MissingRoot,
@@ -502,7 +504,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
-         {:.0} binds rebuilt a replaced stage's table list stripped of its packed shifts; roots missing at a bind {:.0}{}",
+         {:.0} binds rebuilt a replaced stage's table list stripped of its packed shifts ({:.0} cached); roots missing at a bind {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -530,6 +532,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         at(N::StripCopies),
+        at(N::StripHits),
         at(N::MissingRoot),
         carry_check_text(v),
     )

@@ -246,19 +246,49 @@ impl super::State {
                     }
                 }
             }
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if strip_shifts {
-                crate::tablefill::add(crate::tablefill::N::StripCopies, 1);
-            }
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                let (source, chunk, offset) = if !t.replaced {
+                    (Source::Table(at), built.chunk, built.offset)
+                } else {
+                    match built.stripped {
+                        StrippedCache::Clean => (Source::Table(at), built.chunk, built.offset),
+                        StrippedCache::Placed { chunk, offset } => {
+                            crate::tablefill::add(crate::tablefill::N::StripHits, 1);
+                            (Source::StrippedTable(at), chunk, offset)
+                        }
+                        StrippedCache::Unknown => {
+                            if !has_packed_shift(&built.words) {
+                                let (chunk, offset) = (built.chunk, built.offset);
+                                self.built_mut(compute, at).stripped = StrippedCache::Clean;
+                                (Source::Table(at), chunk, offset)
+                            } else {
+                                crate::tablefill::add(crate::tablefill::N::StripCopies, 1);
+                                let (chunk, offset, to) = self.place(list, heap_key, host, len)?;
+                                {
+                                    let src = &self.built_ref(compute, at).words;
+                                    // SAFETY: `self.place` reserved `len == src.len()` words at `to`.
+                                    for (i, &w) in src.iter().enumerate() {
+                                        unsafe { to.add(i).write(strip_table_word_shift(w)) };
+                                    }
+                                }
+                                self.built_mut(compute, at).stripped =
+                                    StrippedCache::Placed { chunk, offset };
+                                (Source::StrippedTable(at), chunk, offset)
+                            }
+                        }
+                    }
+                };
                 starts.push(Placed {
                     slot,
-                    source: Source::Table(at),
+                    source,
                     len,
-                    chunk: built.chunk,
-                    offset: built.offset,
+                    chunk,
+                    offset,
                 });
             } else {
+                if t.replaced && has_packed_shift(&built.words) {
+                    crate::tablefill::add(crate::tablefill::N::StripCopies, 1);
+                }
                 cacheable = false;
                 if reach > built.count {
                     once!(
@@ -317,7 +347,9 @@ impl super::State {
                 for &(dword, end, computed) in &table_plan.constant_reads {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
-                        Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+                        Source::Table(at) | Source::StrippedTable(at) => {
+                            self.built_ref(compute, at).words.get(k).copied()
+                        }
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & luna_shader::emit::CONSTANTS_IN_HEAP != 0)
@@ -376,21 +408,42 @@ impl super::State {
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
-                {
-                    let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
-                        Source::Own(start) => &words[start..start + p.len],
-                    };
-                    // SAFETY: room for `away` words at `to`, of the list's
-                    // scratch memory, which nothing else writes; `at` and
-                    // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                match p.source {
+                    Source::Table(table) => {
+                        let from = &self.built_ref(compute, table).words;
+                        // SAFETY: room for `away` words at `to`, of the list's
+                        // scratch memory, which nothing else writes; `at` and
+                        // the list's length are within it.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    }
+                    Source::StrippedTable(table) => {
+                        let from = &self.built_ref(compute, table).words;
+                        // SAFETY: room for `away` words at `to`, and `p.len <= from.len()`.
+                        for (i, &w) in from[..p.len].iter().enumerate() {
+                            unsafe { to.add(at + i).write(strip_table_word_shift(w)) };
+                        }
+                    }
+                    Source::Own(start) => {
+                        let from = &words[start..start + p.len];
+                        // SAFETY: room for `away` words at `to`; `from.len() == p.len`.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    }
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
-                if let Source::Table(table) = p.source {
-                    let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset) = (p.chunk, p.offset);
-                    crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                match p.source {
+                    Source::Table(table) => {
+                        let built = self.built_mut(compute, table);
+                        (built.chunk, built.offset) = (p.chunk, p.offset);
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    Source::StrippedTable(table) => {
+                        self.built_mut(compute, table).stripped = StrippedCache::Placed {
+                            chunk: p.chunk,
+                            offset: p.offset,
+                        };
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    Source::Own(_) => {}
                 }
                 at += p.len;
             }
@@ -402,7 +455,9 @@ impl super::State {
         if crate::shows::stale_any() {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
-                    Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::Table(table) | Source::StrippedTable(table) => {
+                        &self.built_ref(compute, table).words
+                    }
                     Source::Own(start) => &words[start..start + p.len],
                 };
                 crate::shows::listed(

@@ -1059,6 +1059,20 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
+/// Cached shift-stripped copy of [`Built::words`] for replaced HLSL stages
+/// (`t.replaced == true`), sharing the exact validity domain of `(Built::chunk,
+/// Built::offset)`. Reset to [`Self::Unknown`] whenever `Built::words` changes
+/// or `Built::reuse` runs; preserved across carry-in-place and unchanged retakes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum StrippedCache {
+    #[default]
+    Unknown,
+    /// Verified: `Built::words` contains no packed shift bits; reuse `(chunk, offset)`.
+    Clean,
+    /// Verified: `Built::words` had packed shift bits; stripped copy lives in `list`'s scratch.
+    Placed { chunk: usize, offset: u64 },
+}
+
 #[derive(Default)]
 struct Built {
     /// It holds a list.
@@ -1100,6 +1114,8 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
+    /// Shift-stripped cache of [`Self::words`] for replaced stages.
+    stripped: StrippedCache,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1210,6 +1226,7 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.stripped = StrippedCache::Unknown;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1332,6 +1349,8 @@ struct Placed {
 #[derive(Clone, Copy)]
 enum Source {
     Table(At),
+    /// Shift-stripped cached copy of `Table(At)` for a replaced stage.
+    StrippedTable(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
 }

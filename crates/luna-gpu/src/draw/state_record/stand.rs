@@ -89,6 +89,7 @@ impl super::State {
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
+                built.stripped = StrippedCache::Unknown;
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
@@ -204,7 +205,10 @@ impl super::State {
                         kept,
                     )?,
                 };
-                changed |= entry.word != built.words[k as usize];
+                if entry.word != built.words[k as usize] {
+                    changed = true;
+                    built.stripped = StrippedCache::Unknown;
+                }
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
@@ -252,11 +256,11 @@ impl super::State {
                 {
                     continue;
                 }
-                let word = &mut built.words[k as usize];
+                let old_word = built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    Own::Place => Some((Own::Place, *word)),
-                    own => Some((own, table_word_slot(*word))),
+                    Own::Place => Some((Own::Place, old_word)),
+                    own => Some((own, table_word_slot(old_word))),
                 };
                 let slot_raw = title(k).map(|_| crate::descriptor::RawSlot::read(handle(k)));
                 let staged = slot_raw.and_then(|r| r.staged_record());
@@ -273,10 +277,14 @@ impl super::State {
                 );
                 let Some(entry) = entry else {
                     built.made = false;
+                    built.stripped = StrippedCache::Unknown;
                     return None;
                 };
-                changed |= entry.word != *word;
-                *word = entry.word;
+                if entry.word != old_word {
+                    changed = true;
+                    built.stripped = StrippedCache::Unknown;
+                    built.words[k as usize] = entry.word;
+                }
                 *e = walked(*e, &entry);
             }
             built.owe();

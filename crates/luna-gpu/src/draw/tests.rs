@@ -260,6 +260,58 @@ mod table_word_tests {
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
+
+    #[test]
+    fn stripped_cache_tracks_clean_placed_and_invalidates_on_reuse() {
+        use super::{Built, StrippedCache};
+        let mut built = Built::default();
+        assert_eq!(built.stripped, StrippedCache::Unknown);
+
+        // Clean table (no packed shifts): marks Clean and reuses packed (chunk, offset).
+        built.words = vec![10, 20, luna_shader::emit::BYTES_IN_HEAP | 4];
+        built.chunk = 0x1000;
+        built.offset = 64;
+        assert!(!has_packed_shift(&built.words));
+        built.stripped = StrippedCache::Clean;
+        assert_eq!(built.stripped, StrippedCache::Clean);
+
+        // Reuse clears stripped cache back to Unknown.
+        built.reuse();
+        assert_eq!(built.stripped, StrippedCache::Unknown);
+
+        // Packed table: stripped copy lives alongside untouched (chunk, offset).
+        built.words = vec![pack_shift_into_word(42, 8), pack_shift_into_word(7, 4)];
+        built.chunk = 0x2000;
+        built.offset = 128;
+        assert!(has_packed_shift(&built.words));
+        let stripped_words: Vec<u32> = built
+            .words
+            .iter()
+            .map(|&w| strip_table_word_shift(w))
+            .collect();
+        assert_eq!(stripped_words, vec![42, 7]);
+        built.stripped = StrippedCache::Placed {
+            chunk: 0x3000,
+            offset: 256,
+        };
+        assert_eq!((built.chunk, built.offset), (0x2000, 128));
+        assert_eq!(
+            built.stripped,
+            StrippedCache::Placed {
+                chunk: 0x3000,
+                offset: 256
+            }
+        );
+
+        // Updating stripped placement (consolidation) preserves packed (chunk, offset).
+        built.stripped = StrippedCache::Placed {
+            chunk: 0x4000,
+            offset: 512,
+        };
+        assert_eq!((built.chunk, built.offset), (0x2000, 128));
+        built.reuse();
+        assert_eq!(built.stripped, StrippedCache::Unknown);
+    }
 }
 
 /// A draw whose declared target is unbound, a typed null, or bound in
