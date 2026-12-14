@@ -4,13 +4,20 @@ use super::*;
 
 #[test]
 fn let_go_idle_empty_loose_len_skips_loose_lock() {
+    struct RestoreLooseLen(usize);
+    impl Drop for RestoreLooseLen {
+        fn drop(&mut self) {
+            LOOSE_LEN.store(self.0, Ordering::Release);
+        }
+    }
     let map = LOOSE.lock_or_poison();
-    assert!(map.is_empty());
+    let _restore = RestoreLooseLen(LOOSE_LEN.swap(0, Ordering::AcqRel));
     assert_eq!(LOOSE_LEN.load(Ordering::Acquire), 0);
 
     // Hold `LOOSE` across `let_go_idle()`: proves lock-free `LOOSE_LEN == 0`
     // short-circuits without touching `LOOSE` or stalling on memory queries.
     let_go_idle();
+    drop(_restore);
     drop(map);
 }
 

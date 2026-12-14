@@ -302,6 +302,17 @@ mod tests {
 
     #[test]
     fn the_hdr_row_is_kept_as_asked_for_the_one_read_at_the_titles_question() {
+        static HDR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HDR_ASKED.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _guard = HDR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _restore = Restore(HDR_ASKED.load(Ordering::Relaxed));
         ask_hdr(Some(true));
         assert_eq!(HDR_ASKED.load(Ordering::Relaxed), 2);
         ask_hdr(Some(false));

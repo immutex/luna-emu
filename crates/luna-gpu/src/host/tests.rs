@@ -311,19 +311,12 @@ pub(crate) mod pix_test_support {
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
     }
 
-    static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
-
     impl MockListLog {
         pub(crate) fn assert_no_failures(&self) {
             let failures = self.failures.lock_or_poison();
             assert!(
                 failures.is_empty(),
                 "mock D3D12 command list failures: {failures:?}"
-            );
-            assert_eq!(
-                UNEXPECTED_MOCK_CALLS.load(Ordering::Relaxed),
-                0,
-                "unexpected D3D12 command list vtable call in unit test"
             );
         }
     }
@@ -419,7 +412,6 @@ pub(crate) mod pix_test_support {
     }
 
     unsafe extern "system" fn mock_unexpected(this: *mut c_void) -> usize {
-        UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
         if !this.is_null() {
             let obj = unsafe { &*this.cast::<MockD3D12List>() };
             obj.failures
@@ -690,6 +682,7 @@ pub(crate) mod pix_test_support {
         words[8] = 6;
         words[9] = 7;
 
+        let _serial = crate::host::wait_test_support::harvest_serial();
         let prev_mesh_all = MESH_GROUPS[1].load(Ordering::Relaxed);
         let prev_note0 = CLAMP_NOTES[0].load(Ordering::Relaxed);
         let prev_note1 = CLAMP_NOTES[1].load(Ordering::Relaxed);

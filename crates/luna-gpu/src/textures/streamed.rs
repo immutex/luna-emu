@@ -477,7 +477,12 @@ mod tests {
             })
         };
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !reader_started.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for reader thread to start"
+            );
             std::hint::spin_loop();
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -500,6 +505,8 @@ mod tests {
             size: 0x1000_0000,
             gpu: 0x2_0000_0000,
         };
+        let mut seen_w = 0usize;
+        let mut seen_a = 0usize;
         for _ in 0..300 {
             let slot = Arc::new(WindowSlot::new());
             let barrier = Arc::new(Barrier::new(3));
@@ -526,13 +533,25 @@ mod tests {
             let (w_seen2, a_seen2) = r2.join().unwrap();
             if let Some(got) = w_seen1 {
                 assert_eq!(got, w);
+                seen_w += 1;
             }
             if let Some(got) = w_seen2 {
                 assert_eq!(got, w);
+                seen_w += 1;
+            }
+            if a_seen1.is_some() {
+                seen_a += 1;
+            }
+            if a_seen2.is_some() {
+                seen_a += 1;
             }
             assert!(a_seen1.is_none() || a_seen1 == Some(w.gpu));
             assert!(a_seen2.is_none() || a_seen2 == Some(w.gpu + 0x40));
         }
+        assert!(
+            seen_w > 0 || seen_a > 0,
+            "readers never observed a published window across 300 races"
+        );
     }
 
     #[test]
@@ -603,7 +622,13 @@ mod tests {
                         // taken it: the positive count below is then certain,
                         // not a scheduling hope.
                         if i == 0 {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
                             while observed.load(Ordering::Relaxed) == 0 {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "timed out waiting for reader to observe first published window"
+                                );
                                 std::hint::spin_loop();
                             }
                         }

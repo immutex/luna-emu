@@ -163,3 +163,47 @@ pub(crate) fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usiz
     }
     *cur = std::sync::Arc::new((written.to_vec(), by_copy.to_vec()));
 }
+
+#[cfg(test)]
+mod in_air_tests {
+    use super::*;
+
+    #[test]
+    fn in_air_changed_preserves_arc_on_equal_and_replaces_on_delta() {
+        struct Restore(std::sync::Arc<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *IN_AIR.write_or_poison() = std::sync::Arc::clone(&self.0);
+            }
+        }
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock_or_poison();
+        let _restore = Restore(std::sync::Arc::clone(&IN_AIR.read_or_poison()));
+
+        let w = [(0x1000, 0x2000)];
+        let c = [(0x3000, 0x4000, 7)];
+        in_air_changed(&w, &c);
+        let first = std::sync::Arc::clone(&IN_AIR.read_or_poison());
+        assert_eq!(first.0.as_slice(), &w);
+        assert_eq!(first.1.as_slice(), &c);
+
+        // Identical slices keep the exact same Arc allocation.
+        in_air_changed(&w, &c);
+        let same = std::sync::Arc::clone(&IN_AIR.read_or_poison());
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+
+        // Changing `written` publishes a fresh Arc.
+        let w2 = [(0x1000, 0x3000)];
+        in_air_changed(&w2, &c);
+        let next_w = std::sync::Arc::clone(&IN_AIR.read_or_poison());
+        assert!(!std::sync::Arc::ptr_eq(&first, &next_w));
+        assert_eq!(next_w.0.as_slice(), &w2);
+
+        // Changing `by_copy` publishes a fresh Arc.
+        let c2 = [(0x3000, 0x4000, 8)];
+        in_air_changed(&w2, &c2);
+        let next_c = std::sync::Arc::clone(&IN_AIR.read_or_poison());
+        assert!(!std::sync::Arc::ptr_eq(&next_w, &next_c));
+        assert_eq!(next_c.1.as_slice(), &c2);
+    }
+}

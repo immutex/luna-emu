@@ -217,15 +217,24 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
+/// Pure mode-parameterised core of [`adjust`]: `Mode::Off` leaves `desc`
+/// untouched without reading globals or logging stats.
+fn adjust_with_mode(
+    desc: D3D12_SAMPLER_DESC,
+    mode: Mode,
+    ratio: Option<f32>,
+) -> Option<(D3D12_SAMPLER_DESC, Verdict)> {
+    (mode != Mode::Off).then(|| apply(desc, offset(mode, ratio)))
+}
+
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let mode = mode();
-    if mode == Mode::Off {
+    let ratio = (mode != Mode::Off).then(render_ratio).flatten();
+    let Some((out, verdict)) = adjust_with_mode(desc, mode, ratio) else {
         return desc;
-    }
-    let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    };
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -350,20 +359,22 @@ mod tests {
         );
     }
 
-    /// Off (the default) hands the description back as it came.
+    /// Off (the default) leaves every sampler description untouched regardless
+    /// of process environment.
     #[test]
     fn unset_leaves_the_descriptor_alone() {
-        if mode() != Mode::Off {
-            return; // the environment sets it
-        }
         for d in [
             desc(|w| w[11] = (-0.75f32).to_bits()),
             desc(|w| w[16] = 4),
             desc(|w| w[3] = 0),
         ] {
-            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+            assert!(adjust_with_mode(d, Mode::Off, Some(0.5)).is_none());
         }
-        assert_eq!(stats().lock_or_poison().total, 0);
+        // Active mode adjusts biasable samplers and preserves non-biasable ones.
+        let biasable = desc(|w| w[11] = (-0.75f32).to_bits());
+        let (out, verdict) = adjust_with_mode(biasable, Mode::Offset(-1.0), None).unwrap();
+        assert_eq!(verdict, Verdict::Changed);
+        assert_eq!(out.MipLODBias, -1.75);
     }
 
     #[test]

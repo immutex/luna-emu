@@ -37,6 +37,7 @@ const HEAP_PASS_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis
 /// a newer one finished while it waited.
 struct HeapPass<'a> {
     completed: &'a AtomicU64,
+    descriptors_done: &'a AtomicU64,
     stamp: u64,
     _lock: std::sync::MutexGuard<'a, ()>,
 }
@@ -45,6 +46,16 @@ impl<'a> HeapPass<'a> {
     fn begin(
         claimed: &AtomicU64,
         completed: &'a AtomicU64,
+        lock: &'a std::sync::Mutex<()>,
+        frame: u64,
+    ) -> Option<Self> {
+        Self::begin_on(claimed, completed, &DESCRIPTORS_DONE, lock, frame)
+    }
+
+    fn begin_on(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        descriptors_done: &'a AtomicU64,
         lock: &'a std::sync::Mutex<()>,
         frame: u64,
     ) -> Option<Self> {
@@ -59,6 +70,7 @@ impl<'a> HeapPass<'a> {
         // A strictly newer frame may have claimed and finished while we waited.
         (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
             completed,
+            descriptors_done,
             stamp,
             _lock: guard,
         })
@@ -76,7 +88,8 @@ impl<'a> HeapPass<'a> {
     /// Descriptors mirrored: releases `Host::submit`'s wait while this
     /// pass's refresh tail (deferrals only) still runs under the lock.
     fn publish_descriptors(&self) {
-        DESCRIPTORS_DONE.fetch_max(self.stamp, Ordering::Release);
+        self.descriptors_done
+            .fetch_max(self.stamp, Ordering::Release);
         Self::notify_done();
     }
 
@@ -147,14 +160,19 @@ fn wait_heap_pass(completed: &AtomicU64, stamp: u64, budget: std::time::Duration
     }
 }
 
+/// Parameterised core of [`wait_heap_stamp`] for isolated unit testing.
+fn wait_heap_stamp_on(done: &AtomicU64, stamp: u64, budget: std::time::Duration) {
+    if stamp != 0 {
+        wait_heap_pass(done, stamp, budget);
+    }
+}
+
 /// Waits (bounded, [`HEAP_PASS_WAIT_MAX`]) until this frame's heap pass
 /// has mirrored its descriptors ([`DESCRIPTORS_DONE`]): called once per
 /// submission batch from `Host::submit` for the highest stamp stamped
 /// on its lists (0 waits for nothing).
 pub(crate) fn wait_heap_stamp(stamp: u64) {
-    if stamp != 0 {
-        wait_heap_pass(&DESCRIPTORS_DONE, stamp, HEAP_PASS_WAIT_MAX);
-    }
+    wait_heap_stamp_on(&DESCRIPTORS_DONE, stamp, HEAP_PASS_WAIT_MAX);
 }
 
 /// Scratch the heap pass reuses across passes (one thread at a time runs
@@ -1122,7 +1140,12 @@ mod heap_pass_tests {
             super::wait_heap_pass(&waiting, 7, Duration::from_secs(5));
         });
         // Let the waiter register, then publish as `HeapPass::finish` does.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while super::HEAP_DONE_WAITERS.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for heap waiter to register"
+            );
             std::thread::yield_now();
         }
         completed.fetch_max(7, Ordering::Release);
@@ -1177,7 +1200,12 @@ mod heap_pass_tests {
                     winners.fetch_add(1, Ordering::Relaxed);
                     // Hold `WHOLE_PASS` until every sibling has returned
                     // `None`; a sibling blocked on the lock would hang here.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for siblings to skip"
+                        );
                         std::thread::yield_now();
                     }
                     assert_eq!(claimed.load(Ordering::Acquire), 43);
@@ -1223,7 +1251,12 @@ mod heap_pass_tests {
                 pass11.finish();
             })
         };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while claimed.load(Ordering::Acquire) < 12 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for frame 11 to claim"
+            );
             std::thread::yield_now();
         }
         assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
@@ -1287,5 +1320,42 @@ mod heap_pass_tests {
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
         assert!(fast_path(u64::MAX));
+    }
+
+    #[test]
+    fn wait_heap_stamp_on_skips_zero_and_wakes_on_publish_descriptors_before_finish() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // Stamp 0 is a no-op even when `done` is 0.
+        let done = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        super::wait_heap_stamp_on(&done, 0, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // `publish_descriptors` wakes a `wait_heap_stamp_on` waiter before `finish()` runs.
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let pass = HeapPass::begin_on(&claimed, &completed, &done, &lock, 9).expect("frame 9");
+        assert_eq!(done.load(Ordering::Acquire), 0);
+        let waiter_done = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            super::wait_heap_stamp_on(&waiter_done, 10, Duration::from_secs(5));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::HEAP_DONE_WAITERS.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for submit waiter"
+            );
+            std::thread::yield_now();
+        }
+        pass.publish_descriptors();
+        assert_eq!(done.load(Ordering::Acquire), 10);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        waiter.join().unwrap();
+        pass.finish();
+        assert_eq!(completed.load(Ordering::Acquire), 10);
     }
 }

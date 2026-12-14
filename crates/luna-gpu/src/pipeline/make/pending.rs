@@ -534,28 +534,37 @@ impl Pending {
         self.translation_defers.store(0, Ordering::Relaxed);
     }
 
-    /// Lets go the retained host pipeline if nothing else holds it (no
-    /// in-flight list kept it): its driver shader heap is freed and the
-    /// next ask remakes it from its blob. Returns bytes freed.
-    fn evict_if_idle(&self) -> Option<u64> {
-        if !self.done.load(Ordering::SeqCst) {
+    /// Parameterised idle-eviction core so unit tests can exercise all branches
+    /// with a safe `Arc<T>` instead of fabricating a COM `HostPipeline`.
+    #[allow(clippy::too_many_arguments)]
+    fn evict_if_idle_with<T, Q>(
+        done: &AtomicBool,
+        made: &Mutex<Option<Arc<T>>>,
+        resident: &AtomicU64,
+        live_bytes: &AtomicU64,
+        generation: &AtomicU64,
+        queue_state: &AtomicU8,
+        queue_lock: &Mutex<Q>,
+        notify: impl FnOnce(),
+    ) -> Option<u64> {
+        if !done.load(Ordering::SeqCst) {
             return None;
         }
         let bytes = {
-            let mut made = self.made.lock_or_poison();
+            let mut made = made.lock_or_poison();
             match made.as_ref() {
                 Some(arc) if Arc::strong_count(arc) == 1 => {
-                    let bytes = self.resident.swap(0, Ordering::Relaxed);
+                    let bytes = resident.swap(0, Ordering::Relaxed);
                     *made = None;
                     bytes
                 }
                 _ => return None,
             }
         };
-        let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+        let _ = live_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
             Some(live.saturating_sub(bytes))
         });
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        generation.fetch_add(1, Ordering::AcqRel);
         // Reset for the next ask, mirroring `release_if_unasked`: without
         // it, `done` latched with `queue_state` at MAKING strands `ready`
         // on a permanent None (the next ask must requeue and remake).
@@ -563,12 +572,28 @@ impl Pending {
         // storing it after the unlock could clobber a fresh remake's
         // `done=true` that a new maker set in between.
         {
-            let _queue = QUEUE.lock_or_poison();
-            self.done.store(false, Ordering::SeqCst);
-            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            let _queue = queue_lock.lock_or_poison();
+            done.store(false, Ordering::SeqCst);
+            queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
-        notify_done();
+        notify();
         Some(bytes)
+    }
+
+    /// Lets go the retained host pipeline if nothing else holds it (no
+    /// in-flight list kept it): its driver shader heap is freed and the
+    /// next ask remakes it from its blob. Returns bytes freed.
+    fn evict_if_idle(&self) -> Option<u64> {
+        Self::evict_if_idle_with(
+            &self.done,
+            &self.made,
+            &self.resident,
+            &LIVE_BYTES,
+            &self.generation,
+            &self.queue_state,
+            &QUEUE,
+            notify_done,
+        )
     }
 
     /// [`make`](Pending::make) with the panic guard shared by the worker
@@ -706,5 +731,97 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 failed.join(" + ")
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod evict_if_idle_tests {
+    use super::*;
+
+    #[test]
+    fn evict_if_idle_with_enforces_done_refcount_and_resets_accounting() {
+        let done = AtomicBool::new(false);
+        let made = Mutex::new(Some(Arc::new(1u8)));
+        let resident = AtomicU64::new(4096);
+        let live_bytes = AtomicU64::new(10_000);
+        let generation = AtomicU64::new(3);
+        let queue_state = AtomicU8::new(MAKING);
+        let queue_lock = Mutex::new(());
+        let mut notified = 0usize;
+
+        // Not done yet -> refused without touching state.
+        assert_eq!(
+            Pending::evict_if_idle_with(
+                &done,
+                &made,
+                &resident,
+                &live_bytes,
+                &generation,
+                &queue_state,
+                &queue_lock,
+                || notified += 1,
+            ),
+            None
+        );
+        assert_eq!(notified, 0);
+
+        // Done, but another holder (in-flight list) retains an Arc clone -> refused.
+        done.store(true, Ordering::SeqCst);
+        let held = Arc::clone(made.lock().unwrap().as_ref().unwrap());
+        assert_eq!(
+            Pending::evict_if_idle_with(
+                &done,
+                &made,
+                &resident,
+                &live_bytes,
+                &generation,
+                &queue_state,
+                &queue_lock,
+                || notified += 1,
+            ),
+            None
+        );
+        assert_eq!(live_bytes.load(Ordering::Relaxed), 10_000);
+        assert_eq!(notified, 0);
+
+        // Drop the in-flight clone -> idle eviction succeeds and resets all state.
+        drop(held);
+        assert_eq!(
+            Pending::evict_if_idle_with(
+                &done,
+                &made,
+                &resident,
+                &live_bytes,
+                &generation,
+                &queue_state,
+                &queue_lock,
+                || notified += 1,
+            ),
+            Some(4096)
+        );
+        assert!(made.lock().unwrap().is_none());
+        assert_eq!(resident.load(Ordering::Relaxed), 0);
+        assert_eq!(live_bytes.load(Ordering::Relaxed), 10_000 - 4096);
+        assert_eq!(generation.load(Ordering::Acquire), 4);
+        assert!(!done.load(Ordering::SeqCst));
+        assert_eq!(queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(notified, 1);
+
+        // Second eviction with `made == None` and `done == true` is a no-op.
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(
+            Pending::evict_if_idle_with(
+                &done,
+                &made,
+                &resident,
+                &live_bytes,
+                &generation,
+                &queue_state,
+                &queue_lock,
+                || notified += 1,
+            ),
+            None
+        );
+        assert_eq!(notified, 1);
     }
 }

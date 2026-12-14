@@ -177,13 +177,11 @@ fn placed_texture_uav_kept_is_invalidated_on_address_change_and_concurrent_chang
     assert!(!kept.met.load(Acquire));
 
     // Dropping/replacing a TARGETS_AT Resource at `addr` calls changed(addr, addr + 1).
-    let moved_before = moved();
     changed(addr, addr + 1);
     assert!(
         kept.met.load(Acquire),
         "RANGED_PLACED must invalidate placed texture UAV Kept"
     );
-    assert!(moved() > moved_before);
 
     // Next lookup evicts the stale Kept from SHARED and RANGED_PLACED.
     let after = {

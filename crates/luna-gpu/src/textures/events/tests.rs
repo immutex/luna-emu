@@ -150,6 +150,7 @@ fn a_slot_freed_while_held_shows_nothing_and_ends_on_a_write() {
 
     // The title freed the slot while it showed a released texture: the
     // host slot keeps showing it, so the linger is not over.
+    let freed_before = FREED_COUNT.load(Relaxed);
     {
         let mut freed = freed();
         freed.insert(
@@ -167,7 +168,10 @@ fn a_slot_freed_while_held_shows_nothing_and_ends_on_a_write() {
     // A write into the freed slot ends the hold at once (the record there
     // is another view's, made as from nothing) and the linger is over.
     assert!(!freed_held(HANDLE, Some(&View::Shader(0, None)), false));
-    assert_eq!(FREED_COUNT.load(Relaxed), 0);
+    assert!(
+        FREED_COUNT.load(Relaxed) <= freed_before,
+        "releasing the freed slot must decrement FREED_COUNT back to baseline"
+    );
     assert!(linger_over(HANDLE));
     assert!(!freed_held(HANDLE, None, false));
 }

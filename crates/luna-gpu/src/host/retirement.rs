@@ -1533,17 +1533,19 @@ mod execute_own_retirement_tests {
         }
     }
 
-    fn wait_for_flag(flag: &AtomicBool) -> bool {
-        // Generous: the flag is set by the below-normal-priority reaper
-        // thread, which a loaded machine can starve for seconds.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !flag.load(Ordering::SeqCst) {
+    fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         true
+    }
+
+    fn wait_for_flag(flag: &AtomicBool) -> bool {
+        wait_until(|| flag.load(Ordering::SeqCst))
     }
 
     #[test]
@@ -2278,15 +2280,11 @@ mod execute_own_retirement_tests {
                 })
             };
 
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !blocked_on_gate.load(Ordering::SeqCst) && !submit_entered.load(Ordering::SeqCst)
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for submitter to reach retire gate"
-                );
-                std::thread::yield_now();
-            }
+            assert!(
+                wait_until(|| blocked_on_gate.load(Ordering::SeqCst)
+                    || submit_entered.load(Ordering::SeqCst)),
+                "timed out waiting for submitter to reach retire gate"
+            );
             for _ in 0..128 {
                 std::thread::yield_now();
             }
@@ -2450,16 +2448,7 @@ mod execute_own_retirement_tests {
     }
 
     fn wait_for_cleared(flag: &AtomicBool) -> bool {
-        // Generous, as in `wait_for_flag`: the below-normal-priority
-        // reaper thread can be starved for seconds on a loaded machine.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while flag.load(Ordering::SeqCst) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::yield_now();
-        }
-        true
+        wait_until(|| !flag.load(Ordering::SeqCst))
     }
 
     #[test]

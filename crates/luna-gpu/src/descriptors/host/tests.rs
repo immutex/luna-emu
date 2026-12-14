@@ -1191,6 +1191,7 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
     for round in 0..ROUNDS {
         barrier.wait();
         // Take the slot as soon as it reads free, and keep a new resource.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let mut guard = next.lock().unwrap();
             if guard.1[0] & 1 == 0 {
@@ -1198,6 +1199,10 @@ fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
                 break;
             }
             drop(guard);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for slot 0 to become free in round {round}"
+            );
             std::hint::spin_loop();
         }
         let old = kept[0].lock().unwrap().replace(2 * round + 1);

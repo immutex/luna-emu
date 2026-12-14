@@ -539,3 +539,25 @@ fn asked_any_and_writes_into_match_reference_journal() {
     j.ahead_asked = saved.1;
     j.written = saved.2;
 }
+
+#[test]
+fn ask_once_uncovered_falls_back_per_range_when_run_head_is_known_view() {
+    // Two close uncovered ranges (pages 10..11 and 12..13) group into one
+    // run [10, 13); because the run head (page 10) is a known view, the whole
+    // run falls back to per-range asks so page 10 is skipped and [12, 13) is asked.
+    let mut ahead = Vec::new();
+    let ranges = [(10 * PAGE, 11 * PAGE), (12 * PAGE, 13 * PAGE)];
+    let mut asked = Vec::new();
+    let added = super::ahead::ask_once_uncovered(
+        &mut ahead,
+        &ranges,
+        |first| first == 10,
+        |first, last| {
+            asked.push((first, last));
+            true
+        },
+    );
+    assert_eq!(asked, vec![(12, 13)]);
+    assert_eq!(added, vec![(12, 13)]);
+    assert_eq!(ahead, vec![(12, 13)]);
+}

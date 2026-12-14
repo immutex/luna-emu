@@ -3,6 +3,13 @@ use std::time::Duration;
 
 use super::*;
 
+/// Serializes tests that read or reset process-wide `Meter` / budget harvest
+/// counters (`fetch_max` / `swap(0)` counters cannot use delta assertions).
+pub(crate) fn harvest_serial() -> std::sync::MutexGuard<'static, ()> {
+    static HARVEST_SERIAL: Mutex<()> = Mutex::new(());
+    HARVEST_SERIAL.lock_or_poison()
+}
+
 pub(crate) struct QueueGate(ID3D12Fence, Sender<()>);
 
 impl QueueGate {

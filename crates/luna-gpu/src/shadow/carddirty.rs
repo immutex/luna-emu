@@ -86,13 +86,22 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
 /// sweep (nothing newly dirty) at the same stamp is skipped outright.
 static LAST_PRUNED_FETCHED: AtomicU64 = AtomicU64::new(0);
 
+/// Pure predicate for [`card_dirty`]'s fast skip: whether a sweep has any
+/// dirty ranges to take or active sent ranges whose prune stamp has advanced.
+fn sweep_needed(dirty: bool, active_sent: usize, fetched: u64, last_pruned: u64) -> bool {
+    dirty || (active_sent > 0 && fetched != last_pruned)
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let dirty = CARD_DIRTY_ANY.load(Ordering::Acquire);
-    if !dirty && CARD_ACTIVE_SENT.load(Ordering::Acquire) == 0 {
-        return Vec::new();
-    }
-    if !dirty && fetched == LAST_PRUNED_FETCHED.load(Ordering::Relaxed) {
+    let active_sent = CARD_ACTIVE_SENT.load(Ordering::Acquire);
+    if !sweep_needed(
+        dirty,
+        active_sent,
+        fetched,
+        LAST_PRUNED_FETCHED.load(Ordering::Relaxed),
+    ) {
         return Vec::new();
     }
     if !card_sweep_due(&CARD_DIRTY_ANY, &CARD_ACTIVE_SENT) {
@@ -358,5 +367,27 @@ mod card_dirty_tests {
                 .iter()
                 .all(|c| !c.has_sent.load(Ordering::Acquire) && c.sent.lock_or_poison().is_empty())
         );
+    }
+
+    #[test]
+    fn sweep_needed_covers_all_eight_dirty_sent_and_fetched_combinations() {
+        // (dirty, active_sent, fetched, last_pruned) -> expected
+        let cases = [
+            (false, 0, 5, 5, false),
+            (false, 0, 6, 5, false),
+            (false, 1, 5, 5, false),
+            (false, 1, 6, 5, true),
+            (true, 0, 5, 5, true),
+            (true, 0, 6, 5, true),
+            (true, 1, 5, 5, true),
+            (true, 1, 6, 5, true),
+        ];
+        for (dirty, active_sent, fetched, last_pruned, expected) in cases {
+            assert_eq!(
+                sweep_needed(dirty, active_sent, fetched, last_pruned),
+                expected,
+                "dirty={dirty} active_sent={active_sent} fetched={fetched} last_pruned={last_pruned}"
+            );
+        }
     }
 }

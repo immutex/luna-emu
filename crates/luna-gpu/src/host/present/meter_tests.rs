@@ -187,7 +187,12 @@ impl Neighbour {
                 }
             }
         });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !started.load(Ordering::Relaxed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for neighbour thread"
+            );
             std::thread::yield_now();
         }
         Neighbour(stop, Some(thread))
@@ -254,8 +259,7 @@ fn line(lines: &[String], prefix: &str) -> String {
 /// same counters on a device machine: a test that reads exact counts
 /// runs alone in a process of its own ([`alone`]).
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static SERIAL: Mutex<()> = Mutex::new(());
-    let held = SERIAL.lock_or_poison();
+    let held = crate::host::wait_test_support::harvest_serial();
     let _ = host();
     held
 }
