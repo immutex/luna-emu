@@ -593,10 +593,6 @@ mod gpu {
         }
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
-        Host::new_warp(warp)
-    }
-
     use super::super::host::{test_buffer as buffer, test_transition as transition};
 
     /// What the view heap holds besides the raw view of the buffer at slot
@@ -947,7 +943,7 @@ mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (warp, label) in [(false, "hardware"), (true, "warp")] {
-            if let Ok(host) = device(warp) {
+            if let Ok(host) = Host::new_warp(warp) {
                 let res = run(&host, sh, cases, None)
                     .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
                 out.push((label, res));
@@ -978,7 +974,7 @@ mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_warp(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {label} device ({e}); skipped");
@@ -2879,7 +2875,7 @@ mod gpu {
                 d.SetEnableGPUBasedValidation(true);
             }
         }
-        let host = device(warp)?;
+        let host = Host::new_warp(warp)?;
         if gbv {
             host.device.cast::<ID3D12InfoQueue>().map_err(|e| {
                 format!(
@@ -4505,7 +4501,7 @@ mod gpu {
         let partial_expected = [7u32, 7, 0];
         let mut any_device = false;
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_warp(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };

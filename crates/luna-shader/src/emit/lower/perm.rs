@@ -384,10 +384,6 @@ mod tests {
             u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
         }
 
-        fn device(warp: bool) -> Result<Host, String> {
-            Host::new_warp(warp)
-        }
-
         fn run_cases(
             shader: &HostShader,
             cases: &[[u32; 4]],
@@ -399,7 +395,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
             let mut ran = 0;
             for (label, warp) in [("hardware", false), ("warp", true)] {
-                let host = match device(warp) {
+                let host = match Host::new_warp(warp) {
                     Ok(host) => host,
                     Err(e) => {
                         eprintln!("no SM 6.6 {label} device ({e}); skipped");
