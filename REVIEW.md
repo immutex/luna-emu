@@ -2266,8 +2266,29 @@ passed / 0 failed / 40 ignored; diagnostics and `luna-shader
 release build `cargo build --release -p luna` 0 warnings. Deployed
 to `C:\GTAVI\Larp-Runtime\bin\luna.exe` (prior build backed up as
 `luna.exe.prev-0ceff08e`); pushed `main` + `luna/arch-reorg` and
-moved annotated tag `v1.0.0`. Controlled same-route CardTimes rerun
-+ controls feel-check owed on this build.
+moved annotated tag `v1.0.0`.
+(9) **Hardware confirmation (`luna-profile-20261214-110409.log`,
+3 h 14 min on `abdd1de8` / `5b6d223c`, same settings: 1080p DLSS
+Balanced, FG 3x, full textures, 100% densities, RT low):** zero
+crashes, zero errors, zero hitch warnings, zero FG timer resets,
+dedicated raw-input thread active (`raw_keyboard=true`). Gameplay
+(>1k draws, n=1,219): median **27.4 fps** (mean 28.3), **36.5 ms**
+frame time (present p95 41.6 ms, p99 45.9 ms), **3.3 ms** CPU prep,
+**91%** GPU busy, peak VRAM **6,443 MB** (median 6,083 MB). Heavy
+(>=4k draws, n=838) vs prior wave-1 run `20261213-225430`: gaps
+**8.64 → 5.40 ms** (−37.5%), NotSent **6.16 → 3.43 ms** (−44.3%),
+card busy **85% → 93%**, discard splits **33.53 → 28.41/frame**
+(max 38.14 → 31.84), copyback-behind splits **4.05 → 0.00/frame**,
+`execute` 2.21 → 2.13 ms, `tex_drain` 1.03 → 0.93 ms, `mips_send`
+0.57 → 0.41 ms, `small_send` 0.41 → 0.27 ms, `sweep` 0.19 → 0.10 ms,
+`begin` 0.53 → 0.46 ms; frame-wait overlaps 0 (2,297 windows); roots
+missing 0; heap-pass timeout 1 (`claimed=16923 done=16922`). Two
+concrete leads for the next pass: (a) `glock wait` rose to med 702 µs,
+p90 **1,231 µs**, p99 2,716 µs (max 6,289 µs) — strongly justifies
+A/B-testing the one-hold execute window next; (b) `StripHits` was **0**
+across all 2,297 windows while `StripCopies` remained med 25 / p90 52 /
+max 254 — inspect why `Built::stripped` is not hitting on replaced
+stages.
 
 ## Appendix B — verification (re-run me)
 

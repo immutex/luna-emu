@@ -7,63 +7,70 @@
 [![CI](https://github.com/immutex/luna-emu/actions/workflows/ci.yml/badge.svg)](https://github.com/immutex/luna-emu/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-Luna is a compatibility layer that runs an Xbox Series title natively on Windows, from game files you supply yourself. It is a fork of LarpCity's larp compatibility layer. The fork tracks upstream, ports its fixes and pull requests, and keeps the code reorganized into smaller files with a larger test suite.
+Luna is a Windows compatibility layer for running an Xbox Series title natively from game files you supply. It is a fork of LarpCity's larp (built on VIctory and the original larp by CNF) that tracks upstream fixes while cutting frame preparation time and keeping the codebase split into smaller modules.
 
-This repository contains no game files, game code, or game assets. Luna is not affiliated with or endorsed by any game developer or publisher, including Microsoft. The project exists to study how the console graphics and system APIs map to their PC equivalents, for interoperability and education. Run it only with games you lawfully own.
+> [!IMPORTANT]
+> This repository contains no game files, game code, or game assets. Luna is not affiliated with or endorsed by any game developer or publisher, including Microsoft. Use it only with software you lawfully own, and check the laws that apply where you live. Licensed under [GPL-3.0-or-later](LICENSE).
 
-## Luna compared with Larp
+## Benchmarks
 
-Measured on the same machine (RTX 5060 8 GB, Ryzen 5 5500X3D, 32 GB RAM), same game folder, same settings (Series S profile, DLSS balanced, frame generation 2x), one profiling run each on 2026-12-10. Only gameplay frames count (over 1,000 draws per frame). The upstream run was its first ever on this machine, so its caches were cold. The routes driven differ, so treat the FPS gap as indicative rather than exact.
+All three runs were recorded on the same PC (RTX 5060 8 GB, Ryzen 5 5500X3D, 32 GB RAM, Windows 11, Series S profile) against the same game folder. Gameplay windows cover frames with more than 1,000 draws.
 
-| Metric | Larp (upstream) | Luna |
-|---|---|---|
-| Median gameplay FPS | 19.4 | 26.4 |
-| Median frame time | 51.5 ms | 37.9 ms |
-| CPU time preparing a frame | 13.1 ms | 4.3 ms |
-| Peak VRAM in use | 6,382 MB | 6,169 MB |
-| Frame generation timer resets | 86 | 5 |
-| Binary size | 18.4 MB | 16.9 MB |
-| Tests in the tree | 1,357 | 1,705 |
-| Largest source file | 19,697 lines | 2,599 lines |
+- Luna (2026-12-14, 3 h 14 min, 1,219 gameplay windows): 1080p, DLSS Balanced, FG 3x, full textures, 100% draw/crowd/traffic, hardware RT low.
+- Larp upstream (2026-12-10, cold first run): 1080p, DLSS Balanced, FG 2x.
+- VODKA v0.7.0 (2026-12-13, 2 min captured log, 7 gameplay windows): 1920x1200, DLSS Performance, FG 2x, hardware RT off, textures 2 levels down, uniform low quality, 80% draw, 75% crowd, 50% traffic, with `LARP_D3D12_DRED=hw` and ASI hooks loaded.
 
-Shader translation over the full title corpus produces identical results on both: 26,148 programs, with the same DXIL emission counts per stage. Luna translated the corpus faster in a side-by-side run (202 s vs 230 s, both runs contended by a live game session).
+| Metric | Luna | Larp (upstream) | VODKA v0.7.0 |
+|---|---:|---:|---:|
+| Median gameplay FPS (base) | 27.4 | 19.4 | 13.5 |
+| Median frame time | 36.5 ms | 51.5 ms | 73.8 ms |
+| 95th percentile present interval | 41.6 ms | n/a | 251.2 ms |
+| CPU time preparing a frame | 3.3 ms | 13.1 ms | 10.9 ms |
+| Peak VRAM in use | 6,443 MB | 6,382 MB | 5,265 MB |
+| Frame generation timer resets | 0 (3 h 14 min) | 86 | 66 (2 min) |
+| Hitch warnings (>100 ms stalls) | 0 (3 h 14 min) | n/a | 117 (2 min) |
+| Binary size | 18.5 MB | 18.4 MB | 27.8 MB |
+| Tests in tree | 2,327 | 1,357 | n/a |
+| Largest non-test source file | 3,094 lines | 19,697 lines | n/a |
 
-## What Luna does
+Routes and settings differed across runs, so treat these figures as indicative. Luna ran full textures and hardware RT low for over three hours with no crashes or hitch warnings at 91% median GPU utilization. VODKA's lower peak VRAM reflects RT off and textures lowered two levels; even at those settings it hit regular ~200 ms stalls (and averaged 20.5 FPS with 2,308 hitch warnings across a 20-minute RT-off session on the same PC).
 
-- Runs the title on Windows in Series S or Series X profiles, with DLSS, FSR, and frame generation through Streamline or FSR.
-- Translates console shaders to DXIL on your machine, then reuses cached shaders and compiled pipelines on later runs. A warm startup reaches the first rendered frame in well under a minute.
-- Gives you a settings menu during play (F10), custom keyboard and mouse controls, keyboard driving, and DualSense support.
-- Records enough in its log to diagnose a run after the fact: build and exe hash, OS, CPU, GPU, chosen options, VRAM use, and per-queue timing when card times are on.
-- Ships the tools used for the comparison above: `zip-logs` for a shareable log bundle, `startup-report` for startup timings, `translate` for offline shader translation, and analysis scripts under `tools/` (`frame-report`, `measure`, `queue-report`).
-- Offers a fixed benchmark flight (`LARP_BENCH_ROUTE=downtown`) so frame times can be compared across builds on the same route, at the same time of day, in the same weather.
+Full-corpus shader translation produces identical output to upstream across all 26,148 programs (202 s vs 230 s in a contended side-by-side run).
+
+## Features
+
+- Supports Series S and Series X profiles with DLSS, FSR, and Streamline or FSR frame generation.
+- Translates console shaders to DXIL locally and caches compiled pipelines per GPU, driver, and PIX mode.
+- Uses a dedicated raw-input thread for mouse and keyboard, with an in-game settings menu (F10), keyboard driving, and DualSense triggers and haptics.
+- Includes `zip-logs`, `startup-report`, `translate`, a fixed benchmark flight (`LARP_BENCH_ROUTE=downtown`), and log analysis scripts in `tools/`.
 
 ## Quick start
 
-You need your own copy of the game. No game content is included here.
-
-From source, on Windows 10 or 11 x64 with the Rust toolchain from `rust-toolchain.toml` and the Windows 10/11 SDK:
+Build on Windows 10 or 11 x64 using the Rust toolchain in `rust-toolchain.toml` and the Windows 10/11 SDK:
 
 ```powershell
 cargo build --release -p luna
 ```
 
-Copy `target\release\luna.exe` into the `bin\` folder of a Larp package (a release zip, or your existing runtime folder, which provide `shader-replace\`, `dlss\`, `streamline\`, and `D3D12\`). Point the package at your game folder once, then launch with `series-s.cmd` (8 to 12 GB VRAM cards) or `series-x.cmd` (16 GB and up). On NVIDIA, raise the shader heap once from an administrator PowerShell:
+Copy `target\release\luna.exe` into the `bin\` folder of your runtime package (which supplies `shader-replace\`, `dlss\`, `streamline\`, and `D3D12\`). Point the package at your game folder once, then start with `series-s.cmd` (8 to 12 GB VRAM) or `series-x.cmd` (16 GB and up).
+
+On NVIDIA cards, raise the driver shader heap once from an elevated PowerShell (`--mb 1024` on 8 GB cards):
 
 ```powershell
 .\bin\luna.exe nv-profile --mb 2048
 ```
 
-Use `--mb 1024` on 8 GB cards. Full setup steps, including the integrated graphics fix for laptops, are in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md).
+See [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md) for full setup and laptop iGPU notes.
 
 ## Reporting a problem
 
-Generate a log bundle and attach it to an issue, with your GPU, driver version, CPU, RAM, and profile (`series-s` or `series-x`):
+Attach a log bundle along with your GPU, driver version, CPU, RAM, and profile (`series-s` or `series-x`):
 
 ```powershell
 & "C:\path\to\Larp\bin\luna.exe" zip-logs
 ```
 
-Check the bundle before sharing. It redacts common profile paths, but look at file names and contents anyway. For security issues, do not open a public issue with exploit details. See [SECURITY.md](SECURITY.md) for the private reporting path.
+Review the bundle before uploading. Common profile paths are redacted automatically, though file names and custom paths can still slip through. Report security issues privately per [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
@@ -74,8 +81,4 @@ Check the bundle before sharing. It redacts common profile paths, but look at fi
 | [Controls and input](docs/controls-and-input.md) | Keyboard and mouse, controllers, `controls.ini` |
 | [Environment variables](docs/environment-variables.md) | Every `LARP_*` and `LUNA_*` switch |
 | [Benchmark route](docs/benchmark-route.md) | The fixed flight and how to measure a lap |
-| [Releases](docs/releases.md) | Which package to download, verifying a download |
-
-## Legal
-
-Luna is open-source software, licensed under the GPL-3.0-or-later. See [LICENSE](LICENSE). It is built on LarpCity's larp compatibility layer and the projects that layer credits, including VIctory and the original larp by CNF. Check the laws that apply to you. Nothing here grants rights to any game, and no game material is distributed with this project.
+| [Releases](docs/releases.md) | Package selection and download verification |
