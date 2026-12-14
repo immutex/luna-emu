@@ -246,7 +246,9 @@ impl HostList {
         }
         self.has_barrier.store(false, Ordering::Relaxed);
         self.discarded.store(false, Ordering::Relaxed);
-        self.entered_pooled_unsynced.store(false, Ordering::Relaxed);
+        if self.entered_pooled_unsynced.swap(false, Ordering::Relaxed) {
+            self.entered_pooled.lock_or_poison().clear();
+        }
         self.heap_stamp.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         let sparse = self.sparse_flags.swap(0, Ordering::Relaxed);

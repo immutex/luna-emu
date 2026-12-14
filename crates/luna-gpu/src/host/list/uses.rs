@@ -166,15 +166,28 @@ impl HostList {
         self.discarded.load(Ordering::Acquire)
     }
 
-    /// Marks that a title barrier on this list entered a pooled (`poolheap`)
-    /// texture from `LAYOUT_UNDEFINED` with `SYNC_NONE`.
-    pub(crate) fn mark_entered_pooled_unsynced(&self) {
+    /// Records that a title barrier on this list entered pooled (`poolheap`)
+    /// texture `span` from `LAYOUT_UNDEFINED` with `SYNC_NONE`.
+    pub(crate) fn note_entered_pooled_unsynced(
+        &self,
+        span: &std::sync::Arc<crate::resource::PoolSpan>,
+    ) {
+        let mut entered = self.entered_pooled.lock_or_poison();
+        if !entered.iter().any(|s| std::sync::Arc::ptr_eq(s, span)) {
+            entered.push(std::sync::Arc::clone(span));
+        }
         self.entered_pooled_unsynced.store(true, Ordering::Release);
     }
 
-    /// Whether [`HostList::mark_entered_pooled_unsynced`] was called for this recording.
-    pub(crate) fn entered_pooled_unsynced(&self) -> bool {
-        self.entered_pooled_unsynced.load(Ordering::Acquire)
+    /// Clones the pooled spans entered unsynchronized on this list, avoiding
+    /// the mutex completely when none were recorded.
+    pub(in crate::host) fn entered_pooled_spans(
+        &self,
+    ) -> Vec<std::sync::Arc<crate::resource::PoolSpan>> {
+        if !self.entered_pooled_unsynced.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.entered_pooled.lock_or_poison().clone()
     }
 
     /// Records a whole-texture command/barrier access on `copy` for
@@ -271,10 +284,10 @@ impl HostList {
         &self,
         collect_accesses: bool,
         discards: &mut Vec<(usize, super::submit::SubSet)>,
+        discard_pools: &mut Vec<std::sync::Arc<crate::resource::PoolSpan>>,
         accesses: &mut Vec<(usize, super::submit::SubSet)>,
-    ) -> (bool, bool) {
+    ) -> bool {
         let mut found_discard = false;
-        let mut discard_pooled = false;
         {
             let entries = self.entries.lock_or_poison();
             for (copy, sub, layout) in entries.iter() {
@@ -283,7 +296,13 @@ impl HostList {
                 let set = super::submit::SubSet::from_range(copy.shape(), *sub);
                 if *layout == crate::barriers::LAYOUT_UNDEFINED {
                     found_discard = true;
-                    discard_pooled |= copy.pooled();
+                    if let Some(span) = copy.pool_span()
+                        && !discard_pools
+                            .iter()
+                            .any(|s| std::sync::Arc::ptr_eq(s, span))
+                    {
+                        discard_pools.push(std::sync::Arc::clone(span));
+                    }
                     super::submit::push_scope_set(discards, key, set);
                 }
                 if collect_accesses {
@@ -301,8 +320,7 @@ impl HostList {
         }
         // Defensive fallback: if `mark_discarded()` was set without a matching
         // `LAYOUT_UNDEFINED` entry in `entries`, treat as conservative any-discard.
-        let discard_any = self.discarded() && !found_discard;
-        (discard_any, discard_pooled)
+        self.discarded() && !found_discard
     }
 
     /// The host layout `copy` is in at this point of the list's recording:

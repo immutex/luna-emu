@@ -253,7 +253,7 @@ pub(super) fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Optio
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, is_pooled)) =
+        let Some((texture, casts, pool_place)) =
             host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
         else {
             r.host.refused.store(true, Relaxed);
@@ -290,7 +290,12 @@ pub(super) fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Optio
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
-        host.pooled = is_pooled;
+        host.pool_span = pool_place.map(|place| {
+            std::sync::Arc::new(match place {
+                PoolPlace::Placed(heap, offset) => PoolSpan::from_placed(heap, offset, host.bytes),
+                PoolPlace::Tiled(heap, tiles) => PoolSpan::from_tiles(heap, &tiles),
+            })
+        });
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);

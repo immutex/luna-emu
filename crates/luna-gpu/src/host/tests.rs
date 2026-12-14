@@ -465,6 +465,7 @@ pub(crate) mod pix_test_support {
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             discarded: std::sync::atomic::AtomicBool::new(false),
             entered_pooled_unsynced: std::sync::atomic::AtomicBool::new(false),
+            entered_pooled: Mutex::default(),
             heap_stamp: std::sync::atomic::AtomicU64::new(0),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),

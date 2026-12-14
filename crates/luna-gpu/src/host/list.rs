@@ -49,9 +49,11 @@ pub(crate) struct HostList {
     pub(super) discarded: std::sync::atomic::AtomicBool,
     /// A title barrier on this list entered a pooled (`poolheap`) texture from
     /// `LAYOUT_UNDEFINED` with `SYNC_NONE`: if an earlier list in the same
-    /// submission discarded a pooled texture, this list must start a new scope
-    /// so aliased heap pages cannot overlap unsynchronized.
+    /// submission discarded a pooled texture overlapping the same heap tiles,
+    /// this list must start a new scope so aliased heap pages cannot overlap
+    /// unsynchronized. Fast atomic guard avoids locking `entered_pooled` when empty.
     pub(super) entered_pooled_unsynced: std::sync::atomic::AtomicBool,
+    pub(super) entered_pooled: Mutex<Vec<std::sync::Arc<crate::resource::PoolSpan>>>,
     /// The frame stamp of this frame's heap pass this list recorded a
     /// strides root against while the pass was still mirroring
     /// (`crate::draw::State::heap_buffers`): `Host::submit` waits for

@@ -119,7 +119,8 @@ pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
 #[cfg(test)]
 use memory::{Backing, Resource};
 pub(crate) use memory::{
-    Creation, HostTexture, Layouts, Made, Memory, addressed, create_heap, creation, evented,
+    Creation, HostTexture, Layouts, Made, Memory, PoolSpan, addressed, create_heap, creation,
+    evented,
 };
 use memory::{heap_desc, heap_query, heap_release};
 pub(crate) use placed::PlacedFootprint;

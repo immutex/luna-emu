@@ -1713,17 +1713,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        if read
-            .textures
-            .iter()
-            .zip(&read.says)
-            .any(|(texture, &(at, _))| {
-                read.copies[at].pooled()
-                    && texture.layout[0] == LAYOUT_UNDEFINED
-                    && texture.sync[0] == SYNC_NONE
-            })
-        {
-            list.mark_entered_pooled_unsynced();
+        for (texture, &(at, _)) in read.textures.iter().zip(&read.says) {
+            if texture.layout[0] == LAYOUT_UNDEFINED
+                && texture.sync[0] == SYNC_NONE
+                && let Some(span) = read.copies[at].pool_span()
+            {
+                list.note_entered_pooled_unsynced(span);
+            }
         }
         list.stated_many(
             read.textures

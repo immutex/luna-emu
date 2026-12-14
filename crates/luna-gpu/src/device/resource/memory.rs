@@ -199,6 +199,92 @@ pub(super) struct Resource {
     pub(super) host: Hosted,
 }
 
+/// Alias-pool placement metadata returned from [`host_texture`] before
+/// `HostTexture::new` computes `bytes`.
+pub(crate) enum PoolPlace {
+    Placed(usize, u64),
+    Tiled(usize, std::sync::Arc<[u32]>),
+}
+
+/// Alias-pool heap footprint of a [`HostTexture`]: heap pointer identity and
+/// sorted, coalesced half-open 64 KiB heap-tile runs `[start, end)`.
+///
+/// Two pooled textures alias physical VRAM if and only if their `PoolSpan`s
+/// share the same `heap` and at least one overlapping tile run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSpan {
+    pub(crate) heap: usize,
+    pub(crate) runs: Box<[(u32, u32)]>,
+}
+
+impl PoolSpan {
+    const TILE_BYTES: u64 = 64 << 10;
+
+    pub(crate) fn from_placed(heap: usize, offset: u64, bytes: u64) -> Self {
+        let start = (offset / Self::TILE_BYTES).min(u32::MAX as u64) as u32;
+        let end = offset
+            .saturating_add(bytes.max(1))
+            .div_ceil(Self::TILE_BYTES)
+            .max(u64::from(start).saturating_add(1))
+            .min(u32::MAX as u64) as u32;
+        Self {
+            heap,
+            runs: Box::new([(start, end)]),
+        }
+    }
+
+    pub(crate) fn from_tiles(heap: usize, tiles: &[u32]) -> Self {
+        if tiles.is_empty() {
+            return Self {
+                heap,
+                runs: Box::default(),
+            };
+        }
+        let mut sorted = tiles.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for tile in sorted {
+            let next = tile.saturating_add(1);
+            if let Some(last) = runs.last_mut()
+                && last.1 == tile
+            {
+                last.1 = next;
+            } else {
+                runs.push((tile, next));
+            }
+        }
+        Self {
+            heap,
+            runs: runs.into_boxed_slice(),
+        }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        if self.heap != other.heap {
+            return false;
+        }
+        // Conservative fallback if either span has no recorded tile runs.
+        if self.runs.is_empty() || other.runs.is_empty() {
+            return true;
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < self.runs.len() && j < other.runs.len() {
+            let (a0, a1) = self.runs[i];
+            let (b0, b1) = other.runs[j];
+            if a0 < b1 && b0 < a1 {
+                return true;
+            }
+            if a1 <= b0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        false
+    }
+}
+
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
@@ -231,7 +317,7 @@ pub(crate) struct HostTexture {
     pub(super) filled: bool,
     /// Placed or tiled in the shared alias pool (`crate::poolheap`), where two
     /// distinct `HostTexture` objects can alias the same physical heap pages.
-    pub(super) pooled: bool,
+    pub(super) pool_span: Option<std::sync::Arc<PoolSpan>>,
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     pub(super) fed: std::sync::atomic::AtomicBool,

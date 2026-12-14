@@ -94,10 +94,10 @@ struct RunScope {
     ends_at_write: bool,
     /// Conservative fallback: `list.discarded()` set without a tracked entry.
     discard_any: bool,
-    /// True if this run discarded any alias-pool (`poolheap`) texture.
-    discard_pooled: bool,
-    /// True if this run entered an alias-pool texture from `UNDEFINED` with `SYNC_NONE`.
-    entered_pooled_unsynced: bool,
+    /// Alias-pool heap footprints discarded to `UNDEFINED` in this run.
+    discard_pools: Vec<std::sync::Arc<crate::resource::PoolSpan>>,
+    /// Alias-pool heap footprints entered from `UNDEFINED` with `SYNC_NONE` in this run.
+    entered_pools: Vec<std::sync::Arc<crate::resource::PoolSpan>>,
     /// Union of `(texture_key, subresources)` discarded to `UNDEFINED` in this run.
     discards: Vec<(usize, SubSet)>,
     /// Union of `(texture_key, subresources)` accessed in this run (barriers + `touched_whole`).
@@ -135,12 +135,18 @@ fn group_ends(
     let mut signal_group = 0usize;
     let mut pending: FastMap<usize, SubSet> = FastMap::default();
     let mut pending_any = false;
-    let mut pending_pooled = false;
+    let mut pending_pools: Vec<std::sync::Arc<crate::resource::PoolSpan>> = Vec::new();
 
     for run in runs {
+        let pool_conflicts = !pending_pools.is_empty()
+            && !run.entered_pools.is_empty()
+            && run
+                .entered_pools
+                .iter()
+                .any(|e| pending_pools.iter().any(|d| d.overlaps(e)));
         let conflicts = run.pushed_list
             && (pending_any
-                || (pending_pooled && run.entered_pooled_unsynced)
+                || pool_conflicts
                 || run
                     .accesses
                     .iter()
@@ -157,7 +163,7 @@ fn group_ends(
             });
             pending.clear();
             pending_any = false;
-            pending_pooled = false;
+            pending_pools.clear();
         }
         groups_of.push(signal_group);
         if run.pushed_list {
@@ -168,7 +174,14 @@ fn group_ends(
                     .or_insert(s);
             }
             pending_any |= run.discard_any;
-            pending_pooled |= run.discard_pooled;
+            for span in &run.discard_pools {
+                if !pending_pools
+                    .iter()
+                    .any(|s| std::sync::Arc::ptr_eq(s, span))
+                {
+                    pending_pools.push(std::sync::Arc::clone(span));
+                }
+            }
         }
         if late && run.ends_at_write && run.end > 0 && run.end < final_len {
             if ends.last().map(|e| e.at) == Some(run.end) {
@@ -188,7 +201,7 @@ fn group_ends(
             }
             pending.clear();
             pending_any = false;
-            pending_pooled = false;
+            pending_pools.clear();
         }
     }
 
@@ -1576,7 +1589,7 @@ impl Host {
             // allocator may have been reset since.
             let mut pushed_list = false;
             let mut discard_any = false;
-            let mut discard_pooled = false;
+            let mut discard_pools = Vec::new();
             let mut discards = Vec::new();
             let mut accesses = Vec::new();
             if list.released() {
@@ -1599,9 +1612,10 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 if any_discarded {
-                    (discard_any, discard_pooled) = list.layouts_submitted_with_scope(
+                    discard_any = list.layouts_submitted_with_scope(
                         seen_discard,
                         &mut discards,
+                        &mut discard_pools,
                         &mut accesses,
                     );
                     if discard_any || !discards.is_empty() {
@@ -1616,16 +1630,19 @@ impl Host {
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
             }
+            let entered_pools = if pushed_list && seen_discard {
+                list.entered_pooled_spans()
+            } else {
+                Vec::new()
+            };
             run_scopes.push(RunScope {
                 start: run_start,
                 end: lists.len(),
                 pushed_list,
                 ends_at_write: list.ends_at_write(),
                 discard_any,
-                discard_pooled,
-                entered_pooled_unsynced: pushed_list
-                    && seen_discard
-                    && list.entered_pooled_unsynced(),
+                discard_pools,
+                entered_pools,
                 discards,
                 accesses,
             });
@@ -2659,8 +2676,8 @@ mod group_ends_tests {
             pushed_list: end > start,
             ends_at_write: false,
             discard_any: false,
-            discard_pooled: false,
-            entered_pooled_unsynced: false,
+            discard_pools: Vec::new(),
+            entered_pools: Vec::new(),
             discards: Vec::new(),
             accesses: Vec::new(),
         }
@@ -2870,13 +2887,43 @@ mod group_ends_tests {
     }
 
     #[test]
-    fn pooled_unsynced_reentry_splits_after_pooled_discard() {
+    fn pooled_unsynced_reentry_splits_only_when_heap_tiles_overlap() {
+        use crate::resource::PoolSpan;
+        use std::sync::Arc;
+
+        let span_a = Arc::new(PoolSpan::from_tiles(0x1000, &[10, 11, 12, 20]));
+        let span_disjoint_same_heap = Arc::new(PoolSpan::from_tiles(0x1000, &[13, 14, 19, 21]));
+        let span_other_heap = Arc::new(PoolSpan::from_tiles(0x2000, &[10, 11, 12]));
+        let span_overlap = Arc::new(PoolSpan::from_placed(0x1000, 12 * 65536, 131072));
+        assert!(!span_a.overlaps(&span_disjoint_same_heap));
+        assert!(!span_a.overlaps(&span_other_heap));
+        assert!(span_a.overlaps(&span_overlap));
+
+        // Disjoint tiles in same heap -> no split.
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, SubSet::Whole));
-        r0.discard_pooled = true;
+        r0.discard_pools.push(Arc::clone(&span_a));
         let mut r1 = scope(1, 2);
         r1.accesses.push((0xB, SubSet::Whole));
-        r1.entered_pooled_unsynced = true;
+        r1.entered_pools.push(Arc::clone(&span_disjoint_same_heap));
+        assert!(group_ends(&[r0, r1], false, None, 2).0.is_empty());
+
+        // Same tiles in a different heap -> no split.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        r0.discard_pools.push(Arc::clone(&span_a));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xB, SubSet::Whole));
+        r1.entered_pools.push(Arc::clone(&span_other_heap));
+        assert!(group_ends(&[r0, r1], false, None, 2).0.is_empty());
+
+        // Overlapping tile 12 in same heap -> scope-only split before r1.
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        r0.discard_pools.push(Arc::clone(&span_a));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xB, SubSet::Whole));
+        r1.entered_pools.push(Arc::clone(&span_overlap));
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
         assert_eq!(ends, [scope_end(1)]);
         assert_eq!(groups_of, [0, 0]);

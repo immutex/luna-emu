@@ -44,7 +44,7 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
-            pooled: false,
+            pool_span: None,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
@@ -86,9 +86,9 @@ impl HostTexture {
         self.rest
     }
 
-    /// Whether this texture lives in the shared alias pool (`crate::poolheap`).
-    pub(crate) fn pooled(&self) -> bool {
-        self.pooled
+    /// Alias-pool heap footprint if this texture lives in `crate::poolheap`.
+    pub(crate) fn pool_span(&self) -> Option<&std::sync::Arc<PoolSpan>> {
+        self.pool_span.as_ref()
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -420,7 +420,7 @@ pub(super) fn host_texture(
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Box<[u32]>,
-    bool,
+    Option<PoolPlace>,
 )> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -496,7 +496,7 @@ pub(super) fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), false));
+        return Some((texture, Box::default(), None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -520,7 +520,7 @@ pub(super) fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let pooled = std::cell::Cell::new(false);
+    let pool_place: std::cell::RefCell<Option<PoolPlace>> = std::cell::RefCell::new(None);
     let in_pool = if at != 0 {
         crate::poolheap::texture(at, &plain)
     } else {
@@ -625,7 +625,16 @@ pub(super) fn host_texture(
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {
-                    pooled.set(true);
+                    use windows::core::Interface as _;
+                    *pool_place.borrow_mut() = Some(match place {
+                        crate::poolheap::Where::Placed(pool_heap, offset) => {
+                            PoolPlace::Placed(pool_heap.as_raw() as usize, *offset)
+                        }
+                        crate::poolheap::Where::Tiled(pool_heap, tiles) => PoolPlace::Tiled(
+                            pool_heap.as_raw() as usize,
+                            std::sync::Arc::clone(tiles),
+                        ),
+                    });
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -692,8 +701,9 @@ pub(super) fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            let pool_place = pool_place.into_inner();
             // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
+            if pool_place.is_none() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                     crate::residency::set_resource(&host.device, &t, priority);
@@ -704,7 +714,7 @@ pub(super) fn host_texture(
             if half || half_depth {
                 crate::output_mode::ui_half::halved(&t);
             }
-            Some((t, casts.into_boxed_slice(), pooled.get()))
+            Some((t, casts.into_boxed_slice(), pool_place))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
