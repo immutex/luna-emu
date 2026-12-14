@@ -104,21 +104,35 @@ struct RunScope {
     accesses: Vec<(usize, SubSet)>,
 }
 
-/// Submission group boundaries and each run's group, from the per-run scope
-/// facts recorded in `submit`. A pending discard to `UNDEFINED` (`SyncAfter =
-/// NONE`) forces a new `ExecuteCommandLists` scope only before a later run (or
-/// `copyback::behind`) that actually accesses a conflicting `(texture, subresource)`,
-/// enters a pooled texture unsynchronized after a pooled discard, or follows a
-/// conservative `discard_any` fallback. An `ends_at_write` split (when `late`)
-/// also flushes pending discards for free.
+/// A boundary inside a submission's `lists` slice.
+///
+/// Scope-only splits (discard / copyback-behind) start a new
+/// `ExecuteCommandLists` call without signalling the queue fence (`signal: false`).
+/// Bottom-of-pipe write splits (`ends_at_write`) signal the queue fence so
+/// [`late_tails`] can stamp each write with the mark behind its group (`signal: true`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GroupEnd {
+    pub(super) at: usize,
+    pub(super) signal: bool,
+}
+
+/// Submission group boundaries and each run's signal-group index, from the
+/// per-run scope facts recorded in `submit`. A pending discard to `UNDEFINED`
+/// (`SyncAfter = NONE`) forces a new `ExecuteCommandLists` scope only before
+/// a later run (or `copyback::behind`) that actually accesses a conflicting
+/// `(texture, subresource)`, enters a pooled texture unsynchronized after a
+/// pooled discard, or follows a conservative `discard_any` fallback. An
+/// `ends_at_write` split (when `late`) signals the queue fence and also
+/// flushes pending discards for free.
 fn group_ends(
     runs: &[RunScope],
     late: bool,
     behind: Option<(usize, &[usize])>,
     final_len: usize,
-) -> (Vec<usize>, Vec<usize>) {
-    let mut ends: Vec<usize> = Vec::new();
+) -> (Vec<GroupEnd>, Vec<usize>) {
+    let mut ends: Vec<GroupEnd> = Vec::new();
     let mut groups_of = Vec::with_capacity(runs.len());
+    let mut signal_group = 0usize;
     let mut pending: FastMap<usize, SubSet> = FastMap::default();
     let mut pending_any = false;
     let mut pending_pooled = false;
@@ -131,14 +145,21 @@ fn group_ends(
                     .accesses
                     .iter()
                     .any(|(k, s)| pending.get(k).is_some_and(|d| d.overlaps(s))));
-        if conflicts && run.start > 0 && run.start < final_len && ends.last() != Some(&run.start) {
+        if conflicts
+            && run.start > 0
+            && run.start < final_len
+            && ends.last().map(|e| e.at) != Some(run.start)
+        {
             crate::queues::note_split(0);
-            ends.push(run.start);
+            ends.push(GroupEnd {
+                at: run.start,
+                signal: false,
+            });
             pending.clear();
             pending_any = false;
             pending_pooled = false;
         }
-        groups_of.push(ends.len());
+        groups_of.push(signal_group);
         if run.pushed_list {
             for &(k, s) in &run.discards {
                 pending
@@ -149,14 +170,22 @@ fn group_ends(
             pending_any |= run.discard_any;
             pending_pooled |= run.discard_pooled;
         }
-        if late
-            && run.ends_at_write
-            && run.end > 0
-            && run.end < final_len
-            && ends.last() != Some(&run.end)
-        {
-            crate::queues::note_split(2);
-            ends.push(run.end);
+        if late && run.ends_at_write && run.end > 0 && run.end < final_len {
+            if ends.last().map(|e| e.at) == Some(run.end) {
+                if let Some(last) = ends.last_mut()
+                    && !last.signal
+                {
+                    last.signal = true;
+                    signal_group += 1;
+                }
+            } else {
+                crate::queues::note_split(2);
+                ends.push(GroupEnd {
+                    at: run.end,
+                    signal: true,
+                });
+                signal_group += 1;
+            }
             pending.clear();
             pending_any = false;
             pending_pooled = false;
@@ -168,9 +197,9 @@ fn group_ends(
     if let Some((at, behind_tex)) = behind {
         let behind_conflicts = !behind_tex.is_empty()
             && (pending_any || behind_tex.iter().any(|k| pending.contains_key(k)));
-        if behind_conflicts && at > 0 && at < final_len && ends.last() != Some(&at) {
+        if behind_conflicts && at > 0 && at < final_len && ends.last().map(|e| e.at) != Some(at) {
             crate::queues::note_split(1);
-            ends.push(at);
+            ends.push(GroupEnd { at, signal: false });
         }
     }
     (ends, groups_of)
@@ -179,14 +208,14 @@ fn group_ends(
 /// `lists` split at `ends` (each below its length, rising).
 fn at_ends<'a>(
     lists: &'a [Option<ID3D12CommandList>],
-    ends: &[usize],
+    ends: &[GroupEnd],
 ) -> Vec<&'a [Option<ID3D12CommandList>]> {
     let mut groups = Vec::new();
     let mut start = 0;
     for &end in ends {
-        if end > start && end <= lists.len() {
-            groups.push(&lists[start..end]);
-            start = end;
+        if end.at > start && end.at <= lists.len() {
+            groups.push(&lists[start..end.at]);
+            start = end.at;
         }
     }
     if start < lists.len() {
@@ -282,6 +311,42 @@ fn send_range<T>(
     send(lists, value)?;
     signalled[queue].store(value, Ordering::Release);
     Ok(value)
+}
+
+/// Executes `lists` split at `ends` plus the tail under a single caller-held
+/// queue lock: scope-only boundaries (`signal == false`, discard/copyback
+/// splits) call `send(group, None)` with no fence signal; signalled boundaries
+/// (`signal == true`, `ends_at_write`) and the tail call `send(group, Some(v))`
+/// via [`send_range`]. Returns `(marks, signalled_spans, last)` where `marks`
+/// are the fence values behind the `signal == true` groups in order.
+fn send_groups_in_hold<T>(
+    submitted: &mut [u64; 2],
+    queue: usize,
+    signalled: &[std::sync::atomic::AtomicU64; 2],
+    lists: &[T],
+    ends: &[GroupEnd],
+    mut send: impl FnMut(&[T], Option<u64>) -> windows::core::Result<()>,
+) -> windows::core::Result<(Vec<u64>, Vec<(usize, usize, u64)>, u64)> {
+    let mut marks = Vec::new();
+    let mut trails = Vec::new();
+    let mut start = 0;
+    for &end in ends {
+        let group = &lists[start..end.at];
+        if end.signal {
+            let mark = send_range(submitted, queue, signalled, group, |g, v| send(g, Some(v)))?;
+            marks.push(mark);
+            if end.at > start {
+                trails.push((start, end.at, mark));
+            }
+        } else if !group.is_empty() {
+            send(group, None)?;
+        }
+        start = end.at;
+    }
+    let last = send_range(submitted, queue, signalled, &lists[start..], |g, v| {
+        send(g, Some(v))
+    })?;
+    Ok((marks, trails, last))
 }
 
 impl Host {
@@ -477,46 +542,87 @@ impl Host {
         Ok(value)
     }
 
-    /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
-    /// in `lists`, rising, each below its length) go to the queue with the
-    /// fence signalled behind them, then the rest as `send_lists` sends
-    /// them. The fence values behind the groups that `ends` closes, in
-    /// order, and the value behind the last. A group's signal is reached
-    /// once the card has run everything sent to the queue up to it: the
-    /// mark from which a bottom-of-pipe write at the end of its last list
-    /// counts ([`late_met`]).
+    /// [`Host::send_lists`] in groups under a single graphics-queue lock hold:
+    /// an optional `copy_wait` (`q.Wait(&self.copy_fence, copy_wait)`), then
+    /// `lists` up to each of `ends` (places in `lists`, rising, each below its
+    /// length), then the tail with its final fence signal. Scope-only splits
+    /// (`signal == false`, discard/copyback-behind) start a fresh
+    /// `ExecuteCommandLists` scope without signalling the fence; signalled
+    /// splits (`signal == true`, `ends_at_write`) signal the fence so
+    /// [`late_tails`] can stamp bottom-of-pipe writes (`late_met`).
     pub(super) fn send_groups(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
+        copy_wait: Option<u64>,
         lists: &[Option<ID3D12CommandList>],
-        ends: &[usize],
+        ends: &[GroupEnd],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let mut marks = Vec::with_capacity(ends.len());
-        let mut start = 0;
-        for &end in ends {
+        if copy_wait.is_some() {
+            COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        }
+        if !lists.is_empty() || !ends.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue. An empty group (two
-            // boundaries at one place) signals without executing. Execute
-            // and its Signal under one graphics-queue hold, as in
-            // `send_lists`.
-            let group = &lists[start..end];
-            let mark = send_range(submitted, queue, &self.signalled, group, |group, mark| {
-                self.with_queue(queue, |q| unsafe {
+        }
+        enum HoldErr {
+            CopyWait(windows::core::Error),
+            Send(windows::core::Error),
+        }
+        let sent = self.with_queue(queue, |q| {
+            if let Some(copy_val) = copy_wait {
+                // SAFETY: our queue and the copy queue's fence, at a value whose
+                // signal is already on the copy queue (`take_copy_wait`).
+                unsafe { q.Wait(&self.copy_fence, copy_val) }.map_err(HoldErr::CopyWait)?;
+            }
+            // SAFETY: closed lists and our queue, all under one graphics-queue
+            // hold (#5673: no pacer Present between copy wait, ExecuteCommandLists,
+            // and their Signal).
+            send_groups_in_hold(
+                submitted,
+                queue,
+                &self.signalled,
+                lists,
+                ends,
+                |group, mark| unsafe {
                     if !group.is_empty() {
                         q.ExecuteCommandLists(group);
                     }
-                    q.Signal(&self.fences[queue], mark)
-                })
-            })?;
-            marks.push(mark);
-            if end > start {
-                crate::host::trail_group(queue, start, end, mark);
-            }
-            crate::queues::marked(queue);
-            start = end;
+                    if let Some(mark) = mark {
+                        q.Signal(&self.fences[queue], mark)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(HoldErr::Send)
+        });
+        let (marks, trails, last) = match sent {
+            Ok(done) => done,
+            Err(HoldErr::CopyWait(e)) => fail(format_args!(
+                "a host queue could not be told to wait for the copy queue ({e})"
+            )),
+            Err(HoldErr::Send(e)) => return Err(e),
+        };
+        for (start, end, mark) in trails {
+            crate::host::trail_group(queue, start, end, mark);
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        for _ in &marks {
+            crate::queues::marked(queue);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let other = crate::queues::other(queue);
+            let waited = self.waited.lock_or_poison()[queue];
+            // SAFETY: a plain query.
+            let done = unsafe { self.fences[other].GetCompletedValue() };
+            crate::queues::sent(
+                queue,
+                self.signalled[other].load(Ordering::Acquire) > waited.max(done),
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        crate::queues::sent(queue, false);
+        crate::host::trail_sent(queue, lists.len(), last);
         Ok((marks, last))
     }
 
@@ -1689,9 +1795,10 @@ impl Host {
                 });
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                // copies. Combined with all split groups and the tail signal
+                // under a single graphics-queue lock hold.
+                let copy_wait = self.take_copy_wait(queue);
+                self.send_groups(&mut submitted, queue, copy_wait, &lists, &ends)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -1737,7 +1844,7 @@ impl Host {
         let (groups, group_runs): (Vec<&[Option<ID3D12CommandList>]>, Vec<Option<usize>>) =
             if timing_on() {
                 let mut bounds: Vec<usize> = firsts.clone();
-                bounds.extend(&ends);
+                bounds.extend(ends.iter().map(|e| e.at));
                 bounds.push(lists.len());
                 bounds.sort_unstable();
                 bounds.dedup();
@@ -2542,7 +2649,8 @@ mod graphics_queue_lock_tests {
 
 #[cfg(test)]
 mod group_ends_tests {
-    use super::{RunScope, SubSet, group_ends, window_runs};
+    use super::{GroupEnd, RunScope, SubSet, group_ends, send_groups_in_hold, window_runs};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scope(start: usize, end: usize) -> RunScope {
         RunScope {
@@ -2558,10 +2666,19 @@ mod group_ends_tests {
         }
     }
 
+    fn scope_end(at: usize) -> GroupEnd {
+        GroupEnd { at, signal: false }
+    }
+
+    fn signal_end(at: usize) -> GroupEnd {
+        GroupEnd { at, signal: true }
+    }
+
     #[test]
     fn disjoint_textures_after_discard_stay_in_one_scope_and_conflicting_run_splits() {
         // Run 0 discards texture A; Run 1 accesses disjoint texture B (no split);
-        // Run 2 accesses texture A -> forward pending-union splits before Run 2.
+        // Run 2 accesses texture A -> forward pending-union splits before Run 2
+        // without signalling the fence.
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, SubSet::Whole));
         let mut r1 = scope(1, 2);
@@ -2569,8 +2686,8 @@ mod group_ends_tests {
         let mut r2 = scope(2, 3);
         r2.accesses.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1, r2], false, None, 3);
-        assert_eq!(ends, [2]);
-        assert_eq!(groups_of, [0, 0, 1]);
+        assert_eq!(ends, [scope_end(2)]);
+        assert_eq!(groups_of, [0, 0, 0]);
     }
 
     #[test]
@@ -2587,16 +2704,16 @@ mod group_ends_tests {
         r0.discards.push((0xA, mip0));
         let mut r1 = scope(1, 2);
         r1.accesses.push((0xA, mip1));
-        assert_eq!(group_ends(&[r0, r1], false, None, 2).0, [] as [usize; 0]);
+        assert!(group_ends(&[r0, r1], false, None, 2).0.is_empty());
 
-        // Overlapping box [0..2) in Run 1 -> splits before Run 1.
+        // Overlapping box [0..2) in Run 1 -> scope-only split before Run 1.
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, mip0));
         let mut r1 = scope(1, 2);
         r1.accesses.push((0xA, mips01));
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
-        assert_eq!(ends, [1]);
-        assert_eq!(groups_of, [0, 1]);
+        assert_eq!(ends, [scope_end(1)]);
+        assert_eq!(groups_of, [0, 0]);
 
         // Conservative fallbacks: WHOLE, zero shape, >64 subresource, empty box -> Whole.
         assert_eq!(
@@ -2620,7 +2737,7 @@ mod group_ends_tests {
         let mut r1 = scope(1, 2);
         r1.discards.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
-        assert_eq!(ends, [] as [usize; 0]);
+        assert!(ends.is_empty());
         assert_eq!(groups_of, [0, 0]);
     }
 
@@ -2630,8 +2747,8 @@ mod group_ends_tests {
         r0.discard_any = true;
         let r1 = scope(1, 2);
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
-        assert_eq!(ends, [1]);
-        assert_eq!(groups_of, [0, 1]);
+        assert_eq!(ends, [scope_end(1)]);
+        assert_eq!(groups_of, [0, 0]);
     }
 
     #[test]
@@ -2641,11 +2758,11 @@ mod group_ends_tests {
         r0.ends_at_write = true;
         let mut r1 = scope(1, 2);
         r1.accesses.push((0xA, SubSet::Whole));
-        // Sync: no ends_at_write split, so discard conflict splits at 1.
-        assert_eq!(group_ends(&[r0, r1], false, None, 2).0, [1]);
+        // Sync: no ends_at_write split, so discard conflict makes a scope-only split at 1.
+        assert_eq!(group_ends(&[r0, r1], false, None, 2).0, [scope_end(1)]);
 
-        // Late: ends_at_write at end of r0 flushes pending discard of A, so r2
-        // accessing A gets no second split at 2.
+        // Late: ends_at_write at end of r1 flushes pending discard of A and signals,
+        // so r2 accessing A gets no second split at 2 and lands in signal group 1.
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, SubSet::Whole));
         let mut r1 = scope(1, 2);
@@ -2653,8 +2770,52 @@ mod group_ends_tests {
         let mut r2 = scope(2, 3);
         r2.accesses.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1, r2], true, None, 3);
-        assert_eq!(ends, [2]);
+        assert_eq!(ends, [signal_end(2)]);
         assert_eq!(groups_of, [0, 0, 1]);
+    }
+
+    #[test]
+    fn mixed_discard_and_ends_at_write_align_signal_groups_with_marks() {
+        // Run 0 discards A -> Run 1 accesses A (scope-only split at 1) and ends_at_write
+        // (signalled split at 2) -> Run 2 discards B -> Run 3 accesses B (scope-only at 3).
+        let mut r0 = scope(0, 1);
+        r0.discards.push((0xA, SubSet::Whole));
+        let mut r1 = scope(1, 2);
+        r1.accesses.push((0xA, SubSet::Whole));
+        r1.ends_at_write = true;
+        let mut r2 = scope(2, 3);
+        r2.discards.push((0xB, SubSet::Whole));
+        let mut r3 = scope(3, 4);
+        r3.accesses.push((0xB, SubSet::Whole));
+        let (ends, groups_of) = group_ends(&[r0, r1, r2, r3], true, None, 4);
+        assert_eq!(ends, [scope_end(1), signal_end(2), scope_end(3)]);
+        assert_eq!(groups_of, [0, 0, 1, 1]);
+
+        let signalled = [AtomicU64::new(0), AtomicU64::new(0)];
+        let mut submitted = [10u64, 0];
+        let lists = [1u8, 2, 3, 4];
+        let mut ops: Vec<(bool, Vec<u8>, Option<u64>)> = Vec::new();
+        let (marks, trails, last) =
+            send_groups_in_hold(&mut submitted, 0, &signalled, &lists, &ends, |g, v| {
+                ops.push((v.is_some(), g.to_vec(), v));
+                Ok(())
+            })
+            .unwrap();
+        // Only ends_at_write (11) and tail (12) signalled; scope-only splits executed with no Signal.
+        assert_eq!(marks, [11]);
+        assert_eq!(trails, [(1, 2, 11)]);
+        assert_eq!(last, 12);
+        assert_eq!(submitted[0], 12);
+        assert_eq!(signalled[0].load(Ordering::Relaxed), 12);
+        assert_eq!(
+            ops,
+            vec![
+                (false, vec![1], None),
+                (true, vec![2], Some(11)),
+                (false, vec![3], None),
+                (true, vec![4], Some(12)),
+            ]
+        );
     }
 
     #[test]
@@ -2665,8 +2826,8 @@ mod group_ends_tests {
         let mut r2 = scope(2, 3);
         r2.accesses.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1, r2], false, None, 3);
-        assert_eq!(ends, [2]);
-        assert_eq!(groups_of, [0, 0, 1]);
+        assert_eq!(ends, [scope_end(2)]);
+        assert_eq!(groups_of, [0, 0, 0]);
     }
 
     #[test]
@@ -2676,8 +2837,8 @@ mod group_ends_tests {
         let mut r1 = scope(1, 3); // prelude at 1, list at 2
         r1.accesses.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 3);
-        assert_eq!(ends, [1]);
-        assert_eq!(groups_of, [0, 1]);
+        assert_eq!(ends, [scope_end(1)]);
+        assert_eq!(groups_of, [0, 0]);
     }
 
     #[test]
@@ -2686,16 +2847,17 @@ mod group_ends_tests {
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, SubSet::Whole));
         let r1 = scope(1, 2);
-        assert_eq!(
-            group_ends(&[r0, r1], false, Some((2, &[0xB])), 3).0,
-            [] as [usize; 0]
+        assert!(
+            group_ends(&[r0, r1], false, Some((2, &[0xB])), 3)
+                .0
+                .is_empty()
         );
-        // Conflicting texture A in behind -> split before behind_at.
+        // Conflicting texture A in behind -> scope-only split before behind_at.
         let mut r0 = scope(0, 1);
         r0.discards.push((0xA, SubSet::Whole));
         let r1 = scope(1, 2);
         let (ends, groups_of) = group_ends(&[r0, r1], false, Some((2, &[0xA])), 3);
-        assert_eq!(ends, [2]);
+        assert_eq!(ends, [scope_end(2)]);
         assert_eq!(groups_of, [0, 0]);
         // Already flushed by an earlier split -> behind does not split again.
         let mut r0 = scope(0, 1);
@@ -2703,8 +2865,8 @@ mod group_ends_tests {
         let mut r1 = scope(1, 2);
         r1.accesses.push((0xA, SubSet::Whole));
         let (ends, groups_of) = group_ends(&[r0, r1], false, Some((2, &[0xA])), 3);
-        assert_eq!(ends, [1]);
-        assert_eq!(groups_of, [0, 1]);
+        assert_eq!(ends, [scope_end(1)]);
+        assert_eq!(groups_of, [0, 0]);
     }
 
     #[test]
@@ -2716,8 +2878,8 @@ mod group_ends_tests {
         r1.accesses.push((0xB, SubSet::Whole));
         r1.entered_pooled_unsynced = true;
         let (ends, groups_of) = group_ends(&[r0, r1], false, None, 2);
-        assert_eq!(ends, [1]);
-        assert_eq!(groups_of, [0, 1]);
+        assert_eq!(ends, [scope_end(1)]);
+        assert_eq!(groups_of, [0, 0]);
     }
 
     #[test]

@@ -241,6 +241,26 @@ impl Host {
         }
     }
 
+    /// Advances `copy_waited[queue]` to the latest signalled copy fence and
+    /// returns `Some(value)` if `queue` still needs a `q.Wait(&self.copy_fence, value)`
+    /// (i.e. the copy queue has not yet completed `value`). Must be called
+    /// outside `graphics_queue_lock` so the leaf-lock ordering holds.
+    pub(super) fn take_copy_wait(&self, queue: usize) -> Option<u64> {
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let mut waited = self.copy_waited.lock_or_poison();
+        if value <= waited[queue] {
+            return None;
+        }
+        waited[queue] = value;
+        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a plain query.
+        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+            return None;
+        }
+        Some(value)
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -251,18 +271,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     pub(super) fn behind_copies(&self, queue: usize) {
-        self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
-        let mut waited = self.copy_waited.lock_or_poison();
-        if value <= waited[queue] {
+        let Some(value) = self.take_copy_wait(queue) else {
             return;
-        }
-        waited[queue] = value;
-        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
-            return;
-        }
+        };
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
