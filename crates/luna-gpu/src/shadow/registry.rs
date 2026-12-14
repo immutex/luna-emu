@@ -269,25 +269,22 @@ pub(super) fn window_snapshot<S>(
     end: u64,
     start: u64,
 ) -> (bool, Vec<((u64, usize), u64, bool, bool)>) {
-    let window: Vec<((u64, usize), u64, bool, bool)> = map
-        .range(..(end, 0))
-        .rev()
-        .take(257)
-        .map(|(k, e)| {
-            (
+    let mut past_cap = false;
+    let mut near = Vec::new();
+    for (seen, (k, e)) in map.range(..(end, 0)).rev().take(257).enumerate() {
+        if seen == 256 {
+            past_cap = true;
+            break;
+        }
+        if e.end > start {
+            near.push((
                 *k,
                 e.end,
                 e.taken,
                 e.object.as_ref().is_some_and(|o| o.in_class()),
-            )
-        })
-        .collect();
-    let past_cap = window.len() > 256;
-    let near = window
-        .into_iter()
-        .take(256)
-        .filter(|&(_, e, _, _)| e > start)
-        .collect();
+            ));
+        }
+    }
     (past_cap, near)
 }
 

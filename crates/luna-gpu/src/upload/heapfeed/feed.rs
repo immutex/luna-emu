@@ -622,24 +622,27 @@ impl Feed {
     }
 
     /// Parks spent slab/span storage as the spares the next send swaps
-    /// back in (the caller holds the feed lock): each is cleared (the slab
-    /// shrunk to [`SLAB_KEEP_CAP`]) and kept only where its capacity beats
-    /// the spare it would replace.
-    pub(super) fn park_spares(&mut self, pending: Option<Vec<Pending>>, slab: Vec<u8>) {
-        if let Some(mut pending) = pending {
-            pending.clear();
-            if pending.capacity() > self.spare_pending.capacity() {
-                self.spare_pending = pending;
+    /// back in (the caller holds the feed lock). Callers prepare (clear and
+    /// shrink) before locking and drop any returned buffers after releasing
+    /// the lock so realloc/free never runs under the feed mutex.
+    pub(super) fn park_spares(
+        &mut self,
+        pending: Option<Vec<Pending>>,
+        slab: Vec<u8>,
+    ) -> (Option<Vec<Pending>>, Option<Vec<u8>>) {
+        let old_pending = pending.map(|p| {
+            if p.capacity() > self.spare_pending.capacity() {
+                std::mem::replace(&mut self.spare_pending, p)
+            } else {
+                p
             }
-        }
-        let mut slab = slab;
-        slab.clear();
-        if slab.capacity() > SLAB_KEEP_CAP {
-            slab.shrink_to(SLAB_KEEP_CAP);
-        }
-        if slab.capacity() > self.spare_slab.capacity() {
-            self.spare_slab = slab;
-        }
+        });
+        let old_slab = if slab.capacity() > self.spare_slab.capacity() {
+            Some(std::mem::replace(&mut self.spare_slab, slab))
+        } else {
+            Some(slab)
+        };
+        (old_pending, old_slab)
     }
 
     /// The queued copies, cut to what the card does not write now

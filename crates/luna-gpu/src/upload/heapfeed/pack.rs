@@ -130,7 +130,7 @@ pub(super) fn group_sorted_spans(
 /// spans into contiguous staging blocks unlocked, allocates one contiguous
 /// staging cut per block, and packs all bytes sequentially into upload memory.
 pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (mut direct, pending, slab, buffer, heap_start, mut cards_own, mut own_gen) = {
+    let (mut direct, pending, mut slab, buffer, heap_start, mut cards_own, mut own_gen) = {
         let mut feed = feed();
         // Heapless with work queued would lose that work below (the queued
         // and pending spans are drained before the heap is asked for), so
@@ -306,11 +306,27 @@ pub(super) fn drain_and_pack(number: u64) -> Option<(Vec<Queued>, ID3D12Resource
         }
 
         // Recycle slab and span storage for zero steady-state allocations.
-        let mut feed = feed();
-        feed.park_spares(Some(spans), slab);
+        // Clear/shrink before locking and drop replaced buffers after unlock.
+        spans.clear();
+        slab.clear();
+        if slab.capacity() > SLAB_KEEP_CAP {
+            slab.shrink_to(SLAB_KEEP_CAP);
+        }
+        let discarded = {
+            let mut feed = feed();
+            feed.park_spares(Some(spans), slab)
+        };
+        drop(discarded);
     } else if slab.capacity() > 0 {
-        let mut feed = feed();
-        feed.park_spares(None, slab);
+        slab.clear();
+        if slab.capacity() > SLAB_KEEP_CAP {
+            slab.shrink_to(SLAB_KEEP_CAP);
+        }
+        let discarded = {
+            let mut feed = feed();
+            feed.park_spares(None, slab)
+        };
+        drop(discarded);
     }
 
     if direct.is_empty() {

@@ -93,12 +93,15 @@ fn texture_drain(
         // Only a texture a copy lands in is moved and marked sent here: one
         // whose uploads all brought no copy keeps its state and its `sent`
         // for the drain that does copy into it.
-        let copied: crate::host::FastSet<usize> = drained
-            .uploads
-            .iter()
-            .filter(|u| u.copies().is_some())
-            .map(|u| std::sync::Arc::as_ptr(&u.hosted) as usize)
-            .collect();
+        let mut copied = crate::host::FastSet::with_capacity_and_hasher(
+            drained.uploads.len(),
+            Default::default(),
+        );
+        for u in &drained.uploads {
+            if u.copies().is_some() {
+                copied.insert(std::sync::Arc::as_ptr(&u.hosted) as usize);
+            }
+        }
         let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
             .uploads
             .iter()
