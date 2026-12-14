@@ -44,7 +44,16 @@ python .github/tests/security_guard.py
 if ($LASTEXITCODE -ne 0) { Write-Host "SECURITY GUARD FAILED"; exit 1 }
 
 Write-Host "== locales parity (messages keys vs en.json) =="
-python -c 'import json,glob,sys; en=set(json.load(open("locales/en.json",encoding="utf-8"))["messages"]); bad=[p for p in sorted(glob.glob("locales/*.json")) if set(json.load(open(p,encoding="utf-8"))["messages"])!=en]; print(bad or "locales parity OK"); sys.exit(1 if bad else 0)'
+@'
+import glob, json, sys
+en = set(json.load(open("locales/en.json", encoding="utf-8"))["messages"])
+bad = [
+    p for p in sorted(glob.glob("locales/*.json"))
+    if set(json.load(open(p, encoding="utf-8"))["messages"]) != en
+]
+print(bad or "locales parity OK")
+sys.exit(1 if bad else 0)
+'@ | python -
 if ($LASTEXITCODE -ne 0) { Write-Host "LOCALES PARITY FAILED"; exit 1 }
 
 Write-Host "VERIFY OK"
