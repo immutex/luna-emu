@@ -531,6 +531,7 @@ static GOVERNOR: Mutex<DynamicGovernor> = Mutex::new(DynamicGovernor::new());
 struct AutoDrop {
     level: u32,
     over_streak: u32,
+    over_os_streak: u32,
     calm_streak: u32,
     last_check: Option<Instant>,
     last_change: Option<Instant>,
@@ -545,6 +546,12 @@ impl AutoDrop {
         } else {
             false
         }
+    }
+
+    fn reset_streaks(&mut self) {
+        self.over_streak = 0;
+        self.over_os_streak = 0;
+        self.calm_streak = 0;
     }
 
     /// Evaluates one check window. Returns `Some((new_level, reason))` if the
@@ -565,8 +572,7 @@ impl AutoDrop {
         self.last_check = Some(now);
 
         if !is_low_vram_for_auto_drop(physical, f.budget) {
-            self.over_streak = 0;
-            self.calm_streak = 0;
+            self.reset_streaks();
             if self.level != 0 {
                 self.level = 0;
                 self.last_change = Some(now);
@@ -578,21 +584,36 @@ impl AutoDrop {
         let floor = auto_drop_floor(physical);
         if self.level < floor {
             self.level = floor;
-            self.over_streak = 0;
-            self.calm_streak = 0;
+            self.reset_streaks();
             self.last_change = Some(now);
             return Some((self.level, "6 GB card baseline"));
         }
 
         let target = f.target();
         let over = f.used > target;
-        let calm_ceiling = target.saturating_sub(f.budget / 10);
-        let calm = refusals == 0 && f.used <= calm_ceiling;
+        let over_os = f.used > f.system;
+        // Level 2 is reserved strictly for OS WDDM budget overrun (`used > system`),
+        // so once VRAM returns at or under `target` it recovers back to Level 1
+        // without demanding an unreachable `-10%` margin or zero pager refusals.
+        // Level 1 -> 0 still requires zero refusals and a 1/16 headroom margin
+        // below target to avoid ping-ponging.
+        let calm = if self.level >= 2 {
+            f.used <= target
+        } else {
+            let calm_ceiling = target.saturating_sub(f.budget / 16);
+            refusals == 0 && f.used <= calm_ceiling
+        };
 
         if over {
             self.over_streak = self.over_streak.saturating_add(1);
         } else {
             self.over_streak = 0;
+        }
+
+        if over_os {
+            self.over_os_streak = self.over_os_streak.saturating_add(1);
+        } else {
+            self.over_os_streak = 0;
         }
 
         if calm {
@@ -605,23 +626,35 @@ impl AutoDrop {
             .last_change
             .is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
         if self.level < MOST_TEXTURE_DROP && cooldown_ok {
-            // Level 1 (1 level down) reacts to stream refusals or sustained over-target use,
-            // while Level 2 (visibly coarser textures) is reserved for actual WDDM budget
-            // overrun (`f.used > f.system`) so loading bursts do not pin textures blurry.
-            let allow_level_2 = self.level == 0 || f.used > f.system;
-            if allow_level_2 && refusals >= AUTO_REFUSAL_THRESHOLD {
-                self.level += 1;
-                self.over_streak = 0;
-                self.calm_streak = 0;
-                self.last_change = Some(now);
-                return Some((self.level, "stream pool budget refusals"));
-            }
-            if allow_level_2 && self.over_streak >= AUTO_OVER_WINDOWS {
-                self.level += 1;
-                self.over_streak = 0;
-                self.calm_streak = 0;
-                self.last_change = Some(now);
-                return Some((self.level, "sustained VRAM usage above target"));
+            if self.level == 0 {
+                if refusals >= AUTO_REFUSAL_THRESHOLD {
+                    self.level = 1;
+                    self.reset_streaks();
+                    self.last_change = Some(now);
+                    return Some((self.level, "stream pool budget refusals"));
+                }
+                if self.over_streak >= AUTO_OVER_WINDOWS {
+                    self.level = 1;
+                    self.reset_streaks();
+                    self.last_change = Some(now);
+                    return Some((self.level, "sustained VRAM usage above target"));
+                }
+            } else {
+                // Level 2 (quarter-resolution textures) requires sustained OS
+                // WDDM budget overrun (`used > system`) — never a single-tick
+                // WDDM budget dip piggybacking on soft over-target `over_streak`.
+                if self.over_os_streak >= 2 && refusals >= AUTO_REFUSAL_THRESHOLD {
+                    self.level += 1;
+                    self.reset_streaks();
+                    self.last_change = Some(now);
+                    return Some((self.level, "stream pool budget refusals"));
+                }
+                if self.over_os_streak >= AUTO_OVER_WINDOWS {
+                    self.level += 1;
+                    self.reset_streaks();
+                    self.last_change = Some(now);
+                    return Some((self.level, "sustained VRAM usage above OS budget"));
+                }
             }
         }
 
@@ -639,6 +672,7 @@ impl AutoDrop {
 static AUTO_DROP: Mutex<AutoDrop> = Mutex::new(AutoDrop {
     level: 0,
     over_streak: 0,
+    over_os_streak: 0,
     calm_streak: 0,
     last_check: None,
     last_change: None,
@@ -1224,6 +1258,87 @@ mod tests {
             s.step(t, low_card_budget, 16 << 30, 0),
             Some((1, "sustained VRAM usage above target"))
         );
+        assert_eq!(s.level, 1);
+    }
+
+    #[test]
+    fn auto_drop_ignores_single_wddm_dip_for_level_2_and_recovers_below_target() {
+        let mut s = AutoDrop::default();
+        let mut t = Instant::now();
+        let mb = 1u64 << 20;
+        // 8 GB card with --card-budget 6400 MiB (target = 6200 MiB), healthy OS
+        // budget 6896 MiB, soft over-target usage 6334 MiB.
+        let soft_over = Figures {
+            budget: 6400 * mb,
+            system: 6896 * mb,
+            used: 6334 * mb,
+        };
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            assert_eq!(s.step(t, soft_over, 8 << 30, 0), None);
+            t += AUTO_CHECK_EVERY;
+        }
+        assert_eq!(
+            s.step(t, soft_over, 8 << 30, 0),
+            Some((1, "sustained VRAM usage above target"))
+        );
+
+        // Sit past cooldown accumulating soft over_streak while still well under
+        // OS budget (`system = 6896 MiB`).
+        for _ in 0..5 {
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, soft_over, 8 << 30, 0), None);
+        }
+        assert_eq!(s.level, 1);
+
+        // A transient 1-window WDDM budget dip (`system = 6300 < used = 6334`)
+        // must NOT piggyback on soft `over_streak` to jump 1 -> 2.
+        let wddm_dip = Figures {
+            budget: 6300 * mb,
+            system: 6300 * mb,
+            used: 6334 * mb,
+        };
+        t += AUTO_CHECK_EVERY;
+        assert_eq!(s.step(t, wddm_dip, 8 << 30, 0), None);
+        assert_eq!(s.level, 1);
+
+        // Recovering back below `system` resets `over_os_streak`.
+        t += AUTO_CHECK_EVERY;
+        assert_eq!(s.step(t, soft_over, 8 << 30, 0), None);
+        assert_eq!(s.level, 1);
+
+        // Sustained OS budget overrun (AUTO_OVER_WINDOWS consecutive windows)
+        // DOES escalate 1 -> 2.
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, wddm_dip, 8 << 30, 0), None);
+        }
+        t += AUTO_CHECK_EVERY;
+        assert_eq!(
+            s.step(t, wddm_dip, 8 << 30, 0),
+            Some((2, "sustained VRAM usage above OS budget"))
+        );
+
+        // Once VRAM returns under target (`6050 <= 6200`), Level 2 recovers back
+        // to Level 1 even when above `target - budget/16` (5800) and with pager
+        // refusals present; then stays at Level 1 instead of ping-ponging to 0.
+        let normal = Figures {
+            budget: 6400 * mb,
+            system: 6896 * mb,
+            used: 6050 * mb,
+        };
+        for _ in 0..(AUTO_CALM_WINDOWS - 1) {
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, normal, 8 << 30, 5), None);
+        }
+        t += AUTO_CHECK_EVERY;
+        assert_eq!(
+            s.step(t, normal, 8 << 30, 5),
+            Some((1, "sustained VRAM headroom"))
+        );
+        for _ in 0..(AUTO_CALM_WINDOWS + 2) {
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, normal, 8 << 30, 5), None);
+        }
         assert_eq!(s.level, 1);
     }
 }
