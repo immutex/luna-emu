@@ -41,6 +41,20 @@ pub(crate) fn ended_count() -> u64 {
 /// pre-forget command list can observe a null descriptor where it expected the
 /// forgotten resource.
 pub(crate) fn sweep_stale_kept() -> usize {
+    sweep_stale_kept_with(false)
+}
+
+/// Synchronous [`sweep_stale_kept`] for frame-reset reclamation
+/// (`host::flights::settling::reclaim_for_frame_reset`): called only after
+/// `settle_for_suspend` has drained all in-flight GPU work, so it bypasses the
+/// `stage::order_passed` deferral and immediately clears every forgotten view's
+/// pinned `ID3D12Resource` reference (releasing old alias-pool heaps before the
+/// title allocates the new resolution's render targets).
+pub(crate) fn sweep_stale_kept_for_reset() -> usize {
+    sweep_stale_kept_with(true)
+}
+
+fn sweep_stale_kept_with(force: bool) -> usize {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
@@ -48,7 +62,12 @@ pub(crate) fn sweep_stale_kept() -> usize {
 
     let ready_generations = {
         let mut pending = PENDING.lock_or_poison();
-        if let Some((stamp, _)) = pending.as_ref() {
+        if force {
+            // Discard any stale pre-reset snapshot so we sweep against the
+            // current `VIEWS` generations after the title's reset releases.
+            pending.take();
+            None
+        } else if let Some((stamp, _)) = pending.as_ref() {
             if stage::order_passed(*stamp) {
                 pending.take().map(|(_, gens)| gens)
             } else {
@@ -63,7 +82,7 @@ pub(crate) fn sweep_stale_kept() -> usize {
         Some(gens) => gens,
         None => {
             let ended = ENDED_COUNT.load(Ordering::Acquire);
-            if ended == LAST_ENDED.load(Ordering::Relaxed) {
+            if !force && ended == LAST_ENDED.load(Ordering::Relaxed) {
                 return 0;
             }
             LAST_ENDED.store(ended, Ordering::Relaxed);
@@ -72,13 +91,15 @@ pub(crate) fn sweep_stale_kept() -> usize {
                 let views = VIEWS.lock_or_poison();
                 views.list.iter().map(|(_, g)| *g).collect()
             };
-            // Take the list-order stamp *after* snapshotting generations so any
-            // entry already forgotten in `generations` was forgotten strictly
-            // before `stamp`.
-            let stamp = stage::order_serial();
-            if !stage::order_passed(stamp) {
-                *PENDING.lock_or_poison() = Some((stamp, generations));
-                return 0;
+            if !force {
+                // Take the list-order stamp *after* snapshotting generations so any
+                // entry already forgotten in `generations` was forgotten strictly
+                // before `stamp`.
+                let stamp = stage::order_serial();
+                if !stage::order_passed(stamp) {
+                    *PENDING.lock_or_poison() = Some((stamp, generations));
+                    return 0;
+                }
             }
             generations
         }

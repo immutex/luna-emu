@@ -241,6 +241,36 @@ pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
     found
 }
 
+/// Drops any alias-pool layout whose reservation was freed or superseded by a
+/// newer placement, releasing `poolheap`'s own `ID3D12Heap` references at
+/// frame reset before the title allocates its new render targets.
+pub(crate) fn trim_freed_layouts() -> usize {
+    let placement = crate::regions::pool_placements();
+    let live = crate::regions::pool_ranges();
+    let dropped: Vec<Layout> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else {
+            return 0;
+        };
+        s.refused
+            .retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        let mut keep = Vec::with_capacity(s.layouts.len());
+        let mut drop_out = Vec::new();
+        for layout in s.layouts.drain(..) {
+            if layout.placement == placement && live.contains(&layout.range) {
+                keep.push(layout);
+            } else {
+                drop_out.push(layout);
+            }
+        }
+        s.layouts = keep;
+        drop_out
+    };
+    let n = dropped.len();
+    drop(dropped);
+    n
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);

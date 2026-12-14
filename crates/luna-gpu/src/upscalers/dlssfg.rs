@@ -122,7 +122,7 @@ pub(crate) use inputs::Dispatched;
 pub(crate) use midframe::graphics_submitted;
 #[cfg(feature = "diagnostics")]
 pub(crate) use pacing::report;
-pub(crate) use pacing::{asked_count, before_resize};
+pub(crate) use pacing::{asked_count, before_resize, release_for_frame_reset};
 pub(crate) use present::present;
 pub use running::{generated_each, running};
 pub(crate) use streamline::for_streamline;

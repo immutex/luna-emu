@@ -22,6 +22,31 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// Drains in-flight FG lists and releases old render-size NGX/FSR features,
+/// staging pictures, retired COM objects, and cached upscaler input copies
+/// during a title frame reset (`reclaim_for_frame_reset`), so switching
+/// `upscaler_mode` does not stack multiple render-size allocations in VRAM.
+pub(crate) fn release_for_frame_reset() {
+    MIDFRAME_TARGET.store(0, Release);
+    {
+        let mut presenting = held(&PRESENTING);
+        if let Some(p) = presenting.as_mut() {
+            p.mid.clear_observe();
+            DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+            p.waiting.clear();
+            p.anchor = None;
+            p.anew = true;
+            p.earlier = None;
+            p.wait();
+            p.land();
+            p.retiring.clear();
+            p.feature = None;
+            p.pictures = None;
+        }
+    }
+    super::present::forget_inputs();
+}
+
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.

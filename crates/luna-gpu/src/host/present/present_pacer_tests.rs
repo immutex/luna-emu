@@ -128,6 +128,8 @@ fn frame_reset_reclaim_synchronously_drops_retired_release_entries() {
         "unsettled entry must stay queued"
     );
     assert_eq!(crate::mips::drop_kept_for_reset(), 0);
+    assert_eq!(crate::poolheap::trim_freed_layouts(), 0);
+    assert_eq!(crate::descriptor::sweep_stale_kept_for_reset(), 0);
 
     // Clean up the future sentinel entry so no other test sees it.
     super::bury(u64::MAX, true);

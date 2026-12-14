@@ -368,6 +368,15 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+/// Drops all pending, submitted, and pooled hudless target copies during a
+/// frame reset (after GPU work has drained) so old render-size textures are
+/// reclaimed before the title allocates the new resolution's targets.
+pub(crate) fn clear_for_reset() {
+    lock(&HUD_PENDING).clear();
+    lock(&HUD_SUBMITTED).clear();
+    *lock(&HUD_TEXTURES) = None;
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every

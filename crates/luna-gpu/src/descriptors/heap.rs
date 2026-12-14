@@ -47,7 +47,9 @@ mod wordsfor;
 pub(crate) use dropheap::increment_size;
 #[cfg(test)]
 use ended::{ENDED_LOG, ended_from, log_ended};
-pub(crate) use ended::{ended_count, ended_in, entry_at, forget, sweep_stale_kept};
+pub(crate) use ended::{
+    ended_count, ended_in, entry_at, forget, sweep_stale_kept, sweep_stale_kept_for_reset,
+};
 pub(crate) use heapimpl::{Heap, heap, live_host_heap, live_kind};
 #[cfg(test)]
 use hostcell::{HostCell, make_or_retry};

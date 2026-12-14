@@ -54,9 +54,12 @@ pub(crate) fn reclaim_for_frame_reset() {
     }
     let fin = finished();
     bury(fin, true);
+    crate::dlssfg::release_for_frame_reset();
+    crate::hudless::clear_for_reset();
     let dropped_mips = crate::mips::drop_kept_for_reset();
     crate::descriptor::stage::sweep();
-    crate::descriptor::sweep_stale_kept();
+    let swept_kept = crate::descriptor::sweep_stale_kept_for_reset();
+    let trimmed_pools = crate::poolheap::trim_freed_layouts();
     crate::shadow::let_go_idle();
     let now = now_ms();
     // Mark newly-reusable upload arenas with the real timestamp first, then
@@ -76,6 +79,8 @@ pub(crate) fn reclaim_for_frame_reset() {
     let mem = crate::cardmem::figures();
     tracing::info!(
         dropped_mips_mb = dropped_mips >> 20,
+        swept_kept,
+        trimmed_pools,
         used_mb = mem.map_or(0, |f| f.used >> 20),
         budget_mb = mem.map_or(0, |f| f.budget >> 20),
         "frame reset: drained GPU and reclaimed transient VRAM"
