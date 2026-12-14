@@ -64,17 +64,8 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
         info.import_count(),
         info.imports.len()
     );
-    for m in &info.imports {
-        println!("  {:<48} {:>5}", m.dll, m.entries.len());
-        if list_imports {
-            for e in &m.entries {
-                println!("      {}", e.symbol);
-            }
-        }
-    }
-    if !info.delay_imports.is_empty() {
-        println!("\ndelay-load imports");
-        for m in &info.delay_imports {
+    let print_imports = |modules: &[luna_pe::ImportModule]| {
+        for m in modules {
             println!("  {:<48} {:>5}", m.dll, m.entries.len());
             if list_imports {
                 for e in &m.entries {
@@ -82,6 +73,11 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
                 }
             }
         }
+    };
+    print_imports(&info.imports);
+    if !info.delay_imports.is_empty() {
+        println!("\ndelay-load imports");
+        print_imports(&info.delay_imports);
     }
 
     println!("\nexports        {}", info.exports.len());

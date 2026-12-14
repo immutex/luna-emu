@@ -287,10 +287,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         ),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let differs = replacements
-        .iter()
-        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
-    if let Some((name, f, _)) = differs {
+    if let Some((name, f)) = unsafe { crate::first_different(base, &replacements) } {
         return Err(format!(
             "{name} at title+{:#x} is not the code the table names (stream pager): the layer serves streamed memory \
              only through its allocator in the pager's place",

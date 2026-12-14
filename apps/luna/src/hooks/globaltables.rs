@@ -42,9 +42,11 @@ pub(super) extern "system" fn global_table_bound<const N: usize>(context: u64, b
     if index >= GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed) {
         return original(context, block);
     }
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    // SAFETY: `index` was bounds-checked above against the title's byte array.
+    let written = unsafe {
+        ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile()
+    } & 1
+        != 0;
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
@@ -70,8 +72,6 @@ pub(super) extern "system" fn global_table_bound<const N: usize>(context: u64, b
     drop(held);
     result
 }
-
-
 
 /// Detours the two functions that bind a global block's shared table in
 /// the image at `base`, if it is a build we have them for, so that one
@@ -103,9 +103,16 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        place_one(super::PlaceSev::Warn, name, f.rva, "global tables", Some(WITHOUT), || unsafe {
-            luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
-        });
+        place_one(
+            super::PlaceSev::Warn,
+            name,
+            f.rva,
+            "global tables",
+            Some(WITHOUT),
+            || unsafe {
+                luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            },
+        );
     }
 }
 
@@ -116,7 +123,11 @@ pub(super) static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread
 /// (`luna_gpu::tablefill`).
-pub(super) extern "system" fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+pub(super) extern "system" fn table_filled<const N: usize>(
+    block: u64,
+    layout: u64,
+    table: u64,
+) -> u64 {
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -165,7 +176,9 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
             f.rva,
             "descriptor tables",
             Some(WITHOUT),
-            || unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) },
+            || unsafe {
+                luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            },
         );
     }
 }

@@ -4,8 +4,8 @@
 use luna_core::LockOrPoison as _;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use luna_shader::emit::host::{self, Host};
@@ -16,7 +16,7 @@ use luna_shader::{
 };
 use luna_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{Source, sources};
 use luna_hle::modules::d3d12x::shader_replace;
 
 #[derive(Default)]
@@ -219,9 +219,9 @@ pub fn run(
     // serializes on its mutex. One host device likewise.
     let validator: OnceLock<Result<Arc<Mutex<Validator>>, String>> = OnceLock::new();
     if validate {
-        match validator.get_or_init(|| {
-            Validator::load(dll.as_deref()).map(|v| Arc::new(Mutex::new(v)))
-        }) {
+        match validator
+            .get_or_init(|| Validator::load(dll.as_deref()).map(|v| Arc::new(Mutex::new(v))))
+        {
             Ok(_) => println!(
                 "validator    {}",
                 dll.as_ref()
@@ -242,58 +242,33 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
-    let unreadable = AtomicUsize::new(0);
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    unreadable.fetch_add(1, Ordering::Relaxed);
-                    eprintln!(
-                        "skipping unreadable {}: {e}",
-                        e.path().map(|p| p.display().to_string()).unwrap_or_else(|| root.display().to_string())
-                    );
-                    continue;
-                }
-            };
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+    let unreadable = super::shader::scan_files(&paths, false, |path, data| {
+        let jobs = sources(&data);
+        let next = AtomicUsize::new(0);
+        let named = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    if luna_tracy::ON {
+                        let n = named.fetch_add(1, Ordering::Relaxed);
+                        luna_tracy::thread_name(&format!("larp-translate-{n}"));
+                    }
+                    let mut t = Tally {
+                        list,
+                        ..Tally::default()
+                    };
+                    let mut checks = Checks {
+                        validator: shared_validator.clone(),
+                        host: shared_host.clone().map(|h| (h, host::stub_ps())),
+                    };
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, path, &seen, &mut t, &mut checks);
+                    }
+                    lock(&total).merge(t);
+                });
             }
-            let data = match std::fs::read(entry.path()) {
-                Ok(data) => data,
-                Err(e) => {
-                    unreadable.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("skipping unreadable {}: {e}", entry.path().display());
-                    continue;
-                }
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if luna_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            luna_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: shared_validator.clone(),
-                            host: shared_host.clone().map(|h| (h, host::stub_ps())),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
-        }
-    }
+        });
+    });
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "containers   {} ({} duplicates skipped)",
@@ -369,7 +344,6 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
-    let unreadable = unreadable.load(Ordering::Relaxed);
     if unreadable > 0 {
         println!("unreadable     {unreadable} files skipped (walk and read errors above)");
     }
@@ -998,7 +972,10 @@ mod tally_merge_tests {
         assert_eq!(merged.dynamic, 16);
         assert_eq!(merged.scalar, 17);
         assert_eq!(merged.used, 18);
-        assert_eq!(merged.untraced_used, BTreeMap::from([("a".to_string(), 19)]));
+        assert_eq!(
+            merged.untraced_used,
+            BTreeMap::from([("a".to_string(), 19)])
+        );
         assert_eq!(merged.unlisted, 20);
         assert_eq!(merged.io_programs, 21);
         assert_eq!(merged.io_raised, 22);

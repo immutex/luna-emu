@@ -290,6 +290,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
 /// size learned. `page_at` is the graphics context's transient page
 /// field, whose reference is let go first (`None` for compute, which
 /// has none); `compute` is told to `rootsize::learned` as it was.
+#[allow(clippy::too_many_arguments)]
 fn root_view_body(
     context: usize,
     address: u64,
@@ -650,17 +651,15 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let bytes =
-        |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
-    if let Some((name, f, _)) = replacements
-        .iter()
-        .find(|(_, f, _)| bytes(f.rva, f.entry.len()) != f.entry)
-    {
+    if let Some((name, f)) = unsafe { crate::first_different(base, &replacements) } {
         return Err(format!(
             "{name} at title+{:#x} is not the code the table names (pieces)",
             f.rva
         ));
     }
+    // SAFETY: the image is mapped at `base`; each load's bytes are read.
+    let bytes =
+        |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
     if let Some(l) = p
         .loads
         .iter()

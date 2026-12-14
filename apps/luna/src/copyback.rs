@@ -583,10 +583,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let differs = replacements
-        .iter()
-        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
-    if let Some((name, f, _)) = differs {
+    if let Some((name, f)) = unsafe { crate::first_different(base, &replacements) } {
         return Err(format!(
             "{name} at title+{:#x} is not the code the table names (copies back): the textures the card writes and \
              the CPU reads by address are served only through their readback buffers",

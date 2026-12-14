@@ -24,34 +24,33 @@ thread_local! {
     static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
 }
 
-/// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
-const WRITEBACK: usize = 0;
-const FLIP: usize = 1;
-const ENQUEUE_LISTS: usize = 2;
-const ENQUEUE_BATCH: usize = 3;
-const KICK: usize = 4;
-const KICK_ASYNC: usize = 5;
-const END_PHASE_SUBMIT: usize = 6;
-const MATERIAL_CREATE: usize = 7;
-const MATERIAL_SET_PARAM: usize = 8;
-const MATERIAL_SET_TEXTURE: usize = 9;
-const MATERIAL_REBUILD_TEXTURES: usize = 10;
-const MATERIAL_BIND: usize = 11;
-const RECORD_REBUILD: usize = 12;
-const DRAWPACKET_BUILD: usize = 13;
-const DISCARD_BATCH: usize = 14;
-const VIEW_FINISH: usize = 15;
-const MATERIAL_COPY_PARAM: usize = 16;
+/// The functions as they were, one per hook.
+static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
+static FLIP: AtomicUsize = AtomicUsize::new(0);
+static ENQUEUE_LISTS: AtomicUsize = AtomicUsize::new(0);
+static ENQUEUE_BATCH: AtomicUsize = AtomicUsize::new(0);
+static KICK: AtomicUsize = AtomicUsize::new(0);
+static KICK_ASYNC: AtomicUsize = AtomicUsize::new(0);
+static END_PHASE_SUBMIT: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_CREATE: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_SET_PARAM: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_SET_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_REBUILD_TEXTURES: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_BIND: AtomicUsize = AtomicUsize::new(0);
+static RECORD_REBUILD: AtomicUsize = AtomicUsize::new(0);
+static DRAWPACKET_BUILD: AtomicUsize = AtomicUsize::new(0);
+static DISCARD_BATCH: AtomicUsize = AtomicUsize::new(0);
+static VIEW_FINISH: AtomicUsize = AtomicUsize::new(0);
+static MATERIAL_COPY_PARAM: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
-const HIT_RECORD: usize = 17;
+static HIT_RECORD: AtomicUsize = AtomicUsize::new(0);
 
 /// # Safety
-/// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
+/// `slot` holds the function as it was, of type `F`
 /// (stored by the detour before the hook could be reached).
-unsafe fn original<F: Copy>(row: usize) -> F {
+unsafe fn original<F: Copy>(slot: &AtomicUsize) -> F {
     // SAFETY: by the contract, a function pointer of type `F`.
-    unsafe { luna_loader::original(&ORIGINALS[row]) }
+    unsafe { luna_loader::original(slot) }
 }
 
 /// A field of a title structure.
@@ -187,7 +186,7 @@ impl Marks {
 /// mark. Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(&WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
@@ -213,7 +212,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 /// heaps 4 and 5 as the card's own, the transient pool, and the flip.
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    let original: extern "system" fn() -> u64 = unsafe { original(&FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     luna_hle::reflex::frame_built();
     if !heapfeed::on() {
@@ -735,7 +734,7 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
 extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { original(ENQUEUE_LISTS) };
+        unsafe { original(&ENQUEUE_LISTS) };
     if !heapfeed::on() {
         return original(batch, b, c);
     }
@@ -756,7 +755,7 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { original(ENQUEUE_BATCH) };
+        unsafe { original(&ENQUEUE_BATCH) };
     if !heapfeed::on() {
         return original(queue, batch, c);
     }
@@ -773,7 +772,7 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
 /// that none outlives the release. Then the function.
 extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(DISCARD_BATCH) };
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(&DISCARD_BATCH) };
     if !heapfeed::on() {
         return original(queue, batch);
     }
@@ -795,7 +794,7 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
 /// reports the kept page after the close and the trim; then the function.
 extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK) };
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(&KICK) };
     if !heapfeed::on() {
         return original(cmdbuf, token, ctx);
     }
@@ -811,7 +810,7 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
 /// it enqueues, as [`kicking`] for its page state; then the function.
 extern "system" fn phase_submitting(ctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(END_PHASE_SUBMIT) };
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(&END_PHASE_SUBMIT) };
     if !heapfeed::on() {
         return original(ctx);
     }
@@ -834,7 +833,7 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
 /// counted, with the mark lowered to the cursor.
 extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK_ASYNC) };
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(&KICK_ASYNC) };
     if !heapfeed::on() {
         return original(cmdbuf, token, cctx);
     }
@@ -1073,7 +1072,7 @@ fn material_written(material: usize, blocks: bool, table: bool) {
 /// function, then every block and the table.
 extern "system" fn material_created(material: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(MATERIAL_CREATE) };
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(&MATERIAL_CREATE) };
     if !heapfeed::on() {
         return original(material);
     }
@@ -1095,7 +1094,7 @@ extern "system" fn material_param_set(
 ) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { original(MATERIAL_SET_PARAM) };
+        unsafe { original(&MATERIAL_SET_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, size);
     }
@@ -1114,7 +1113,8 @@ extern "system" fn material_param_set(
                 if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
                     let params: usize = load(of.shader + m.params_at);
                     if params != 0 {
-                        let k = load::<u16>(params + m.param_stride * (param - 1) + m.param_block_at);
+                        let k =
+                            load::<u16>(params + m.param_stride * (param - 1) + m.param_block_at);
                         block_written(t, &of, usize::from(k));
                     }
                 }
@@ -1135,7 +1135,7 @@ extern "system" fn material_param_copied(
 ) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { original(MATERIAL_COPY_PARAM) };
+        unsafe { original(&MATERIAL_COPY_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, source_param);
     }
@@ -1170,7 +1170,7 @@ extern "system" fn material_param_copied(
 extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 =
-        unsafe { original(MATERIAL_SET_TEXTURE) };
+        unsafe { original(&MATERIAL_SET_TEXTURE) };
     if !heapfeed::on() {
         return original(material, slot);
     }
@@ -1186,7 +1186,8 @@ extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
 /// the function to after the table.
 extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(MATERIAL_REBUILD_TEXTURES) };
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { original(&MATERIAL_REBUILD_TEXTURES) };
     if !heapfeed::on() {
         return original(material);
     }
@@ -1213,7 +1214,7 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { original(MATERIAL_BIND) };
+        unsafe { original(&MATERIAL_BIND) };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
@@ -1296,7 +1297,7 @@ extern "system" fn hit_record_built(
 ) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 =
-        unsafe { original(HIT_RECORD) };
+        unsafe { original(&HIT_RECORD) };
     let result = original(geometry, record, a3, a4, a5, a6);
     if let Some((t, _)) = TABLE.get()
         && geometry != 0
@@ -1322,7 +1323,7 @@ extern "system" fn hit_record_built(
 /// the index it returns (passed back).
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(&RECORD_REBUILD) };
     if !heapfeed::on() {
         return original(set);
     }
@@ -1357,7 +1358,7 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 =
-        unsafe { original(DRAWPACKET_BUILD) };
+        unsafe { original(&DRAWPACKET_BUILD) };
     if !heapfeed::on() {
         return original(item, model, a, b, e);
     }
@@ -1579,7 +1580,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
 /// item's draw record says; the function fills a part).
 extern "system" fn view_finished(vis: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(VIEW_FINISH) };
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(&VIEW_FINISH) };
     // SAFETY: the view the title passed, at the entry of its finish job.
     let result = unsafe { without_unheld(vis, original) };
     if !heapfeed::on() {
@@ -1656,111 +1657,109 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the
     // function.
-    let detours: [(&str, &Function, usize, usize); 17] = [
+    let detours: [(&str, &Function, usize, &AtomicUsize); 17] = [
         (
             "frame_gpuqueue_enqueue_lists",
             &e.enqueue_lists,
             enqueueing_lists as *const () as usize,
-            ENQUEUE_LISTS,
+            &ENQUEUE_LISTS,
         ),
         (
             "frame_gpuqueue_enqueue_batch",
             &e.enqueue_batch,
             enqueueing_batch as *const () as usize,
-            ENQUEUE_BATCH,
+            &ENQUEUE_BATCH,
         ),
         (
             "frame_gpuqueue_discard_batch_items_q",
             &e.discard_batch,
             discarding as *const () as usize,
-            DISCARD_BATCH,
+            &DISCARD_BATCH,
         ),
-        ("gctx_kick_q", &e.kick, kicking as *const () as usize, KICK),
+        ("gctx_kick_q", &e.kick, kicking as *const () as usize, &KICK),
         (
             "gctx_end_phase_submit",
             &e.end_phase_submit,
             phase_submitting as *const () as usize,
-            END_PHASE_SUBMIT,
+            &END_PHASE_SUBMIT,
         ),
         (
             "cctx_kick_async_q",
             &e.kick_async,
             kicking_async as *const () as usize,
-            KICK_ASYNC,
+            &KICK_ASYNC,
         ),
         (
             "frameheap_flip",
             &e.flip,
             flipping as *const () as usize,
-            FLIP,
+            &FLIP,
         ),
         (
             "xmem_cache_writeback_range",
             &e.writeback,
             written_back as *const () as usize,
-            WRITEBACK,
+            &WRITEBACK,
         ),
         (
             "gbuf_material_cb_instances_create_q",
             &e.material_create,
             material_created as *const () as usize,
-            MATERIAL_CREATE,
+            &MATERIAL_CREATE,
         ),
         (
             "gbuf_material_set_cb_param_q",
             &e.material_set_param,
             material_param_set as *const () as usize,
-            MATERIAL_SET_PARAM,
+            &MATERIAL_SET_PARAM,
         ),
         (
             "gbuf_material_copy_param_q",
             &e.material_copy_param,
             material_param_copied as *const () as usize,
-            MATERIAL_COPY_PARAM,
+            &MATERIAL_COPY_PARAM,
         ),
         (
             "gbuf_material_set_texture_index_q",
             &e.material_set_texture,
             material_texture_set as *const () as usize,
-            MATERIAL_SET_TEXTURE,
+            &MATERIAL_SET_TEXTURE,
         ),
         (
             "gbuf_material_rebuild_texture_indices_q",
             &e.material_rebuild_textures,
             material_textures_rebuilt as *const () as usize,
-            MATERIAL_REBUILD_TEXTURES,
+            &MATERIAL_REBUILD_TEXTURES,
         ),
         (
             "gbuf_material_bind_instances_q",
             &e.material_bind,
             material_binding as *const () as usize,
-            MATERIAL_BIND,
+            &MATERIAL_BIND,
         ),
         (
             "gpupool_record48_rebuild_q",
             &e.record_rebuild,
             record_rebuilt as *const () as usize,
-            RECORD_REBUILD,
+            &RECORD_REBUILD,
         ),
         (
             "drawpacket_build",
             &e.drawpacket_build,
             drawpacket_built as *const () as usize,
-            DRAWPACKET_BUILD,
+            &DRAWPACKET_BUILD,
         ),
         (
             "frameheap_view_finish_fill_items",
             &e.view_finish,
             view_finished as *const () as usize,
-            VIEW_FINISH,
+            &VIEW_FINISH,
         ),
     ];
-    for (name, f, hook, row) in detours {
+    for (name, f, hook, slot) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe {
-            luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row])
-        } {
+        match unsafe { luna_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
             Err(e) => {
                 tracing::warn!(
@@ -1784,7 +1783,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
                 f.entry,
                 f.rip_relative,
                 hit_record_built as *const () as usize,
-                &ORIGINALS[HIT_RECORD],
+                &HIT_RECORD,
             )
         } {
             Ok(()) => tracing::debug!(

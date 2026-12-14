@@ -250,6 +250,23 @@ impl TitleBase {
     }
 }
 
+/// Returns the first entry in `replacements` whose mapped image bytes at
+/// `base + f.rva` differ from `f.entry`.
+///
+/// # Safety
+/// The title image is mapped at `base` and covers every `f.rva..f.rva + f.entry.len()`.
+pub(crate) unsafe fn first_different<'a, F: std::borrow::Borrow<luna_game::hooks::Function>>(
+    base: usize,
+    replacements: &'a [(&'a str, F, usize)],
+) -> Option<(&'a str, &'a luna_game::hooks::Function)> {
+    replacements.iter().find_map(|(name, f, _)| {
+        let f = f.borrow();
+        // SAFETY: by the caller's contract.
+        let got = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+        (got != f.entry).then_some((*name, f))
+    })
+}
+
 /// Replaces every entry in `replacements` whole in the image at `base`:
 /// the entries are compared by the caller first, and the first failure
 /// panics, naming it and what half-way would leave (`half`) — the

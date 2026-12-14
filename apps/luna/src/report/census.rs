@@ -37,7 +37,9 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
                 Ok(entry) => entry,
                 Err(e) => {
                     failed.push((
-                        e.path().map(Path::to_path_buf).unwrap_or_else(|| root.clone()),
+                        e.path()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| root.clone()),
                         e.to_string(),
                     ));
                     continue;
@@ -156,8 +158,8 @@ mod tests {
     fn a_one_byte_file_is_not_a_pe_and_not_an_error() {
         let dir = scratch("one-byte");
         let path = dir.join("tiny.bin");
-        std::fs::write(&path, [b'M']).expect("written");
-        assert_eq!(looks_like_pe(&path).expect("read"), false);
+        std::fs::write(&path, *b"M").expect("written");
+        assert!(!looks_like_pe(&path).expect("read"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -190,11 +192,13 @@ mod tests {
         let dir = scratch("unreadable");
         let path = dir.join("locked.bin");
         std::fs::write(&path, b"MZ").expect("written");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
         let result = looks_like_pe(&path);
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(result.is_err(), "an unreadable file must error, got {result:?}");
+        assert!(
+            result.is_err(),
+            "an unreadable file must error, got {result:?}"
+        );
     }
 }

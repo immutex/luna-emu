@@ -1,5 +1,5 @@
 use luna_core::LockOrPoison as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -1050,30 +1050,10 @@ mod prompt_style_tests {
     }
 }
 
-/// The paths `menu_choices` reads and writes, derived purely from the
-/// executable's folder, the manifest text beside it and the data folder:
-/// the manifest itself, and the settings file in the title's storage
-/// folder under its id (`<data>/<id as 8 hex>/settings.ini`, the file
-/// `Config::data_subdir` makes the folder for).
-struct TitlePaths {
-    manifest: PathBuf,
-    settings: PathBuf,
-}
-
-fn title_paths(exe: &Path, manifest: &str, data_dir: &Path) -> TitlePaths {
-    let id = luna_hle::runtime::Title::from_manifest(manifest).id;
-    TitlePaths {
-        manifest: title_dir(exe).join("MicrosoftGame.config"),
-        settings: data_dir
-            .join(format!("{:08X}/storage", id))
-            .with_file_name("settings.ini"),
-    }
-}
-
 // Which menu values each variable takes: identity whitelists, plus
 // the two that rename (`perf_overlay`'s `1`, `advisor`'s `0`).
 #[derive(Clone, Copy)]
-enum Choice {
+pub(super) enum Choice {
     Allowed(&'static [&'static str]),
     Mapped(&'static [(&'static str, &'static str)]),
 }
@@ -1089,7 +1069,7 @@ impl Choice {
     }
 }
 use Choice::{Allowed, Mapped};
-pub(super) const MENU_VARS: [(&str, &'static str, Choice); 18] = [
+pub(super) const MENU_VARS: [(&str, &str, Choice); 18] = [
     ("controls", "LARP_CONTROLS", Allowed(&["mnk", "pad"])),
     (
         "prompts",
@@ -1113,23 +1093,19 @@ pub(super) const MENU_VARS: [(&str, &'static str, Choice); 18] = [
         "LARP_HAPTICS_GAIN_DB",
         Allowed(&["0", "4", "6", "8", "10", "12", "14"]),
     ),
-    ("mfg_unlocker", "LARP_MFG_UNLOCKER", Mapped(&[("1", "1")])),
-    (
-        "fg_backend",
-        "LARP_FG_BACKEND",
-        Mapped(&[("streamline", "streamline")]),
-    ),
+    ("mfg_unlocker", "LARP_MFG_UNLOCKER", Allowed(&["1"])),
+    ("fg_backend", "LARP_FG_BACKEND", Allowed(&["streamline"])),
     (
         "perf_overlay",
         "LARP_PERF_OVERLAY",
         Mapped(&[("mini", "mini"), ("1", "medium"), ("medium", "medium")]),
     ),
     ("advisor", "LARP_NO_ADVISOR", Mapped(&[("0", "1")])),
-    ("stretch", "LARP_STRETCH", Mapped(&[("1", "1")])),
+    ("stretch", "LARP_STRETCH", Allowed(&["1"])),
     (
         "display_mode",
         "LARP_DISPLAY_MODE",
-        Mapped(&[("borderless", "borderless")]),
+        Allowed(&["borderless"]),
     ),
     (
         "panel_corner",
@@ -1144,7 +1120,7 @@ pub(super) const MENU_VARS: [(&str, &'static str, Choice); 18] = [
     (
         "panel_small_detail",
         "LARP_PANEL_SMALL_DETAIL",
-        Mapped(&[("0", "0")]),
+        Allowed(&["0"]),
     ),
     (
         "panel_scale",
@@ -1157,16 +1133,14 @@ pub(super) const MENU_VARS: [(&str, &'static str, Choice); 18] = [
         "panel_color",
         "LARP_PANEL_COLOR",
         Allowed(&[
-            "plum", "graphite", "navy", "petrol", "forest", "wine", "violet", "brown",
-            "midnight",
+            "plum", "graphite", "navy", "petrol", "forest", "wine", "violet", "brown", "midnight",
         ]),
     ),
 ];
 
 #[cfg(test)]
 mod menu_vars_tests {
-    use super::{MENU_VARS, title_paths};
-    use std::path::{Path, PathBuf};
+    use super::MENU_VARS;
 
     /// All 18 rows, first listed value each: the menu value a row takes
     /// and the variable value it sets, verbatim from the table.
@@ -1199,24 +1173,12 @@ mod menu_vars_tests {
             assert_eq!(row.2.apply("no-such-value"), None, "{key} refuses junk");
         }
         // The two renames the comment names, past their first rows.
-        let perf = MENU_VARS.iter().find(|(k, _, _)| *k == "perf_overlay").unwrap();
+        let perf = MENU_VARS
+            .iter()
+            .find(|(k, _, _)| *k == "perf_overlay")
+            .unwrap();
         assert_eq!(perf.2.apply("1"), Some("medium"));
         assert_eq!(perf.2.apply("medium"), Some("medium"));
-    }
-
-    #[test]
-    fn title_paths_come_from_the_exe_manifest_and_data_folder() {
-        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
-        let paths = title_paths(
-            Path::new(r"D:\Games\Title\game.exe"),
-            manifest,
-            Path::new(r"D:\Data"),
-        );
-        assert_eq!(paths.manifest, PathBuf::from(r"D:\Games\Title\MicrosoftGame.config"));
-        assert_eq!(paths.settings, PathBuf::from(r"D:\Data\7952987A\settings.ini"));
-        // A bare executable name resolves against the working folder.
-        let bare = title_paths(Path::new("game.exe"), manifest, Path::new(r"D:\Data"));
-        assert_eq!(bare.manifest, PathBuf::from(r".\MicrosoftGame.config"));
     }
 }
 
@@ -1239,9 +1201,7 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else {
         return (stream, card);
     };
-    let settings = title_paths(exe, &manifest, &cfg.data_dir).settings;
-    debug_assert_eq!(settings, storage.with_file_name("settings.ini"));
-    let _ = storage;
+    let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| luna_hle::settings::menu_value(&settings, key);
     for (key, var, choice) in MENU_VARS {
         if luna_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {

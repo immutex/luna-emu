@@ -302,10 +302,10 @@ fn first_other_code<'a>(
 /// its pick) whose code in the image at `base` is not the code its detour
 /// was written for, if any: both are checked before either is placed (or
 /// the caps global stored), so a foreign build is refused whole.
-fn upscaler_preflight<'a>(
+fn upscaler_preflight(
     base: usize,
-    mode: &'a luna_game::hooks::UpscalerMode,
-) -> Option<&'a luna_game::hooks::Function> {
+    mode: &luna_game::hooks::UpscalerMode,
+) -> Option<&luna_game::hooks::Function> {
     first_other_code(base, &[&mode.render_size, &mode.pick])
 }
 

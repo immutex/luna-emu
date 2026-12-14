@@ -294,7 +294,16 @@ impl Sha256 {
             let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
             let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
             let t2 = s0.wrapping_add(maj);
-            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+            v = [
+                t1.wrapping_add(t2),
+                v[0],
+                v[1],
+                v[2],
+                v[3].wrapping_add(t1),
+                v[4],
+                v[5],
+                v[6],
+            ];
         }
         for (s, x) in state.iter_mut().zip(v) {
             *s = s.wrapping_add(x);
@@ -327,7 +336,11 @@ impl Sha256 {
     fn finalize(mut self) -> [u8; 32] {
         // Padding: 0x80, zeros to 56 mod 64, then the bit length.
         let bit_len = self.total_len.wrapping_mul(8);
-        let pad = if self.block_len < 56 { 56 - self.block_len } else { 120 - self.block_len };
+        let pad = if self.block_len < 56 {
+            56 - self.block_len
+        } else {
+            120 - self.block_len
+        };
         self.update(&[0x80]);
         // The 0x80 above counted into total_len; feed zeros without it.
         let zeros = [0u8; 64];
@@ -349,6 +362,7 @@ impl Sha256 {
     }
 }
 
+#[cfg(test)]
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -551,7 +565,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-header-hash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let path = dir.join("blob.bin");
-        let data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let data: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
         std::fs::write(&path, &data).expect("written");
         let hashed = hash_file(&path);
         let _ = std::fs::remove_dir_all(&dir);

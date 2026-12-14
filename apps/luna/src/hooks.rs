@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// How loudly a detour that could not be placed is said.
 #[derive(Clone, Copy)]
 pub(super) enum PlaceSev {
+    #[cfg(feature = "diagnostics")]
     Debug,
     Warn,
     Error,
@@ -34,12 +35,13 @@ pub(super) fn place_one<E: std::fmt::Display>(
         }
         Err(e) => {
             let message = match without {
-                Some(without) => format!(
-                    "hook: {name} at title+{rva:#x} not placed: {e}; {without} ({area})"
-                ),
+                Some(without) => {
+                    format!("hook: {name} at title+{rva:#x} not placed: {e}; {without} ({area})")
+                }
                 None => format!("hook: {name} at title+{rva:#x} not placed: {e} ({area})"),
             };
             match sev {
+                #[cfg(feature = "diagnostics")]
                 PlaceSev::Debug => tracing::debug!("{message}"),
                 PlaceSev::Warn => tracing::warn!("{message}"),
                 PlaceSev::Error => tracing::error!("{message}"),

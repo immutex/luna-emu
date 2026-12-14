@@ -236,14 +236,16 @@ pub enum Route {
 
 impl OptiScaler {
     pub fn route(&self) -> Route {
-        let named = |v: &Option<String>| v.as_deref().filter(|v| *v != "nofg").map(str::to_owned);
+        fn named(v: &Option<String>) -> Option<&str> {
+            v.as_deref().filter(|&v| v != "nofg")
+        }
         let (Some(input), Some(_)) = (named(&self.input), named(&self.output)) else {
             return Route::Off;
         };
         if self.enabled != Some(true) {
             return Route::Off;
         }
-        match input.as_str() {
+        match input {
             "dlssg" | "nukems" => Route::ThroughStreamline,
             _ => Route::ItsOwn,
         }
