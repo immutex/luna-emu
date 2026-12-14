@@ -2146,6 +2146,129 @@ diagnostics 922 passed; census unchanged 2,205 `#[test]` / 64
 `#[ignore]`. Hardware re-measurement owed (same CardTimes route;
 the split/lock-wait/strip lines from round 9 are in this build).
 
+Eleventh update (round 11: batches F–N, Wave-1 simplification,
+controls/raw-input overhaul, gated perf wins, Wave-2 simplification
+6a–6f, and test/toolchain batch T1–T9; total delta vs round-10
+`af5382c1`: 355 files, +21,525/−12,669 lines [Rust: 334 files,
++20,707/−12,659]; continuation since `HANDOFF.md` `57627af7`: 192
+files, +5,960/−3,592; test census **2,327 `#[test]` / 65
+`#[ignore]`** workspace-wide, +122 tests vs round 10):
+(1) **Hardware baseline (`20261213-225430`, deployed post-wave-1
+build `41729847` / `0ceff08e`):** no crash across ~2 h run; heavy-
+window medians 25.2 fps, gaps 8.6 ms, execute 2.21 ms, card busy
+84%, 6,761 draws/f (scene-mix confounded vs round-9 `134534` 7,649
+draws/f / 93% busy — controlled same-route rerun required before
+attributing `mips_send`/`tex_drain`/`small_send`/`notsent` deltas).
+First readings from the round-9 counters: discard splits median 0,
+**p90 34.6/frame, max 38.1** (gate ≥~5/frame MET); `StripCopies`
+median 0, **p90 29/frame, max 94** (gate MET); graphics-lock wait
+median 0 µs, p90 618 µs, max 1,360 µs (borderline — A/B-gated);
+frame-wait overlaps **0** in 1,452 windows (reserve fix unneeded);
+roots missing at bind **0.0** in 1,452 windows; heap-pass timeout
+**1** (`claimed=290176 done=290175`, off-by-one — phase 2
+unjustified); chunk-consolidation drop line **0** hits.
+(2) **Batches F–N + Wave-1 (pre-handoff):** F (`WaitOnAddress`,
+wake gating, stall warn, Place names), G (MRT placeholder drops,
+`DirectMemo` epoch, root-UAV retry, `heap_tables[2]`), H (CI/
+toolchain: `--all-targets`, linux/MSRV/fast jobs, feature checks,
+audit, locales parity; PowerShell 5.1 quoting bug in `verify.ps1`
+locales parity check fixed via stdin pipe), I (`state_record` twin
+`at[]`/retake bitset, descriptors null writes), J (settings live-
+sync/batch saves, 11 locales × 531 keys parity, single-source VK
+table, geometry dedup), K (`luna-shader` Cache: FULL dedups), L
+(pipeline root/make dedups, `send_range`, stall reclaim), M (HLE
+audio `WordAccess`/workers, storage S2–S13, `host_opt`, F10
+mousehook), N (textures publication gate, shadow stamp-after-copy,
+upload helpers), and 6 Wave-1 simplification commits across
+`luna-shader` (Cache: FULL) and `luna-gpu`.
+(3) **Controls & Raw Input overhaul (`44d75c59`, `02304544`):**
+studied VODKA (GPL-3.0 compatible; selective latency ideas adapted
+without swapping our stack). Added dedicated `HWND_MESSAGE` raw-
+input thread (`luna-raw-input`, `RIDEV_INPUTSINK`, `ABOVE_NORMAL`)
+for mouse (1000 Hz+ motion, raw buttons, wheel) and keyboard
+(`RIM_TYPEKEYBOARD`) decoupled from the title's once-per-frame
+`PeekMessage` pump, with a 1 s ownership watchdog fallback;
+indivisible `AtomicPair` + `LookMotion` + `LookInputBlock`
+(`TickLock`) + `BLEND_LATCH` (`ENGINE_TIME_MS`); fixed
+`keyboard_state.rs` `GetAsyncKeyState` race via rising-edge
+`LATCHED_KEYS` + active-only stuck-key reconciliation; multi-press
+`Taps` queue (`KEEP=1s`, `MOST=8`) enabled whenever KB/M mapping is
+active; `MouseButtonLatch`, `WheelNotches`, Per-Monitor V2 DPI-
+aware clip/DPI/size handlers, double-click handling, and
+`LARP_DUALSENSE=auto` double-controller mount fix (+14 unit tests).
+Settings live-vs-pending accuracy: `graphics_preset` and Controls
+rows apply live; `look.rs` help notes driven by
+`extra::start_needs_restart`; `panel_scale` resets to `default_of`
+(100%); `extra::fixed()` checks `LUNA_*` aliases without locking
+`Store::Controls`; sensitivity matches nearest offered step.
+(4) **Gated perf wins landed (`ab64d2cd`, `790a34ea`, `570f6ee2`):**
+stripped-list cache (3-state inline `StrippedCache` on `Built` +
+`Source::StrippedTable(At)` + `tablefill::N::StripHits` counter +
+unit test); precise per-subresource discard splits
+(`HostTexture.pooled`, `Named.touched_whole`,
+`HostList.entered_pooled_unsynced`, `layouts_submitted_with_scope`,
+`SubSet`/`RunScope`/forward pending-union `group_ends`, zero-
+overhead `!any_discarded` fast path, 10 unit tests + WARP
+`warp_executes_disjoint_discard_and_access_in_one_scope`); streaming
+single-pass `shadow/registry.rs::window_snapshot`, `upload/heapfeed`
+spare shrink/drop outside `feed()` lock, and presized `copied`
+`FastSet` in `textures/send.rs`.
+(5) **Wave-2 simplification 6a–6f (`cbc7553f..f9183f6d`):** device/
+list/present/diag (6a), HLE audio (6b), HLE storage/files/net (6c),
+settings/input/game (6d), `apps/luna` plus all 4 release warnings
+and 4 pre-existing clippy errors fixed (6e), small crates C2–C13
+(6f). **C1 (`luna-formats/src/texture.rs` strip-pair merge behind
+`const DETILE`) benchmarked and REVERTED per the `< 2%` gate:**
+release `detile_bench --ignored` regressed +3.6% to +16.2% (e.g.
+`2K RGBA8 64KB_S mip0` detile 523.34 → 608.34 µs, `4K BC7 64KB_S
+mip0` 520.32 → 546.32 µs) because hoisting `as_chunks` out of the
+`ly` loop is load-bearing for LLVM codegen.
+(6) **Test & toolchain batch T1–T9 (`a62be5c0..9fe9d638`):** T1 CI
+fail-loud skip guards across non-shader and shader tests; T2
+`emit::validator::validate_or_ci_fail` across all 20 DXIL validator
+sites (verified `CI=true LARP_DXIL=Z:\nonexistent\dxil.dll` fails
+loud locally); T3 4-stage GPU test harness unification
+(`GPU_TEST_LOCK`, `Host::new_warp`, shared `test_buffer`/
+`test_transition`/`run_dwords`, 3× `run_both_backends` dedup,
+wrapper removal); T4 `luna_gpu::test_support::run_child_test` (+
+local `xgamesave::run_crash_step` with streaming-kill rationale);
+T5 `luna_core::test_support::TempDir` (`test-support` feature); T6
+flake fixes and 5 s spin deadlines across `luna-gpu`; T7 vacuous-
+test hardening (`streamed`, `mip_bias`, `state_heap`, `bitcode::opt`
+CFG/phi + pinned `(len, blake3)` goldens, `tests/sources.rs`
+decl/import scan 9 → 13); T8 missing coverage (`evict_if_idle_with`,
+`carddirty::sweep_needed` 8-combo table, `wait_heap_stamp_on`,
+`in_air_changed`, `ask_once` run-head fallback); T9
+`#![warn(clippy::undocumented_unsafe_blocks)]` enabled on
+`luna-core`, `luna-pe`, `luna-formats` (+ 11 `// SAFETY:` comments
+in `bcpack`).
+(7) **Intentionally deferred / needs user decision:** all `HANDOFF.md`
+§8 items left untouched (FFT stages 0/1 fold, `TitleAdapter`/
+`EnvSource` removal, `host!` macro retirement, Start RESET guard
+variant, `by_address`/`texture_drain`/`holding`/`SHOWN_IN` merges,
+`store.rs` env-precedence unification, episode RAII guard, crash
+`sse4a` merge, dead-settings orphan policy, `ucrtbase.dll` census,
+native-speaker review of 10 machine-drafted locales, Controls QoL
+§3d scope). HW/A-B-gated perf items remain parked pending a
+controlled same-route rerun (one-hold execute window, F3/F6 lock
+hoists, SDL tick 1→4 ms, oversubscription extension, heap-pass
+phase 2, frame-overlap reserve, chunk-consolidation fallback).
+§5.1 tiled-shadow 7 no-WHOLE programs remain open for wave32
+hardware repro + screenshots.
+(8) **Verification:** `tools/verify.ps1 -Full` VERIFY OK (`luna`
+157+11, `luna-core` 52, `luna-formats` 74, `luna-game` 95,
+`luna-gpu` 967 incl. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory`,
+`luna-hle` 504, `luna-loader` 71, `luna-pe` 18, `luna-pipeline` 8,
+`luna-shader` 265+31, doc-test 1, Python 103 + security guard,
+locales parity OK); `luna-gpu --lib --features diagnostics` 974
+passed / 0 failed / 40 ignored; diagnostics and `luna-shader
+--features host` clippy clean under `--all-targets -D warnings`;
+release build `cargo build --release -p luna` 0 warnings. Deployed
+to `C:\GTAVI\Larp-Runtime\bin\luna.exe` (prior build backed up as
+`luna.exe.prev-0ceff08e`); pushed `main` + `luna/arch-reorg` and
+moved annotated tag `v1.0.0`. Controlled same-route CardTimes rerun
++ controls feel-check owed on this build.
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
