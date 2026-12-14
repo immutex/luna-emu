@@ -170,9 +170,7 @@ mod device_type {
     const PROC_NOT_FOUND: u32 = 127;
 
     fn proc_not_found() -> u32 {
-        // SAFETY: no pointers.
-        unsafe { windows_sys::Win32::Foundation::SetLastError(PROC_NOT_FOUND) };
-        PROC_NOT_FOUND
+        super::super::files::proc_not_found(PROC_NOT_FOUND)
     }
 
     /// Stands for the key; never a host handle value.
@@ -235,11 +233,14 @@ mod device_type {
         access: u32,
         out: *mut Key,
     ) -> u32 {
-        open(root, sub, out).unwrap_or_else(|| match host_opt!("advapi32.dll", "RegOpenKeyExW": extern "system" fn(
+        open(root, sub, out).unwrap_or_else(|| {
+            match host_opt!("advapi32.dll", "RegOpenKeyExW": extern "system" fn(
             Key, *const u16, u32, u32, *mut Key,
-        ) -> u32) {
-            Some(open_key) => open_key(root, sub, options, access, out),
-            None => proc_not_found(),
+        ) -> u32)
+            {
+                Some(open_key) => open_key(root, sub, options, access, out),
+                None => proc_not_found(),
+            }
         })
     }
 
@@ -254,7 +255,8 @@ mod device_type {
         if key != oem() {
             return match host_opt!("advapi32.dll", "RegQueryValueExW": extern "system" fn(
                 Key, *const u16, *mut u32, *mut u32, *mut u8, *mut u32,
-            ) -> u32) {
+            ) -> u32)
+            {
                 Some(query) => query(key, name, reserved, kind, data, size),
                 None => proc_not_found(),
             };

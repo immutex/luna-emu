@@ -124,18 +124,30 @@ pub(super) fn queue(this: QueueRef, command: Command) {
     };
     let mut lanes = scheduler.lock();
     loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            drop(lanes);
-            drop_unrun(command);
-            return; // closed: dropped (a status releases its array; mip reads land failed)
+        let has_unsubmitted = {
+            let Lanes {
+                lanes: queues,
+                destinations,
+                ..
+            } = &mut *lanes;
+            let Some(lane) = queues.get_mut(&id).filter(|l| !l.closed) else {
+                drop(lanes);
+                drop_unrun(command);
+                return; // closed: dropped (a status releases its array; mip reads land failed)
+            };
+            // One slot stays free, as the console's count of empty slots says.
+            if lane.entries() + 1 < lane.capacity.max(2) {
+                if let Command::Read(r, _) = &command {
+                    destinations.add(r.address_destination());
+                }
+                lane.unsubmitted.push(command);
+                return;
+            }
+            !lane.unsubmitted.is_empty()
         };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
-            break;
-        }
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
-        if !lane.unsubmitted.is_empty() {
+        if has_unsubmitted {
             lanes.submit(id);
             scheduler.work.notify_all();
             continue;
@@ -145,20 +157,6 @@ pub(super) fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Lanes {
-        lanes: queues,
-        destinations,
-        ..
-    } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
-        drop(lanes);
-        drop_unrun(command);
-        return;
-    };
-    if let Command::Read(r, _) = &command {
-        destinations.add(r.address_destination());
-    }
-    lane.unsubmitted.push(command);
 }
 
 pub(super) extern "system" fn submit(this: QueueRef) {

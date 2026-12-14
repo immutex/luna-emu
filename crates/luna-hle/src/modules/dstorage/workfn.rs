@@ -44,24 +44,21 @@ pub(super) fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    for command in lane.unsubmitted.drain(..) {
-        match command {
-            Command::Read(r, into) => {
-                destinations.remove(r.address_destination());
-                dropped_requests.push(r);
-                if let Some(into) = into {
-                    dropped.push(into);
-                }
-            }
-            Command::Status(status) => aborted.push(status),
-        }
-    }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    let mut drop_read = |r: QueuedRequest, into| {
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
         }
+    };
+    for command in lane.unsubmitted.drain(..) {
+        match command {
+            Command::Read(r, into) => drop_read(r, into),
+            Command::Status(status) => aborted.push(status),
+        }
+    }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        drop_read(r, into);
     }
     aborted.extend(lane.statuses.drain(..).map(|(_, status)| status));
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {

@@ -376,7 +376,10 @@ fn commit(
                     std::fs::copy(from, &path)?;
                     // Write access: flushing a read-only handle is
                     // refused on Windows.
-                    std::fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .sync_all()?;
                 }
             }
         }
@@ -926,7 +929,10 @@ fn sync_dir_syncs_an_existing_dir_and_errors_on_a_missing_one() {
     std::fs::create_dir_all(&dir).unwrap();
     assert!(sync_dir(&dir).is_ok(), "an existing temp dir syncs");
     let missing = dir.join("no-such-subdir");
-    assert!(sync_dir(&missing).is_err(), "a missing dir errors, never panics");
+    assert!(
+        sync_dir(&missing).is_err(),
+        "a missing dir errors, never panics"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -970,7 +976,7 @@ fn update_written_tracks_coalesced_changes_and_the_max_update_precheck() {
         S_OK
     );
     assert_eq!(update.written, MAX_UPDATE - 10);
-    let twenty = vec![9u8; 20];
+    let twenty = [9u8; 20];
     let name_b = CString::new("b").unwrap();
     assert_eq!(
         write_blob(
@@ -983,7 +989,11 @@ fn update_written_tracks_coalesced_changes_and_the_max_update_precheck() {
         UPDATE_TOO_BIG,
         "A+B past one update refuses before copying"
     );
-    assert_eq!(update.written, MAX_UPDATE - 10, "the refusal changed nothing");
+    assert_eq!(
+        update.written,
+        MAX_UPDATE - 10,
+        "the refusal changed nothing"
+    );
     assert_eq!(
         delete_blob(std::ptr::null(), &mut update, name_a.as_ptr()),
         S_OK
@@ -1022,7 +1032,10 @@ fn a_corrupt_container_can_be_deleted() {
         "the manifest is corrupt, so no complete version reads"
     );
     assert_eq!(delete(&root, "slot"), S_OK);
-    assert!(!dir.exists(), "the corrupt container was renamed away and removed");
+    assert!(
+        !dir.exists(),
+        "the corrupt container was renamed away and removed"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 

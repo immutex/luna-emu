@@ -366,19 +366,17 @@ impl ScheduledTask {
 fn drain_queue_tasks(
     deque: &mut VecDeque<ScheduledTask>,
     accounting: &Arc<QueueAccounting>,
-) -> Vec<ScheduledTask> {
-    let mut removed = Vec::new();
-    let len = deque.len();
-    for _ in 0..len {
-        if let Some(task) = deque.pop_front() {
-            if task.belongs_to(accounting) {
-                removed.push(task);
-            } else {
-                deque.push_back(task);
-            }
+    out: &mut Vec<ScheduledTask>,
+) {
+    let mut keep = VecDeque::with_capacity(deque.len());
+    for task in deque.drain(..) {
+        if task.belongs_to(accounting) {
+            out.push(task);
+        } else {
+            keep.push_back(task);
         }
     }
-    removed
+    *deque = keep;
 }
 
 struct Port {
@@ -439,15 +437,14 @@ impl Port {
         }
     }
 
-    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>, out: &mut Vec<ScheduledTask>) {
         let mut tasks = lock(&self.tasks);
-        let removed = drain_queue_tasks(&mut tasks, accounting);
+        drain_queue_tasks(&mut tasks, accounting, out);
         drop(tasks);
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
         self.ready.notify_all();
-        removed
     }
 
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
@@ -506,9 +503,9 @@ impl Pool {
         Ok(())
     }
 
-    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>, out: &mut Vec<ScheduledTask>) {
         let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.0, accounting)
+        drain_queue_tasks(&mut state.0, accounting, out);
     }
 
     fn work(&self) {
@@ -613,15 +610,11 @@ impl Queue {
 
     fn drain_pending_tasks(&self) -> Vec<ScheduledTask> {
         let mut pending = Vec::new();
-        let mut uses_pool = false;
         for port in &self.ports {
-            if port.mode == Mode::ThreadPool {
-                uses_pool = true;
-            }
-            pending.extend(port.drain_for(&self.accounting));
+            port.drain_for(&self.accounting, &mut pending);
         }
-        if uses_pool {
-            pending.extend(POOL.drain_for(&self.accounting));
+        if self.ports.iter().any(|p| p.mode == Mode::ThreadPool) {
+            POOL.drain_for(&self.accounting, &mut pending);
         }
         pending
     }

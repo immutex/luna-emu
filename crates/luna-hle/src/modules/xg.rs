@@ -379,6 +379,24 @@ fn result(r: Result<(), Error>) -> HRESULT {
     }
 }
 
+fn prepare_copy(
+    this: This,
+    tiled_is_null: bool,
+    linear_is_null: bool,
+    plane: u32,
+    subresource: u32,
+    row: u32,
+    depth: u32,
+) -> Option<(&'static Computer, CopyArgs<'static>, usize)> {
+    if tiled_is_null || linear_is_null {
+        return None;
+    }
+    let c = computer(this);
+    let a = copy_args(c, plane, subresource, row, depth)?;
+    let offset = c.texture.planes[plane as usize].offset as usize;
+    Some((c, a, offset))
+}
+
 /// `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
 extern "system" fn copy_into(
     this: This,
@@ -389,14 +407,17 @@ extern "system" fn copy_into(
     row: u32,
     depth: u32,
 ) -> HRESULT {
-    let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
+    let Some((c, a, offset)) = prepare_copy(
+        this,
+        tiled.is_null(),
+        linear.is_null(),
+        plane,
+        subresource,
+        row,
+        depth,
+    ) else {
         return E_INVALIDARG;
     };
-    if tiled.is_null() || linear.is_null() {
-        return E_INVALIDARG;
-    }
-    let offset = c.texture.planes[plane as usize].offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -426,14 +447,17 @@ extern "system" fn copy_from(
     row: u32,
     depth: u32,
 ) -> HRESULT {
-    let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
+    let Some((c, a, offset)) = prepare_copy(
+        this,
+        tiled.is_null(),
+        linear.is_null(),
+        plane,
+        subresource,
+        row,
+        depth,
+    ) else {
         return E_INVALIDARG;
     };
-    if tiled.is_null() || linear.is_null() {
-        return E_INVALIDARG;
-    }
-    let offset = c.texture.planes[plane as usize].offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -660,12 +684,14 @@ mod tests {
         assert!(copy_args(c, 0, 0, u32::MAX, 0).is_none(), "row at MAX");
         let layout = &c.texture.planes[0].layout;
         let (mip, depths) = (&layout.mips[0], layout.subresource_depth(0));
-        let expected = (depths - 1) * 3
-            + (mip.height - 1) * 2
-            + mip.width * layout.desc.element_bytes;
+        let expected =
+            (depths - 1) * 3 + (mip.height - 1) * 2 + mip.width * layout.desc.element_bytes;
         let args = copy_args(c, 0, 0, 2, 3).expect("a normal row/depth");
         assert_eq!(args.linear, expected as usize);
-        assert_eq!(args.tiled, (c.texture.planes[0].offset + layout.size) as usize);
+        assert_eq!(
+            args.tiled,
+            (c.texture.planes[0].offset + layout.size) as usize
+        );
         assert_eq!(release(two_d), 0);
 
         // 3D: more than one depth slice, so depth at MAX overflows too.
@@ -678,5 +704,48 @@ mod tests {
         assert!(copy_args(c, 0, 0, u32::MAX, 0).is_none(), "row at MAX");
         assert!(copy_args(c, 0, 0, 2, 3).is_some(), "a normal row/depth");
         assert_eq!(release(three_d), 0);
+    }
+
+    #[test]
+    fn copy_into_and_copy_from_roundtrip_and_reject_null_buffers() {
+        let two_d = computer(&desc(3, 1));
+        // SAFETY: just created by `XGCreateTextureComputer`.
+        let c = unsafe { &*two_d };
+        let row = 64 * 4u32;
+        let depth = row * 64;
+        let tiled_bytes = c.texture.size as usize;
+        let src: Vec<u8> = (0..depth as usize)
+            .map(|i| (i.wrapping_mul(37)) as u8)
+            .collect();
+        let mut tiled = vec![0u8; tiled_bytes];
+        let mut dst = vec![0u8; depth as usize];
+
+        assert_eq!(
+            copy_into(two_d, std::ptr::null_mut(), 0, 0, src.as_ptr(), row, depth),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            copy_from(
+                two_d,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                tiled.as_ptr(),
+                row,
+                depth
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            copy_into(two_d, tiled.as_mut_ptr(), 0, 0, src.as_ptr(), row, depth),
+            S_OK
+        );
+        assert_eq!(
+            copy_from(two_d, dst.as_mut_ptr(), 0, 0, 0, tiled.as_ptr(), row, depth),
+            S_OK
+        );
+        assert_eq!(dst, src);
+        assert_eq!(release(two_d), 0);
     }
 }

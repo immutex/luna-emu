@@ -247,10 +247,8 @@ pub extern "system" fn QueryApiImpl(
         .iter()
         .flat_map(|area| area.iter())
         .find(|(p, i, _)| (*p, *i) == (provider, iid));
-    if let Some(&(_, _, object)) = found
-        && !out.is_null()
-    {
-        // SAFETY: checked non-null; the title passes room for a pointer.
+    if let Some(&(_, _, object)) = found {
+        // SAFETY: `out` was checked non-null above; the title passes room for a pointer.
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;
     }
@@ -263,13 +261,25 @@ pub extern "system" fn QueryApiImpl(
 }
 
 pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
-    let message = if message.is_null() {
-        "".into()
-    } else {
-        // SAFETY: a non-null message is a NUL-terminated string.
-        unsafe { CStr::from_ptr(message) }.to_string_lossy()
-    };
+    let message = text(message).unwrap_or_default();
     tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport: the title reports an error");
+}
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "xgameruntime",
+        dlls: &["xgameruntime.dll"],
+        exports: vec![
+            hle_export!(XGameRuntimeInitialize),
+            hle_export!(XGameRuntimeUninitialize),
+            hle_export!(InitializeApiImpl),
+            hle_export!(InitializeApiImplEx),
+            hle_export!(InitializeApiImplEx2),
+            hle_export!(UninitializeApiImpl),
+            hle_export!(QueryApiImpl),
+            hle_export!(XErrorReport),
+        ],
+    }
 }
 
 #[cfg(test)]
@@ -295,22 +305,5 @@ mod tests {
         let mut out = std::ptr::null_mut();
         assert_eq!(QueryApiImpl(&provider, &provider, &mut out), S_OK);
         assert!(!out.is_null());
-    }
-}
-
-pub(crate) fn module() -> HleModule {
-    HleModule {
-        name: "xgameruntime",
-        dlls: &["xgameruntime.dll"],
-        exports: vec![
-            hle_export!(XGameRuntimeInitialize),
-            hle_export!(XGameRuntimeUninitialize),
-            hle_export!(InitializeApiImpl),
-            hle_export!(InitializeApiImplEx),
-            hle_export!(InitializeApiImplEx2),
-            hle_export!(UninitializeApiImpl),
-            hle_export!(QueryApiImpl),
-            hle_export!(XErrorReport),
-        ],
     }
 }
