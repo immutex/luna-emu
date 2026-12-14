@@ -32,10 +32,7 @@ impl super::super::Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = luna_core::config::env_var("NO_TEARING").is_some_and(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-            });
+            let no_tearing = env_on("NO_TEARING");
             PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
             // The published size ([`OUTPUT_SIZE`]): the oversized check and
             // the borderless decision derive from it afresh, so a later

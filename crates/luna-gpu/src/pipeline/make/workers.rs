@@ -327,94 +327,94 @@ pub(super) fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    register_worker(i);
-                    // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
-                    // worker past them has its own, which no waiter raises by.
-                    let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
-                        (Some(lock), Some(mark)) => (lock, mark),
-                        _ => (&spare.0, &spare.1),
+                register_worker(i);
+                // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
+                // worker past them has its own, which no waiter raises by.
+                let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+                let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+                    (Some(lock), Some(mark)) => (lock, mark),
+                    _ => (&spare.0, &spare.1),
+                };
+                let mut raised: Option<bool> = None;
+                loop {
+                    let asked = Instant::now();
+                    let Some(mut popped) = next(i, steady, in_play, while_held) else {
+                        QUEUE.lock_or_poison().done(i);
+                        WORKERS.fetch_sub(1, Ordering::Relaxed);
+                        return;
                     };
-                    let mut raised: Option<bool> = None;
-                    loop {
-                        let asked = Instant::now();
-                        let Some(mut popped) = next(i, steady, in_play, while_held) else {
-                            QUEUE.lock_or_poison().done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
+                    if !popped.requested
+                        && popped.pending.asked.load(Ordering::Relaxed) == u64::MAX
+                        && popped.pending.has_translating_shader()
+                        && popped.pending.try_defer()
+                    {
+                        let kept = {
+                            let mut queue = QUEUE.lock_or_poison();
+                            let res = queue.requeue_deferred(popped, i);
+                            if res.is_none() && !queue.heavy_compute.is_empty() {
+                                AVAILABLE.notify_all();
+                            }
+                            res
                         };
-                        if !popped.requested
-                            && popped.pending.asked.load(Ordering::Relaxed) == u64::MAX
-                            && popped.pending.has_translating_shader()
-                            && popped.pending.try_defer()
-                        {
-                            let kept = {
+                        raised = after_made(lock, mark, raised);
+                        match kept {
+                            None => continue,
+                            Some(kept) => popped = kept,
+                        }
+                    }
+                    struct HeavySlot(bool);
+                    impl Drop for HeavySlot {
+                        fn drop(&mut self) {
+                            if self.0 {
                                 let mut queue = QUEUE.lock_or_poison();
-                                let res = queue.requeue_deferred(popped, i);
-                                if res.is_none() && !queue.heavy_compute.is_empty() {
+                                queue.finish_heavy();
+                                if !queue.heavy_compute.is_empty() || !queue.deferred.is_empty() {
                                     AVAILABLE.notify_all();
                                 }
-                                res
-                            };
-                            raised = after_made(lock, mark, raised);
-                            match kept {
-                                None => continue,
-                                Some(kept) => popped = kept,
                             }
                         }
-                        struct HeavySlot(bool);
-                        impl Drop for HeavySlot {
-                            fn drop(&mut self) {
-                                if self.0 {
-                                    let mut queue = QUEUE.lock_or_poison();
-                                    queue.finish_heavy();
-                                    if !queue.heavy_compute.is_empty() || !queue.deferred.is_empty() {
-                                        AVAILABLE.notify_all();
-                                    }
-                                }
-                            }
-                        }
-                        let heavy_slot = popped.heavy_compute;
-                        let p = popped.pending;
-                        // A draw asked for it before this worker took it: a
-                        // title thread may be waiting for it since it was
-                        // queued, and found no maker to raise then
-                        // ([`until_made`] raises at each wake, and the next
-                        // wake may be this pipeline made). Raised from the
-                        // start, and set back after it ([`after_made`]).
-                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
-                            BOOSTS.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
-                        raised = set_own_priority(lock, mark, raised, want, |normal| {
-                            set_own_thread_priority(normal);
-                        });
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            let _heavy = HeavySlot(heavy_slot);
-                            // Cleared however `make` ends: no stale maker
-                            // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            // A panic in make must complete the pending as
-                            // refused: without this, `done` is never set and
-                            // the asking title thread waits forever.
-                            p.make_or_refuse();
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        // Raised by a waiter: only the worker sets itself
-                        // back, at its next pipeline ([`after_made`]).
-                        raised = after_made(lock, mark, raised);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
                     }
-                });
+                    let heavy_slot = popped.heavy_compute;
+                    let p = popped.pending;
+                    // A draw asked for it before this worker took it: a
+                    // title thread may be waiting for it since it was
+                    // queued, and found no maker to raise then
+                    // ([`until_made`] raises at each wake, and the next
+                    // wake may be this pipeline made). Raised from the
+                    // start, and set back after it ([`after_made`]).
+                    if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                        BOOSTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Below the title's own threads (loading, recording),
+                    // but not while it is held at its menu, where it has
+                    // little to do ([`raise_in_hold`]); not over a raise
+                    // a waiter made meanwhile ([`set_own_priority`]).
+                    let want = raised_now(holding_input(), raise_in_hold());
+                    raised = set_own_priority(lock, mark, raised, want, |normal| {
+                        set_own_thread_priority(normal);
+                    });
+                    let began = Instant::now();
+                    BUSY.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let _heavy = HeavySlot(heavy_slot);
+                        // Cleared however `make` ends: no stale maker
+                        // for a waiter to raise.
+                        let _making = Making::new(&p.maker, worker_id(i));
+                        // A panic in make must complete the pending as
+                        // refused: without this, `done` is never set and
+                        // the asking title thread waits forever.
+                        p.make_or_refuse();
+                    }
+                    BUSY.fetch_sub(1, Ordering::Relaxed);
+                    // Raised by a waiter: only the worker sets itself
+                    // back, at its next pipeline ([`after_made`]).
+                    raised = after_made(lock, mark, raised);
+                    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                    WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                    WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                    finished();
+                }
+            });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {

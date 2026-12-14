@@ -260,7 +260,13 @@ impl Queue {
             if self.heavy_in_flight < heavy_cap {
                 while let Some(item) = self.heavy_compute.pop() {
                     if item.payload.queue_state.load(Ordering::Relaxed) == QUEUED {
-                        break 'pop Some(self.take_marked(item.payload, worker, false, true, false));
+                        break 'pop Some(self.take_marked(
+                            item.payload,
+                            worker,
+                            false,
+                            true,
+                            false,
+                        ));
                     }
                 }
             }
@@ -294,7 +300,8 @@ impl Queue {
                 // Snapshot flags: those the deferred item was queued with.
                 let heavy = item.heavy_compute;
                 let resident = item.resident;
-                deferred_popped = Some(self.take_marked(item.pending, worker, false, heavy, resident));
+                deferred_popped =
+                    Some(self.take_marked(item.pending, worker, false, heavy, resident));
                 break;
             }
             deferred_popped

@@ -827,10 +827,9 @@ fn save_to(
                 Err(error) => break 'save Err(error),
             },
         };
-        let (new_shaders, stored_shaders): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut backlog.shaders)
-                .into_iter()
-                .partition(|s| !disk.shaders.contains(&s.hash));
+        let (new_shaders, stored_shaders): (Vec<_>, Vec<_>) = std::mem::take(&mut backlog.shaders)
+            .into_iter()
+            .partition(|s| !disk.shaders.contains(&s.hash));
         for shader in &stored_shaders {
             shader.mark_persisted();
         }
@@ -875,8 +874,7 @@ fn save_to(
             .partition(|(_, body)| record_fits(body, &failed_hashes));
         backlog.creations = new;
         backlog.held = held;
-        let held_keys: HashSet<&str> =
-            backlog.held.iter().map(|(key, _)| key.as_str()).collect();
+        let held_keys: HashSet<&str> = backlog.held.iter().map(|(key, _)| key.as_str()).collect();
         let (held_quads, new_quads): (Vec<_>, Vec<_>) = std::mem::take(&mut backlog.quads)
             .into_iter()
             .partition(|key| held_keys.contains(key.as_str()));
@@ -981,13 +979,9 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
         return Ok((shaders, 0));
     }
-    let whole = stream_containers(
-        &mut reader,
-        SHADERS_TAG.len() as u64,
-        |hash, _, _| {
-            shaders.insert(hash.to_hex()[..16].to_owned());
-        },
-    )?;
+    let whole = stream_containers(&mut reader, SHADERS_TAG.len() as u64, |hash, _, _| {
+        shaders.insert(hash.to_hex()[..16].to_owned());
+    })?;
     Ok((shaders, whole))
 }
 

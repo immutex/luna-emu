@@ -86,6 +86,21 @@ fn without_console_flags(desc: Desc) -> Desc {
     }
 }
 
+/// Looks up `name` in the host's `d3d12.dll` (once, in `cache`), logging
+/// `action` and returning `E_NOTIMPL` if missing, else calling `call`.
+fn with_host_export(
+    cache: &OnceLock<Option<usize>>,
+    name: &CStr,
+    action: &str,
+    call: impl FnOnce(usize) -> HRESULT,
+) -> HRESULT {
+    let Some(address) = host_export(cache, name) else {
+        tracing::warn!("root signatures: no host d3d12.dll to {action} them");
+        return E_NOTIMPL;
+    };
+    call(address)
+}
+
 /// `d3d12_xs!D3D12SerializeRootSignature`.
 pub extern "system" fn serialize(
     desc: *const Desc,
@@ -98,19 +113,22 @@ pub extern "system" fn serialize(
         return E_INVALIDARG;
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
-        return E_NOTIMPL;
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
-    }
+    with_host_export(
+        &FUNCTION,
+        c"D3D12SerializeRootSignature",
+        "serialize",
+        |address| {
+            // SAFETY: the export has this signature; it takes what the title passed.
+            unsafe {
+                std::mem::transmute::<usize, Serialize>(address)(
+                    &without_console_flags(desc),
+                    version,
+                    blob,
+                    error,
+                )
+            }
+        },
+    )
 }
 
 /// `d3d12_xs!D3D12SerializeVersionedRootSignature`.
@@ -124,16 +142,19 @@ pub extern "system" fn serialize_versioned(
         return E_INVALIDARG;
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
-        return E_NOTIMPL;
-    };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    with_host_export(
+        &FUNCTION,
+        c"D3D12SerializeVersionedRootSignature",
+        "serialize",
+        |address| {
+            let desc = VersionedDesc {
+                desc: without_console_flags(desc.desc),
+                ..desc
+            };
+            // SAFETY: the export has this signature; it takes what the title passed.
+            unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+        },
+    )
 }
 
 type Deserialize =
@@ -153,12 +174,15 @@ pub extern "system" fn create_deserializer(
         return E_INVALIDARG;
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("root signatures: no host d3d12.dll to deserialize them");
-        return E_NOTIMPL;
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
+    with_host_export(
+        &FUNCTION,
+        c"D3D12CreateRootSignatureDeserializer",
+        "deserialize",
+        |address| {
+            // SAFETY: the export has this signature; it takes what the title passed.
+            unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
+        },
+    )
 }
 
 #[repr(C)]

@@ -86,9 +86,11 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU, marking the draw state used (a reset that may skip a
-/// redundant clear on a recycled spare must not skip a mutated one).
-fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// is a host GPU.
+pub(crate) fn with_state(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     if this.is_null() {
         return;
     }
@@ -105,25 +107,6 @@ fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
     f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
-}
-
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU: the direct call, as recording has always run it (the
-/// deferred-queue experiment was removed: default off, unmeasured).
-pub(crate) fn with_state(
-    this: This,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    with_state_now(this, f);
-}
-
-/// Runs `f` at once with the host list and draw state: for a call whose
-/// answer the title waits for, or that reads the title's memory as it runs.
-pub(crate) fn with_state_now(
-    this: This,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    with_state_raw(this, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -166,11 +149,6 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    host_list_raw(this)
-}
-
-/// [`host_list`] without running the queue.
-fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }

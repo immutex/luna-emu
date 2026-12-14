@@ -4,6 +4,34 @@
 use super::report::ON_REPORT;
 use super::*;
 
+/// Runs `f` with the calling thread temporarily in Per-Monitor V2 DPI
+/// awareness, restoring the previous context on return.
+pub(super) fn with_per_monitor_dpi<R>(f: impl FnOnce() -> R) -> R {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // SAFETY: per-thread DPI context switch; the previous context is always restored.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let out = f();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        out
+    }
+}
+
+/// Whether `name` is set in the environment to `1`, `on`, or `true` (case-insensitive).
+pub(super) fn env_on(name: &str) -> bool {
+    luna_core::config::env_var(name).is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
 mod backtrans;
 mod borderless;
 mod headline;

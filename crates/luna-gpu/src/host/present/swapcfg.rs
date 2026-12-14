@@ -101,21 +101,14 @@ pub(crate) fn resolve_swapchain_buffers(
     }
 }
 
-pub(crate) fn prune_landed_present_flights(
-    flights: &mut std::collections::VecDeque<u64>,
-    finished: u64,
-) {
-    while flights.front().is_some_and(|&f| f <= finished) {
-        flights.pop_front();
-    }
-}
-
 pub(crate) fn pop_excess_present_flight(
     flights: &mut std::collections::VecDeque<u64>,
     finished: u64,
     max_in_flight: usize,
 ) -> Option<u64> {
-    prune_landed_present_flights(flights, finished);
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
     if max_in_flight == 0 {
         return None;
     }

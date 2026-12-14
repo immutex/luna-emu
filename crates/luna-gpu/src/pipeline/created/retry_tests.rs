@@ -304,9 +304,11 @@ fn quad_failure_puts_back_unshipped_keys_but_not_the_shipped_creation() {
     let mut disk = None;
     let quads_path = dir.join(QUADS_FILE);
     fs::create_dir(&quads_path).unwrap();
-    assert!(save_to(dir, &mut disk, &noted, append_shaders)
-        .unwrap()
-        .is_err());
+    assert!(
+        save_to(dir, &mut disk, &noted, append_shaders)
+            .unwrap()
+            .is_err()
+    );
     {
         // The good creation shipped to the list before the quads were
         // attempted: not put back. Its quad (and drawn) key did not ship,
@@ -356,10 +358,8 @@ fn drawn_failure_puts_back_only_the_drawn_keys() {
     let scratch = TestDir::new();
     let dir = scratch.0.as_path();
     let good = super::super::shader("compute", b"drawn fault good");
-    let key = super::super::make::key_of_described(
-        std::iter::once((good.stage, good.hash.as_str())),
-        "",
-    );
+    let key =
+        super::super::make::key_of_described(std::iter::once((good.stage, good.hash.as_str())), "");
     let mut record = Record::new(false);
     record.shader(&good);
     let noted = Mutex::new(Some(Noted {
@@ -372,9 +372,11 @@ fn drawn_failure_puts_back_only_the_drawn_keys() {
     let mut disk = None;
     let drawn_path = dir.join(DRAWN_FILE);
     fs::create_dir(&drawn_path).unwrap();
-    assert!(save_to(dir, &mut disk, &noted, append_shaders)
-        .unwrap()
-        .is_err());
+    assert!(
+        save_to(dir, &mut disk, &noted, append_shaders)
+            .unwrap()
+            .is_err()
+    );
     {
         // The creation and its quad key shipped before the drawn keys were
         // attempted: only the drawn key is put back.
@@ -399,7 +401,10 @@ fn drawn_failure_puts_back_only_the_drawn_keys() {
         fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(),
         format!("{key}\n")
     );
-    assert_eq!(fs::read_to_string(dir.join(QUADS_FILE)).unwrap(), format!("{key}\n"));
+    assert_eq!(
+        fs::read_to_string(dir.join(QUADS_FILE)).unwrap(),
+        format!("{key}\n")
+    );
 }
 
 /// A shader whose container bytes are neither held nor stored.

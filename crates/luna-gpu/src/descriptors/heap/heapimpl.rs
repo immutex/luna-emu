@@ -41,7 +41,10 @@ impl super::Heap {
             return h.as_ref();
         }
         make_or_retry(&self.host, &mut pending, retry_now_ms(), |pending| {
-            tracing::debug!(queued = pending.len(), "host heap: making, queued writes to replay");
+            tracing::debug!(
+                queued = pending.len(),
+                "host heap: making, queued writes to replay"
+            );
             let step = u64::from(increment(self.desc.kind)?);
             let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
             for i in pending.drain(..) {

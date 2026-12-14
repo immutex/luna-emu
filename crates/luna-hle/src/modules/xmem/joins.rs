@@ -136,8 +136,7 @@ pub(super) fn join_split(
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
-        let split = luna_gpu::mapping_call_of(
-            luna_gpu::MappingCall::Split,
+        let split = luna_gpu::mapping_split_call(
             || unsafe {
                 VirtualFree(
                     edge as *mut c_void,
@@ -153,8 +152,7 @@ pub(super) fn join_split(
     }
     // SAFETY: joins placeholders that lie side by side over exactly the
     // range; fails and changes nothing otherwise.
-    let joined = luna_gpu::mapping_call_of(
-        luna_gpu::MappingCall::Split,
+    let joined = luna_gpu::mapping_split_call(
         || unsafe {
             VirtualFree(
                 base as *mut c_void,
@@ -221,8 +219,7 @@ pub(super) fn map(
         // SAFETY: splits the placeholder around the range (failing
         // harmlessly when the range is the whole placeholder or lies over
         // several); acts only on placeholders.
-        let split = luna_gpu::mapping_call_of(
-            luna_gpu::MappingCall::Split,
+        let split = luna_gpu::mapping_split_call(
             || unsafe {
                 VirtualFree(
                     base as *mut c_void,

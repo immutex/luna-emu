@@ -146,7 +146,10 @@ pub(crate) fn changed(start: u64, end: u64) {
     };
     for set in sets {
         let inner = set.inner.lock_or_poison();
-        if !inner.span.is_some_and(|(from, to)| from < end && start < to) {
+        if !inner
+            .span
+            .is_some_and(|(from, to)| from < end && start < to)
+        {
             continue;
         }
         count_n(N::LookedFramed, inner.framed.len() as u64);

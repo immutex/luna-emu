@@ -1923,7 +1923,9 @@ fn bindings_as(
             .zip(lists)
             .map(|(&(shader, visibility, kind), &lists)| {
                 Some((
-                    translation(shader, kind.with_lists(lists))?.host.user_data_dwords(),
+                    translation(shader, kind.with_lists(lists))?
+                        .host
+                        .user_data_dwords(),
                     visibility,
                 ))
             })

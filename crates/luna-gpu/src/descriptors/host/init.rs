@@ -124,7 +124,9 @@ impl super::HostHeap {
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         let gpu_bytes = u64::from(size) * u64::from(step);
-        GPU_RANGES.lock_or_poison().push((gpu, gpu_bytes, u64::from(step), sampler));
+        GPU_RANGES
+            .lock_or_poison()
+            .push((gpu, gpu_bytes, u64::from(step), sampler));
         let table = |what: &'static str, bytes: u64| {
             (!sampler)
                 .then(|| {

@@ -359,22 +359,20 @@ impl super::super::Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
-                let pace_window = !streamline && crate::dlssfg::asked_count() == 0;
-                if pace_window {
-                    if let Some(max_in_flight) = max_frame_latency() {
-                        loop {
-                            let finished = FINISHED.load(Ordering::Acquire);
-                            let Some(oldest) = pop_excess_present_flight(
-                                &mut p.present_flights,
-                                finished,
-                                max_in_flight,
-                            ) else {
-                                break;
-                            };
-                            relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
-                        }
-                    } else {
-                        p.present_flights.clear();
+                let max_in_flight = (!streamline && crate::dlssfg::asked_count() == 0)
+                    .then(max_frame_latency)
+                    .flatten();
+                if let Some(max_in_flight) = max_in_flight {
+                    loop {
+                        let finished = FINISHED.load(Ordering::Acquire);
+                        let Some(oldest) = pop_excess_present_flight(
+                            &mut p.present_flights,
+                            finished,
+                            max_in_flight,
+                        ) else {
+                            break;
+                        };
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     }
                 } else {
                     p.present_flights.clear();
@@ -388,7 +386,7 @@ impl super::super::Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
-                if pace_window && flown != 0 && max_frame_latency().is_some() {
+                if max_in_flight.is_some() && flown != 0 {
                     p.present_flights.push_back(flown);
                 }
                 if flown != 0 {

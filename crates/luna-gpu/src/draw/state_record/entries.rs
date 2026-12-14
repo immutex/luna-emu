@@ -527,7 +527,10 @@ mod table_word_names_tests {
             assert!(table_word_names(packed, slot), "packed {packed:#x}");
             assert!(!table_word_names(packed, slot + 1));
         }
-        assert!(!table_word_names(luna_shader::emit::BYTES_IN_HEAP | slot, slot));
+        assert!(!table_word_names(
+            luna_shader::emit::BYTES_IN_HEAP | slot,
+            slot
+        ));
         assert!(!table_word_names(slot, slot + 1));
         assert!(table_word_names(0, 0));
     }
@@ -605,10 +608,7 @@ mod table_word_names_tests {
             ..base
         };
         assert_eq!(base.emptied_opened(&emptied), (true, false));
-        let opened = Counts {
-            objects: 8,
-            ..base
-        };
+        let opened = Counts { objects: 8, ..base };
         assert_eq!(base.emptied_opened(&opened), (false, true));
         assert_eq!(
             base.emptied_opened(&Counts {

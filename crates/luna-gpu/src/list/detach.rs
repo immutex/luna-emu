@@ -207,6 +207,37 @@ pub(super) fn cut(this: This, wait: ValueWait) {
     cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
 }
 
+/// Closes `list`'s current host list, pushes it onto `list.earlier` with its
+/// prior gate waits, installs `fresh` with `next_gate`, and replays draw state,
+/// open queries, and PIX markers onto the new host list.
+fn close_part(
+    list: &mut List,
+    fresh: crate::host::HostList,
+    next_gate: Vec<ValueWait>,
+    end_at_write: bool,
+    forward_pix: bool,
+) {
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    if end_at_write {
+        current.end_at_write();
+    }
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::replace(&mut list.gate, next_gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state.replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, forward_pix);
+    }
+}
+
 pub(super) fn cut_with(
     this: This,
     wait: ValueWait,
@@ -235,9 +266,6 @@ pub(super) fn cut_with(
         list.gate.push(wait);
         return;
     };
-    // The title's queries open here go on in the next part.
-    let open = crate::query::hand_over(current);
-    current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -245,16 +273,7 @@ pub(super) fn cut_with(
             "command lists: a list is cut at a wait for a memory value"
         );
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
-    }
-    // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state.replay(host);
-        crate::query::take_over(host, open);
-        replay_open_pix_if(list, host, forward_pix);
-    }
+    close_part(list, fresh, vec![wait], false, forward_pix);
 }
 
 /// The memory value waits have named, as the 8-byte words they read: a
@@ -370,10 +389,6 @@ pub(super) fn end_at_write_with(
         write(WRITE_NO_LIST);
         return;
     };
-    // The title's queries open here go on in the next part.
-    let open = crate::query::hand_over(current);
-    current.end_at_write();
-    current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -382,16 +397,7 @@ pub(super) fn end_at_write_with(
             "command lists: a host list ends at a bottom-of-pipe write a queue may wait for"
         );
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: done });
-    }
-    // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state.replay(host);
-        crate::query::take_over(host, open);
-        replay_open_pix_if(list, host, forward_pix);
-    }
+    close_part(list, fresh, Vec::new(), true, forward_pix);
     write(WRITE_ENDED);
 }
 
@@ -453,21 +459,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(TakenHost {
+            host,
+            earlier,
+            gate,
+            uploads,
+            state,
+        }) = take_host(this, true, spare_list)
+        else {
             continue;
         };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut list.uploads);
-        let spare = spare_state();
-        let state = std::mem::replace(&mut list.state, spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -516,6 +517,46 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// then, holding nothing (it is not run): what its first submission ran is
 /// not run again, but its pipeline syncs are ([`crate::host::Host`]'s
 /// submission).
+pub(super) struct TakenHost {
+    pub(super) host: crate::host::HostList,
+    pub(super) earlier: Vec<Part>,
+    pub(super) gate: Vec<ValueWait>,
+    pub(super) uploads: Vec<Vec<u8>>,
+    pub(super) state: crate::draw::State,
+}
+
+/// Replaces `this`'s host list and draw state with fresh spares and returns its
+/// recorded host list, earlier parts, uploads, draw state, and (when requested)
+/// gate waits.
+pub(super) fn take_host(
+    this: This,
+    take_gate: bool,
+    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+) -> Option<TakenHost> {
+    let fresh = make_fresh()?;
+    // SAFETY: one of our lists, closed and submitted: nothing records
+    // into it until the title resets it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let host = list.host.replace(fresh)?;
+    taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+    let earlier = std::mem::take(&mut list.earlier);
+    let gate = if take_gate {
+        std::mem::take(&mut list.gate)
+    } else {
+        Vec::new()
+    };
+    let uploads = std::mem::take(&mut list.uploads);
+    let spare = spare_state();
+    let state = std::mem::replace(&mut list.state, spare);
+    Some(TakenHost {
+        host,
+        earlier,
+        gate,
+        uploads,
+        state,
+    })
+}
+
 pub(super) fn taking(list: &List, host: &crate::host::HostList) {
     use std::sync::atomic::Ordering::Relaxed;
     let again = list.taken.swap(true, Relaxed);
@@ -548,20 +589,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(TakenHost {
+            host,
+            earlier,
+            gate: _,
+            uploads,
+            state,
+        }) = take_host(this, false, spare_list)
+        else {
             continue;
         };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut list.uploads);
-        let spare = spare_state();
-        let state = std::mem::replace(&mut list.state, spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());

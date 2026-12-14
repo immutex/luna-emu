@@ -267,7 +267,7 @@ pub(super) fn clear_uav_with<T: Copy + Send + 'static>(
     } else {
         &[]
     };
-    with_state_now(this, |list, state| {
+    with_state(this, |list, state| {
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };

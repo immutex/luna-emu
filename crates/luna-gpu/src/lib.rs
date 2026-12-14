@@ -243,28 +243,17 @@ pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
         }
     })
 }
-/// The runtime's memory-map calls other than mapping a view into a
-/// placeholder and taking one away ([`mapping_call`]).
-#[derive(Clone, Copy)]
-pub enum MappingCall {
-    /// Splitting a placeholder around a range before mapping a view there,
-    /// or joining the placeholders a range lies over.
-    Split,
-}
-/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
-/// timed with our own memory-map calls in diagnostics builds; `ok` says
-/// whether it did what it was asked (a split that failed is counted apart).
-pub fn mapping_call_of<T>(
-    kind: MappingCall,
-    f: impl FnOnce() -> T,
-    ok: impl FnOnce(&T) -> bool,
-) -> T {
-    let _zone = match kind {
-        MappingCall::Split => luna_tracy::zone!("title memory: split a placeholder"),
-    };
-    vmcalls::timed(f, |r| match kind {
-        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
-        MappingCall::Split => vmcalls::Vm::SplitFailed,
+/// Times a placeholder split/coalesce call with our own memory-map calls in
+/// diagnostics builds; `ok` says whether it did what it was asked (a split
+/// that failed is counted apart).
+pub fn mapping_split_call<T>(f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+    let _zone = luna_tracy::zone!("title memory: split a placeholder");
+    vmcalls::timed(f, |r| {
+        if ok(r) {
+            vmcalls::Vm::Split
+        } else {
+            vmcalls::Vm::SplitFailed
+        }
     })
 }
 /// Diagnostics, for the runtime's changes of mapping: counts `n` under

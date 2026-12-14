@@ -254,3 +254,30 @@ fn list_event_cap_keeps_open_events_and_host_pix_depth_in_sync() {
     assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
     assert_eq!(begins, ends);
 }
+
+#[test]
+fn take_host_drains_gate_only_when_requested_and_replaces_host_list() {
+    let (part0, _log0) = mock_host_list();
+    let mut list = test_list(part0);
+    list.uploads.push(vec![1, 2, 3]);
+    list.gate
+        .push(ValueWait::for_test(0x1000, 0, 7, Some(u32::MAX)));
+    let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+
+    // take_gate = false leaves list.gate intact while taking uploads and swapping host.
+    let (fresh1, _log1) = mock_host_list();
+    let taken = detach::take_host(this, false, || Some(fresh1)).expect("taken");
+    assert!(taken.gate.is_empty());
+    assert_eq!(taken.uploads.len(), 1);
+    assert_eq!(list.gate.len(), 1);
+    assert!(list.uploads.is_empty());
+
+    // take_gate = true drains list.gate.
+    let (fresh2, _log2) = mock_host_list();
+    let taken2 = detach::take_host(this, true, || Some(fresh2)).expect("taken with gate");
+    assert_eq!(taken2.gate.len(), 1);
+    assert!(list.gate.is_empty());
+
+    // Missing spare returns None without mutating list.
+    assert!(detach::take_host(this, true, || None).is_none());
+}

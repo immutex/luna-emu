@@ -90,21 +90,18 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     if out.is_null() {
         return E_POINTER;
     }
-    let hr = match found {
-        Some(object) => {
-            add_ref(object);
-            // SAFETY: checked non-null; the title passes room for a pointer.
-            unsafe { out.write(object) };
-            return S_OK;
-        }
-        None => E_NOINTERFACE,
-    };
+    if let Some(object) = found {
+        add_ref(object);
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(object) };
+        return S_OK;
+    }
     // SAFETY: the title passes an interface id (null is tolerated).
     let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
     tracing::warn!(object = KINDS[kind], %iid, "interface: not known, none is given");
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
-    hr
+    E_NOINTERFACE
 }
 
 /// Whether `iid` is one of `known`.

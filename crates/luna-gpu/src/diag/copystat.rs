@@ -16,12 +16,8 @@ pub(crate) enum C {
     CopyBytes,
     Refreshes,
     RefreshBytes,
-    Skipped,
-    SkippedBytes,
     Runs,
     RunUs,
-    Queries,
-    QueryUs,
     MoveUs,
     Unmapped,
     /// Write-watch askings and their time.
@@ -138,7 +134,7 @@ pub(crate) enum C {
     /// Timing run: commands past a list's timestamps (not timed).
     UntimedCommands,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 76;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1232,8 +1228,8 @@ pub(crate) fn log(frames: f64) {
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::debug!(
-        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
-         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
+        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB; \
+         {:.0} runs {:.1} ms; moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults",
         c[C::Submissions as usize],
@@ -1241,12 +1237,8 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::CopyBytes as usize]),
         c[C::Refreshes as usize],
         mb(c[C::RefreshBytes as usize]),
-        c[C::Skipped as usize],
-        mb(c[C::SkippedBytes as usize]),
         c[C::Runs as usize],
         ms(c[C::RunUs as usize]),
-        c[C::Queries as usize],
-        ms(c[C::QueryUs as usize]),
         ms(c[C::MoveUs as usize]),
         mb(c[C::Unmapped as usize]),
         faults as f64 / frames,

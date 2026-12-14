@@ -292,17 +292,7 @@ pub(crate) fn end(stage: &str, hash: &str) {
     if !buffers.is_empty() {
         let mut t = BUFFER_TOTALS.lock_or_poison();
         let t = t.get_or_insert_with(Totals::default);
-        let counts = t.programs.entry(format!("{stage} {hash}")).or_default();
-        let mut any = [false; REASONS];
-        for &why in &buffers {
-            let why = usize::from(why).min(REASONS - 1);
-            counts[why] += 1;
-            t.entries[why] += 1;
-            any[why] = true;
-        }
-        for (why, hit) in any.into_iter().enumerate() {
-            t.binds[why] += u64::from(hit);
-        }
+        count_into(t, format!("{stage} {hash}"), buffers);
     }
     let seen = STAGE.with_borrow_mut(std::mem::take);
     if seen.is_empty() {
@@ -313,18 +303,11 @@ pub(crate) fn end(stage: &str, hash: &str) {
     let program = format!("{stage} {hash}");
     let mut t = TOTALS.lock_or_poison();
     let t = t.get_or_insert_with(Totals::default);
-    let mut any = [false; REASONS];
-    let counts = t.programs.entry(program.clone()).or_default();
-    for s in &seen {
-        let why = usize::from(s.why).min(REASONS - 1);
-        counts[why] += 1;
-        any[why] = true;
-    }
+    count_into(t, program.clone(), seen.iter().map(|s| s.why));
     for (why, s) in seen
         .iter()
         .map(|s| (usize::from(s.why).min(REASONS - 1), s))
     {
-        t.entries[why] += 1;
         let each = t.logged_by.entry(program.clone()).or_default();
         if t.logged < LOGGED && *each < LOGGED_EACH {
             t.logged += 1;
@@ -343,83 +326,117 @@ pub(crate) fn end(stage: &str, hash: &str) {
             }
         }
     }
+}
+
+fn count_into(totals: &mut Totals, program: String, whys: impl IntoIterator<Item = u8>) {
+    let counts = totals.programs.entry(program).or_default();
+    let mut any = [false; REASONS];
+    for why in whys {
+        let why = usize::from(why).min(REASONS - 1);
+        counts[why] += 1;
+        totals.entries[why] += 1;
+        any[why] = true;
+    }
     for (why, hit) in any.into_iter().enumerate() {
-        t.binds[why] += u64::from(hit);
+        totals.binds[why] += u64::from(hit);
+    }
+}
+
+fn by_why(n: &[u64; REASONS], per: f64) -> String {
+    (1..REASONS)
+        .filter(|&i| n[i] > 0)
+        .map(|i| format!("{} {:.1}", NAMES[i], n[i] as f64 / per))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_top_programs(programs: &mut [(String, [u64; REASONS])], frames: f64) -> Vec<String> {
+    programs.sort_unstable_by(|a, b| {
+        b.1.iter()
+            .sum::<u64>()
+            .cmp(&a.1.iter().sum::<u64>())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    programs
+        .iter()
+        .take(16)
+        .map(|(p, n)| format!("{p}: {}", by_why(n, frames)))
+        .collect()
+}
+
+fn take_totals(
+    slot: &Mutex<Option<Totals>>,
+    frames: f64,
+) -> ([u64; REASONS], [u64; REASONS], usize, Vec<String>) {
+    let (entries, stage_binds, mut programs) = {
+        let mut t = slot.lock_or_poison();
+        let t = t.get_or_insert_with(Totals::default);
+        (
+            std::mem::take(&mut t.entries),
+            std::mem::take(&mut t.binds),
+            std::mem::take(&mut t.programs)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let count = programs.len();
+    let top = format_top_programs(&mut programs, frames);
+    (entries, stage_binds, count, top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_into_and_take_totals_aggregate_entries_binds_and_order_programs() {
+        let slot: Mutex<Option<Totals>> = Mutex::new(None);
+        {
+            let mut guard = slot.lock_or_poison();
+            let t = guard.get_or_insert_with(Totals::default);
+            count_into(t, "ps bbb".into(), [NO_ENTRY, NO_ENTRY, REFUSED]);
+            count_into(t, "ps aaa".into(), [NO_ENTRY]);
+            count_into(t, "ps bbb".into(), [NO_ENTRY]);
+        }
+        let (entries, binds, count, top) = take_totals(&slot, 1.0);
+        assert_eq!(entries[NO_ENTRY as usize], 4);
+        assert_eq!(entries[REFUSED as usize], 1);
+        assert_eq!(binds[NO_ENTRY as usize], 3);
+        assert_eq!(binds[REFUSED as usize], 1);
+        assert_eq!(count, 2);
+        assert!(top[0].starts_with("ps bbb:"));
+        assert!(top[1].starts_with("ps aaa:"));
+
+        // Second take drains cleanly.
+        let (entries, binds, count, top) = take_totals(&slot, 1.0);
+        assert_eq!(entries, [0; REASONS]);
+        assert_eq!(binds, [0; REASONS]);
+        assert_eq!(count, 0);
+        assert!(top.is_empty());
     }
 }
 
 /// The line, per frame (in every report).
 pub(crate) fn line(frames: f64) {
     let binds = BINDS.swap(0, Relaxed) as f64 / frames;
-    let (entries, stage_binds, mut programs) = {
-        let mut t = TOTALS.lock_or_poison();
-        let t = t.get_or_insert_with(Totals::default);
-        (
-            std::mem::take(&mut t.entries),
-            std::mem::take(&mut t.binds),
-            std::mem::take(&mut t.programs)
-                .into_iter()
-                .collect::<Vec<_>>(),
-        )
-    };
-    let by_why = |n: &[u64; REASONS], per: f64| -> String {
-        (1..REASONS)
-            .filter(|&i| n[i] > 0)
-            .map(|i| format!("{} {:.1}", NAMES[i], n[i] as f64 / per))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    programs.sort_unstable_by(|a, b| {
-        b.1.iter()
-            .sum::<u64>()
-            .cmp(&a.1.iter().sum::<u64>())
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let top: Vec<String> = programs
-        .iter()
-        .take(16)
-        .map(|(p, n)| format!("{p}: {}", by_why(n, frames)))
-        .collect();
+    let (entries, stage_binds, program_count, top) = take_totals(&TOTALS, frames);
     tracing::debug!(
         "  placed texture views draws read as null, per frame ({binds:.0} stage binds): entries by why [{}]; stage \
-         binds with one, by why [{}]; by program, most first ({} programs) [{}]",
+         binds with one, by why [{}]; by program, most first ({program_count} programs) [{}]",
         by_why(&entries, frames),
         by_why(&stage_binds, frames),
-        programs.len(),
         top.join("; "),
     );
-    let (entries, stage_binds, mut programs) = {
-        let mut t = BUFFER_TOTALS.lock_or_poison();
-        let t = t.get_or_insert_with(Totals::default);
-        (
-            std::mem::take(&mut t.entries),
-            std::mem::take(&mut t.binds),
-            std::mem::take(&mut t.programs)
-                .into_iter()
-                .collect::<Vec<_>>(),
-        )
-    };
-    programs.sort_unstable_by(|a, b| {
-        b.1.iter()
-            .sum::<u64>()
-            .cmp(&a.1.iter().sum::<u64>())
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let top: Vec<String> = programs
-        .iter()
-        .take(16)
-        .map(|(p, n)| format!("{p}: {}", by_why(n, frames)))
-        .collect();
+    let (entries, stage_binds, program_count, top) = take_totals(&BUFFER_TOTALS, frames);
     let made = BUFFER_MADE
         .each_ref()
         .map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::debug!(
         "  buffer views stages read as null, per frame: entries by why [{}]; stage binds with one, by why [{}]; by \
-         program, most first ({} programs) [{}]; typed views not on an element of their copy made on a buffer on its \
+         program, most first ({program_count} programs) [{}]; typed views not on an element of their copy made on a buffer on its \
          grid {:.1} ({:.1} of 12-byte elements), typeless typed views made as their float format {:.1}",
         by_why(&entries, frames),
         by_why(&stage_binds, frames),
-        programs.len(),
         top.join("; "),
         made[MADE_ON_GRID],
         made[MADE_ON_GRID_12],
@@ -466,17 +483,7 @@ pub(crate) fn line(frames: f64) {
         let mut t = ROOT_TOTALS.lock_or_poison();
         t.get_or_insert_with(HashMap::new).drain().collect()
     };
-    roots.sort_unstable_by(|a, b| {
-        b.1.iter()
-            .sum::<u64>()
-            .cmp(&a.1.iter().sum::<u64>())
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let top: Vec<String> = roots
-        .iter()
-        .take(16)
-        .map(|(p, n)| format!("{p}: {}", by_why(n, frames)))
-        .collect();
+    let top = format_top_programs(&mut roots, frames);
     tracing::debug!(
         "  buffer views made per frame, by how: shader views [{shader}]; unordered access views [{unordered}]; made \
          null, by path and why: {}; root views made null, by program ({} programs) [{}]",

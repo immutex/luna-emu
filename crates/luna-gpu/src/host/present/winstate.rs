@@ -57,10 +57,6 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
     #[link(name = "shcore")]
     unsafe extern "system" {
         fn GetDpiForMonitor(
@@ -70,33 +66,28 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
             y: *mut u32,
         ) -> i32;
     }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
     /// `MDT_EFFECTIVE_DPI`.
     const EFFECTIVE: u32 = 0;
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
     if hwnd.0.is_null() {
         return None;
     }
-    // SAFETY: plain queries of a window of this process; the thread's
-    // context is put back as it was.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let (mut x, mut y) = (0u32, 0u32);
-        let asked = GetDpiForMonitor(
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0,
-            EFFECTIVE,
-            &mut x,
-            &mut y,
-        );
-        let mut client = RECT::default();
-        let sized = GetClientRect(hwnd, &mut client);
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
+    with_per_monitor_dpi(|| {
+        // SAFETY: plain queries of a window of this process.
+        unsafe {
+            let (mut x, mut y) = (0u32, 0u32);
+            let asked = GetDpiForMonitor(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0,
+                EFFECTIVE,
+                &mut x,
+                &mut y,
+            );
+            let mut client = RECT::default();
+            let sized = GetClientRect(hwnd, &mut client);
+            (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top)
+                .then(|| (y, (client.bottom - client.top) as u32))
         }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top)
-            .then(|| (y, (client.bottom - client.top) as u32))
-    }
+    })
 }
 
 /// The result of a swap chain's Present, and whether it took the picture:

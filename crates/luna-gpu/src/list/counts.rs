@@ -170,26 +170,22 @@ impl ValueWait {
         met
     }
 
-    pub(super) fn holds(&self) -> bool {
+    fn read_raw(&self) -> Option<u64> {
         let (address, bytes) = self.place();
-        if address == 0 {
-            return true;
-        }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !crate::host::read_into(address as *const u8, &mut raw[..bytes]) {
-            return true;
-        }
-        self.holds_for(u64::from_le_bytes(raw))
+        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes]))
+            .then(|| u64::from_le_bytes(raw))
+    }
+
+    pub(super) fn holds(&self) -> bool {
+        self.read_raw().is_none_or(|v| self.holds_for(v))
     }
 
     /// The raw value at the address now, if the memory is there: for the
     /// stall report.
     pub(crate) fn now(&self) -> Option<u64> {
-        let (address, bytes) = self.place();
-        let mut raw = [0u8; 8];
-        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes]))
-            .then(|| u64::from_le_bytes(raw))
+        self.read_raw()
     }
 
     /// Where the value waited for is: address and bytes.

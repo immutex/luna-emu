@@ -189,14 +189,20 @@ fn a_shown_slot_notes_the_found_hosted() {
     super::registry::with_registry(|r| {
         r.show(HANDLE, &view, &found);
         let shown = r.by_handle.get(&HANDLE).expect("the slot is noted");
-        assert!(Arc::ptr_eq(&shown.hosted, &hosted), "Shown holds the found hosted");
+        assert!(
+            Arc::ptr_eq(&shown.hosted, &hosted),
+            "Shown holds the found hosted"
+        );
         let by_address = r
             .by_address
             .get(&AT)
             .and_then(|v| v.iter().find(|(h, _)| *h == HANDLE))
             .map(|(_, h)| h)
             .expect("the slot is noted by address");
-        assert!(Arc::ptr_eq(by_address, &shown.hosted), "both notes are one hosted");
+        assert!(
+            Arc::ptr_eq(by_address, &shown.hosted),
+            "both notes are one hosted"
+        );
         r.forget_slot(HANDLE);
     });
 }

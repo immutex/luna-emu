@@ -98,11 +98,7 @@ pub(crate) use committed::{create_at_address, create_committed, create_committed
 use desc::BUFFER;
 #[cfg(test)]
 use desc::KIB_64;
-#[cfg(any(
-    all(test, not(feature = "diagnostics")),
-    all(not(test), feature = "diagnostics"),
-    all(test, feature = "diagnostics")
-))]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) use desc::ResourceDesc;
 #[cfg(test)]
 pub(crate) use desc::{AllocationInfo, HeapProperties};

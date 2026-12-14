@@ -23,28 +23,18 @@ pub(crate) fn swap_chain_exceeds_monitor(hwnd: windows::Win32::Foundation::HWND)
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
     let size = OUTPUT_SIZE.load(Ordering::Relaxed);
     let (width, height) = ((size >> 32) as u32, size as u32);
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain queries; the previous thread DPI context is restored.
-    let known = unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let known =
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
+    let known = with_per_monitor_dpi(|| {
+        // SAFETY: plain query against `hwnd`'s monitor.
+        unsafe {
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
         }
-        known
-    };
+    });
     if !known {
         return false;
     }
@@ -107,22 +97,11 @@ pub(crate) fn oversized_generation_warning(
 pub(crate) fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
     let mut rect = RECT::default();
-    // SAFETY: plain queries; the window may be gone, which only fails them.
-    let read = unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
-        }
-        read
-    };
+    let read = with_per_monitor_dpi(|| {
+        // SAFETY: plain query; the window may be gone, which only fails it.
+        unsafe { GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok() }
+    });
     read.then(|| {
         (
             (rect.right - rect.left).max(0) as u32,

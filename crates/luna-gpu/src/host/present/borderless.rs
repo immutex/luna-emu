@@ -276,12 +276,6 @@ pub(crate) fn switch_borderless(hwnd: HWND) {
 /// published size, [`swap_chain_exceeds_monitor`]), or the env opt-ins,
 /// unless exact cover is asked or Wine runs ([`Borderless::stays_short`]).
 fn borderless_short(hwnd: HWND) -> bool {
-    let env_on = |name: &str| {
-        luna_core::config::env_var(name).is_some_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    };
     let composed =
         swap_chain_exceeds_monitor(hwnd) || env_on("NO_TEARING") || env_on("BORDERLESS_COMPOSED");
     Borderless {
