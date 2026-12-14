@@ -75,12 +75,77 @@ pub(super) fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock_or_poison().pop().unwrap_or_default()
 }
 
+/// Pops up to `count` cleared draw states from [`SPARE_STATES`] under one lock hold.
+fn take_spare_states(count: usize) -> Vec<crate::draw::State> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut spare = SPARE_STATES.lock_or_poison();
+    let keep = spare.len().saturating_sub(count);
+    spare.split_off(keep)
+}
+
+/// Returns unused spare draw states to [`SPARE_STATES`] under one lock hold.
+fn return_spare_states(states: Vec<crate::draw::State>) {
+    if states.is_empty() {
+        return;
+    }
+    let mut spare = SPARE_STATES.lock_or_poison();
+    for state in states {
+        if spare.len() >= IDLE_MOST.0 {
+            break;
+        }
+        spare.push(state);
+    }
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 pub(super) fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock_or_poison();
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
+}
+
+/// Pops up to `count` idle host lists from [`IDLE`] under one lock hold.
+fn take_idle_lists(count: usize) -> Vec<crate::host::HostList> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut idle = IDLE.lock_or_poison();
+    let (vec, total_bytes) = &mut *idle;
+    let take = count.min(vec.len());
+    let keep = vec.len() - take;
+    let mut out = Vec::with_capacity(take);
+    for Idle(list, bytes) in vec.drain(keep..) {
+        *total_bytes -= bytes;
+        out.push(list);
+    }
+    out
+}
+
+/// Returns unused idle host lists to [`IDLE`] under one lock hold.
+fn return_idle_lists(lists: Vec<crate::host::HostList>) {
+    if lists.is_empty() {
+        return;
+    }
+    let mut idle = IDLE.lock_or_poison();
+    for list in lists {
+        let bytes = list.scratch_kept();
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(list, bytes));
+            idle.1 += bytes;
+        }
+    }
+}
+
+/// A newly created closed title host list (fallback when [`IDLE`] is empty).
+fn new_spare_list() -> Option<crate::host::HostList> {
+    crate::host::host().and_then(|h| {
+        let mut list = h.new_closed_list().ok()?;
+        list.mark_title();
+        Some(list)
+    })
 }
 
 /// A host list open for recording on one of this thread's allocators (for
@@ -104,13 +169,7 @@ pub(super) fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 pub(super) fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
-            list.mark_title();
-            Some(list)
-        })
-    })
+    idle_list().or_else(new_spare_list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -533,6 +592,15 @@ pub(super) fn take_host(
     take_gate: bool,
     make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
 ) -> Option<TakenHost> {
+    take_host_with(this, take_gate, make_fresh, spare_state)
+}
+
+fn take_host_with(
+    this: This,
+    take_gate: bool,
+    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_state: impl FnOnce() -> crate::draw::State,
+) -> Option<TakenHost> {
     let fresh = make_fresh()?;
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it until the title resets it.
@@ -546,7 +614,7 @@ pub(super) fn take_host(
         Vec::new()
     };
     let uploads = std::mem::take(&mut list.uploads);
-    let spare = spare_state();
+    let spare = make_state();
     let state = std::mem::replace(&mut list.state, spare);
     Some(TakenHost {
         host,
@@ -570,6 +638,18 @@ pub(super) fn taking(list: &List, host: &crate::host::HostList) {
     });
 }
 
+/// Counts unique non-null list pointers in `lists` so [`detach`] can pop the
+/// exact number of spare host lists and draw states in two batch lock holds.
+fn count_unique_non_null(lists: &[This]) -> usize {
+    let mut count = 0usize;
+    for (i, &this) in lists.iter().enumerate() {
+        if !this.is_null() && !lists[..i].contains(&this) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Takes the host sides of submitted lists without waits for memory values
 /// (each once, however often the submission names it) and leaves each list
 /// a closed host list for its next reset ([`spare_list`]): what was taken,
@@ -577,16 +657,23 @@ pub(super) fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
+    let unique = count_unique_non_null(lists);
+    if unique == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Batch-pop spares in two lock holds instead of 2 per list (up to ~426/frame).
+    let mut idle_batch = take_idle_lists(unique);
+    let mut state_batch = take_spare_states(unique);
+    let mut taken: Vec<Detached> = Vec::with_capacity(unique);
+    // The lists taken, with their slice `(start, len)` inside `order` (zero per-list allocs).
+    let mut seen: Vec<(This, usize, usize)> = Vec::with_capacity(unique);
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        if let Some(&(_, start, len)) = seen.iter().find(|(t, _, _)| *t == this) {
+            order.extend_from_within(start..start + len);
             continue;
         }
         let Some(TakenHost {
@@ -595,28 +682,34 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             gate: _,
             uploads,
             state,
-        }) = take_host(this, false, spare_list)
+        }) = take_host_with(
+            this,
+            false,
+            || idle_batch.pop().or_else(new_spare_list),
+            || state_batch.pop().unwrap_or_default(),
+        )
         else {
             continue;
         };
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = order.len();
         for part in earlier {
-            places.push(taken.len());
+            order.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
+        order.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        seen.push((this, start, order.len() - start));
     }
+    return_idle_lists(idle_batch);
+    return_spare_states(state_batch);
     (taken, order)
 }
 
@@ -644,4 +737,33 @@ pub(crate) extern "system" fn create_list(
     out: *mut This,
 ) -> HRESULT {
     new_list(kind, allocator, pipeline, iid, out)
+}
+
+#[cfg(test)]
+mod detach_batch_tests {
+    use super::*;
+
+    #[test]
+    fn count_unique_non_null_ignores_nulls_and_duplicates() {
+        let a = 0x100usize as This;
+        let b = 0x200usize as This;
+        let null = std::ptr::null();
+        assert_eq!(count_unique_non_null(&[]), 0);
+        assert_eq!(count_unique_non_null(&[null, null]), 0);
+        assert_eq!(count_unique_non_null(&[a, null, b, a, b, null]), 2);
+    }
+
+    #[test]
+    fn spare_state_batch_roundtrip_preserves_available_count() {
+        let mut states = Vec::new();
+        for _ in 0..3 {
+            states.push(crate::draw::State::default());
+        }
+        return_spare_states(states);
+        let got = take_spare_states(2);
+        assert_eq!(got.len(), 2);
+        return_spare_states(got);
+        let rest = take_spare_states(3);
+        assert!(rest.len() >= 2);
+    }
 }
