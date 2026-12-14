@@ -568,19 +568,9 @@ impl LoadedImage {
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
         for &(rva, address) in slots {
             let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            // SAFETY: the parser only yields 8-byte aligned slots inside the image.
+            unsafe { write_slot_raw(slot, address as u64) }
+                .map_err(|e| anyhow::anyhow!("VirtualProtect(IAT slot {rva:#x}) failed: {e}"))?;
         }
         Ok(())
     }
@@ -730,18 +720,21 @@ pub enum SlotError {
     Unwritable { rva: u32, error: std::io::Error },
 }
 
-unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
+unsafe fn write_slot_raw(slot: *mut u64, value: u64) -> std::io::Result<()> {
     let mut old = 0;
     if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-        return Err(SlotError::Unwritable {
-            rva,
-            error: std::io::Error::last_os_error(),
-        });
+        return Err(std::io::Error::last_os_error());
     }
     unsafe { slot.write_volatile(value) };
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
+    // SAFETY: forwarded from caller.
+    unsafe { write_slot_raw(slot.cast(), value as u64) }
+        .map_err(|error| SlotError::Unwritable { rva, error })
 }
 
 #[cfg(test)]

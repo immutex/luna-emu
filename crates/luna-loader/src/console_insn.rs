@@ -81,7 +81,7 @@ const AF: u32 = 1 << 4;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
-const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
+pub(crate) const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
 
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +346,7 @@ fn field_of(control: u64) -> (u8, u8) {
 }
 
 /// The arithmetic flags of `cmp a, b` (of `a - b`).
-fn cmp_flags(a: u64, b: u64) -> u32 {
+pub(crate) fn cmp_flags(a: u64, b: u64) -> u32 {
     let r = a.wrapping_sub(b);
     let mut flags = 0;
     if a < b {
@@ -866,7 +866,7 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
 
 /// The general register of this number in `ctx`.
 #[cfg(windows)]
-fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
+pub(crate) fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
     Some(match number {
         0 => &mut ctx.Rax,
         1 => &mut ctx.Rcx,
@@ -1729,5 +1729,21 @@ mod resident_tests {
             "fresh run end {fresh:#x}"
         );
         assert_eq!(RUN.with(|r| r.get().2), REGION_USES, "a fresh answer");
+    }
+
+    #[test]
+    fn cmp_flags_matches_x86_64_sub_flag_vectors() {
+        // Equal: ZF=1, PF=1 (0 has even parity), others 0.
+        assert_eq!(cmp_flags(0x42, 0x42), ZF | PF);
+        // Unsigned borrow & negative result: 0 - 1 = 0xFFFF_FFFF_FFFF_FFFF -> CF|PF|AF|SF.
+        assert_eq!(cmp_flags(0, 1), CF | PF | AF | SF);
+        // Signed positive overflow: i64::MIN - 1 = i64::MAX -> OF|AF|PF (0xFF has 8 ones).
+        assert_eq!(cmp_flags(i64::MIN as u64, 1), OF | AF | PF);
+        // Signed negative overflow: i64::MAX - (-1) = i64::MIN -> CF|PF|SF|OF (0xF - 0xF has no low-nibble borrow so AF=0).
+        assert_eq!(cmp_flags(i64::MAX as u64, u64::MAX), CF | PF | SF | OF);
+        // Odd parity without borrow: 3 - 2 = 1 -> all flags 0.
+        assert_eq!(cmp_flags(3, 2), 0);
+        // Mask constant equals 0x8d5 (CF|PF|AF|ZF|SF|OF).
+        assert_eq!(ARITHMETIC, 0x8d5);
     }
 }

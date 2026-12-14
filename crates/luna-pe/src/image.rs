@@ -509,7 +509,8 @@ mod tests {
         data[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
         data[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
         data[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
-        data[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[opt + crate::layout::OPT_SIZE_OF_IMAGE..opt + crate::layout::OPT_SIZE_OF_IMAGE + 4]
+            .copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
         data[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
         data[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem (CUI)
         data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
@@ -647,7 +648,8 @@ mod tests {
         data[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
         data[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
         data[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
-        data[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[opt + crate::layout::OPT_SIZE_OF_IMAGE..opt + crate::layout::OPT_SIZE_OF_IMAGE + 4]
+            .copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
         data[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
         data[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem (CUI)
         data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
@@ -729,7 +731,8 @@ mod tests {
         d[opt + 24..opt + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
         d[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
         d[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
-        d[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        d[opt + crate::layout::OPT_SIZE_OF_IMAGE..opt + crate::layout::OPT_SIZE_OF_IMAGE + 4]
+            .copy_from_slice(&0x2000u32.to_le_bytes());
         d[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
         d[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
         d[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());

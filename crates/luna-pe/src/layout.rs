@@ -18,6 +18,8 @@ pub const FILE_HEADER_CHARACTERISTICS: usize = 18;
 
 /// `IMAGE_OPTIONAL_HEADER64::AddressOfEntryPoint` (u32).
 pub const OPT_ADDRESS_OF_ENTRY_POINT: usize = 16;
+/// `IMAGE_OPTIONAL_HEADER64::SizeOfImage` (u32).
+pub const OPT_SIZE_OF_IMAGE: usize = 56;
 /// `IMAGE_OPTIONAL_HEADER64::CheckSum` (u32).
 pub const OPT_CHECKSUM: usize = 64;
 /// `IMAGE_OPTIONAL_HEADER64::DllCharacteristics` (u16).
@@ -39,7 +41,6 @@ pub mod dir {
     pub const BASERELOC: usize = 5;
     pub const LOAD_CONFIG: usize = 10;
     pub const BOUND_IMPORT: usize = 11;
-    pub const IAT: usize = 12;
 }
 
 /// `IMAGE_FILE_HEADER::Characteristics` flags.

@@ -50,18 +50,22 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
 
     let characteristics = info.characteristics | file_flags::DLL;
-    write_u16(
+    write(
         &mut bytes,
         fh + layout::FILE_HEADER_CHARACTERISTICS,
-        characteristics,
+        &characteristics.to_le_bytes(),
     )?;
-    write_u32(&mut bytes, opt + layout::OPT_ADDRESS_OF_ENTRY_POINT, 0)?;
-    write_u32(&mut bytes, opt + layout::OPT_CHECKSUM, 0)?;
+    write(
+        &mut bytes,
+        opt + layout::OPT_ADDRESS_OF_ENTRY_POINT,
+        &0u32.to_le_bytes(),
+    )?;
+    write(&mut bytes, opt + layout::OPT_CHECKSUM, &0u32.to_le_bytes())?;
     let dll_characteristics = info.dll_characteristics & !dll_flags::FORCE_INTEGRITY;
-    write_u16(
+    write(
         &mut bytes,
         opt + layout::OPT_DLL_CHARACTERISTICS,
-        dll_characteristics,
+        &dll_characteristics.to_le_bytes(),
     )?;
 
     // Windows 10 assigns static TLS to the prepared DLL when its empty
@@ -75,8 +79,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
                 .and_then(|count| count.checked_mul(IMPORT_DESCRIPTOR_SIZE))
                 .and_then(|offset| rva.checked_add(offset))
                 .ok_or(PrepareError::Patch("import terminator RVA overflow"))?;
-            write_u32(&mut bytes, at, terminator)?;
-            write_u32(&mut bytes, at + 4, IMPORT_DESCRIPTOR_SIZE)?;
+            write(&mut bytes, at, &terminator.to_le_bytes())?;
+            write(&mut bytes, at + 4, &IMPORT_DESCRIPTOR_SIZE.to_le_bytes())?;
         }
     }
     if let Some(at) = layout::data_directory_offset(&bytes, dir::BOUND_IMPORT) {
@@ -89,10 +93,10 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         let at = info
             .rva_to_file_offset(tls.directory_rva)
             .ok_or(PrepareError::Patch("TLS directory is not file-backed"))?;
-        write_u64(
+        write(
             &mut bytes,
             at as usize + layout::TLS64_ADDRESS_OF_CALLBACKS,
-            0,
+            &0u64.to_le_bytes(),
         )?;
         // The field's base relocation would turn the 0 into `delta` whenever
         // the loader maps the copy away from its preferred base (Wine always
@@ -102,7 +106,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
             .ok_or(PrepareError::Patch("TLS callback RVA overflow"))?;
         for (entry, target) in dir64_relocations(&bytes, &info) {
             if target == field_rva {
-                write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
+                write(&mut bytes, entry, &0u16.to_le_bytes())?; // IMAGE_REL_BASED_ABSOLUTE
             }
         }
     }
@@ -167,15 +171,6 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
     out
 }
 
-fn write_u16(bytes: &mut [u8], at: usize, v: u16) -> Result<(), PrepareError> {
-    write(bytes, at, &v.to_le_bytes())
-}
-fn write_u32(bytes: &mut [u8], at: usize, v: u32) -> Result<(), PrepareError> {
-    write(bytes, at, &v.to_le_bytes())
-}
-fn write_u64(bytes: &mut [u8], at: usize, v: u64) -> Result<(), PrepareError> {
-    write(bytes, at, &v.to_le_bytes())
-}
 fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
     bytes
         .get_mut(at..at + v.len())

@@ -152,6 +152,33 @@ pub struct Mip {
     pub tail: Option<Tail>,
 }
 
+impl Mip {
+    fn for_level(
+        d: &Desc,
+        level: u32,
+        pitch: u32,
+        rows: u32,
+        depth_pitch: u32,
+        offset: u64,
+        tail: Option<Tail>,
+    ) -> Self {
+        Self {
+            width: dim(d.width, level, d.block),
+            height: dim(d.height, level, d.block),
+            depth: if d.dimension == Dimension::Tex3d {
+                dim(d.depth, level, 1)
+            } else {
+                1
+            },
+            pitch,
+            rows,
+            depth_pitch,
+            offset,
+            tail,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tail {
     pub offset: u32,
@@ -450,16 +477,15 @@ impl Layout {
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
             let pitch = padded_dim(d.width, i, d.block).next_multiple_of(align);
-            mips.push(Mip {
-                width: dim(d.width, i, d.block),
-                height: dim(d.height, i, d.block),
-                depth: if three_d { dim(d.depth, i, 1) } else { 1 },
+            mips.push(Mip::for_level(
+                &d,
+                i,
                 pitch,
-                rows: h,
-                depth_pitch: if three_d { d.depth } else { 1 },
+                h,
+                if three_d { d.depth } else { 1 },
                 offset,
-                tail: None,
-            });
+                None,
+            ));
             offset += u64::from(pitch) * u64::from(h) * bpe * u64::from(d.samples.max(1));
         }
         mips.reverse();
@@ -507,8 +533,6 @@ impl Layout {
         // Mip depths placed by a thick layout (thin ones store depth as
         // slices).
         let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
-        let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
-        let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
         let padded = |i| {
             (
                 padded_dim(d.width, i, d.block),
@@ -528,18 +552,17 @@ impl Layout {
         let mut first_tail_mip = d.mips;
         let mut slice_size = 0u64;
         if d.mips == 1 {
-            let pitch = width(0).next_multiple_of(block[0]);
-            let rows = height(0).next_multiple_of(block[1]);
-            mips.push(Mip {
-                width: width(0),
-                height: height(0),
-                depth: depth_of(0),
+            let pitch = dim(d.width, 0, d.block).next_multiple_of(block[0]);
+            let rows = dim(d.height, 0, d.block).next_multiple_of(block[1]);
+            mips.push(Mip::for_level(
+                &d,
+                0,
                 pitch,
                 rows,
-                depth_pitch: if three_d { slices } else { 1 },
-                offset: 0,
-                tail: None,
-            });
+                if three_d { slices } else { 1 },
+                0,
+                None,
+            ));
             slice_size = u64::from(pitch) * u64::from(rows) * bpe * u64::from(d.samples);
         } else {
             // GetMipTailDim: the largest mip the tail takes.
@@ -589,16 +612,15 @@ impl Layout {
                 slice_size += one;
                 // mipSliceSize: one slab of this mip.
                 sizes[i as usize] = one * u64::from(block[2]);
-                mips.push(Mip {
-                    width: width(i),
-                    height: height(i),
-                    depth: depth_of(i),
+                mips.push(Mip::for_level(
+                    &d,
+                    i,
                     pitch,
                     rows,
-                    depth_pitch: if three_d { depth } else { 1 },
-                    offset: 0,
-                    tail: None,
-                });
+                    if three_d { depth } else { 1 },
+                    0,
+                    None,
+                ));
             }
             // Standard mips from the smallest up, after the tail block.
             let mut offset = if first_tail_mip < d.mips {
@@ -647,25 +669,24 @@ impl Layout {
                 } else {
                     offset
                 };
-                mips.push(Mip {
-                    width: width(i),
-                    height: height(i),
-                    depth: depth_of(i),
+                mips.push(Mip::for_level(
+                    &d,
+                    i,
                     pitch,
                     rows,
-                    depth_pitch: if thick {
+                    if thick {
                         mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
                     } else {
                         1
                     },
-                    offset: 0,
-                    tail: Some(Tail {
+                    0,
+                    Some(Tail {
                         offset: tail_offset,
                         x: tx,
                         y: ty,
                         z: tz,
                     }),
-                });
+                ));
                 pitch = (pitch >> 1).max(micro[0]);
                 rows = (rows >> 1).max(micro[1]);
             }

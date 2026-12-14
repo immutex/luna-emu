@@ -165,14 +165,20 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
                 if let Some(pass) = clwb_loop(&bytes[..n])
-                    && let Some(end) =
-                        clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
+                    && let Some(end) = clwb_loop_end(
+                        *crate::console_insn::gpr(context, usize::from(pass.base & 15))
+                            .expect("4-bit gpr"),
+                        *crate::console_insn::gpr(context, usize::from(pass.limit & 15))
+                            .expect("4-bit gpr"),
+                    )
                 {
                     // A whole write-back loop in one exception (see `clwb_loop`).
-                    let limit = *gpr(context, pass.limit);
-                    *gpr(context, pass.base) = end;
-                    let flags = cmp_flags(end, limit);
-                    context.EFlags = context.EFlags & !CMP_FLAGS | flags;
+                    let limit = *crate::console_insn::gpr(context, usize::from(pass.limit & 15))
+                        .expect("4-bit gpr");
+                    *crate::console_insn::gpr(context, usize::from(pass.base & 15))
+                        .expect("4-bit gpr") = end;
+                    let flags = crate::console_insn::cmp_flags(end, limit);
+                    context.EFlags = context.EFlags & !crate::console_insn::ARITHMETIC | flags;
                     context.Rip += pass.len as u64;
                     return true;
                 }
@@ -292,40 +298,6 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     }
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
-
-/// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
-    match n & 15 {
-        0 => &mut context.Rax,
-        1 => &mut context.Rcx,
-        2 => &mut context.Rdx,
-        3 => &mut context.Rbx,
-        4 => &mut context.Rsp,
-        5 => &mut context.Rbp,
-        6 => &mut context.Rsi,
-        7 => &mut context.Rdi,
-        8 => &mut context.R8,
-        9 => &mut context.R9,
-        10 => &mut context.R10,
-        11 => &mut context.R11,
-        12 => &mut context.R12,
-        13 => &mut context.R13,
-        14 => &mut context.R14,
-        _ => &mut context.R15,
-    }
-}
-
-/// The status flags `cmp a, b` leaves (CF, PF, AF, ZF, SF, OF) as `EFLAGS` bits.
-fn cmp_flags(a: u64, b: u64) -> u32 {
-    let r = a.wrapping_sub(b);
-    u32::from(a < b)
-        | u32::from((r as u8).count_ones().is_multiple_of(2)) << 2
-        | (((a ^ b ^ r) >> 4) as u32 & 1) << 4
-        | u32::from(r == 0) << 6
-        | ((r >> 63) as u32) << 7
-        | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
-}
-const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length, or `None`

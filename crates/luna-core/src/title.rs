@@ -135,33 +135,10 @@ impl Target {
     /// Whether it sets fields of the title's settings block (else it is one of
     /// the layer's own options).
     pub const fn in_block(self) -> bool {
-        match self {
-            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::Sharpening
-            | Target::UltimateUnlock
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
-            | Target::HdrOutput
-            | Target::HdrPaperWhite
-            | Target::HdrPeakNits
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::TextureDetail
-            | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Vignette
-            | Target::FilmGrain
-            | Target::LensFlares
-            | Target::Fov(_)
-            | Target::WeatherFix
-            | Target::Language
-            | Target::CrowdDensity
-            | Target::TrafficDensity => false,
-        }
+        matches!(
+            self,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale
+        )
     }
 }
 

@@ -621,7 +621,9 @@ fn started_by_rust() -> bool {
     )
 }
 
-fn thread_start_address(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+pub(crate) fn thread_start_address(
+    thread: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<usize> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     };

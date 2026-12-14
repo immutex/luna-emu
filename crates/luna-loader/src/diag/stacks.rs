@@ -4,9 +4,7 @@
 
 use std::ffi::c_void;
 
-use windows_sys::Wdk::System::Threading::{
-    NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
-};
+use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory,
@@ -241,18 +239,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
 }
 
 fn start_of(thread: HANDLE) -> usize {
-    let mut start = 0usize;
-    // SAFETY: writes one pointer-sized start address.
-    unsafe {
-        NtQueryInformationThread(
-            thread,
-            ThreadQuerySetWin32StartAddress,
-            (&raw mut start).cast(),
-            size_of::<usize>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    start
+    crate::threads::thread_start_address(thread).unwrap_or(0)
 }
 
 fn name_of(thread: HANDLE) -> String {
