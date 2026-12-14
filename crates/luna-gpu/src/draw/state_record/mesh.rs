@@ -49,12 +49,7 @@ impl super::State {
                 }
                 Err(_) => false,
             };
-        self.queried(list, ran);
-        if !ran {
-            self.dropped_here += 1;
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
-        }
+        self.finish_call(list, ran);
     }
 
     pub(in crate::draw) fn roots_ref(&self, compute: bool) -> &Vec<Root> {

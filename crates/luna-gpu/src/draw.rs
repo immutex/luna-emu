@@ -1130,6 +1130,18 @@ struct Counts {
 }
 
 impl Counts {
+    /// The counts of `seen` now: `stage::moved`, and its counts of the
+    /// bits of buffer views, of texture views and of buffer objects'
+    /// views emptied.
+    fn now(seen: &Seen) -> Counts {
+        Counts {
+            moved: crate::descriptor::stage::moved(),
+            buffers: seen.buffers_emptied,
+            textures: seen.textures_emptied,
+            objects: seen.objects_emptied,
+        }
+    }
+
     /// Whether the buffer/texture bits were emptied and whether a buffer
     /// object's write lock opened, since these counts (`now`).
     fn emptied_opened(&self, now: &Counts) -> (bool, bool) {
@@ -1184,6 +1196,14 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// The kind of the entry at slot `k` of the table, if the layout names
+    /// one there and its place is in `entries`: `at[k]` is its entry's
+    /// place in `entries` plus one.
+    fn kind_at(&self, k: u32) -> Option<ResourceType> {
+        let i = usize::from(*self.at.get(k as usize)?).checked_sub(1)?;
+        self.entries.get(i).copied().map(entry_kind)
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -2130,6 +2150,14 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        // A reason it cannot run: noted, counted dropped, and refused.
+        macro_rules! drop_indirect {
+            ($what:expr) => {{
+                why($what);
+                self.dropped_here += 1;
+                return false;
+            }};
+        }
         let Some(p) = self.cached_host_pipeline() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -2160,18 +2188,14 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
+            drop_indirect!(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            self.dropped_here += 1;
-            return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            self.dropped_here += 1;
-            return false;
+            drop_indirect!("arguments outside title buffers");
         };
         // Diagnostic (sampled): an indirect record asking for an absurd
         // amount of work, the title's bytes and its host copy's side by
@@ -2246,9 +2270,7 @@ impl State {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
-                    self.dropped_here += 1;
-                    return false;
+                    drop_indirect!("count outside title buffers");
                 }
             },
             None => None,
@@ -2257,9 +2279,7 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            why("no host signature");
-            self.dropped_here += 1;
-            return false;
+            drop_indirect!("no host signature");
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -2296,9 +2316,7 @@ impl State {
         });
         let fallback_signature = if parts.is_some() && split_signature.is_none() {
             let Some(signature) = host_signature(DISPATCH, 12) else {
-                why("no host split dispatch signature");
-                self.dropped_here += 1;
-                return false;
+                drop_indirect!("no host split dispatch signature");
             };
             Some(signature)
         } else {
@@ -2328,9 +2346,7 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                self.dropped_here += 1;
-                return false;
+                drop_indirect!("not bounded (no clamp, or arguments not 4-byte aligned)");
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then(|| &*p));
@@ -2362,9 +2378,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            why("prepare failed");
-            self.dropped_here += 1;
-            return false;
+            drop_indirect!("prepare failed");
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

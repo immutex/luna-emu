@@ -548,6 +548,50 @@ mod table_word_names_tests {
     }
 
     #[test]
+    fn counts_now_copies_seen_counters() {
+        let seen = Seen {
+            buffers_emptied: 11,
+            textures_emptied: 22,
+            objects_emptied: 33,
+            ..Default::default()
+        };
+        let before = crate::descriptor::stage::moved();
+        let now = Counts::now(&seen);
+        let after = crate::descriptor::stage::moved();
+        assert_eq!(now.buffers, seen.buffers_emptied);
+        assert_eq!(now.textures, seen.textures_emptied);
+        assert_eq!(now.objects, seen.objects_emptied);
+        assert!(
+            before <= now.moved && now.moved <= after,
+            "moved {} not in [{before}, {after}]",
+            now.moved
+        );
+    }
+
+    #[test]
+    fn kind_at_rejects_zero_and_past_end_and_resolves_at_minus_one() {
+        use crate::tablefill::{CLASS_SHIFT, SRV, UAV};
+        let built = Built {
+            at: vec![0, 1, 3, 2, 99],
+            entries: vec![
+                SRV << CLASS_SHIFT,
+                UAV << CLASS_SHIFT,
+                // A class entry_kind does not name: a constant buffer entry.
+                2 << CLASS_SHIFT,
+            ],
+            ..Default::default()
+        };
+        // at = 0 names no entry; at past `at` or past `entries` has none.
+        assert_eq!(built.kind_at(0), None);
+        assert_eq!(built.kind_at(4), None);
+        assert_eq!(built.kind_at(5), None);
+        // at = place + 1 resolves the entry at place.
+        assert_eq!(built.kind_at(1), Some(ResourceType::Srv));
+        assert_eq!(built.kind_at(2), Some(ResourceType::Cbv));
+        assert_eq!(built.kind_at(3), Some(ResourceType::Uav));
+    }
+
+    #[test]
     fn counts_emptied_opened_compares_buffers_textures_and_objects() {
         let base = Counts {
             moved: 7,

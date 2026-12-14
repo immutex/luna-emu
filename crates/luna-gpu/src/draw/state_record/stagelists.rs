@@ -62,16 +62,10 @@ impl super::State {
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let now = {
-            let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
-            Counts {
-                moved,
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            }
+            Counts::now(&self.seen)
         };
         let memo_idx = if compute { 4 } else { stage_idx.min(3) };
         let plan_ptr = std::ptr::from_ref(plan) as usize;
@@ -246,13 +240,9 @@ impl super::State {
                         .is_some_and(|w| w & 1 << (k % 64) != 0);
                     if (table_plan.every_slot || slot_bit)
                         && reads.has(u32::from(k))
-                        && let Some(idx) = built
-                            .at
-                            .get(k as usize)
-                            .and_then(|&a| usize::from(a).checked_sub(1))
-                        && let Some(&entry) = built.entries.get(idx)
+                        && let Some(kind) = built.kind_at(u32::from(k))
                     {
-                        viewed.push((u32::from(k), entry_kind(entry)));
+                        viewed.push((u32::from(k), kind));
                     }
                 }
             }
@@ -290,16 +280,7 @@ impl super::State {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
                 for (k, view, twin) in &twins {
-                    let kind = {
-                        let built = self.built_ref(compute, at);
-                        built
-                            .at
-                            .get(*k as usize)
-                            .copied()
-                            .and_then(|a| a.checked_sub(1))
-                            .and_then(|i| built.entries.get(i as usize).copied())
-                            .map(entry_kind)
-                    };
+                    let kind = self.built_ref(compute, at).kind_at(*k);
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -443,12 +424,7 @@ impl super::State {
         }
         let handle = host.gpu_handle(view);
         if cacheable && !lone && words.is_empty() && starts.len() <= STAGE_MEMO_SLOTS {
-            let after = Counts {
-                moved: crate::descriptor::stage::moved(),
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            };
+            let after = Counts::now(&self.seen);
             if after == now {
                 let mut cached_made = [(0u8, 0u32); STAGE_MEMO_SLOTS];
                 for (i, p) in starts.iter().enumerate() {

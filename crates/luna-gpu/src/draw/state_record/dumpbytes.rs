@@ -377,12 +377,7 @@ impl super::State {
                     "{spec}: the source's word is unreadable in {unreadable} element(s)"
                 ));
             }
-            let view_heap = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .map(|&h| crate::descriptor::heap(h as This))
-                .find(|h| !h.samplers());
+            let view_heap = self.view_heap();
             for (index, elements) in &slots {
                 let mut named_by: Vec<String> =
                     elements.iter().take(8).map(u64::to_string).collect();

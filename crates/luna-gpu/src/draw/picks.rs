@@ -138,20 +138,20 @@ pub(super) struct Span {
     pub(super) to: std::collections::BTreeMap<u64, u32>,
 }
 
-/// Returns true when a heap-pass slot was NOT written since the last pass,
-/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
-/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
-/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
-/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
-/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
-/// title writes the slot again (`was_written == true`), it mirrors normally.
+/// Returns true when a heap-pass slot's previously watched range
+/// `[watch.0, watch.1)` now overlaps a GPU-owned (`taken`) buffer (e.g. a
+/// newly sized UAV buffer after a renderer reset, #3064), and no registered
+/// buffer covers that range. Skipping `host.mirror` and
+/// `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; the
+/// caller handles a slot the title wrote again (it mirrors normally), so
+/// this helper only sees slots it did not write.
 fn should_skip_stale_taken_slot(
-    was_written: bool,
     watch: (u64, u64),
     touches_taken: impl FnOnce() -> bool,
     has_registered: impl FnOnce() -> bool,
 ) -> bool {
-    if was_written || watch.1 <= watch.0 {
+    if watch.1 <= watch.0 {
         return false;
     }
     touches_taken() && !has_registered()
@@ -182,7 +182,6 @@ pub(super) fn resolve_stale_taken_skip(
         return false;
     };
     if should_skip_stale_taken_slot(
-        false,
         watch,
         || touches_taken(watch.0, watch.1),
         || has_registered(watch.0, watch.1),
@@ -203,7 +202,6 @@ mod stale_taken_slot_tests {
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
         assert!(should_skip_stale_taken_slot(
-            false,
             (0x1000, 0x2000),
             || true,
             || false
@@ -219,30 +217,8 @@ mod stale_taken_slot_tests {
     }
 
     #[test]
-    fn preserves_actively_written_slot_without_checking_taken() {
-        let mut checked_taken = false;
-        let mut checked_reg = false;
-        let skip = should_skip_stale_taken_slot(
-            true,
-            (0x1000, 0x2000),
-            || {
-                checked_taken = true;
-                true
-            },
-            || {
-                checked_reg = true;
-                false
-            },
-        );
-        assert!(!skip);
-        assert!(!checked_taken);
-        assert!(!checked_reg);
-    }
-
-    #[test]
     fn preserves_slot_when_registered_buffer_covers_range() {
         assert!(!should_skip_stale_taken_slot(
-            false,
             (0x1000, 0x2000),
             || true,
             || true
@@ -253,7 +229,6 @@ mod stale_taken_slot_tests {
     fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
         let mut checked_reg = false;
         let skip = should_skip_stale_taken_slot(
-            false,
             (0x1000, 0x2000),
             || false,
             || {
@@ -382,6 +357,12 @@ pub(super) fn forget_heap_at(host_ptr: usize) {
 pub(super) const WATCH_BUCKET_SHIFT: u32 = 20;
 pub(super) const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
 
+/// The buckets `[start, end)` with `end > start` lies in, by bucket
+/// ([`WATCH_BUCKET_SHIFT`]).
+fn watch_buckets(start: u64, end: u64) -> std::ops::RangeInclusive<u64> {
+    (start >> WATCH_BUCKET_SHIFT)..=((end - 1) >> WATCH_BUCKET_SHIFT)
+}
+
 impl Picks {
     pub(super) fn index_watch(&mut self, watch: (u64, u64)) {
         let (start, end) = watch;
@@ -391,9 +372,7 @@ impl Picks {
         if end - start > WATCH_LARGE {
             self.large_watches.insert(watch);
         } else {
-            let b0 = start >> WATCH_BUCKET_SHIFT;
-            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
-            for b in b0..=b1 {
+            for b in watch_buckets(start, end) {
                 self.by_bucket.entry(b).or_default().insert(watch);
             }
         }
@@ -407,9 +386,7 @@ impl Picks {
         if end - start > WATCH_LARGE {
             self.large_watches.remove(&watch);
         } else {
-            let b0 = start >> WATCH_BUCKET_SHIFT;
-            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
-            for b in b0..=b1 {
+            for b in watch_buckets(start, end) {
                 let empty = if let Some(set) = self.by_bucket.get_mut(&b) {
                     set.remove(&watch);
                     set.is_empty()
@@ -423,6 +400,26 @@ impl Picks {
         }
     }
 
+    /// Appends the slots watching `watch` to `out`, unless `seen` is
+    /// given and already has `watch` (a watch seen on an earlier bucket
+    /// or change). The caller checks the overlap first, so `seen` is
+    /// only noted for a watch that meets a change.
+    fn emit_watch(
+        by_watch: &crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+        seen: Option<&mut crate::host::FastSet<(u64, u64)>>,
+        watch: (u64, u64),
+        out: &mut Vec<u32>,
+    ) {
+        if let Some(seen) = seen
+            && !seen.insert(watch)
+        {
+            return;
+        }
+        if let Some(at) = by_watch.get(&watch) {
+            out.extend(at.iter().copied());
+        }
+    }
+
     /// Appends every slot whose watched range meets any range in `changes`
     /// (which must be sorted and disjoint, as returned by [`joined`]),
     /// visiting each matching watched range at most once (matching the prior
@@ -433,10 +430,8 @@ impl Picks {
             return;
         }
         for &watch in &self.large_watches {
-            if meets(changes, watch)
-                && let Some(at) = self.by_watch.get(&watch)
-            {
-                out.extend(at.iter().copied());
+            if meets(changes, watch) {
+                Self::emit_watch(&self.by_watch, None, watch, out);
             }
         }
         if self.by_bucket.is_empty() {
@@ -454,11 +449,8 @@ impl Picks {
             if b0 == b1 {
                 if let Some(set) = self.by_bucket.get(&b0) {
                     for &watch in set {
-                        if watch.0 < c_end
-                            && watch.1 > c_start
-                            && let Some(at) = self.by_watch.get(&watch)
-                        {
-                            out.extend(at.iter().copied());
+                        if watch.0 < c_end && watch.1 > c_start {
+                            Self::emit_watch(&self.by_watch, None, watch, out);
                         }
                     }
                 }
@@ -475,24 +467,26 @@ impl Picks {
             if b0 == b1 {
                 if let Some(set) = self.by_bucket.get(&b0) {
                     for &watch in set {
-                        if watch.0 < c_end
-                            && watch.1 > c_start
-                            && self.seen_watches.insert(watch)
-                            && let Some(at) = self.by_watch.get(&watch)
-                        {
-                            out.extend(at.iter().copied());
+                        if watch.0 < c_end && watch.1 > c_start {
+                            Self::emit_watch(
+                                &self.by_watch,
+                                Some(&mut self.seen_watches),
+                                watch,
+                                out,
+                            );
                         }
                     }
                 }
             } else {
                 for (_, set) in self.by_bucket.range(b0..=b1) {
                     for &watch in set {
-                        if watch.0 < c_end
-                            && watch.1 > c_start
-                            && self.seen_watches.insert(watch)
-                            && let Some(at) = self.by_watch.get(&watch)
-                        {
-                            out.extend(at.iter().copied());
+                        if watch.0 < c_end && watch.1 > c_start {
+                            Self::emit_watch(
+                                &self.by_watch,
+                                Some(&mut self.seen_watches),
+                                watch,
+                                out,
+                            );
                         }
                     }
                 }

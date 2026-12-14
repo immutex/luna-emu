@@ -149,26 +149,13 @@ pub(super) fn ended_from(
     after: u64,
     upto: u64,
 ) -> Option<Vec<u32>> {
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
-    }
-    Some(
-        log.iter()
-            .rev()
-            .skip_while(|e| e.0 > upto)
-            .take_while(|e| e.0 > after)
-            .map(|e| e.1)
-            .collect(),
-    )
+    super::log_range(log, after, upto, |e| (e.0, e.1))
 }
 
 /// Adds `ended` (count after it, entry) to `log`, which keeps the last
 /// [`ENDED_LOG`].
 pub(super) fn log_ended(log: &mut std::collections::VecDeque<(u64, u32)>, ended: (u64, u32)) {
-    if log.len() == ENDED_LOG {
-        log.pop_front();
-    }
-    log.push_back(ended);
+    super::log_push(log, ENDED_LOG, ended);
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of

@@ -192,11 +192,6 @@ impl super::State {
             self.note_views(list, false, None);
             self.drawn_here += 1;
         }
-        self.queried(list, ran);
-        if !ran {
-            self.dropped_here += 1;
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
-        }
+        self.finish_call(list, ran);
     }
 }

@@ -287,6 +287,42 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// The bound view heap: the first bound heap that is not a sampler
+    /// heap.
+    pub(super) fn view_heap(&self) -> Option<&'static crate::descriptor::Heap> {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+    }
+
+    /// Sets a heap table's GPU address `gpu` as the root SRV at `param`,
+    /// or, with none, says `msg` once (under `once`) and falls back to
+    /// the buffer of zeros. False if there is nothing to bind.
+    pub(super) fn set_heap_srv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        param: u32,
+        gpu: Option<u64>,
+        once: &std::sync::Once,
+        msg: &'static str,
+    ) -> bool {
+        match gpu {
+            // SAFETY: an open list; the table lives as long as the heap
+            // the list holds.
+            Some(gpu) => unsafe {
+                self.sent.set(list, compute, param, Arg::Srv, gpu);
+                true
+            },
+            None => {
+                once.call_once(|| tracing::warn!("{msg}"));
+                root_at(&mut self.sent, list, Arg::Srv, None, param, compute)
+            }
+        }
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     pub(super) fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -846,18 +882,17 @@ impl State {
                     if srv && slot == luna_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                self.sent.set(list, compute, param, Arg::Srv, gpu)
-                            },
-                            None => {
-                                once!("view heap: a shader picks buffers from one that is not set");
-                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
-                                    return false;
-                                }
-                            }
+                        static ONCE_STRIDES: std::sync::Once = std::sync::Once::new();
+                        let gpu = self.heap_buffers(list);
+                        if !self.set_heap_srv(
+                            list,
+                            compute,
+                            param,
+                            gpu,
+                            &ONCE_STRIDES,
+                            "view heap: a shader picks buffers from one that is not set",
+                        ) {
+                            return false;
                         }
                         continue;
                     }
@@ -866,19 +901,17 @@ impl State {
                         // buffer view of the bound view heap names, which
                         // a shader reads as descriptor dwords it rebuilds
                         // an address from (`SLOT_VIEW_ADDR`).
-                        match self.view_addrs(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe {
-                                self.sent.set(list, compute, param, Arg::Srv, gpu)
-                            },
-                            None => {
-                                once!(
-                                    "view heap: a shader reads view addresses through one that is not set"
-                                );
-                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
-                                    return false;
-                                }
-                            }
+                        static ONCE_VIEW_ADDR: std::sync::Once = std::sync::Once::new();
+                        let gpu = self.view_addrs(list);
+                        if !self.set_heap_srv(
+                            list,
+                            compute,
+                            param,
+                            gpu,
+                            &ONCE_VIEW_ADDR,
+                            "view heap: a shader reads view addresses through one that is not set",
+                        ) {
+                            return false;
                         }
                         continue;
                     }
@@ -886,19 +919,17 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe {
-                                self.sent.set(list, compute, param, Arg::Srv, gpu)
-                            },
-                            None => {
-                                once!(
-                                    "view heap: a shader reads buffers through one that is not set"
-                                );
-                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
-                                    return false;
-                                }
-                            }
+                        static ONCE_SHIFTS: std::sync::Once = std::sync::Once::new();
+                        let gpu = self.view_shifts(list);
+                        if !self.set_heap_srv(
+                            list,
+                            compute,
+                            param,
+                            gpu,
+                            &ONCE_SHIFTS,
+                            "view heap: a shader reads buffers through one that is not set",
+                        ) {
+                            return false;
                         }
                         continue;
                     }
@@ -1353,25 +1384,41 @@ impl State {
     /// view shifts by host slot (`luna_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     pub(super) fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        self.heap_table(
+            list,
+            1,
+            |host| host.shifts_gpu(),
+            |host| host.shifts_buffer(),
+            "view heap shifts table moved for the same heaps",
+        )
+    }
+
+    /// The GPU address of the bound view heap's table at `heap_tables[idx]`
+    /// held by `list`, from `gpu_fn` of its host heap, its buffer from
+    /// `buffer_fn` (kept for the list, once per list); cached under
+    /// `(list, heaps)` in that entry.
+    pub(super) fn heap_table(
+        &mut self,
+        list: &HostList,
+        idx: usize,
+        gpu_fn: impl FnOnce(&crate::descriptor::host::HostHeap) -> Option<u64>,
+        buffer_fn: impl FnOnce(&crate::descriptor::host::HostHeap) -> Option<&ID3D12Resource>,
+        moved_msg: &'static str,
+    ) -> Option<u64> {
         let id = list.id();
-        if let Some(gpu) = heap_table_hit(&self.heap_tables[1], id, self.heaps) {
+        if let Some(gpu) = heap_table_hit(&self.heap_tables[idx], id, self.heaps) {
             return Some(gpu);
         }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.view_heap()?;
         let host = heap.host()?;
-        let gpu = host.shifts_gpu()?;
+        let gpu = gpu_fn(host)?;
         debug_assert!(
-            self.heap_tables[1].1 != self.heaps || self.heap_tables[1].2 == gpu,
-            "view heap shifts table moved for the same heaps"
+            self.heap_tables[idx].1 != self.heaps || self.heap_tables[idx].2 == gpu,
+            "{moved_msg}"
         );
-        self.heap_tables[1] = (id, self.heaps, gpu);
+        self.heap_tables[idx] = (id, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.shifts_buffer()
+        if let Some(buffer) = buffer_fn(host)
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);
@@ -1384,29 +1431,12 @@ impl State {
     /// bound view heap's table of view title addresses by host slot,
     /// held by `list`. Cached like [`Self::view_shifts`].
     pub(super) fn view_addrs(&mut self, list: &HostList) -> Option<u64> {
-        let id = list.id();
-        if let Some(gpu) = heap_table_hit(&self.heap_tables[2], id, self.heaps) {
-            return Some(gpu);
-        }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.view_addrs_gpu()?;
-        debug_assert!(
-            self.heap_tables[2].1 != self.heaps || self.heap_tables[2].2 == gpu,
-            "view heap addrs table moved for the same heaps"
-        );
-        self.heap_tables[2] = (id, self.heaps, gpu);
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.view_addrs_buffer()
-            && list.first_use(buffer.as_raw() as usize)
-        {
-            list.keep(buffer);
-        }
-        Some(gpu)
+        self.heap_table(
+            list,
+            2,
+            |host| host.view_addrs_gpu(),
+            |host| host.view_addrs_buffer(),
+            "view heap addrs table moved for the same heaps",
+        )
     }
 }

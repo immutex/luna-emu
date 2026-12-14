@@ -212,10 +212,7 @@ pub(super) fn log_change(
     log: &mut std::collections::VecDeque<(u64, u64, u64)>,
     change: (u64, u64, u64),
 ) {
-    if log.len() == LOG {
-        log.pop_front();
-    }
-    log.push_back(change);
+    super::super::log_push(log, LOG, change);
 }
 
 /// [`changes_in`] of `log`.
@@ -224,17 +221,7 @@ pub(super) fn changes_from(
     after: u64,
     upto: u64,
 ) -> Option<Vec<(u64, u64)>> {
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(
-        log.iter()
-            .rev()
-            .skip_while(|c| c.0 > upto)
-            .take_while(|c| c.0 > after)
-            .map(|c| (c.1, c.2))
-            .collect(),
-    )
+    super::super::log_range(log, after, upto, |c| (c.0, (c.1, c.2)))
 }
 
 /// A buffer view's host copy as `super::super::host::buffer_copy` resolved it: the

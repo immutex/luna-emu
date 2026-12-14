@@ -55,6 +55,29 @@ pub(super) fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
     MINE.with(|m| f(&mut m.lock_or_poison()))
 }
 
+/// Makes `view`'s host view in staging slot `slot` of `heap`, with the
+/// slot's shift and title address written and (in diagnostics) what it
+/// shows noted: the host resource it views and its shift, or `None` if
+/// the making was refused.
+pub(super) fn make_in_slot(
+    heap: &Heap,
+    slot: u32,
+    view: &View,
+) -> Option<(Option<ID3D12Resource>, u32)> {
+    let made = super::super::host::make(view, cpu(heap, slot))?;
+    super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, made.1);
+    super::super::host::write_view_addr(
+        heap.view_addrs.as_deref(),
+        heap.base + slot,
+        super::super::host::view_title_address(view),
+    );
+    #[cfg(feature = "diagnostics")]
+    if let Some(resource) = &made.0 {
+        crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+    }
+    Some(made)
+}
+
 impl Mine {
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
@@ -106,21 +129,11 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, _shift)) = make_in_slot(heap, slot, &view) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
-        super::super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
-        super::super::host::write_view_addr(
-            heap.view_addrs.as_deref(),
-            heap.base + slot,
-            super::super::host::view_title_address(&view),
-        );
-        #[cfg(feature = "diagnostics")]
-        if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
-        }
         #[cfg(feature = "diagnostics")]
         {
             use super::super::host::drawstat;

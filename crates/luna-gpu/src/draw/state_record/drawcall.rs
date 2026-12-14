@@ -112,12 +112,7 @@ impl super::State {
             self.note_views(list, false, None);
             self.drawn_here += 1;
         }
-        self.queried(list, ran);
-        if !ran {
-            self.dropped_here += 1;
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
-        }
+        self.finish_call(list, ran);
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -141,6 +136,18 @@ impl super::State {
             ),
             _ => "not drawn".to_owned(),
         });
+    }
+
+    /// After a draw or mesh dispatch on `list`: its occlusion queries
+    /// noted ([`State::queried`]), and, if it did not run, the draw
+    /// counted dropped.
+    pub(crate) fn finish_call(&mut self, list: &HostList, ran: bool) {
+        self.queried(list, ran);
+        if !ran {
+            self.dropped_here += 1;
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+        }
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the

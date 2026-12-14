@@ -175,6 +175,19 @@ thread_local! {
         const { std::cell::RefCell::new(HeapScratch { slots: Vec::new(), merged: Vec::new(), flags: Vec::new(), change: Vec::new(), befores: Vec::new(), results: Vec::new(), spans: Vec::new() }) };
 }
 
+impl HeapScratch {
+    /// Empties every vector, keeping their room for the next pass.
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.merged.clear();
+        self.flags.clear();
+        self.change.clear();
+        self.befores.clear();
+        self.results.clear();
+        self.spans.clear();
+    }
+}
+
 impl State {
     /// For a shader that picks buffers from the view heap by an index it
     /// computes (SM 6.6 dynamic resources): the GPU address of the heap's
@@ -196,12 +209,7 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.view_heap()?;
         let host = heap.host()?;
         let host_ptr = std::ptr::from_ref(host) as usize;
         let gpu = host.strides_gpu()?;
@@ -266,6 +274,8 @@ impl State {
         // answers back — all under `WHOLE_PASS`, so no other pass touches
         // this heap's picks meanwhile, and a heap forgotten meanwhile
         // finds no entry to put into (its answers drop with the pass).
+        let mut scratch = HEAP_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        scratch.clear();
         let HeapScratch {
             mut slots,
             mut merged,
@@ -274,14 +284,7 @@ impl State {
             mut befores,
             mut results,
             mut spans,
-        } = HEAP_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-        slots.clear();
-        merged.clear();
-        flags.clear();
-        change_slots.clear();
-        befores.clear();
-        results.clear();
-        spans.clear();
+        } = scratch;
         let mut kept = HEAP_PICKS.lock_or_poison();
         let picks = kept
             .get_or_insert_with(Default::default)
@@ -627,13 +630,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        slots.clear();
-        merged.clear();
-        flags.clear();
-        change_slots.clear();
-        befores.clear();
-        results.clear();
-        spans.clear();
         HEAP_SCRATCH.with(|s| {
             *s.borrow_mut() = HeapScratch {
                 slots,

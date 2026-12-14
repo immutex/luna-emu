@@ -106,6 +106,36 @@ pub(crate) use waiting::{make_waiting, stated_late, texture_made, waits};
 pub(crate) use wordsfor::views_kept;
 #[cfg(test)]
 mod tests;
+/// Adds `entry` to `log`, which keeps the last `cap` entries.
+pub(crate) fn log_push<E>(log: &mut std::collections::VecDeque<E>, cap: usize, entry: E) {
+    if log.len() == cap {
+        log.pop_front();
+    }
+    log.push_back(entry);
+}
+
+/// The values of the entries of `log` counted in `(after, upto]`, each
+/// entry counted as `counted` gives it (its count, its value); `None` if
+/// the log no longer has them all.
+pub(crate) fn log_range<E, U>(
+    log: &std::collections::VecDeque<E>,
+    after: u64,
+    upto: u64,
+    counted: impl Fn(&E) -> (u64, U),
+) -> Option<Vec<U>> {
+    if log.front().is_none_or(|e| counted(e).0 > after + 1) {
+        return None;
+    }
+    Some(
+        log.iter()
+            .rev()
+            .skip_while(|e| counted(e).0 > upto)
+            .take_while(|e| counted(e).0 > after)
+            .map(|e| counted(e).1)
+            .collect(),
+    )
+}
+
 pub fn translate_as_host(null_slot: u32) {
     luna_shader::emit::set_view_heap_limit(null_slot);
     luna_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));

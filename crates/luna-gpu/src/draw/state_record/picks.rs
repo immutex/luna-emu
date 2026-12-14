@@ -76,12 +76,7 @@ impl super::State {
     /// ([`luna_shader::emit::SLOT_STRIDES`]; diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn strides_heap(&self) -> Option<String> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.view_heap()?;
         Some(crate::host::heap_kind(heap.host()?.strides_buffer()?))
     }
 
