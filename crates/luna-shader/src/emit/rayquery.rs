@@ -1093,74 +1093,9 @@ mod tests {
     #[test]
     fn ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu() {
         use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::Interface;
 
-        use crate::emit::host::{GPU_TEST_LOCK, Host};
-
-        fn make_buffer(
-            device: &ID3D12Device,
-            bytes: u64,
-            heap: D3D12_HEAP_TYPE,
-            state: D3D12_RESOURCE_STATES,
-        ) -> ID3D12Resource {
-            let props = D3D12_HEAP_PROPERTIES {
-                Type: heap,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                } else {
-                    D3D12_RESOURCE_FLAG_NONE
-                },
-                ..Default::default()
-            };
-            let mut r: Option<ID3D12Resource> = None;
-            // SAFETY: valid D3D12 resource description and output pointer.
-            unsafe {
-                device.CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    state,
-                    None,
-                    &mut r,
-                )
-            }
-            .expect("CreateCommittedResource");
-            r.expect("buffer")
-        }
-
-        fn transition(
-            r: &ID3D12Resource,
-            from: D3D12_RESOURCE_STATES,
-            to: D3D12_RESOURCE_STATES,
-        ) -> D3D12_RESOURCE_BARRIER {
-            D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: borrowed pointer outlived by the command list execution.
-                        pResource: unsafe { std::mem::transmute_copy(r) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: from,
-                        StateAfter: to,
-                    }),
-                },
-            }
-        }
+        use crate::emit::host::{GPU_TEST_LOCK, Host, test_buffer, test_transition};
 
         let (shader, _) = build_ray_valid_shader(true);
         let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
@@ -1355,13 +1290,13 @@ mod tests {
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                     .expect("list");
-                let target = make_buffer(
+                let target = test_buffer(
                     device,
                     64,
                     D3D12_HEAP_TYPE_DEFAULT,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
-                let back = make_buffer(
+                let back = test_buffer(
                     device,
                     8 * cases.len() as u64,
                     D3D12_HEAP_TYPE_READBACK,
@@ -1373,13 +1308,13 @@ mod tests {
                 for (idx, (_, ud, _, _)) in cases.iter().enumerate() {
                     list.SetComputeRoot32BitConstants(0, 8, ud.as_ptr().cast(), 0);
                     list.Dispatch(1, 1, 1);
-                    list.ResourceBarrier(&[transition(
+                    list.ResourceBarrier(&[test_transition(
                         &target,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                     list.CopyBufferRegion(&back, 8 * idx as u64, &target, 0, 8);
-                    list.ResourceBarrier(&[transition(
+                    list.ResourceBarrier(&[test_transition(
                         &target,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,

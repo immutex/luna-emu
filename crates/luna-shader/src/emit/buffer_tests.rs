@@ -597,62 +597,7 @@ mod gpu {
         Host::new_warp(warp)
     }
 
-    fn buffer(
-        device: &ID3D12Device,
-        bytes: u64,
-        heap: D3D12_HEAP_TYPE,
-        state: D3D12_RESOURCE_STATES,
-    ) -> ID3D12Resource {
-        let props = D3D12_HEAP_PROPERTIES {
-            Type: heap,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-            } else {
-                D3D12_RESOURCE_FLAG_NONE
-            },
-            ..Default::default()
-        };
-        let mut r: Option<ID3D12Resource> = None;
-        // SAFETY: valid descriptions and out pointer.
-        unsafe {
-            device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
-        }
-        .expect("CreateCommittedResource");
-        r.expect("a buffer")
-    }
-
-    fn transition(
-        r: &ID3D12Resource,
-        from: D3D12_RESOURCE_STATES,
-        to: D3D12_RESOURCE_STATES,
-    ) -> D3D12_RESOURCE_BARRIER {
-        D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    // SAFETY: a borrowed pointer the barrier never releases.
-                    pResource: unsafe { std::mem::transmute_copy(r) },
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: from,
-                    StateAfter: to,
-                }),
-            },
-        }
-    }
+    use super::super::host::{test_buffer as buffer, test_transition as transition};
 
     /// What the view heap holds besides the raw view of the buffer at slot
     /// 0: at `slot`, a view of `format` (`view` says which), and the host's
@@ -992,6 +937,27 @@ mod gpu {
             back.Unmap(0, None);
             Ok(out)
         }
+    }
+
+    /// [`run`] on hardware and WARP, returning `(backend, results)` pairs and failing
+    /// if neither adapter is available.
+    fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (warp, label) in [(false, "hardware"), (true, "warp")] {
+            if let Ok(host) = device(warp) {
+                let res = run(&host, sh, cases, None)
+                    .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
+                out.push((label, res));
+            }
+        }
+        assert!(
+            !out.is_empty(),
+            "neither hardware nor WARP D3D12 device available"
+        );
+        out
     }
 
     /// [`run`] on the hardware adapter and WARP (those there are), checking
@@ -3370,7 +3336,6 @@ mod gpu {
 
     mod bfe_tests {
         use super::*;
-        use crate::emit::{HostShader, host};
 
         const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
             [
@@ -3386,25 +3351,6 @@ mod gpu {
                 | ((sdst as u32 & 0x7F) << 16)
                 | ((src1 as u32) << 8)
                 | src0 as u32
-        }
-
-        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
-            let _one = host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for (warp, label) in [(false, "hardware"), (true, "warp")] {
-                if let Ok(host) = device(warp) {
-                    let res = run(&host, sh, cases, None)
-                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
-                    out.push((label, res));
-                }
-            }
-            assert!(
-                !out.is_empty(),
-                "neither hardware nor WARP D3D12 device available"
-            );
-            out
         }
 
         #[test]
@@ -3506,32 +3452,12 @@ mod gpu {
 
     mod ushort_mod4_tests {
         use super::*;
-        use crate::emit::{HostShader, host};
 
         const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
             ((op & 0x3F) << 25)
                 | ((vdst as u32) << 17)
                 | ((vsrc1 as u32) << 9)
                 | (src0 as u32 & 0x1FF)
-        }
-
-        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
-            let _one = host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for (warp, label) in [(false, "hardware"), (true, "warp")] {
-                if let Ok(host) = device(warp) {
-                    let res = run(&host, sh, cases, None)
-                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
-                    out.push((label, res));
-                }
-            }
-            assert!(
-                !out.is_empty(),
-                "neither hardware nor WARP D3D12 device available"
-            );
-            out
         }
 
         #[test]
@@ -3593,7 +3519,6 @@ mod gpu {
 
     mod div_chain_tests {
         use super::*;
-        use crate::emit::{HostShader, host};
 
         const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
             ((op & 0x3F) << 25)
@@ -3628,25 +3553,6 @@ mod gpu {
                     | ((src1 as u32 & 0x1FF) << 9)
                     | (src0 as u32 & 0x1FF),
             ]
-        }
-
-        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
-            let _one = host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for (warp, label) in [(false, "hardware"), (true, "warp")] {
-                if let Ok(host) = device(warp) {
-                    let res = run(&host, sh, cases, None)
-                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
-                    out.push((label, res));
-                }
-            }
-            assert!(
-                !out.is_empty(),
-                "neither hardware nor WARP D3D12 device available"
-            );
-            out
         }
 
         #[test]
