@@ -384,38 +384,6 @@ fn take_totals(
     (entries, stage_binds, count, top)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn count_into_and_take_totals_aggregate_entries_binds_and_order_programs() {
-        let slot: Mutex<Option<Totals>> = Mutex::new(None);
-        {
-            let mut guard = slot.lock_or_poison();
-            let t = guard.get_or_insert_with(Totals::default);
-            count_into(t, "ps bbb".into(), [NO_ENTRY, NO_ENTRY, REFUSED]);
-            count_into(t, "ps aaa".into(), [NO_ENTRY]);
-            count_into(t, "ps bbb".into(), [NO_ENTRY]);
-        }
-        let (entries, binds, count, top) = take_totals(&slot, 1.0);
-        assert_eq!(entries[NO_ENTRY as usize], 4);
-        assert_eq!(entries[REFUSED as usize], 1);
-        assert_eq!(binds[NO_ENTRY as usize], 3);
-        assert_eq!(binds[REFUSED as usize], 1);
-        assert_eq!(count, 2);
-        assert!(top[0].starts_with("ps bbb:"));
-        assert!(top[1].starts_with("ps aaa:"));
-
-        // Second take drains cleanly.
-        let (entries, binds, count, top) = take_totals(&slot, 1.0);
-        assert_eq!(entries, [0; REASONS]);
-        assert_eq!(binds, [0; REASONS]);
-        assert_eq!(count, 0);
-        assert!(top.is_empty());
-    }
-}
-
 /// The line, per frame (in every report).
 pub(crate) fn line(frames: f64) {
     let binds = BINDS.swap(0, Relaxed) as f64 / frames;
@@ -491,4 +459,36 @@ pub(crate) fn line(frames: f64) {
         roots.len(),
         top.join("; "),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_into_and_take_totals_aggregate_entries_binds_and_order_programs() {
+        let slot: Mutex<Option<Totals>> = Mutex::new(None);
+        {
+            let mut guard = slot.lock_or_poison();
+            let t = guard.get_or_insert_with(Totals::default);
+            count_into(t, "ps bbb".into(), [NO_ENTRY, NO_ENTRY, REFUSED]);
+            count_into(t, "ps aaa".into(), [NO_ENTRY]);
+            count_into(t, "ps bbb".into(), [NO_ENTRY]);
+        }
+        let (entries, binds, count, top) = take_totals(&slot, 1.0);
+        assert_eq!(entries[NO_ENTRY as usize], 4);
+        assert_eq!(entries[REFUSED as usize], 1);
+        assert_eq!(binds[NO_ENTRY as usize], 3);
+        assert_eq!(binds[REFUSED as usize], 1);
+        assert_eq!(count, 2);
+        assert!(top[0].starts_with("ps bbb:"));
+        assert!(top[1].starts_with("ps aaa:"));
+
+        // Second take drains cleanly.
+        let (entries, binds, count, top) = take_totals(&slot, 1.0);
+        assert_eq!(entries, [0; REASONS]);
+        assert_eq!(binds, [0; REASONS]);
+        assert_eq!(count, 0);
+        assert!(top.is_empty());
+    }
 }
