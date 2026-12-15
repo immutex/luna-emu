@@ -23,6 +23,16 @@ impl State {
         self.dynamic.clear();
     }
 
+    /// Takes this state's staged-descriptor live serial into `out` so a batch
+    /// recycler (`crate::list::recycle`) can retire all landed lists under one
+    /// `ORDER` lock hold after clearing each state's `held` resources.
+    pub(crate) fn take_live_into(&mut self, out: &mut Vec<u64>) {
+        let serial = self.live.take_serial();
+        if serial != 0 {
+            out.push(serial);
+        }
+    }
+
     /// Clears this state for spare-state reuse.
     pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();

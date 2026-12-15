@@ -183,9 +183,11 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
     // `held` resources (preserving State::clear's drop order while cutting
     // thousands of per-range mutex acquisitions per frame down to one).
     let mut dynamic_batch = Vec::new();
+    let mut live_batch = Vec::with_capacity(lists.len());
     for detached in &mut lists {
         if let Some(state) = detached._state.as_mut() {
             state.take_dynamic_into(&mut dynamic_batch);
+            state.take_live_into(&mut live_batch);
         }
     }
     crate::descriptor::release_dynamic_many(&dynamic_batch);
@@ -193,6 +195,7 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
     let mut states = Vec::with_capacity(lists.len());
     let mut to_idle = Vec::with_capacity(lists.len());
     let mut scratch_chunks = Vec::new();
+    let mut leases = Vec::with_capacity(lists.len());
     let mut projected = IDLE.lock_or_poison().0.len();
     for (
         i,
@@ -220,7 +223,7 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
             }
             continue;
         }
-        host.release_into(&mut scratch_chunks);
+        host.release_into(&mut scratch_chunks, &mut leases);
         if projected >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -230,7 +233,9 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
         to_idle.push((host, bytes));
         projected += 1;
     }
+    crate::descriptors::stage::Live::end_many(&live_batch);
     crate::host::give_chunks(scratch_chunks);
+    crate::allocators::release_leases_batch(leases);
     if !states.is_empty() {
         let mut spare = SPARE_STATES.lock_or_poison();
         for state in states {

@@ -37,6 +37,13 @@ impl Live {
         self.0
     }
 
+    /// Removes and returns this state's serial (`0` if not live) without
+    /// acquiring [`ORDER`], so a batch recycler (`crate::list::recycle`) can
+    /// retire every landed list via [`Live::end_many`] in one lock hold.
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
         if self.0 == 0 {
@@ -48,6 +55,24 @@ impl Live {
             order.ready()
         };
         self.0 = 0;
+        let_go(ready);
+    }
+
+    /// Ends all non-zero live serials in `serials` under a single [`ORDER`]
+    /// lock hold, coalescing deferred cleanup outside the lock.
+    pub(crate) fn end_many(serials: &[u64]) {
+        if serials.is_empty() {
+            return;
+        }
+        let ready = {
+            let mut order = ORDER.lock_or_poison();
+            for &s in serials {
+                if s != 0 {
+                    order.live.remove(&s);
+                }
+            }
+            order.ready()
+        };
         let_go(ready);
     }
 }
@@ -261,3 +286,30 @@ pub(super) fn met_in(
 
 /// Hashes a record's two words and internal integer/pointer keys (no SipHash).
 pub(crate) use luna_core::FastHasher as KeyHasher;
+
+#[cfg(test)]
+mod live_batch_tests {
+    use super::{Live, ORDER};
+    use luna_core::LockOrPoison as _;
+
+    #[test]
+    fn live_end_many_removes_all_taken_serials_in_one_order_lock() {
+        let mut a = Live::default();
+        let mut b = Live::default();
+        let sa = a.begin();
+        let sb = b.begin();
+        assert_ne!(sa, 0);
+        assert_ne!(sb, 0);
+        assert!(ORDER.lock_or_poison().live.contains(&sa));
+        assert!(ORDER.lock_or_poison().live.contains(&sb));
+
+        let taken = [a.take_serial(), b.take_serial(), 0];
+        assert_eq!(a.serial(), 0);
+        assert_eq!(b.serial(), 0);
+        Live::end_many(&taken);
+
+        let order = ORDER.lock_or_poison();
+        assert!(!order.live.contains(&sa));
+        assert!(!order.live.contains(&sb));
+    }
+}

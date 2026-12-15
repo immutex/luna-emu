@@ -174,14 +174,21 @@ impl HostList {
     /// Once the list's last submission finished, with the list closed: what
     /// it kept for its commands goes, as at [`HostList::reset`], and its
     /// recording, its prelude's and its list behind's give their
-    /// allocators back. Appends scratch chunks into `chunks_out` so a batch
-    /// recycler (`crate::list::recycle`) returns every landed list's chunks
-    /// in one [`give_chunks`] lock hold instead of one per list. It stays
-    /// closed and holds nothing to run ([`HostList::released`]) until it is
-    /// opened again.
-    pub(crate) fn release_into(&self, chunks_out: &mut Vec<(Chunk, u64)>) {
+    /// allocators back. Appends scratch chunks into `chunks_out` and allocator
+    /// leases into `leases_out` so a batch recycler (`crate::list::recycle`)
+    /// returns every landed list's chunks and idle allocators in single lock
+    /// holds instead of one per list. It stays closed and holds nothing to run
+    /// ([`HostList::released`]) until it is opened again.
+    pub(crate) fn release_into(
+        &self,
+        chunks_out: &mut Vec<(Chunk, u64)>,
+        leases_out: &mut Vec<crate::allocators::Lease>,
+    ) {
         self.clear_impl(Some(chunks_out));
-        *self.leases.lock_or_poison() = [None, None, None];
+        let taken = std::mem::take(&mut *self.leases.lock_or_poison());
+        for lease in taken.into_iter().flatten() {
+            leases_out.push(lease);
+        }
     }
 
     /// Whether the list was given back ([`HostList::release_into`]) and not

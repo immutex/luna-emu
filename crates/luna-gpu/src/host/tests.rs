@@ -604,12 +604,14 @@ pub(crate) mod pix_test_support {
             scratch.used = 4096;
         }
         let mut batched = Vec::new();
-        host_list.release_into(&mut batched);
+        let mut leases = Vec::new();
+        host_list.release_into(&mut batched, &mut leases);
         let scratch = host_list.scratch.lock().unwrap();
         assert_eq!(scratch.current, 0);
         assert_eq!(scratch.used, 0);
         assert!(scratch.chunks.is_empty());
         assert!(batched.is_empty());
+        assert!(leases.is_empty());
     }
 
     #[test]

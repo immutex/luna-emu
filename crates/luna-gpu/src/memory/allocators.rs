@@ -117,9 +117,18 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(pooled) = self.pooled.take() else {
-            return;
-        };
+        if let Some(pooled) = self.take_if_free() {
+            free(pooled);
+        }
+    }
+}
+
+impl Lease {
+    /// Releases this lease from its allocator and returns the [`Pooled`]
+    /// allocator if it is now completely idle (`leases == 0 && !taken`) and
+    /// ready to be reset and returned to [`FREE`].
+    fn take_if_free(&mut self) -> Option<Arc<Pooled>> {
+        let pooled = self.pooled.take()?;
         let mut state = lock(&pooled);
         if *self.recording.get_mut() {
             state.recording = false;
@@ -127,7 +136,31 @@ impl Drop for Lease {
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(pooled);
+            return Some(pooled);
+        }
+        None
+    }
+}
+
+/// Releases a batch of [`Lease`]s (e.g. from `crate::list::recycle`), resetting
+/// any newly idle allocators outside global locks and pushing them into
+/// [`FREE`] under a single lock hold instead of contending once per allocator.
+pub(crate) fn release_leases_batch(leases: Vec<Lease>) {
+    if leases.is_empty() {
+        return;
+    }
+    let mut ready = Vec::new();
+    for mut lease in leases {
+        if let Some(pooled) = lease.take_if_free() {
+            reset_pooled(&pooled);
+            ready.push(pooled);
+        }
+    }
+    if !ready.is_empty() {
+        let mut free_pools = FREE.lock_or_poison();
+        for pooled in ready {
+            let kind = pooled.kind;
+            free_pools[kind].push(pooled);
         }
     }
 }
