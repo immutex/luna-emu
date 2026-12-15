@@ -496,6 +496,58 @@ pub(crate) fn split_signature(
     signature.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether a peeked indirect record `(kind, words)` exceeds the GPU clamp
+/// shader's bounds and must be routed through [`bound`] before
+/// `ExecuteIndirect` so corrupted / unfilled records (e.g. `3.25B` vertices
+/// during explosions) cannot trigger a `0x887A0006` GPU TDR hang.
+pub(crate) const fn record_looks_oversized(kind: u32, words: &[u32; 4]) -> bool {
+    const MOST_DRAW: u32 = 1u32 << 23;
+    const MOST_INSTANCED: u64 = 1u64 << 26;
+    const MAX_DIM: u32 = 65_535;
+    const MOST_GROUPS: u64 = 1u64 << 20;
+    match kind {
+        0 | 1 => {
+            let instances = if words[1] > 1 { words[1] } else { 1 };
+            words[0] >= MOST_DRAW
+                || (words[0] as u64).saturating_mul(instances as u64) > MOST_INSTANCED
+        }
+        2 | 10 => {
+            words[0] > MAX_DIM
+                || words[1] > MAX_DIM
+                || words[2] > MAX_DIM
+                || (words[0] as u64)
+                    .saturating_mul(words[1] as u64)
+                    .saturating_mul(words[2] as u64)
+                    > MOST_GROUPS
+        }
+        _ => false,
+    }
+}
+
+/// Records, in `list`, the non-destructive GPU clamp of `spec` (`(kind, stride,
+/// records)`) from `src` (and optional `count`) into a device-local scratch
+/// slot (`HostList::indirect_slot`), zeroing unfilled / corrupted records
+/// (such as `VertexCountPerInstance >= 2^23` or dispatch/mesh counts past host
+/// limits) before `ExecuteIndirect` can hang the GPU (`0x887A0006`).
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if bytes == 0 {
+        return None;
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    crate::barriers::clamp_before(list, src.0);
+    if let Some((cbuf, _)) = count {
+        crate::barriers::clamp_before(list, cbuf);
+    }
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`luna_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
@@ -1395,5 +1447,25 @@ mod clamp_shader_tests {
             );
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
+    }
+
+    #[test]
+    fn record_looks_oversized_catches_explosion_garbage_and_passes_normal_records() {
+        use super::record_looks_oversized;
+        // Exact explosion crash payload from 230413.log (`0xC1871603` = 3,246,867,971 vertices).
+        assert!(record_looks_oversized(0, &[3_246_867_971, 1, 0, 0]));
+        assert!(record_looks_oversized(0, &[3_246_867_971, 0, 0, 0]));
+        assert!(record_looks_oversized(1, &[1 << 23, 1, 0, 0]));
+        assert!(record_looks_oversized(0, &[100_000, 1_000, 0, 0]));
+        // Normal draws pass unclamped.
+        assert!(!record_looks_oversized(0, &[0, 0, 0, 0]));
+        assert!(!record_looks_oversized(0, &[100_000, 10, 0, 0]));
+        assert!(!record_looks_oversized(1, &[2_000_000, 4, 0, 0]));
+        // Dispatch and mesh bounds.
+        assert!(record_looks_oversized(2, &[65_536, 1, 1, 0]));
+        assert!(record_looks_oversized(2, &[2048, 2048, 1, 0]));
+        assert!(!record_looks_oversized(2, &[1024, 512, 1, 0]));
+        assert!(record_looks_oversized(10, &[65_536, 1, 1, 0]));
+        assert!(!record_looks_oversized(10, &[4096, 1, 1, 0]));
     }
 }

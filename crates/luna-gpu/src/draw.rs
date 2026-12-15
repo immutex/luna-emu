@@ -2213,72 +2213,80 @@ impl State {
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             drop_indirect!("arguments outside title buffers");
         };
-        // Diagnostic (sampled): an indirect record asking for an absurd
-        // amount of work, the title's bytes and its host copy's side by
-        // side — the level-change stall's dispatch counts. Said once per
-        // pipeline, and one indirect in sixteen is examined: unexamined,
-        // this read the title and peeked at the copy on every indirect
-        // draw and re-warned every 30 frames per pipeline (8,066
-        // warnings in one logged run, the copy's words being a fed
-        // heap's GPU-written bytes the peek cannot judge).
-        {
-            static EXAMINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if EXAMINED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .is_multiple_of(16)
-            {
-                let mut words = [0u8; 16];
-                if crate::host::read_title(arguments as *const u8, &mut words) {
-                    let w: [u32; 4] = std::array::from_fn(|i| {
-                        u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
-                    });
-                    let asked_of = |w: &[u32; 4]| -> u64 {
-                        match kind {
-                            DISPATCH => u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]),
-                            DRAW | INDEXED => u64::from(w[0]) * u64::from(w[1].max(1)),
-                            _ => 0,
-                        }
+        // Guard against unfilled / corrupted indirect argument records (e.g.
+        // 3.25 billion vertices in an explosion/particle `taken` buffer causing
+        // a 6-second `0x887A0006` GPU TDR hang). On CPU-mapped copies (`peek` =
+        // ~3 ns memcpy, zero locks), healthy records pay zero GPU cost; any
+        // oversized record — or an unpeekable `taken` draw/mesh buffer — routes
+        // through the GPU clamp pass (`crate::indirect::bound`) right before
+        // `ExecuteIndirect` so valid in-list GPU writes pass through untouched
+        // while garbage counts are zeroed cleanly.
+        let mut clamp_record = false;
+        if max > 0 {
+            let mut copy_words = [0u8; 16];
+            let mut peeked_any = false;
+            let mut oversized_copy: Option<[u32; 4]> = None;
+            let check_count = max.min(64);
+            for rec in 0..check_count {
+                let rec_addr = arguments.saturating_add(u64::from(rec) * u64::from(stride));
+                if !args.peek(rec_addr, &mut copy_words) {
+                    break;
+                }
+                peeked_any = true;
+                let cw: [u32; 4] = std::array::from_fn(|i| {
+                    u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                if crate::indirect::record_looks_oversized(kind, &cw) {
+                    oversized_copy = Some(cw);
+                    clamp_record = true;
+                    break;
+                }
+            }
+            if !peeked_any && args.taken() && matches!(kind, DRAW | INDEXED | MESH) {
+                clamp_record = true;
+            }
+            if let Some(cw) = oversized_copy {
+                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let name = p
+                    .stages
+                    .first()
+                    .map(|s| s.shader.hash.clone())
+                    .unwrap_or_default();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh = seen.len() < 512 && !seen.contains(&name);
+                if fresh {
+                    seen.push(name.clone());
+                }
+                if fresh {
+                    drop(seen);
+                    let mut words = [0u8; 16];
+                    let w: [u32; 4] = if crate::host::read_title(arguments as *const u8, &mut words)
+                    {
+                        std::array::from_fn(|i| {
+                            u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap())
+                        })
+                    } else {
+                        [0; 4]
                     };
-                    let asked = asked_of(&w);
-                    let mut copy_words = [0u8; 16];
-                    let copy = Some((
-                        args.peek(arguments, &mut copy_words),
+                    let copy = (
+                        true,
                         args.window(),
                         args.owned(),
                         args.fed(),
                         args.uploaded(),
                         args.taken(),
                         args.span(),
-                    ));
-                    let cw: [u32; 4] = std::array::from_fn(|i| {
-                        u32::from_le_bytes(copy_words[i * 4..i * 4 + 4].try_into().unwrap())
-                    });
-                    if asked > 1_000_000 || asked_of(&cw) > 1_000_000 {
-                        static SEEN: std::sync::Mutex<Vec<String>> =
-                            std::sync::Mutex::new(Vec::new());
-                        let name = p
-                            .stages
-                            .first()
-                            .map(|s| s.shader.hash.clone())
-                            .unwrap_or_default();
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        let fresh = seen.len() < 512 && !seen.contains(&name);
-                        if fresh {
-                            seen.push(name.clone());
-                        }
-                        if fresh {
-                            drop(seen);
-                            tracing::warn!(
-                                kind,
-                                arguments = format_args!("{arguments:#x}"),
-                                title = ?w,
-                                copy = ?cw,
-                                copy_class = ?copy,
-                                pipeline = %name,
-                                "indirect: huge work asked"
-                            );
-                        }
-                    }
+                    );
+                    tracing::warn!(
+                        kind,
+                        arguments = format_args!("{arguments:#x}"),
+                        title = ?w,
+                        copy = ?cw,
+                        copy_class = ?copy,
+                        pipeline = %name,
+                        clamped = clamp_record,
+                        "indirect: huge work asked (routed through GPU clamp)"
+                    );
                 }
             }
         }
@@ -2355,9 +2363,12 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !clamp_record;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if clamp_record {
+                let count_src = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound(list, (&args.buffer, offset), count_src, (kind, stride, max))
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -2415,8 +2426,8 @@ impl State {
                 note: format!(
                     "kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"
                 ),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || clamp_record {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((
                         bounded.clone(),
