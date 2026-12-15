@@ -2621,6 +2621,80 @@ clean; `cargo build --release -p luna` 0 warnings. Deployed
 `862174F6697E38783E9A15AC202069ECBC5FFA4A67E3F4C9C6EAAE13953F6C55`, prior
 backed up as `luna.exe.prev-aa6a4c24`).
 
+Eighteenth update (round 18: 28-minute log analysis of
+`luna-profile-20261215-120036.log` + passenger/focus shooting fix + explosion
+256 ms GPU freeze & artifact fix + CPU/submit/VRAM optimizations — all
+`Cache: NONE`, hardware-universal with runtime detection & fallbacks):
+(1) **Hardware log baseline (`luna-profile-20261215-120036.log`, 286 heavy
+    windows, 28-minute zero-crash session on RTX 5060 + Ryzen 5 5500X3D):**
+  - Overall: `fps` med 27.30 (p10 22.80 / p90 34.90), `ms` med 36.70, `ft_p95`
+    42.80 ms, `ft_p99` 47.40 ms, `gpu_busy_%` 80% med / 88% p90 (CPU-bound:
+    `between_lists = 9.47 ms` med / `13.92 ms` p90, dominated by
+    `not_yet_sent = 7.36 ms` med / `11.12 ms` p90; `land = 7.27 ms` med /
+    `10.06 ms` p90, `snapshots = 0.62 ms`, `begin = 0.49 ms`).
+  - Explosion bottleneck (`L3397`, `L3403`, `L3411` at `15:12:27`): Round 15
+    intercepted corrupted unsplit `kind=2` compute dispatches
+    `cbf9b65f2249ba96` (`[16646144, 1, 1]`, `0x00FE0000`) and
+    `585ecfc8622dffca` (`[357735, 1, 1]`), preventing a TDR crash — but the
+    HLSL clamp ran `min(given, 65535)` instead of zeroing unsplit garbage,
+    dispatching 65,535 garbage threadgroups (`256.058 ms` single-dispatch GPU
+    freeze, `275.7 ms` frame spike, corrupted lighting/particle buffers).
+  - VRAM/texture fidelity (`L476`, `L7440`): explicit `--stream-budget 2500`
+    caused 14,961 stream refusals (16.28 GB); `AutoDrop::step` dropped texture
+    detail 0 → 1 at +4 s on a single transient load-in refusal burst despite
+    >1 GB free VRAM headroom while elastic streaming was expanding.
+  - Hardware feature check: `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR / Above 4G
+    Decoding) already active on RTX 5060 (`L120`, `L122`) with automatic
+    `DEFAULT`/`UPLOAD` fallback on non-ReBAR GPUs; L3 cache placement
+    (`placement.rs`) detects single 96 MiB 3D V-Cache CCD (`0-11`).
+(2) **Five focused commits landed (all `Cache: NONE`):**
+  - `e6e782b0` — `luna-hle`: add `apply_passenger_fire` so `Seat::Passenger`
+    `LMB` emits `RB` (`RIGHT_SHOULDER`, vehicle fire) alongside `RT` (turret /
+    scripted focus fire) whenever the radial wheel is closed and
+    `right_trigger_vk` is not bound to a mouse button; suppress `apply_lmb_melee`
+    (`X` injection) while aiming (`left_trigger > 0.5`) so scripted weapon
+    handoffs never cancel fire on `RMB + LMB`; promote `vehicle controls: seat
+    changed` to `info!`; +tests (`passenger_lmb_adds_rb_fire_unless_wheel_open_or_rt_bound_to_mouse`,
+    aiming case in `lmb_melee_only_on_foot_unarmed_and_when_on`).
+  - `d79a3073` — `luna-gpu` (`device/indirect.rs`): in `rkind == 2` HLSL,
+    zero unsplit compute dispatches whose `x`/`y`/`z` exceeds D3D12's 65,535
+    per-axis limit instead of clamping to 65,535 garbage threadgroups (keeping
+    `split == true` / `OVER` multi-part dispatches untouched); verified
+    bit-exact on RTX 5060 hardware (`clamp_shader_executes_bit_exact_on_hardware`
+    Case 5 + `native_gather_dispatch_records_on_gpu`).
+  - `92f4b700` — `luna-gpu` (`host/`, `list/detach.rs`, `settling.rs`): add
+    read-first `HostList::mark_sparse` to eliminate ~40k+/frame redundant
+    locked `sparse_flags.fetch_or` RMWs on recording threads; guard `deferred`
+    and `scratch` cleanup/queries with free bits `LIST_SPARSE_DEFERRED` (`1<<14`)
+    and `LIST_SPARSE_SCRATCH` (`1<<15`); add `list::recycle_batch` with
+    reusable TLS `RecycleScratch`, O(1) `ran_mask` (replacing O(N²)
+    `ran.contains`), zero redundant `scratch_kept()` locks after `release_into`,
+    and single-pass batched release across all landed flights per `larp-land`
+    wakeup; +tests (`host_list_mark_sparse_guards_deferred_and_scratch_flags`,
+    `build_ran_mask_handles_duplicates_and_out_of_bounds_indices`).
+  - `f2e99422` — `luna-gpu` (`shadow/flights.rs`, `descriptors/heap/waiting.rs`):
+    run `take_snapshots` inline on the submitting thread when total bytes fit
+    in one L2/L3-hot `WIDE_JOB` (256 KiB) with re-entrancy-safe TLS buffer
+    capacity reuse (skipping `Vec<Job>`/`Box`/`Arc<WideBatch>`/`Condvar`
+    overhead on small batches); batch-drain `WAITING` in `make_waiting` under a
+    single lock hold with TLS buffer reuse; +tests
+    (`run_snapshots_matches_inline_and_wide_paths_bit_exact`,
+    `drain_waiting_batch_removes_matching_dedups_and_leaves_unmatched`).
+  - `bb1408ce` — `luna-gpu` (`memory/cardmem.rs`): require `AUTO_OVER_WINDOWS`
+    (3 consecutive 2 s windows) of stream-pool refusals before `AutoDrop`
+    0 → 1 when VRAM still has comfortable headroom (`used <= target - budget/16`),
+    while preserving immediate reaction whenever VRAM is tight; +test
+    `auto_drop_ignores_transient_refusal_burst_with_ample_vram_headroom`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 993 passed / 0
+failed / 40 ignored; RTX 5060 GPU hardware tests
+`clamp_shader_executes_bit_exact_on_hardware` and
+`native_gather_dispatch_records_on_gpu` both passed; `cargo build --release -p luna`
+0 warnings. Deployed `C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,636,800 B, SHA256
+`B79E2D89E5734558D8FB8F2C8EB2431BC125B6F2AA460E01030AD687D9324E79`, prior
+backed up as `luna.exe.prev-862174f6`).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
