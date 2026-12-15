@@ -249,7 +249,34 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
-    let wheel_mouse = drag_ok && wheel_open;
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let lb_held = lb_key_held(&cfg, keys, mb);
+    let radio_held =
+        driving && !cinematic && !lb_held && any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let wheel_key_held = !flying && (lb_held || radio_held);
+    let (wheel_mouse, wheel_from_key_hold) = {
+        let mut w = RADIAL_WHEEL.lock_or_poison();
+        w.update_gate(
+            drag_ok && !left_drag_held && !right_drag_held && !rs_mouse_held,
+            wheel_open,
+            wheel_key_held,
+            super::super::now(),
+        )
+    };
+    if wheel_mouse {
+        static LOGGED_HUD: AtomicBool = AtomicBool::new(false);
+        static LOGGED_HOLD: AtomicBool = AtomicBool::new(false);
+        if wheel_from_key_hold {
+            if !LOGGED_HOLD.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "radial wheel: sticky mouse selection activated via key hold (Tab/radio)"
+                );
+            }
+        } else if !LOGGED_HUD.swap(true, Ordering::Relaxed) {
+            tracing::info!("radial wheel: sticky mouse selection activated via HUD_QUICK_SELECT");
+        }
+    }
+    let radial_active = wheel_open || wheel_mouse;
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad =
         rs_mouse_held || left_drag_held || right_drag_held || flight_mouse || wheel_mouse;
@@ -261,7 +288,6 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -271,7 +297,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel = WHEEL_NOTCHES.take_notch();
     buttons |= wheel_scroll_buttons(
         wheel,
-        wheel_open,
+        radial_active,
         WHEEL_RADIAL_PANELS.load(Ordering::Relaxed),
     );
 
@@ -304,7 +330,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &cfg,
             keys,
             mb,
-            wheel_open,
+            radial_active,
             cinematic,
             &mut buttons,
             &mut left_trigger,
@@ -382,7 +408,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let radial_stick = {
         let mut w = RADIAL_WHEEL.lock_or_poison();
-        w.advance(wheel_mouse && !left_drag_held && !right_drag_held, dx, dy)
+        w.advance(wheel_mouse, dx, dy)
     };
     let kb_rs = keyboard_right_stick(&cfg, keys, mb, flying);
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera

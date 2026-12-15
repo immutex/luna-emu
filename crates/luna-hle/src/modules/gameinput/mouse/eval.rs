@@ -41,7 +41,7 @@ fn is_lean_key(vk: u8) -> bool {
 }
 
 /// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
-fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+pub(super) fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
     cfg.buttons
         .iter()
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))

@@ -1539,6 +1539,45 @@ fn radial_wheel_stick_discards_pre_open_delta_holds_slice_and_resets_on_close() 
 }
 
 #[test]
+fn radial_wheel_activates_on_sustained_key_hold_and_latches_release_edge() {
+    let mut wheel = RadialWheelStick::default();
+    let t0 = 1_000_000u64;
+    // Quick tap (< RADIAL_HOLD_DELAY_US) with hud_open == false does not hijack camera.
+    assert_eq!(wheel.update_gate(true, false, true, t0), (false, false));
+    assert_eq!(
+        wheel.update_gate(true, false, true, t0 + RADIAL_HOLD_DELAY_US - 1),
+        (false, false)
+    );
+    assert_eq!(
+        wheel.update_gate(true, false, false, t0 + 120_000),
+        (false, false)
+    );
+
+    // Sustained Tab / driving Q hold activates wheel even without HUD_QUICK_SELECT.
+    let t1 = 2_000_000u64;
+    assert_eq!(wheel.update_gate(true, false, true, t1), (false, false));
+    assert_eq!(
+        wheel.update_gate(true, false, true, t1 + RADIAL_HOLD_DELAY_US),
+        (true, true)
+    );
+    // Opening edge discards stale camera motion, then flick locks onto top-left slice.
+    assert_eq!(wheel.advance(true, 200.0, 200.0), Some((0.0, 0.0)));
+    let chosen = wheel.advance(true, -90.0, -90.0).unwrap();
+    assert!(chosen.0 < -0.5 && chosen.1 > 0.5, "got {chosen:?}");
+
+    // Releasing Tab latches the chosen slice across RADIAL_RELEASE_LATCH_US so the
+    // title confirms the weapon/radio slot on its release read, then clears cleanly.
+    let t_rel = t1 + RADIAL_HOLD_DELAY_US + 50_000;
+    assert_eq!(wheel.update_gate(true, false, false, t_rel), (true, true));
+    assert_eq!(wheel.advance(true, 100.0, 100.0), Some(chosen));
+    assert_eq!(
+        wheel.update_gate(true, false, false, t_rel + RADIAL_RELEASE_LATCH_US + 1),
+        (false, false)
+    );
+    assert_eq!(wheel.advance(false, 0.0, 0.0), None);
+}
+
+#[test]
 fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
     let b = build_bindings(&preset_entries(Profile::Classic));
     assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
