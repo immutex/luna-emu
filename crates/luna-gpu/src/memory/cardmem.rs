@@ -442,6 +442,24 @@ impl DynamicGovernor {
             .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
     }
 
+    fn try_recover(&mut self, now: Instant) -> Option<(u32, u32, &'static str)> {
+        if self.stage == 0 {
+            self.under_recovery_since = None;
+            return None;
+        }
+        let since = *self.under_recovery_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= RECOVERY_HOLD
+            && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+        {
+            let old = self.stage;
+            self.stage -= 1;
+            self.under_recovery_since = None;
+            self.last_change = Some(now);
+            return Some((old, self.stage, "VRAM headroom recovered"));
+        }
+        None
+    }
+
     fn step(&mut self, f: Figures, now: Instant) -> Option<(u32, u32, &'static str)> {
         if f.budget == 0 {
             // No figures this look: hold the sustained timers rather than
@@ -451,13 +469,21 @@ impl DynamicGovernor {
         }
         let target = f.target();
         if f.used > f.budget {
-            self.under_recovery_since = None;
             self.over_target_since.get_or_insert(now);
             let hard_cap = if f.used > f.system {
                 MAX_DYNAMIC_STAGE
             } else {
                 MAX_LOCAL_BUDGET_STAGE
             };
+            if self.stage > hard_cap {
+                // Stages 3-4 (512/256 px) are strictly for OS DXGI overrun
+                // (`used > system`). Once VRAM drops back under `system` (even
+                // if still above local `--card-budget`, e.g. after long-session
+                // PSO growth), relax cleanly back down to Stage 2 (1024 px).
+                self.over_budget_since = None;
+                return self.try_recover(now);
+            }
+            self.under_recovery_since = None;
             if self.stage >= hard_cap {
                 self.over_budget_since = None;
                 return None;
@@ -481,6 +507,9 @@ impl DynamicGovernor {
         }
         if f.used > target {
             self.over_budget_since = None;
+            if self.stage > MAX_LOCAL_BUDGET_STAGE {
+                return self.try_recover(now);
+            }
             self.under_recovery_since = None;
             let since = *self.over_target_since.get_or_insert(now);
             if self.stage < MAX_SOFT_STAGE
@@ -503,24 +532,10 @@ impl DynamicGovernor {
         let recovery_margin = (f.budget / 16).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
         let can_recover = self.stage >= 2 || f.used.saturating_add(recovery_margin) <= f.budget;
         if can_recover {
-            if self.stage > 0 {
-                let since = *self.under_recovery_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RECOVERY_HOLD
-                    && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
-                {
-                    let old = self.stage;
-                    self.stage -= 1;
-                    self.under_recovery_since = None;
-                    self.last_change = Some(now);
-                    return Some((old, self.stage, "VRAM headroom recovered"));
-                }
-            } else {
-                self.under_recovery_since = None;
-            }
-        } else {
-            // Neutral band (`<= target`, headroom < recovery_margin): hold steady.
-            self.under_recovery_since = None;
+            return self.try_recover(now);
         }
+        // Neutral band (`<= target`, headroom < recovery_margin): hold steady.
+        self.under_recovery_since = None;
         None
     }
 }
@@ -593,12 +608,15 @@ impl AutoDrop {
         let over = f.used > target;
         let over_os = f.used > f.system;
         // Level 2 is reserved strictly for OS WDDM budget overrun (`used > system`),
-        // so once VRAM returns at or under `target` it recovers back to Level 1
-        // without demanding an unreachable `-10%` margin or zero pager refusals.
+        // so once VRAM returns at or under `target` — or comfortably below the OS
+        // budget (`system - budget/32`, e.g. ~200 MiB below OS budget after long-
+        // session PSO growth) — it recovers back to Level 1 without demanding an
+        // unreachable `-10%` margin or zero pager refusals.
         // Level 1 -> 0 still requires zero refusals and a 1/16 headroom margin
         // below target to avoid ping-ponging.
         let calm = if self.level >= 2 {
-            f.used <= target
+            let os_safe = f.system.saturating_sub(f.budget / 32);
+            f.used <= target.max(os_safe)
         } else {
             let calm_ceiling = target.saturating_sub(f.budget / 16);
             refusals == 0 && f.used <= calm_ceiling
@@ -1560,5 +1578,36 @@ mod governor_tests {
         assert_eq!(gov.step(over, t0 + HARD_OVER_BUDGET_HOLD * 4), None);
         assert_eq!(gov.stage, 4);
         assert_eq!(gov.step(figs(0, 0), t0), None);
+    }
+
+    #[test]
+    fn governor_stages_3_and_4_recover_to_stage_2_once_back_under_os_budget() {
+        let mut gov = DynamicGovernor::new();
+        gov.stage = 4;
+        let t0 = Instant::now();
+        // Long-session state: VRAM (6712 MiB) is back under OS DXGI budget (6830 MiB)
+        // even though still above local --card-budget (6400 MiB). Stages 4 -> 3 -> 2
+        // must recover cleanly back to Stage 2 (1024 px) and then hold at Stage 2.
+        let back_under_os = Figures {
+            budget: 6400 << 20,
+            system: 6830 << 20,
+            used: 6712 << 20,
+        };
+        assert_eq!(gov.step(back_under_os, t0), None);
+        let t1 = t0 + RECOVERY_HOLD;
+        assert_eq!(
+            gov.step(back_under_os, t1),
+            Some((4, 3, "VRAM headroom recovered"))
+        );
+        let t2 = t1 + super::RECOVERY_COOLDOWN;
+        assert_eq!(gov.step(back_under_os, t2), None);
+        let t3 = t2 + RECOVERY_HOLD;
+        assert_eq!(
+            gov.step(back_under_os, t3),
+            Some((3, 2, "VRAM headroom recovered"))
+        );
+        // Now at Stage 2 (hard_cap for over-local-budget): holds at 2 without dropping to 1.
+        assert_eq!(gov.step(back_under_os, t3 + RECOVERY_HOLD * 4), None);
+        assert_eq!(gov.stage, 2);
     }
 }
