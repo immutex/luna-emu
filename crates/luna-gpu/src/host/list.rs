@@ -189,6 +189,18 @@ pub(crate) struct HostList {
     pub(super) barrier_marks: Mutex<crate::barriers::Marks>,
 }
 
+impl HostList {
+    /// Sets `bits` in [`Self::sparse_flags`] using a read-first check so
+    /// repeated recording calls stay on a shared L1 cache hit instead of
+    /// issuing an unconditional locked `fetch_or` RMW.
+    #[inline]
+    pub(super) fn mark_sparse(&self, bits: u16, order: Ordering) {
+        if (self.sparse_flags.load(Ordering::Relaxed) & bits) != bits {
+            self.sparse_flags.fetch_or(bits, order);
+        }
+    }
+}
+
 /// An allocator and a closed list of their own (the card copies' lists,
 /// [`Host::own_pair`]).
 pub(super) type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);

@@ -90,8 +90,7 @@ impl HostList {
             n.seen |= wanted;
             n.write |= write;
             n.touched_whole = true;
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
+            self.mark_sparse(LIST_SPARSE_NAMED, Ordering::Release);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -201,8 +200,7 @@ impl HostList {
             .entry(std::sync::Arc::as_ptr(copy) as usize)
             .or_insert_with(|| Named::of(copy))
             .touched_whole = true;
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_NAMED, Ordering::Release);
     }
 
     /// A barrier of the title's just read for this list leaves the
@@ -232,8 +230,7 @@ impl HostList {
         self.entries
             .lock_or_poison()
             .push((copy.clone(), sub, layout));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
     }
 
     /// [`stated`] for a whole barrier's entries at once: one named-lock
@@ -274,8 +271,7 @@ impl HostList {
                 .into_iter()
                 .map(|(copy, sub, layout, _)| (copy, sub, layout)),
         );
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -502,8 +498,7 @@ impl HostList {
             .lock_or_poison()
             .entry(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| twin.clone());
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_TWINS, Ordering::Relaxed);
+        self.mark_sparse(LIST_SPARSE_TWINS, Ordering::Relaxed);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -542,8 +537,7 @@ impl HostList {
                 .entry(std::sync::Arc::as_ptr(depth) as usize)
                 .or_insert_with(|| Named::of(depth))
                 .write = true;
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
+            self.mark_sparse(LIST_SPARSE_NAMED, Ordering::Release);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         if twin.enhanced {

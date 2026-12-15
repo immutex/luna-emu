@@ -121,7 +121,7 @@ use counts::{count_dispatch, count_draw};
 #[cfg(test)]
 use create::{close, new_list, record_priority_mode};
 pub(crate) use create::{create_list_x, record_priority_line};
-pub(crate) use detach::{Detached, cut_list, detach, detach_parts, recycle};
+pub(crate) use detach::{Detached, cut_list, detach, detach_parts, recycle, recycle_batch};
 pub(crate) use detach::{create_allocator, create_list};
 #[cfg(test)]
 use detach::{cut_with, end_at_write_with};

@@ -109,7 +109,9 @@ impl HostList {
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED != 0 {
+            self.deferred.lock_or_poison().at_close.run(true);
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -254,8 +256,9 @@ impl HostList {
     fn clear_impl(&self, chunks_out: Option<&mut Vec<(Chunk, u64)>>) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
-        {
-            let mut deferred = self.deferred();
+        let sparse = self.sparse_flags.swap(0, Ordering::AcqRel);
+        if sparse & LIST_SPARSE_DEFERRED != 0 {
+            let mut deferred = self.deferred.lock_or_poison();
             deferred.clear();
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
@@ -275,7 +278,6 @@ impl HostList {
         }
         self.heap_stamp.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        let sparse = self.sparse_flags.swap(0, Ordering::AcqRel);
         if sparse & LIST_SPARSE_NAMED != 0 {
             self.named.lock_or_poison().reuse();
         }
@@ -349,7 +351,7 @@ impl HostList {
             self.notes.lock_or_poison().reuse();
         }
         self.pix_depth.store(0, Ordering::Relaxed);
-        {
+        if sparse & LIST_SPARSE_SCRATCH != 0 {
             let mut scratch = self.scratch.lock_or_poison();
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its

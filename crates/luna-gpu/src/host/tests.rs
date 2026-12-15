@@ -629,6 +629,7 @@ pub(crate) mod pix_test_support {
             scratch.current = 3;
             scratch.used = 4096;
         }
+        host_list.mark_sparse(LIST_SPARSE_SCRATCH, Ordering::Release);
         let mut batched = Vec::new();
         let mut leases = Vec::new();
         host_list.release_into(&mut batched, &mut leases);
@@ -638,6 +639,32 @@ pub(crate) mod pix_test_support {
         assert!(scratch.chunks.is_empty());
         assert!(batched.is_empty());
         assert!(leases.is_empty());
+        assert_eq!(host_list.scratch_kept(), 0);
+    }
+
+    #[test]
+    fn host_list_mark_sparse_guards_deferred_and_scratch_flags() {
+        let (host_list, _log) = mock_host_list();
+        assert_eq!(host_list.sparse_flags.load(Ordering::Acquire), 0);
+        assert!(!host_list.ends_at_write());
+        assert!(host_list.wrote().is_empty());
+        assert!(host_list.readback_writes().is_empty());
+        assert_eq!(host_list.scratch_kept(), 0);
+        // Read-only queries must not dirty LIST_SPARSE_DEFERRED.
+        assert_eq!(
+            host_list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED,
+            0
+        );
+
+        host_list.end_at_write();
+        assert_ne!(
+            host_list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED,
+            0
+        );
+        assert!(host_list.ends_at_write());
+        host_list.clear();
+        assert_eq!(host_list.sparse_flags.load(Ordering::Acquire), 0);
+        assert!(!host_list.ends_at_write());
     }
 
     #[test]

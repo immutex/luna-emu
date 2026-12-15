@@ -172,91 +172,166 @@ pub(super) fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(new_spare_list)
 }
 
+/// Reusable scratch buffers for [`recycle`] / [`recycle_batch`] (primarily on
+/// `larp-land`), avoiding per-flight `Vec` churn and O(N²) `ran.contains` scans.
+#[derive(Default)]
+struct RecycleScratch {
+    dynamic_batch: Vec<(usize, u32, u32)>,
+    live_batch: Vec<u64>,
+    ran_mask: Vec<bool>,
+}
+
+thread_local! {
+    static RECYCLE_SCRATCH: std::cell::RefCell<RecycleScratch> =
+        std::cell::RefCell::new(RecycleScratch::default());
+}
+
+/// Fills `mask` with `len` booleans marking every index present in `ran`.
+fn build_ran_mask(len: usize, ran: &[usize], mask: &mut Vec<bool>) {
+    mask.clear();
+    mask.resize(len, false);
+    for &idx in ran {
+        if let Some(slot) = mask.get_mut(idx) {
+            *slot = true;
+        }
+    }
+}
+
+/// Core batch recycler shared by [`recycle`] and [`recycle_batch`].
+fn recycle_flights(mut flights: Vec<(Vec<Detached>, &[usize])>) {
+    let total_lists: usize = flights.iter().map(|(lists, _)| lists.len()).sum();
+    if total_lists == 0 {
+        return;
+    }
+    RECYCLE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let RecycleScratch {
+            dynamic_batch,
+            live_batch,
+            ran_mask,
+        } = &mut *scratch;
+        dynamic_batch.clear();
+        live_batch.clear();
+
+        // Release all landed lists' dynamic descriptor slots in a single
+        // `SHADER_HEAPS` + `HostHeap::next` lock hold BEFORE clearing each
+        // state's `held` resources (preserving State::clear's drop order while
+        // cutting per-flight and per-range mutex acquisitions down to one).
+        for (lists, _) in &mut flights {
+            for detached in lists {
+                if let Some(state) = detached._state.as_mut() {
+                    state.take_dynamic_into(dynamic_batch);
+                    state.take_live_into(live_batch);
+                }
+            }
+        }
+        crate::descriptor::release_dynamic_many(dynamic_batch);
+
+        let mut states = Vec::with_capacity(total_lists);
+        let mut to_idle = Vec::with_capacity(total_lists);
+        let mut scratch_chunks = Vec::new();
+        let mut leases = Vec::with_capacity(total_lists);
+        let mut projected = IDLE.lock_or_poison().0.len();
+
+        for (lists, ran) in flights {
+            build_ran_mask(lists.len(), ran, ran_mask);
+            for (
+                i,
+                Detached {
+                    host,
+                    _uploads,
+                    _state,
+                },
+            ) in lists.into_iter().enumerate()
+            {
+                if let Some(mut state) = _state {
+                    state.clear_for_recycle();
+                    states.push(state);
+                }
+                drop(_uploads);
+                if !ran_mask[i] {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                    static WARNED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            list = host.id(),
+                            "recycle: a detached list was not run; its leases drop without a finish guarantee"
+                        );
+                    }
+                    continue;
+                }
+                host.release_into(&mut scratch_chunks, &mut leases);
+                if projected >= IDLE_MOST.0 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    continue;
+                }
+                // `release_into` already drained `host`'s scratch chunks into `scratch_chunks`.
+                debug_assert_eq!(host.scratch_kept(), 0);
+                to_idle.push((host, 0u64));
+                projected += 1;
+            }
+        }
+
+        crate::descriptors::stage::Live::end_many(live_batch);
+        crate::host::give_chunks(scratch_chunks);
+        crate::allocators::release_leases_batch(leases);
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock_or_poison();
+            for state in states {
+                if spare.len() >= IDLE_MOST.0 {
+                    break;
+                }
+                spare.push(state);
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock_or_poison();
+            for (host, bytes) in to_idle {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0.push(Idle(host, bytes));
+                    idle.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
+        }
+        dynamic_batch.clear();
+        live_batch.clear();
+        ran_mask.clear();
+    });
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
-pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
-    // Release all landed lists' dynamic descriptor slots in a single
-    // `SHADER_HEAPS` + `HostHeap::next` lock hold BEFORE clearing each state's
-    // `held` resources (preserving State::clear's drop order while cutting
-    // thousands of per-range mutex acquisitions per frame down to one).
-    let mut dynamic_batch = Vec::new();
-    let mut live_batch = Vec::with_capacity(lists.len());
-    for detached in &mut lists {
-        if let Some(state) = detached._state.as_mut() {
-            state.take_dynamic_into(&mut dynamic_batch);
-            state.take_live_into(&mut live_batch);
-        }
-    }
-    crate::descriptor::release_dynamic_many(&dynamic_batch);
+pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    recycle_flights(vec![(lists, ran)]);
+}
 
-    let mut states = Vec::with_capacity(lists.len());
-    let mut to_idle = Vec::with_capacity(lists.len());
-    let mut scratch_chunks = Vec::new();
-    let mut leases = Vec::with_capacity(lists.len());
-    let mut projected = IDLE.lock_or_poison().0.len();
-    for (
-        i,
-        Detached {
-            host,
-            _uploads,
-            _state,
-        },
-    ) in lists.into_iter().enumerate()
-    {
-        if let Some(mut state) = _state {
-            state.clear_for_recycle();
-            states.push(state);
-        }
-        drop(_uploads);
-        if !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                tracing::warn!(
-                    list = host.id(),
-                    "recycle: a detached list was not run; its leases drop without a finish guarantee"
-                );
-            }
-            continue;
-        }
-        host.release_into(&mut scratch_chunks, &mut leases);
-        if projected >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            continue;
-        }
-        let bytes = host.scratch_kept();
-        to_idle.push((host, bytes));
-        projected += 1;
+/// Batched version of [`recycle`] for `larp-land` and frame-reset draining:
+/// releases dynamic descriptors, `Live` serials, scratch chunks, allocator
+/// leases, spare states, and idle lists for all landed flights in one pass.
+pub(crate) fn recycle_batch(landed: Vec<(std::time::Instant, Vec<Detached>, Vec<usize>)>) {
+    if landed.is_empty() {
+        return;
     }
-    crate::descriptors::stage::Live::end_many(&live_batch);
-    crate::host::give_chunks(scratch_chunks);
-    crate::allocators::release_leases_batch(leases);
-    if !states.is_empty() {
-        let mut spare = SPARE_STATES.lock_or_poison();
-        for state in states {
-            if spare.len() >= IDLE_MOST.0 {
-                break;
-            }
-            spare.push(state);
-        }
+    let mut lists_vec = Vec::with_capacity(landed.len());
+    let mut orders_vec = Vec::with_capacity(landed.len());
+    for (_, lists, order) in landed {
+        lists_vec.push(lists);
+        orders_vec.push(order);
     }
-    if !to_idle.is_empty() {
-        let mut idle = IDLE.lock_or_poison();
-        for (host, bytes) in to_idle {
-            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                idle.0.push(Idle(host, bytes));
-                idle.1 += bytes;
-            } else {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            }
-        }
-    }
+    let flights: Vec<(Vec<Detached>, &[usize])> = lists_vec
+        .into_iter()
+        .zip(orders_vec.iter().map(Vec::as_slice))
+        .collect();
+    recycle_flights(flights);
 }
 
 /// A wait for a memory value recorded into list `this`: the list is cut
@@ -784,5 +859,14 @@ mod detach_batch_tests {
         return_spare_states(got);
         let rest = take_spare_states(3);
         assert!(rest.len() >= 2);
+    }
+
+    #[test]
+    fn build_ran_mask_handles_duplicates_and_out_of_bounds_indices() {
+        let mut mask = vec![true, true, true, true];
+        build_ran_mask(5, &[3, 0, 3, 99, 1], &mut mask);
+        assert_eq!(mask, vec![true, true, false, true, false]);
+        build_ran_mask(2, &[], &mut mask);
+        assert_eq!(mask, vec![false, false]);
     }
 }

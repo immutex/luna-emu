@@ -1059,6 +1059,8 @@ pub(super) const LIST_SPARSE_OPEN_USES: u16 = 1 << 10;
 pub(super) const LIST_SPARSE_BACKS_WRITES: u16 = 1 << 11;
 pub(super) const LIST_SPARSE_NAMED: u16 = 1 << 12;
 pub(super) const LIST_SPARSE_ENTRIES: u16 = 1 << 13;
+pub(super) const LIST_SPARSE_DEFERRED: u16 = 1 << 14;
+pub(super) const LIST_SPARSE_SCRATCH: u16 = 1 << 15;
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the

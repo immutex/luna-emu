@@ -55,8 +55,7 @@ impl HostList {
                     Some(buffer)
                 })?;
             *c = Some((buffer, 0, false));
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_CARD_CONSTANTS, Ordering::Relaxed);
+            self.mark_sparse(LIST_SPARSE_CARD_CONSTANTS, Ordering::Relaxed);
         }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
@@ -106,8 +105,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
+            self.mark_sparse(LIST_SPARSE_CARD_READS, Ordering::Relaxed);
             Some((buffer.clone(), at))
         }
     }
@@ -143,8 +141,7 @@ impl HostList {
         self.card_declared
             .lock_or_poison()
             .push((dest.clone(), dst, len));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_CARD_DECLARED, Ordering::Relaxed);
+        self.mark_sparse(LIST_SPARSE_CARD_DECLARED, Ordering::Relaxed);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -274,14 +271,17 @@ impl HostList {
         deferred
             .backs
             .push((buffer, dst as usize, [row, rows, pitch]));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
     }
 
     /// For `crate::copyback`: the textures the list moved into a write
     /// state since its reset, by resource, with their host copies.
     pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred()
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED == 0 {
+            return Vec::new();
+        }
+        self.deferred
+            .lock_or_poison()
             .wrote
             .iter()
             .map(|(&k, c)| (k, c.clone()))
@@ -291,7 +291,10 @@ impl HostList {
     /// Whether any texture this list wrote matches `matches`, without
     /// allocating or cloning the wrote entries (`copyback::photo_written`).
     pub(crate) fn wrote_contains(&self, matches: impl Fn(&usize) -> bool) -> bool {
-        self.deferred().wrote.keys().any(matches)
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED == 0 {
+            return false;
+        }
+        self.deferred.lock_or_poison().wrote.keys().any(matches)
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -363,7 +366,10 @@ impl HostList {
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
     pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED == 0 {
+            return Vec::new();
+        }
+        self.deferred.lock_or_poison().readbacks.clone()
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -381,8 +387,7 @@ impl HostList {
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         let mut deferred = self.deferred();
         deferred.writes.push((dst as usize, what, bytes));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_BACKS_WRITES, Ordering::Release);
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for
@@ -394,6 +399,9 @@ impl HostList {
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_DEFERRED == 0 {
+            return false;
+        }
+        self.deferred.lock_or_poison().ends_at_write
     }
 }

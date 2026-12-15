@@ -49,9 +49,7 @@ pub(crate) fn reclaim_for_frame_reset() {
         let mut l = line();
         std::mem::take(&mut l.landed)
     };
-    for (_, lists, order) in landed {
-        crate::list::recycle(lists, &order);
-    }
+    crate::list::recycle_batch(landed);
     let fin = finished();
     bury(fin, true);
     crate::dlssfg::release_for_frame_reset();
@@ -128,8 +126,9 @@ pub(crate) fn lander() {
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
-            crate::list::recycle(lists, &order);
+        let earliest = landed.iter().map(|(at, _, _)| *at).min();
+        crate::list::recycle_batch(landed);
+        if let Some(at) = earliest {
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }

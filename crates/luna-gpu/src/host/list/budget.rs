@@ -107,12 +107,16 @@ impl HostList {
         let at = s.used;
         s.used += len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+        self.mark_sparse(LIST_SPARSE_SCRATCH, Ordering::Release);
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
     pub(crate) fn scratch_kept(&self) -> u64 {
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_SCRATCH == 0 {
+            return 0;
+        }
         let scratch = self.scratch.lock_or_poison();
         scratch.chunks.iter().map(|c| c.1).sum()
     }
@@ -141,8 +145,7 @@ impl HostList {
                 slot = self.budget.lock_or_poison();
                 if slot.is_none() {
                     *slot = Some(pair);
-                    self.sparse_flags
-                        .fetch_or(LIST_SPARSE_BUDGET, Ordering::Relaxed);
+                    self.mark_sparse(LIST_SPARSE_BUDGET, Ordering::Relaxed);
                 } else {
                     let bytes = budget_pair_bytes(&pair);
                     let excess = SPARE_BUDGET.lock_or_poison().give(
@@ -290,8 +293,7 @@ impl HostList {
             .indirect_args
             .lock_or_poison()
             .replace((buffer.clone(), cap));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_INDIRECT_ARGS, Ordering::Relaxed);
+        self.mark_sparse(LIST_SPARSE_INDIRECT_ARGS, Ordering::Relaxed);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }

@@ -15,8 +15,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_OPEN_USES, Ordering::Release);
+        self.mark_sparse(LIST_SPARSE_OPEN_USES, Ordering::Release);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -389,8 +388,7 @@ impl HostList {
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
                         let mut fills = self.card_fills.lock_or_poison();
                         fills.push((chunk, at, shadow, from, len as u64));
-                        self.sparse_flags
-                            .fetch_or(LIST_SPARSE_CARD_FILLS, Ordering::Release);
+                        self.mark_sparse(LIST_SPARSE_CARD_FILLS, Ordering::Release);
                         drop(fills);
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
@@ -440,8 +438,10 @@ impl HostList {
                                             b - a,
                                             source.clone(),
                                         ));
-                                        self.sparse_flags
-                                            .fetch_or(LIST_SPARSE_CARD_CLOSED, Ordering::Relaxed);
+                                        self.mark_sparse(
+                                            LIST_SPARSE_CARD_CLOSED,
+                                            Ordering::Relaxed,
+                                        );
                                         CARD_COPIES.with(|c| {
                                             c.borrow_mut().push(CardCopy {
                                                 src: source.clone(),

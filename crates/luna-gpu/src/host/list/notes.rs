@@ -69,8 +69,7 @@ impl HostList {
                 .SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         self.notes.lock_or_poison().push((what, range));
-        self.sparse_flags
-            .fetch_or(LIST_SPARSE_NOTES, Ordering::Relaxed);
+        self.mark_sparse(LIST_SPARSE_NOTES, Ordering::Relaxed);
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
@@ -105,8 +104,7 @@ impl HostList {
         });
         if let Some(mut notes) = notes {
             notes.push((text.into_owned(), None));
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_NOTES, Ordering::Relaxed);
+            self.mark_sparse(LIST_SPARSE_NOTES, Ordering::Relaxed);
         }
     }
 
@@ -195,8 +193,12 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        {
-            let deferred = self.deferred();
+        let sparse = self.sparse_flags.load(Ordering::Acquire);
+        if sparse & LIST_SPARSE_NAMED != 0 {
+            return false;
+        }
+        if sparse & LIST_SPARSE_DEFERRED != 0 {
+            let deferred = self.deferred.lock_or_poison();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
@@ -210,7 +212,7 @@ impl HostList {
                 return false;
             }
         }
-        self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_NAMED == 0
+        true
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -233,12 +235,12 @@ impl HostList {
         let mut pipelines = self.pipelines.lock_or_poison();
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
-            self.sparse_flags
-                .fetch_or(LIST_SPARSE_PIPELINES, Ordering::Relaxed);
+            self.mark_sparse(LIST_SPARSE_PIPELINES, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+        self.mark_sparse(LIST_SPARSE_DEFERRED, Ordering::Release);
         self.deferred.lock_or_poison()
     }
 
