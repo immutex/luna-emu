@@ -125,6 +125,34 @@ pub(super) fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+thread_local! {
+    /// Reusable scratch vectors for [`make_waiting`] on the submitting thread
+    /// so `STATED_LATE` / `MADE_LATE` retain capacity and `WAITING` is drained
+    /// under a single lock hold per submission.
+    static WAITING_SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<usize>, Vec<(usize, Vec<u64>)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Removes every resource listed in `made` from `waiting` in a single pass,
+/// appending `(resource, handles)` entries into `out`.
+fn drain_waiting_batch(
+    waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>,
+    made: &[usize],
+    out: &mut Vec<(usize, Vec<u64>)>,
+) {
+    out.clear();
+    if waiting.is_empty() || made.is_empty() {
+        return;
+    }
+    for &resource in made {
+        if let Some(handles) = waiting.remove(&resource)
+            && !handles.is_empty()
+        {
+            out.push((resource, handles));
+        }
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
@@ -132,26 +160,54 @@ pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     if HAS_STATED_LATE.load(std::sync::atomic::Ordering::Acquire) {
-        let stated = {
+        let mut stated = WAITING_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.0.clear();
             let mut guard = STATED_LATE.lock_or_poison();
             HAS_STATED_LATE.store(false, std::sync::atomic::Ordering::Release);
-            std::mem::take(&mut *guard)
-        };
-        for resource in stated {
+            std::mem::swap(&mut *guard, &mut s.0);
+            std::mem::take(&mut s.0)
+        });
+        for &resource in &stated {
             crate::resource::host_copy_stated(resource as This);
+        }
+        stated.clear();
+        if stated.capacity() <= 4096 {
+            WAITING_SCRATCH.with(|cell| {
+                let mut s = cell.borrow_mut();
+                if s.0.capacity() == 0 {
+                    s.0 = stated;
+                }
+            });
         }
     }
     if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let made = {
+    let mut made = WAITING_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.1.clear();
         let mut guard = MADE_LATE.lock_or_poison();
         HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
-        std::mem::take(&mut *guard)
-    };
-    for resource in made {
-        let handles = WAITING.lock_or_poison().remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        std::mem::swap(&mut *guard, &mut s.1);
+        std::mem::take(&mut s.1)
+    });
+    let mut drained = WAITING_SCRATCH.with(|cell| std::mem::take(&mut cell.borrow_mut().2));
+    {
+        let mut waiting = WAITING.lock_or_poison();
+        drain_waiting_batch(&mut waiting, &made, &mut drained);
+    }
+    made.clear();
+    if made.capacity() <= 4096 {
+        WAITING_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.1.capacity() == 0 {
+                s.1 = made;
+            }
+        });
+    }
+    for (resource, handles) in drained.drain(..) {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -168,6 +224,14 @@ pub(crate) fn make_waiting() {
                 host.mirror(index, handle, true);
             }
         }
+    }
+    if drained.capacity() <= 4096 {
+        WAITING_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.2.capacity() == 0 {
+                s.2 = drained;
+            }
+        });
     }
 }
 
@@ -205,5 +269,26 @@ pub(super) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<
         }
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
+    }
+}
+
+#[cfg(test)]
+mod waiting_batch_tests {
+    use super::drain_waiting_batch;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn drain_waiting_batch_removes_matching_dedups_and_leaves_unmatched() {
+        let mut waiting = BTreeMap::from([
+            (10usize, vec![1u64, 2]),
+            (20usize, vec![3u64]),
+            (30usize, Vec::new()),
+            (40usize, vec![4u64, 5]),
+        ]);
+        let mut out = vec![(999usize, vec![9u64])];
+        drain_waiting_batch(&mut waiting, &[20, 99, 20, 30, 10], &mut out);
+        assert_eq!(out, vec![(20, vec![3]), (10, vec![1, 2])]);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting.get(&40), Some(&vec![4, 5]));
     }
 }

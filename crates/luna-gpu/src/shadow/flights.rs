@@ -609,6 +609,36 @@ pub(super) static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new
 pub(super) static HAS_SNAPS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// Reusable snapshot buffer swapped with [`SNAPS`] on the submitting thread
+    /// so [`take_snapshots`] retains capacity across submissions without
+    /// re-entrancy hazards.
+    static SNAP_SCRATCH: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs snapshot copies inline on the submitting thread when total volume fits
+/// inside one [`WIDE_JOB`] (256 KiB, L2/L3-cache hot) to avoid per-submission
+/// `Vec<Job>` / `Box` / `Arc<WideBatch>` / condvar overhead, falling back to
+/// [`wide`] for larger batches. Returns the cleared vector for capacity reuse
+/// when executed inline.
+pub(super) fn run_snapshots(mut snaps: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    let total_bytes: usize = snaps
+        .iter()
+        .fold(0usize, |acc, &(_, _, len)| acc.saturating_add(len));
+    if total_bytes <= WIDE_JOB {
+        for &(src, dst, len) in &snaps {
+            // SAFETY: caller's ranges: a host copy's mapping and its snapshot,
+            // which do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        snaps.clear();
+        return snaps;
+    }
+    wide(copy_jobs(snaps));
+    Vec::new()
+}
+
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
 pub(crate) fn take_snapshots() {
@@ -616,11 +646,14 @@ pub(crate) fn take_snapshots() {
         return;
     }
     let _zone = luna_tracy::zone!("snapshots of ranges shaders may write");
-    let snaps = {
+    let snaps = SNAP_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
         let mut guard = SNAPS.lock_or_poison();
         HAS_SNAPS.store(false, Ordering::Release);
-        std::mem::take(&mut *guard)
-    };
+        std::mem::swap(&mut *guard, &mut *scratch);
+        std::mem::take(&mut *scratch)
+    });
     if snaps.is_empty() {
         return;
     }
@@ -629,7 +662,15 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    let kept = run_snapshots(snaps);
+    if kept.capacity() > 0 && kept.capacity() <= 16_384 {
+        SNAP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.capacity() == 0 {
+                *scratch = kept;
+            }
+        });
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -849,4 +890,47 @@ pub(super) fn find_pieces(
         out[which].extend(pieces);
     }
     out
+}
+
+#[cfg(test)]
+mod snapshot_fastpath_tests {
+    use super::*;
+
+    #[test]
+    fn run_snapshots_matches_inline_and_wide_paths_bit_exact() {
+        // Small batch (<= WIDE_JOB): executes inline and returns cleared capacity for reuse.
+        let src_a: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let src_b: Vec<u8> = (17u8..=255).cycle().take(8192).collect();
+        let mut dst_a = vec![0u8; src_a.len()];
+        let mut dst_b = vec![0u8; src_b.len()];
+        let kept = run_snapshots(vec![
+            (
+                src_a.as_ptr() as usize,
+                dst_a.as_mut_ptr() as usize,
+                src_a.len(),
+            ),
+            (
+                src_b.as_ptr() as usize,
+                dst_b.as_mut_ptr() as usize,
+                src_b.len(),
+            ),
+        ]);
+        assert_eq!(dst_a, src_a);
+        assert_eq!(dst_b, src_b);
+        assert!(kept.is_empty());
+        assert!(kept.capacity() >= 2);
+
+        // Large batch (> WIDE_JOB): fans out through `wide(copy_jobs(...))`.
+        let big_len = WIDE_JOB + 65_536;
+        let big_src: Vec<u8> = (0..big_len)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut big_dst = vec![0u8; big_len];
+        let _ = run_snapshots(vec![(
+            big_src.as_ptr() as usize,
+            big_dst.as_mut_ptr() as usize,
+            big_len,
+        )]);
+        assert_eq!(big_dst, big_src);
+    }
 }
