@@ -1116,6 +1116,39 @@ impl Host {
         })
     }
 
+    /// Runs `list` (a frame-generation composite/copy list from `crate::dlssfg`)
+    /// on the graphics queue, signals `fence` with `value`, signals the card
+    /// clock, and calls `swap_chain.Present(0, present_flags())` under ONE
+    /// single `graphics_queue_lock` hold. Eliminates the second lock acquisition
+    /// per FG frame (3 fewer lock acquires/frame at 4x FG) and guarantees title
+    /// draw submissions cannot wedge between the FG backbuffer copy and its
+    /// `Present`.
+    pub(crate) fn run_own_and_present(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        swap_chain: &IDXGISwapChain3,
+        time_pacer_present: bool,
+    ) -> windows::core::Result<windows::core::HRESULT> {
+        let cmd: ID3D12CommandList = list.cast()?;
+        // SAFETY: a closed list, our graphics queue, the caller's fence, and a
+        // swap chain created on `self.queues[GRAPHICS]`. `present_part` is
+        // lock-free (`AtomicU64`), keeping `graphics_queue_lock` a leaf lock.
+        let (hr, clock_val) = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(fence, value)?;
+            let clock_val = self.signal_card_clock_locked(crate::queues::GRAPHICS, queue);
+            let _timed = time_pacer_present.then(|| {
+                crate::framewaits::present_part(crate::framewaits::PresentPart::PacerPresent)
+            });
+            let hr = swap_chain.Present(0, present_flags());
+            Ok::<_, windows::core::Error>((hr, clock_val))
+        })?;
+        self.finish_card_sent(crate::queues::GRAPHICS, clock_val);
+        Ok(hr)
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list

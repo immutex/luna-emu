@@ -149,6 +149,16 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.run_inner(host, name, None, record)
+    }
+
+    fn run_inner(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        present: Option<ShowFrom>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -194,20 +204,41 @@ impl Presenting {
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<Option<windows::core::HRESULT>> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                match present {
+                    Some(from) => {
+                        let _zone = luna_tracy::zone!("frame generation: swap chain Present");
+                        crate::submitzones::present_called(Instant::now());
+                        host.run_own_and_present(
+                            &own.list,
+                            &self.fence,
+                            self.sent + 1,
+                            &self.swap_chain,
+                            matches!(from, ShowFrom::Pacer),
+                        )
+                        .map(Some)
+                    }
+                    None => host
+                        .run_own(&own.list, &self.fence, self.sent + 1)
+                        .map(|()| None),
+                }
             })()
         };
         match ran {
-            Ok(()) => {
+            Ok(hr) => {
                 self.sent += 1;
                 own.sent = self.sent;
+                if let Some(result) = hr
+                    && crate::host::presented(result)
+                {
+                    PRESENTED.fetch_add(1, Relaxed);
+                }
                 true
             }
             Err(e) => {
@@ -246,7 +277,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let _ran = self.run_inner(host, CARD_SHOWN, Some(from), |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -293,25 +324,6 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
-        }
-        if ran {
-            self.present(host, from);
-        }
-    }
-
-    pub(super) fn present(&self, host: &Host, from: ShowFrom) {
-        let _zone = luna_tracy::zone!("frame generation: swap chain Present");
-        crate::submitzones::present_called(Instant::now());
-        let result = {
-            let _timed = matches!(from, ShowFrom::Pacer)
-                .then(|| framewaits::present_part(PresentPart::PacerPresent));
-            // Serialize Present against concurrent GRAPHICS queue submissions
-            // (`Host::graphics_queue_lock`) to avoid driver-internal queue
-            // races (`nvwgf2umx.dll` crash #4785 / #2568).
-            host.present_swap_chain(&self.swap_chain)
-        };
-        if crate::host::presented(result) {
-            PRESENTED.fetch_add(1, Relaxed);
         }
     }
 
