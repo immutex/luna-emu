@@ -560,17 +560,20 @@ impl Host {
     }
 
     /// [`Host::send_lists`] in groups under a single graphics-queue lock hold:
-    /// an optional `copy_wait` (`q.Wait(&self.copy_fence, copy_wait)`), then
-    /// `lists` up to each of `ends` (places in `lists`, rising, each below its
-    /// length), then the tail with its final fence signal. Scope-only splits
-    /// (`signal == false`, discard/copyback-behind) start a fresh
-    /// `ExecuteCommandLists` scope without signalling the fence; signalled
-    /// splits (`signal == true`, `ends_at_write`) signal the fence so
-    /// [`late_tails`] can stamp bottom-of-pipe writes (`late_met`).
+    /// any deferred internal graphics `prefix` lists (executed ahead of
+    /// `copy_wait` so texture uploads overlap PCIe copy-queue DMA), an optional
+    /// `copy_wait` (`q.Wait(&self.copy_fence, copy_wait)`), then `lists` up to
+    /// each of `ends` (places in `lists`, rising, each below its length), then
+    /// the tail with its final fence signal. Scope-only splits (`signal ==
+    /// false`, discard/copyback-behind) start a fresh `ExecuteCommandLists`
+    /// scope without signalling the fence; signalled splits (`signal == true`,
+    /// `ends_at_write`) signal the fence so [`late_tails`] can stamp
+    /// bottom-of-pipe writes (`late_met`).
     pub(super) fn send_groups(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
+        prefix: &[Option<ID3D12CommandList>],
         copy_wait: Option<u64>,
         lists: &[Option<ID3D12CommandList>],
         ends: &[GroupEnd],
@@ -579,7 +582,7 @@ impl Host {
             COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
             crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
         }
-        if !lists.is_empty() || !ends.is_empty() {
+        if !prefix.is_empty() || !lists.is_empty() || !ends.is_empty() {
             crate::cardzones::sending(self, queue);
         }
         enum HoldErr {
@@ -587,6 +590,11 @@ impl Host {
             Send(windows::core::Error),
         }
         let sent = self.with_queue(queue, |q| {
+            if !prefix.is_empty() {
+                // SAFETY: every element is a closed direct command list on GRAPHICS
+                // (deferred only when `queue == GRAPHICS`).
+                unsafe { q.ExecuteCommandLists(prefix) };
+            }
             if let Some(copy_val) = copy_wait {
                 // SAFETY: our queue and the copy queue's fence, at a value whose
                 // signal is already on the copy queue (`take_copy_wait`).
@@ -722,6 +730,22 @@ impl Host {
                 crate::queues::untold_send(kind);
             }
         }
+    }
+
+    /// Whether internal graphics-queue texture `prefix_lists` can safely be
+    /// fused into `send_groups`'s single `graphics_queue_lock` hold (ahead of
+    /// `copy_wait` and title lists) instead of taking a separate lock +
+    /// card-clock signal in `flush_graphics_prefix`: true for late `GRAPHICS`
+    /// submissions when async compute is idle and no readback-owned buffer
+    /// uploads are in `prefix_lists` (so `prefix_lists` touches only textures,
+    /// disjoint from `sparse::send` and `card_before`).
+    pub(super) fn should_defer_prefix(
+        late: bool,
+        queue: usize,
+        compute_signalled: u64,
+        has_readback_owned: bool,
+    ) -> bool {
+        late && Self::should_defer_sends_signal(queue, compute_signalled) && !has_readback_owned
     }
 
     /// Whether `sends_signal` can safely defer publishing `sends_at` to
@@ -1784,7 +1808,8 @@ impl Host {
         crate::textures::send::texture_send(self, this_submission, Some(&mut prefix_lists));
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
-        if !readback_owned.is_empty() {
+        let has_readback_owned = !readback_owned.is_empty();
+        if has_readback_owned {
             crate::submitzones::to(crate::submitzones::Place::ReadbackSend);
             self.send_readback_owned(this_submission, readback_owned, Some(&mut prefix_lists));
         }
@@ -1792,7 +1817,15 @@ impl Host {
         // the prefix copies that may copy into them (`poolheap::send`
         // only queues `UpdateTileMappings` on the graphics queue).
         crate::poolheap::send(self);
-        self.flush_graphics_prefix(&mut prefix_lists);
+        let defer_prefix = Self::should_defer_prefix(
+            late,
+            queue,
+            self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+            has_readback_owned,
+        );
+        if !defer_prefix {
+            self.flush_graphics_prefix(&mut prefix_lists);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -1848,7 +1881,14 @@ impl Host {
                 // copies. Combined with all split groups and the tail signal
                 // under a single graphics-queue lock hold.
                 let copy_wait = self.take_copy_wait(queue);
-                self.send_groups(&mut submitted, queue, copy_wait, &lists, &ends)
+                self.send_groups(
+                    &mut submitted,
+                    queue,
+                    &prefix_lists,
+                    copy_wait,
+                    &lists,
+                    &ends,
+                )
             });
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -3058,6 +3098,16 @@ mod send_range_tests {
             "COMPUTE submissions must never defer a GRAPHICS sends_at signal"
         );
         assert!(!super::Host::should_defer_sends_signal(COMPUTE, 5));
+    }
+
+    #[test]
+    fn prefix_lists_defer_only_for_late_graphics_with_idle_compute_and_no_readback() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        assert!(super::Host::should_defer_prefix(true, GRAPHICS, 0, false));
+        assert!(!super::Host::should_defer_prefix(false, GRAPHICS, 0, false));
+        assert!(!super::Host::should_defer_prefix(true, GRAPHICS, 1, false));
+        assert!(!super::Host::should_defer_prefix(true, GRAPHICS, 0, true));
+        assert!(!super::Host::should_defer_prefix(true, COMPUTE, 0, false));
     }
 }
 
