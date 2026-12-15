@@ -2422,6 +2422,57 @@ tiled shadow programs): audited `pairs.rs` + `valuop.rs`/`valuhead.rs`
 lowering bug found — requires shader-corpus disassembly + hardware screenshot
 A/B (`Cache: FULL`) before enabling `Rule::LanePairs` on those 7 hashes.
 
+Fourteenth update (round 14: verification of `luna-profile-20261214-190948.log`,
+GTA-style sticky positional radial wheel, event-driven input poll wakeup,
+batched `stage::Live`/allocator-lease recycle, and long-session OS-budget
+texture recovery — all `Cache: NONE`):
+(1) **Round-13 hardware verification (`190948`, 2 h 07 min, DLSS Performance,
+983 gameplay / 731 heavy windows):**
+  - **0 ERRORs, 0 FG timer resets, 0 hitch warnings** across 2 h 07 min.
+  - `glock_acqs`/frame dropped **43.9 -> 20.4 (−53.5%; −71.0% vs 110409)**;
+    `land` dropped **8.89 -> 8.06 ms (−9.3%)**; `NotSent` dropped **5.68 ->
+    5.22 ms (−8.1%)**; `most` stayed **0.02 ms med / 0.03 ms max**;
+    `DynamicGovernor` recovered `1 -> 0` cleanly and kept textures sharp for
+    88 min until long-session driver/PSO `nopool` growth (+650 MB over 90 min,
+    `1,165 -> 1,815 MB`) nudged VRAM 24 MB past the 6,830 MB DXGI budget at
+    `23:38:20`, after which Stages 3–4 could not recover because VRAM settled
+    at `6,712 MB` (under OS budget `6,830 MB`, above `--card-budget` target
+    `6,200 MB`).
+  - Input audit pinned why the weapon/radio wheel felt unusable with mouse:
+    `flight.rs` routed `HUD_QUICK_SELECT` mouse deltas through
+    `smooth_mouse_stick` (velocity filter that snaps to `(0, 0)` 40 ms after
+    stopping and scales by low camera `sensitivity = 0.20`), and `gameinput:
+    poll` slept blindly for 8 ms between key/click/wheel reads.
+(2) **Four focused commits landed (all `Cache: NONE`):**
+  - `810af895` — `RadialWheelStick` in `mouse/drag.rs` + `mouse/flight.rs`:
+    sticky positional virtual stick on the unit circle (`RADIAL_WHEEL_RANGE =
+    120` counts, sensitivity-independent, never Y-inverted, discards stale
+    pre-open camera delta, holds highlighted slice while stationary, clears
+    camera motion on wheel enter/exit, allows `I/J/K/L` override); +test
+    `radial_wheel_stick_discards_pre_open_delta_holds_slice_and_resets_on_close`.
+  - `d05e3f3d` — `PollWake` Condvar in `gameinput.rs` woken by real key
+    press/release transitions in `keyboard_state.rs` (ignoring key-repeat) and
+    mouse button/scroll edges in `rawinput.rs`, plus 4 ms cadence while the
+    radial wheel/puzzle drag is active; +2 tests (`poll_wake_tests`,
+    `record_key_edge_reports_only_real_transitions_not_key_repeats`).
+  - `cc17919f` — batch `stage::Live::end_many` (one `ORDER` lock/submission),
+    `allocators::release_leases_batch` (one `FREE` lock/submission, resetting
+    outside `HostList::leases` lock), and `query::OnList::has_work()` fast
+    path on `query::close`/`reset` (marking `touched` in `OnList::hold`); +test
+    `live_end_many_removes_all_taken_serials_in_one_order_lock`.
+  - `237170d9` — recover `DynamicGovernor` Stages 3–4 back to Stage 2 once
+    VRAM returns under `f.system` (even while above local `--card-budget`) and
+    recover `AutoDrop` Level 2 back to Level 1 once `used <= target.max(system
+    - budget/32)`; +test
+    `governor_stages_3_and_4_recover_to_stage_2_once_back_under_os_budget`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 984 passed / 0
+failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,591,232 B, SHA256
+`32CB85513A2A3E3B109595FF4DFDCA83C88ECDACC87155858C1156FBD3FD0826`, prior
+backed up as `luna.exe.prev-e6e24f84`).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
