@@ -547,6 +547,7 @@ struct AutoDrop {
     level: u32,
     over_streak: u32,
     over_os_streak: u32,
+    refusal_streak: u32,
     calm_streak: u32,
     last_check: Option<Instant>,
     last_change: Option<Instant>,
@@ -566,6 +567,7 @@ impl AutoDrop {
     fn reset_streaks(&mut self) {
         self.over_streak = 0;
         self.over_os_streak = 0;
+        self.refusal_streak = 0;
         self.calm_streak = 0;
     }
 
@@ -634,6 +636,12 @@ impl AutoDrop {
             self.over_os_streak = 0;
         }
 
+        if refusals >= AUTO_REFUSAL_THRESHOLD {
+            self.refusal_streak = self.refusal_streak.saturating_add(1);
+        } else {
+            self.refusal_streak = 0;
+        }
+
         if calm {
             self.calm_streak = self.calm_streak.saturating_add(1);
         } else {
@@ -645,7 +653,15 @@ impl AutoDrop {
             .is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
         if self.level < MOST_TEXTURE_DROP && cooldown_ok {
             if self.level == 0 {
-                if refusals >= AUTO_REFUSAL_THRESHOLD {
+                // When VRAM is near or above target (`used > target - budget/16`),
+                // react immediately to stream-pool refusal bursts; when ample VRAM
+                // headroom remains (e.g. initial load-in while elastic streaming
+                // expands), require `AUTO_OVER_WINDOWS` consecutive refusal windows
+                // so a transient 2 s burst does not halve texture detail.
+                let vram_tight = f.used > target.saturating_sub(f.budget / 16);
+                if refusals >= AUTO_REFUSAL_THRESHOLD
+                    && (vram_tight || self.refusal_streak >= AUTO_OVER_WINDOWS)
+                {
                     self.level = 1;
                     self.reset_streaks();
                     self.last_change = Some(now);
@@ -691,6 +707,7 @@ static AUTO_DROP: Mutex<AutoDrop> = Mutex::new(AutoDrop {
     level: 0,
     over_streak: 0,
     over_os_streak: 0,
+    refusal_streak: 0,
     calm_streak: 0,
     last_check: None,
     last_change: None,
@@ -1141,17 +1158,19 @@ mod tests {
     fn auto_drop_escalates_on_refusals_and_respects_cooldown() {
         let mut s = AutoDrop::default();
         let t0 = Instant::now();
-        let f = figs(7, 5_000);
+        // Near target (`used > target - budget/16`): immediate escalation on threshold.
+        let tight = figs(7, 6_600);
         // 31 refusals (threshold - 1) must NOT escalate.
-        assert_eq!(s.step(t0, f, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(s.step(t0, tight, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
         assert_eq!(s.level, 0);
         // 32 refusals (exact threshold) escalates 0 -> 1.
         let t1 = t0 + AUTO_CHECK_EVERY;
         assert_eq!(
-            s.step(t1, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            s.step(t1, tight, 8 << 30, AUTO_REFUSAL_THRESHOLD),
             Some((1, "stream pool budget refusals"))
         );
         // Immediate next window within cooldown does not jump straight to 2.
+        let f = figs(7, 5_000);
         assert_eq!(s.step(t1 + AUTO_CHECK_EVERY, f, 8 << 30, 100), None);
         assert_eq!(s.level, 1);
         // After cooldown expires, refusals alone while well under WDDM budget do not
@@ -1193,6 +1212,34 @@ mod tests {
             );
             assert_eq!(s.level, expected);
         }
+    }
+
+    #[test]
+    fn auto_drop_ignores_transient_refusal_burst_with_ample_vram_headroom() {
+        let mut s = AutoDrop::default();
+        let mut t = Instant::now();
+        // 8 GB card, budget 7 GiB (target 6944 MiB, calm ceiling 6496 MiB), used 5000 MiB.
+        let roomy = figs(7, 5_000);
+        // A 1-2 window transient load-in refusal burst must NOT drop textures while
+        // ample VRAM headroom remains and elastic streaming is expanding.
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            assert_eq!(s.step(t, roomy, 8 << 30, AUTO_REFUSAL_THRESHOLD * 2), None);
+            t += AUTO_CHECK_EVERY;
+        }
+        assert_eq!(s.level, 0);
+        // Quiet window resets the streak.
+        assert_eq!(s.step(t, roomy, 8 << 30, 0), None);
+        t += AUTO_CHECK_EVERY;
+        // Persistent starvation (`AUTO_OVER_WINDOWS` consecutive refusal windows)
+        // still escalates 0 -> 1 even with VRAM headroom.
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            assert_eq!(s.step(t, roomy, 8 << 30, AUTO_REFUSAL_THRESHOLD), None);
+            t += AUTO_CHECK_EVERY;
+        }
+        assert_eq!(
+            s.step(t, roomy, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            Some((1, "stream pool budget refusals"))
+        );
     }
 
     #[test]
