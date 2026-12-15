@@ -194,7 +194,12 @@ pub fn run(
             Some((
                 vec![Style::KeyCaps, Style::PlayStation],
                 Box::new(move || {
-                    follow_last_input(luna_hle::modules::gameinput::last_input(), at_start)
+                    let base =
+                        follow_last_input(luna_hle::modules::gameinput::last_input(), at_start);
+                    apply_driving_prompt_style(
+                        base,
+                        luna_hle::modules::gameinput::mouse::driving_prompts_active(),
+                    )
                 }),
                 "Following the last device used",
             ))
@@ -202,19 +207,28 @@ pub fn run(
             at_start.map(|style| {
                 let label = match style {
                     Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
+                    Style::KeyCaps | Style::KeyCapsDriving => "Keyboard key caps",
                 };
-                let pick: luna_game::prompts::hook::Pick = Box::new(move || Some(style));
+                let pick: luna_game::prompts::hook::Pick = Box::new(move || {
+                    apply_driving_prompt_style(
+                        Some(style),
+                        luna_hle::modules::gameinput::mouse::driving_prompts_active(),
+                    )
+                });
                 (vec![style], pick, label)
             })
         };
-        if let Some((styles, pick, label)) = plan {
+        if let Some((mut styles, pick, label)) = plan {
             if styles.contains(&Style::KeyCaps)
                 && luna_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 luna_game::prompts::use_bound_keys(
                     luna_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                luna_game::prompts::use_bound_keys_driving(
+                    luna_hle::modules::gameinput::mouse::bound_keys_driving(),
+                );
+                styles.push(Style::KeyCapsDriving);
             }
 
             if let Some(b) = build {
@@ -888,6 +902,7 @@ fn auto_prompt_style() -> Option<luna_game::prompts::Style> {
         },
         style = match style {
             Some(luna_game::prompts::Style::KeyCaps) => "key caps",
+            Some(luna_game::prompts::Style::KeyCapsDriving) => "driving key caps",
             Some(luna_game::prompts::Style::PlayStation) => "PlayStation",
             None => "Xbox",
         },
@@ -918,6 +933,20 @@ fn follow_last_input(
     }
 }
 
+/// Switches on-foot key caps to driving key caps while active keyboard driving
+/// remaps (`H` on X, `Space` on A, `W`/`S` on RT/LT, `E` on LS, `Q` on D-pad
+/// Left) are in effect. Gamepad looks (`None`, `PlayStation`) pass through.
+fn apply_driving_prompt_style(
+    style: Option<luna_game::prompts::Style>,
+    driving_active: bool,
+) -> Option<luna_game::prompts::Style> {
+    use luna_game::prompts::Style;
+    match (style, driving_active) {
+        (Some(Style::KeyCaps), true) => Some(Style::KeyCapsDriving),
+        _ => style,
+    }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -940,7 +969,10 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use super::{
+        PromptsAsked, apply_driving_prompt_style, follow_last_input, pick_prompt_style,
+        prompts_asked,
+    };
     use luna_game::prompts::Style;
     use luna_hle::modules::gameinput::LastInput;
     use luna_hle::modules::gameinput::mouse::ControlsMode;
@@ -1047,6 +1079,23 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn driving_prompt_style_switches_only_key_caps_while_driving() {
+        assert_eq!(
+            apply_driving_prompt_style(Some(Style::KeyCaps), true),
+            Some(Style::KeyCapsDriving)
+        );
+        assert_eq!(
+            apply_driving_prompt_style(Some(Style::KeyCaps), false),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            apply_driving_prompt_style(Some(Style::PlayStation), true),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(apply_driving_prompt_style(None, true), None);
     }
 }
 

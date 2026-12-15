@@ -640,6 +640,55 @@ fn prompts_get_the_keys_that_drive_each_control() {
 }
 
 #[test]
+fn driving_prompts_reflect_vehicle_overrides_instead_of_on_foot_keys() {
+    use luna_core::pad::PadControl as C;
+    let map = parse_ini_text(
+        "jump = SPACE\n\
+         headlights = H\n\
+         horn = E\n\
+         radio_wheel = Q\n\
+         interact = E\n\
+         cover = Q\n\
+         crouch = CTRL\n\
+         move_up = W\n\
+         move_down = S\n",
+    );
+    let cfg = build_bindings(&map);
+    let on_foot = bound_keys_of(&cfg);
+    assert_eq!(keys_of(&on_foot, C::X), vec![0x20]);
+
+    let driving = bound_keys_driving_of(&cfg);
+    // In a vehicle/boat, X is H (headlights / dock) and never Space (stolen by handbrake A).
+    assert_eq!(keys_of(&driving, C::X), vec![b'H']);
+    assert!(!keys_of(&driving, C::X).contains(&0x20));
+    assert_eq!(keys_of(&driving, C::A).first().copied(), Some(0x20));
+    assert_eq!(keys_of(&driving, C::LeftStick), vec![b'E']);
+    assert_eq!(keys_of(&driving, C::Left).first().copied(), Some(b'Q'));
+    // E is stolen by horn while driving, so D-pad Right leads with Arrow Right instead of E.
+    assert_eq!(keys_of(&driving, C::Right).first().copied(), Some(0x27));
+    assert!(!keys_of(&driving, C::Right).contains(&b'E'));
+    assert_eq!(
+        keys_of(&driving, C::RightTrigger).first().copied(),
+        Some(b'W')
+    );
+    assert_eq!(
+        keys_of(&driving, C::LeftTrigger).first().copied(),
+        Some(b'S')
+    );
+    assert_eq!(
+        keys_of(&driving, C::RightShoulder).first().copied(),
+        Some(0x01)
+    );
+    assert_eq!(keys_of(&driving, C::LeftStickUp), vec![0x10]);
+    assert_eq!(keys_of(&driving, C::LeftStickDown), vec![0x11]);
+
+    // When headlights is unbound, driving X must still not claim Space (handbrake).
+    let no_hl = build_bindings(&parse_ini_text("jump = SPACE\nheadlights = none\n"));
+    let driving_no_hl = bound_keys_driving_of(&no_hl);
+    assert!(!keys_of(&driving_no_hl, C::X).contains(&0x20));
+}
+
+#[test]
 fn a_key_bound_twice_to_one_control_is_listed_once() {
     use luna_core::pad::PadControl as C;
     let mut cfg = default_bindings();

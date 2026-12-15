@@ -37,6 +37,10 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Key caps for active keyboard driving (`keyboard_driving = 1` in the
+    /// driver's seat, e.g. `H` for X / headlights, `Space` for A / handbrake,
+    /// `W`/`S` for RT/LT, `E` for LS / horn, `Q` for D-pad Left / radio).
+    KeyCapsDriving,
 }
 
 impl Style {
@@ -53,6 +57,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::KeyCapsDriving => key_caps_driving(movie, glyph),
         }
     }
 }
@@ -232,6 +237,10 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
 /// when it is on: the prompts show those in place of the stand-in pad's.
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
+/// Driving overrides of [`BOUND_KEYS`] when `keyboard_driving` is active in
+/// the driver's seat (`Style::KeyCapsDriving`).
+static BOUND_KEYS_DRIVING: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. Right Stick directions explicitly left empty
@@ -239,6 +248,14 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// none of its keys can name keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
+}
+
+/// Has [`Style::KeyCapsDriving`] show `keys` (the active vehicle-driver
+/// overrides of `controls.ini`, such as `H` on X and `Space` on A) while the
+/// player is driving with `keyboard_driving` on. Called before the hook is
+/// placed; `false` when keys were given already.
+pub fn use_bound_keys_driving(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    BOUND_KEYS_DRIVING.set(keys).is_ok()
 }
 
 #[cfg(test)]
@@ -912,6 +929,24 @@ pub(crate) fn key_caps(
     key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
 }
 
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws driving key caps")
+)]
+pub(crate) fn key_caps_driving(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    key_caps_with_bound(
+        movie,
+        BOUND_KEYS_DRIVING
+            .get()
+            .or_else(|| BOUND_KEYS.get())
+            .map(Vec::as_slice),
+        glyph,
+    )
+}
+
 fn key_caps_with_bound(
     movie: &[u8],
     bound: Option<&[(PadControl, Vec<u8>)]>,
@@ -1014,11 +1049,17 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::KeyCapsDriving) => b"platform_keys_driving",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [Option<Style>; 4] = [
+    None,
+    Some(Style::KeyCaps),
+    Some(Style::PlayStation),
+    Some(Style::KeyCapsDriving),
+];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -1029,7 +1070,12 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+pub(crate) const LOOK_MARKERS: [&[u8]; 4] = [
+    b"larp_look.L0",
+    b"larp_look.L1",
+    b"larp_look.L2",
+    b"larp_look.L3",
+];
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
@@ -1057,7 +1103,7 @@ pub(crate) struct Exported {
 /// by frame.
 fn live_classes(
     abc: &mut Abc,
-    numbers: &[(u32, [Vec<u8>; 3])],
+    numbers: &[(u32, [Vec<u8>; 4])],
     aliases: &[(u32, Vec<u8>)],
 ) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
@@ -1085,6 +1131,7 @@ fn live_classes(
         abc.qname(b"", b"larpLook0"),
         abc.qname(b"", b"larpLook1"),
         abc.qname(b"", b"larpLook2"),
+        abc.qname(b"", b"larpLook3"),
     ];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
@@ -1097,8 +1144,8 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation): an instance of each, added as
-    // children; the frame handler run now and on every frame (a weak
+    // constructor(xbox, keys, playstation, keys_driving): an instance of each,
+    // added as children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
         .getlocal(0)
@@ -1138,14 +1185,14 @@ fn live_classes(
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: LOOKS.len() as u32,
         max_stack: 8,
-        locals: 4,
+        locals: LOOKS.len() as u32 + 1,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
     // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives neither other marker.
+    // also when the probe gives no other marker.
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -1154,7 +1201,7 @@ fn live_classes(
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    for look in 1..LOOKS.len() {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -1163,21 +1210,14 @@ fn live_classes(
             .strictequals()
             .setproperty(visible);
     }
-    code = code
-        .getlocal(0)
-        .getproperty(slots[0])
-        .getlocal(2)
-        .getlex(markers[1])
-        .strictequals()
-        .not()
-        .getlocal(2)
-        .getlex(markers[2])
-        .strictequals()
-        .not()
-        .bitand()
-        .convert_b()
-        .setproperty(visible)
-        .returnvoid();
+    code = code.getlocal(0).getproperty(slots[0]);
+    for look in 1..LOOKS.len() {
+        code = code.getlocal(2).getlex(markers[look]).strictequals().not();
+        if look > 1 {
+            code = code.bitand();
+        }
+    }
+    code = code.convert_b().setproperty(visible).returnvoid();
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -1202,10 +1242,10 @@ fn live_classes(
                 let class = abc.class_name(class)?;
                 code = code.getlex(class);
             }
-            code = code.constructsuper(3).returnvoid();
+            code = code.constructsuper(LOOKS.len() as u32).returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: 4,
+                max_stack: LOOKS.len() as u32 + 1,
                 locals: 1,
                 code,
             };
@@ -1278,7 +1318,7 @@ pub(crate) fn with_alternates(
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let live: Vec<(u32, [Vec<u8>; 4])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
@@ -2004,7 +2044,7 @@ mod tests {
         );
 
         // The replacement definitions include both dynamic-lookup and
-        // original-linkage classes, sharing the same three-style base.
+        // original-linkage classes, sharing the same four-style base.
         let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
         let mut abc = Abc::new();
         live_classes(
@@ -2017,10 +2057,12 @@ mod tests {
         for word in [
             b"platform_xbsx.input_icons".as_slice(),
             b"platform_live.input_icons",
+            b"platform_keys_driving.input_icons",
             b"removeChildren",
             b"enterFrame",
             b"larp_look.Current",
             b"larpLook2",
+            b"larpLook3",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),

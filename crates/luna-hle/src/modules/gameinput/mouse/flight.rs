@@ -251,6 +251,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let lb_held = lb_key_held(&cfg, keys, mb);
+    DRIVING_PROMPTS_ACTIVE.store(driving && !cinematic && !lb_held, Ordering::Relaxed);
     let radio_held =
         driving && !cinematic && !lb_held && any_bound_vk_held(keys, mb, &cfg.radio_vks);
     let wheel_key_held = !flying && (lb_held || radio_held);

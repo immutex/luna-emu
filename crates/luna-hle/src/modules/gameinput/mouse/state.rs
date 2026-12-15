@@ -317,6 +317,17 @@ pub(super) static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 pub(super) static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// True while `mnk_pad` has active keyboard-driving button remaps (driver's
+/// seat, `keyboard_driving = 1`, not in cinematic camera, not holding LB/Tab
+/// weapon wheel, not overridden by `F5`). Polled on the UI thread by the live
+/// Scaleform prompt hook to switch on-screen icons between on-foot and driving
+/// key caps without touching title memory.
+pub(super) static DRIVING_PROMPTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn driving_prompts_active() -> bool {
+    DRIVING_PROMPTS_ACTIVE.load(Ordering::Relaxed)
 }
