@@ -686,41 +686,17 @@ pub(super) const STAGED_BUDGET_MAX: usize = 256 << 20;
 /// take (see [`staged_cap_for`]).
 const STAGED_BUDGET_SHARE: u64 = 8;
 
-/// The commit headroom on the host in bytes (`GlobalMemoryStatusEx`'s
-/// `ullAvailPageFile`): the other half of
-/// `crate::host::available_physical_ram` for a caller that must not push a
-/// host into the pagefile.
-pub(super) fn available_commit_headroom() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
-}
-
 /// The staged budget now: an eighth of the lesser of the host's available
-/// physical RAM and its commit headroom, under the ceiling
-/// [`STAGED_BUDGET_MAX`]. Where neither probe answered, the budget is
+/// physical RAM and its commit headroom (from the shared 1-second cached
+/// [`crate::host::memory_headroom`] probe), under the ceiling
+/// [`STAGED_BUDGET_MAX`]. Where the probe did not answer, the budget is
 /// zero — the detile stays on the placing thread, as before.
 pub(super) fn staged_cap() -> usize {
-    // The two memory probes are syscalls and their answers move slowly
-    // next to a per-texture hand-out cadence: cache for a second.
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, usize)>> =
-        std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock_or_poison();
-    if let Some((at, cap)) = *cache
-        && at.elapsed() < std::time::Duration::from_secs(1)
-    {
-        return cap;
-    }
-    let cap = staged_cap_for(
-        crate::host::available_physical_ram(),
-        available_commit_headroom(),
-    );
-    *cache = Some((std::time::Instant::now(), cap));
-    cap
+    let (phys, commit) = match crate::host::memory_headroom() {
+        Some((p, c)) => (Some(p), Some(c)),
+        None => (None, None),
+    };
+    staged_cap_for(phys, commit)
 }
 
 /// [`staged_cap`]'s arithmetic, pure, so the bounds hold in a test: an

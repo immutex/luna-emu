@@ -105,7 +105,9 @@ impl super::super::Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            if crate::slfg::resizing() {
+                self.drain_graphics_queue();
+            }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -126,7 +128,9 @@ impl super::super::Host {
             settle_now(WHY_SYNC);
             p.present_flights.clear();
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            if crate::slfg::resizing() {
+                self.drain_graphics_queue();
+            }
             let buffer_count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -163,7 +167,13 @@ impl super::super::Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    static LAST_ERR: Mutex<Option<(u32, u32, i32, i32)>> = Mutex::new(None);
+                    let key = (width, height, format.0, e.code().0);
+                    let mut last = LAST_ERR.lock_or_poison();
+                    if *last != Some(key) {
+                        *last = Some(key);
+                        tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    }
                     return None;
                 }
             }

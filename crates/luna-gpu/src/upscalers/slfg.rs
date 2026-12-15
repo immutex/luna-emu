@@ -1491,13 +1491,14 @@ pub(crate) fn after_present() {
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
-pub(crate) fn resizing() {
+/// (asked on again at the next present). Returns `true` when DLSS-G was active
+/// so the caller can drain the graphics queue before `ResizeBuffers`.
+pub(crate) fn resizing() -> bool {
     if !live() {
-        return;
+        return false;
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else {
-        return;
+        return false;
     };
     let mut state = STATE.lock_or_poison();
     if let Some(s) = state.as_mut().filter(|s| s.on) {
@@ -1510,6 +1511,9 @@ pub(crate) fn resizing() {
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
+        true
+    } else {
+        false
     }
 }
 

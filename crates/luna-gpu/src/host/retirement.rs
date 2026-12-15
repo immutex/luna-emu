@@ -453,15 +453,43 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Whether a cached `GlobalMemoryStatusEx` sample taken at `at` is still fresh
+/// at `now` (within 1 second).
+fn headroom_cache_fresh(at: u64, now: u64) -> bool {
+    now.saturating_sub(at) < 1_000
+}
+
+/// Host memory headroom `(avail_phys_bytes, avail_pagefile_bytes)` from
+/// `GlobalMemoryStatusEx`, cached for 1 second across all callers
+/// (`host_ram_ok`, `ram_idle_ms`, and `textures::mips::detile::staged_cap`)
+/// so hot card-copy and texture-staging decisions do not issue uncached Win32
+/// syscalls.
+pub(crate) fn memory_headroom() -> Option<(u64, u64)> {
+    static CACHE: Mutex<Option<(u64, Option<(u64, u64)>)>> = Mutex::new(None);
+    let now = now_ms();
+    {
+        let cache = CACHE.lock_or_poison();
+        if let Some((at, sample)) = *cache
+            && headroom_cache_fresh(at, now)
+        {
+            return sample;
+        }
+    }
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    let sample = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0)
+        .then_some((m.ullAvailPhys, m.ullAvailPageFile));
+    *CACHE.lock_or_poison() = Some((now, sample));
+    sample
+}
+
+/// Available physical RAM on the host in bytes, cached for 1 second via
+/// [`memory_headroom`].
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_headroom().map(|(phys, _)| phys)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -2556,5 +2584,19 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn headroom_cache_ttl_and_probe_return_consistent_values() {
+        assert!(super::headroom_cache_fresh(10_000, 10_000));
+        assert!(super::headroom_cache_fresh(10_000, 10_999));
+        assert!(!super::headroom_cache_fresh(10_000, 11_000));
+        assert!(super::headroom_cache_fresh(10_000, 9_500));
+        let first = super::memory_headroom();
+        assert!(
+            first.is_some(),
+            "Windows host should report memory headroom"
+        );
+        assert_eq!(super::available_physical_ram(), first.map(|(phys, _)| phys));
     }
 }

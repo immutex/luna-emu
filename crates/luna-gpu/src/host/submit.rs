@@ -1116,6 +1116,26 @@ impl Host {
         })
     }
 
+    /// Signals a fresh fence value on `queues[GRAPHICS]` and waits up to 2 s
+    /// for completion (bounded so a removed device never deadlocks). Used
+    /// after `slfg::resizing()` turns DLSS-G OFF before `ResizeBuffers` so any
+    /// in-flight Streamline work referencing old back buffers finishes first.
+    pub(super) fn drain_graphics_queue(&self) {
+        let value = {
+            let mut submitted = self.submitted.lock_or_poison();
+            match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                Ok(v) => v,
+                Err(_) => return,
+            }
+        };
+        let fence = &self.fences[crate::queues::GRAPHICS];
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: plain query on our graphics fence for a value we just signalled.
+        while unsafe { fence.GetCompletedValue() } < value && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
     /// Runs `list` (a frame-generation composite/copy list from `crate::dlssfg`)
     /// on the graphics queue, signals `fence` with `value`, signals the card
     /// clock, and calls `swap_chain.Present(0, present_flags())` under ONE
