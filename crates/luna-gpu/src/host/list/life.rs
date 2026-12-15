@@ -169,6 +169,7 @@ impl HostList {
     pub(crate) fn release(&self) {
         self.clear_impl(None);
         *self.leases.lock_or_poison() = [None, None, None];
+        self.has_list_lease.store(false, Ordering::Release);
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -186,6 +187,7 @@ impl HostList {
     ) {
         self.clear_impl(Some(chunks_out));
         let taken = std::mem::take(&mut *self.leases.lock_or_poison());
+        self.has_list_lease.store(false, Ordering::Release);
         for lease in taken.into_iter().flatten() {
             leases_out.push(lease);
         }
@@ -195,7 +197,7 @@ impl HostList {
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock_or_poison()[LEASE_LIST].is_none()
+        !self.has_list_lease.load(Ordering::Acquire)
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -209,10 +211,14 @@ impl HostList {
     ) -> windows::core::Result<()> {
         let mut leases = self.leases.lock_or_poison();
         leases[side] = None;
+        if side == LEASE_LIST {
+            self.has_list_lease.store(false, Ordering::Release);
+        }
         let lease =
             crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
+            self.has_list_lease.store(true, Ordering::Release);
             self.dirty.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -259,8 +265,6 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock_or_poison().reuse();
-        self.entries.lock_or_poison().reuse();
         if self.has_away.swap(false, Ordering::Relaxed) {
             self.away.lock_or_poison().reuse();
         }
@@ -271,7 +275,13 @@ impl HostList {
         }
         self.heap_stamp.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        let sparse = self.sparse_flags.swap(0, Ordering::Relaxed);
+        let sparse = self.sparse_flags.swap(0, Ordering::AcqRel);
+        if sparse & LIST_SPARSE_NAMED != 0 {
+            self.named.lock_or_poison().reuse();
+        }
+        if sparse & LIST_SPARSE_ENTRIES != 0 {
+            self.entries.lock_or_poison().reuse();
+        }
         if sparse & LIST_SPARSE_TWINS != 0 {
             self.twins.lock_or_poison().reuse();
         }

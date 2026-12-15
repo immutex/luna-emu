@@ -109,14 +109,16 @@ impl Touch {
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            for (&key, n) in list.named.lock_or_poison().iter() {
-                t.textures
-                    .entry(key)
-                    .or_insert(TexUse {
-                        write: false,
-                        bracket: false,
-                    })
-                    .write |= n.write;
+            if list.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_NAMED != 0 {
+                for (&key, n) in list.named.lock_or_poison().iter() {
+                    t.textures
+                        .entry(key)
+                        .or_insert(TexUse {
+                            write: false,
+                            bracket: false,
+                        })
+                        .write |= n.write;
+                }
             }
             {
                 let deferred = list.deferred();

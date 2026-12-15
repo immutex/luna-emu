@@ -243,17 +243,18 @@ impl HostList {
         let _zone = luna_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        let had_deferred = {
+        let (had_deferred, has_copies) = {
             let mut deferred = self.deferred();
-            let had_work = !(deferred.copies.is_empty()
-                && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
-                && deferred.held.is_empty()
-                && deferred.textures.is_empty()
-                && deferred.writes.is_empty()
-                && deferred.backs.is_empty()
-                && deferred.at_close.is_empty());
+            let has_copies = !deferred.copies.is_empty();
+            let had_work = has_copies
+                || !(deferred.uploads.is_empty()
+                    && deferred.kept.is_empty()
+                    && deferred.copies_held.is_empty()
+                    && deferred.held.is_empty()
+                    && deferred.textures.is_empty()
+                    && deferred.writes.is_empty()
+                    && deferred.backs.is_empty()
+                    && deferred.at_close.is_empty());
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -268,7 +269,7 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-            had_work
+            (had_work, has_copies)
         };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
@@ -284,8 +285,8 @@ impl HostList {
         if prev_card & LIST_SPARSE_CARD_CLOSED != 0 {
             self.card_closed.lock_or_poison().clear();
         }
-        if !had_deferred {
-            return false;
+        if !has_copies {
+            return had_deferred;
         }
         let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {

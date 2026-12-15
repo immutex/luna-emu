@@ -210,7 +210,7 @@ impl HostList {
                 return false;
             }
         }
-        self.named.lock_or_poison().is_empty()
+        self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_NAMED == 0
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -222,7 +222,7 @@ impl HostList {
     pub(crate) fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
-            && self.named.lock_or_poison().is_empty()
+            && self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_NAMED == 0
     }
 
     /// Notes a pipeline the list binds (only when DRED or diagnostics are enabled).

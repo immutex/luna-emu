@@ -90,6 +90,8 @@ impl HostList {
             n.seen |= wanted;
             n.write |= write;
             n.touched_whole = true;
+            self.sparse_flags
+                .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -199,6 +201,8 @@ impl HostList {
             .entry(std::sync::Arc::as_ptr(copy) as usize)
             .or_insert_with(|| Named::of(copy))
             .touched_whole = true;
+        self.sparse_flags
+            .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
     }
 
     /// A barrier of the title's just read for this list leaves the
@@ -228,6 +232,8 @@ impl HostList {
         self.entries
             .lock_or_poison()
             .push((copy.clone(), sub, layout));
+        self.sparse_flags
+            .fetch_or(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
     }
 
     /// [`stated`] for a whole barrier's entries at once: one named-lock
@@ -245,6 +251,9 @@ impl HostList {
         >,
     ) {
         let items: Vec<_> = items.collect();
+        if items.is_empty() {
+            return;
+        }
         if items
             .iter()
             .any(|&(_, _, layout, _)| layout == crate::barriers::LAYOUT_UNDEFINED)
@@ -265,12 +274,17 @@ impl HostList {
                 .into_iter()
                 .map(|(copy, sub, layout, _)| (copy, sub, layout)),
         );
+        self.sparse_flags
+            .fetch_or(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     pub(crate) fn layouts_submitted(&self) {
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_ENTRIES == 0 {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock_or_poison().iter() {
             copy.stated(*sub, *layout);
         }
@@ -294,7 +308,8 @@ impl HostList {
     ) -> bool {
         let mut found_discard = false;
         let check_accesses = !discarded_keys.is_empty();
-        {
+        let sparse = self.sparse_flags.load(Ordering::Acquire);
+        if sparse & LIST_SPARSE_ENTRIES != 0 {
             let entries = self.entries.lock_or_poison();
             for (copy, sub, layout) in entries.iter() {
                 copy.stated(*sub, *layout);
@@ -321,7 +336,7 @@ impl HostList {
                 }
             }
         }
-        if check_accesses {
+        if check_accesses && sparse & LIST_SPARSE_NAMED != 0 {
             let named = self.named.lock_or_poison();
             if discarded_keys.len() <= named.len() {
                 for &key in discarded_keys {
@@ -355,9 +370,11 @@ impl HostList {
             return None;
         }
         let mut layout = copy.first_layout()?;
-        for (held, _sub, stated) in self.entries.lock_or_poison().iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_ENTRIES != 0 {
+            for (held, _sub, stated) in self.entries.lock_or_poison().iter() {
+                if std::sync::Arc::ptr_eq(held, copy) {
+                    layout = *stated;
+                }
             }
         }
         Some(layout)
@@ -370,10 +387,12 @@ impl HostList {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
     ) -> crate::resource::Layouts {
         let mut layouts = copy.snapshot_layouts();
-        let shape = copy.shape();
-        for (held, sub, stated) in self.entries.lock_or_poison().iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layouts.apply(shape, *sub, *stated);
+        if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_ENTRIES != 0 {
+            let shape = copy.shape();
+            for (held, sub, stated) in self.entries.lock_or_poison().iter() {
+                if std::sync::Arc::ptr_eq(held, copy) {
+                    layouts.apply(shape, *sub, *stated);
+                }
             }
         }
         layouts
@@ -396,14 +415,17 @@ impl HostList {
         copy: &crate::resource::HostTexture,
         fallback_layout: u32,
     ) -> Vec<([u32; 6], u32)> {
-        let in_list: Vec<([u32; 6], u32)> = {
-            let entries = self.entries.lock_or_poison();
-            entries
-                .iter()
-                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated))
-                .collect()
-        };
+        let in_list: Vec<([u32; 6], u32)> =
+            if self.sparse_flags.load(Ordering::Acquire) & LIST_SPARSE_ENTRIES != 0 {
+                let entries = self.entries.lock_or_poison();
+                entries
+                    .iter()
+                    .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                    .map(|(_, sub, stated)| (*sub, *stated))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let needs_submitted =
             in_list.is_empty() || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
         let submitted = if needs_submitted {
@@ -520,6 +542,8 @@ impl HostList {
                 .entry(std::sync::Arc::as_ptr(depth) as usize)
                 .or_insert_with(|| Named::of(depth))
                 .write = true;
+            self.sparse_flags
+                .fetch_or(LIST_SPARSE_NAMED, Ordering::Release);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         if twin.enhanced {

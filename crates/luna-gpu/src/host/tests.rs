@@ -446,14 +446,16 @@ pub(crate) mod pix_test_support {
         let failures = Arc::new(Mutex::new(Vec::new()));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
-            refs: AtomicU32::new(2),
+            refs: AtomicU32::new(3),
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
+        let list_base = unsafe { ID3D12CommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
             list,
+            list_base,
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
@@ -476,6 +478,7 @@ pub(crate) mod pix_test_support {
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
+            has_list_lease: std::sync::atomic::AtomicBool::new(false),
             pipelines: Mutex::default(),
             budget: Mutex::default(),
             indirect_args: Mutex::default(),
@@ -571,6 +574,29 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+
+        // Atomic lease presence mirrors `leases[LEASE_LIST]`.
+        assert!(host_list.released());
+        host_list.has_list_lease.store(true, Ordering::Release);
+        assert!(!host_list.released());
+        host_list.release();
+        assert!(host_list.released());
+
+        // LIST_SPARSE_NAMED guards both `untouched()` and `skippable_after_steps()`,
+        // and clears cleanly on `clear()`.
+        host_list
+            .sparse_flags
+            .fetch_or(LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES, Ordering::Release);
+        assert!(!host_list.untouched());
+        assert!(!host_list.skippable_after_steps());
+        host_list.clear();
+        assert!(host_list.untouched());
+        assert!(host_list.skippable_after_steps());
+        assert_eq!(
+            host_list.sparse_flags.load(Ordering::Acquire)
+                & (LIST_SPARSE_NAMED | LIST_SPARSE_ENTRIES),
+            0
+        );
     }
 
     #[test]

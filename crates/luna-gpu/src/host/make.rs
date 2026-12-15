@@ -180,9 +180,12 @@ impl Host {
             let prelude = OnceLock::new();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
+            let list_base = list.cast::<ID3D12CommandList>()?;
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let has_lease = lease.is_some();
             Ok(HostList {
                 list,
+                list_base,
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
@@ -197,7 +200,7 @@ impl Host {
                 entered_pooled: Mutex::default(),
                 heap_stamp: std::sync::atomic::AtomicU64::new(0),
                 title: false,
-                dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                dirty: std::sync::atomic::AtomicBool::new(has_lease),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -205,6 +208,7 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
+                has_list_lease: std::sync::atomic::AtomicBool::new(has_lease),
                 pipelines: Mutex::default(),
                 budget: Mutex::default(),
                 indirect_args: Mutex::default(),

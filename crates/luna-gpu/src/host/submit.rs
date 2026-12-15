@@ -1215,7 +1215,7 @@ impl Host {
             self.send_lists(
                 &mut submitted,
                 crate::queues::GRAPHICS,
-                &[list.list.cast().ok()],
+                &[Some(list.list_base.clone())],
             )
         });
         let fence = match fence {
@@ -1572,14 +1572,47 @@ impl Host {
                 crate::queues::WHY_SETUP,
             );
         }
-        // Batch internal graphics-queue prefix lists (`object_send`,
-        // `mips_send`, `texture_drain`, `send_readback_owned`) into a single
-        // `ExecuteCommandLists` call before `sparse::send` and `sends_signal`.
-        let mut prefix_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
+        // Reuse the submitting thread's per-submission scratch containers
+        // across submissions; Drop clears all COM/Arc refs on every exit path.
+        #[derive(Default)]
+        struct SubmitScratch {
+            prefix_lists: Vec<Option<ID3D12CommandList>>,
+            lists: Vec<Option<ID3D12CommandList>>,
+            firsts: Vec<usize>,
+            discarded_keys: FastSet<usize>,
+            run_scopes: Vec<RunScope>,
+            behind_textures: Vec<usize>,
+        }
+        thread_local! {
+            static SUBMIT_SCRATCH: std::cell::RefCell<SubmitScratch> =
+                std::cell::RefCell::new(SubmitScratch::default());
+        }
+        struct SubmitScratchGuard(SubmitScratch);
+        impl Drop for SubmitScratchGuard {
+            fn drop(&mut self) {
+                self.0.prefix_lists.clear();
+                self.0.lists.clear();
+                self.0.firsts.clear();
+                self.0.discarded_keys.clear();
+                self.0.run_scopes.clear();
+                self.0.behind_textures.clear();
+                SUBMIT_SCRATCH.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0));
+            }
+        }
+        let mut scratch =
+            SubmitScratchGuard(SUBMIT_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())));
+        let SubmitScratch {
+            prefix_lists,
+            lists,
+            firsts,
+            discarded_keys,
+            run_scopes,
+            behind_textures,
+        } = &mut scratch.0;
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        crate::textures::send::object_send(self, this_submission, Some(&mut prefix_lists));
+        crate::textures::send::object_send(self, this_submission, Some(prefix_lists));
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -1590,9 +1623,8 @@ impl Host {
         );
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        lists.reserve(2 * runs.len());
+        firsts.reserve(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -1610,17 +1642,16 @@ impl Host {
         // Fast path: when no run in the batch discarded a texture, skip all
         // discard/access collection (zero locks, zero allocations).
         let any_discarded = runs.iter().any(|l| l.discarded());
-        let mut discarded_keys: FastSet<usize> = Default::default();
         let mut seen_discard_pool = false;
-        let mut run_scopes: Vec<RunScope> = Vec::with_capacity(runs.len());
+        run_scopes.reserve(runs.len());
         let mut behind_at: Option<usize> = None;
-        let mut behind_textures: Vec<usize> = Vec::new();
         let any_waits =
             PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
-        // The planned waits grouped by list, once (was a full PLANNED
-        // scan and allocation per list).
-        let mut waits_by_list: Vec<Vec<(usize, usize)>> = vec![Vec::new(); runs.len()];
+        // The planned waits grouped by list, only allocated when waits exist
+        // (99%+ of submissions have none, avoiding ~230 empty Vec headers/frame).
+        let mut waits_by_list: Vec<Vec<(usize, usize)>> = Vec::new();
         if any_waits {
+            waits_by_list.resize_with(runs.len(), Vec::new);
             PLANNED.with(|p| {
                 for v in p.borrow().values() {
                     if let &Planned::Wait(l, a, b) = v
@@ -1698,7 +1729,7 @@ impl Host {
                 // leave are the textures' from here.
                 if any_discarded {
                     discard_any = list.layouts_submitted_with_scope(
-                        &discarded_keys,
+                        discarded_keys,
                         &mut discards,
                         &mut discard_pools,
                         &mut accesses,
@@ -1706,7 +1737,7 @@ impl Host {
                 } else {
                     list.layouts_submitted();
                 }
-                lists.push(list.list.cast().ok());
+                lists.push(Some(list.list_base.clone()));
                 pushed_list = true;
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -1746,7 +1777,7 @@ impl Host {
                 runs,
                 this_submission,
                 &mut noted.moves,
-                &mut behind_textures,
+                behind_textures,
             )
         {
             // Behind the lists that wrote them: split before it only when it
@@ -1838,13 +1869,13 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::MipsSend);
-        crate::textures::send::texture_send(self, this_submission, Some(&mut prefix_lists));
+        crate::textures::send::texture_send(self, this_submission, Some(prefix_lists));
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
         let has_readback_owned = !readback_owned.is_empty();
         if has_readback_owned {
             crate::submitzones::to(crate::submitzones::Place::ReadbackSend);
-            self.send_readback_owned(this_submission, readback_owned, Some(&mut prefix_lists));
+            self.send_readback_owned(this_submission, readback_owned, Some(prefix_lists));
         }
         // Tile mappings of this submission's pool textures go out before
         // the prefix copies that may copy into them (`poolheap::send`
@@ -1857,7 +1888,7 @@ impl Host {
             has_readback_owned,
         );
         if !defer_prefix {
-            self.flush_graphics_prefix(&mut prefix_lists);
+            self.flush_graphics_prefix(prefix_lists);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -1896,7 +1927,7 @@ impl Host {
             // A group that would end with the submission's last list
             // is the submission itself (retained inside `group_ends`).
             let (ends, groups_of) = group_ends(
-                &run_scopes,
+                run_scopes,
                 true,
                 behind_at.map(|at| (at, behind_textures.as_slice())),
                 lists.len(),
@@ -1914,14 +1945,7 @@ impl Host {
                 // copies. Combined with all split groups and the tail signal
                 // under a single graphics-queue lock hold.
                 let copy_wait = self.take_copy_wait(queue);
-                self.send_groups(
-                    &mut submitted,
-                    queue,
-                    &prefix_lists,
-                    copy_wait,
-                    &lists,
-                    &ends,
-                )
+                self.send_groups(&mut submitted, queue, prefix_lists, copy_wait, lists, &ends)
             });
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -1960,7 +1984,7 @@ impl Host {
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`),
         // split further at the group boundaries.
         let (ends, _groups_of) = group_ends(
-            &run_scopes,
+            run_scopes,
             false,
             behind_at.map(|at| (at, behind_textures.as_slice())),
             lists.len(),
@@ -1978,7 +2002,7 @@ impl Host {
                     .filter(|w| w[0] < w[1])
                     .map(|w| w[0])
                     .collect();
-                let group_runs = window_runs(&starts, &firsts);
+                let group_runs = window_runs(&starts, firsts);
                 let groups = bounds
                     .windows(2)
                     .map(|w| &lists[w[0]..w[1]])
@@ -1988,13 +2012,13 @@ impl Host {
             } else if ends.is_empty() {
                 (vec![&lists[..]], Vec::new())
             } else {
-                (at_ends(&lists, &ends), Vec::new())
+                (at_ends(lists, &ends), Vec::new())
             };
         #[cfg(not(feature = "diagnostics"))]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if ends.is_empty() {
             vec![&lists[..]]
         } else {
-            at_ends(&lists, &ends)
+            at_ends(lists, &ends)
         };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());

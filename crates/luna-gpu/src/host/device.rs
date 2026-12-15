@@ -1057,6 +1057,8 @@ pub(super) const LIST_SPARSE_CARD_CLOSED: u16 = 1 << 8;
 pub(super) const LIST_SPARSE_CARD_FILLS: u16 = 1 << 9;
 pub(super) const LIST_SPARSE_OPEN_USES: u16 = 1 << 10;
 pub(super) const LIST_SPARSE_BACKS_WRITES: u16 = 1 << 11;
+pub(super) const LIST_SPARSE_NAMED: u16 = 1 << 12;
+pub(super) const LIST_SPARSE_ENTRIES: u16 = 1 << 13;
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the

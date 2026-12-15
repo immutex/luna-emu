@@ -6,6 +6,9 @@ use super::*;
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The same list as `ID3D12CommandList`, for `ExecuteCommandLists`: cast
+    /// once at creation instead of calling COM `QueryInterface` ~230×/frame.
+    pub(crate) list_base: ID3D12CommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -95,6 +98,9 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     pub(super) leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    /// Atomic mirror of `leases[LEASE_LIST].is_some()` so `HostList::released()`
+    /// checks lease presence without acquiring `leases` ~230×/frame.
+    pub(super) has_list_lease: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pub(super) pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): mapped
