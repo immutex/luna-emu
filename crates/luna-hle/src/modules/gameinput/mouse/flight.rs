@@ -232,6 +232,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let passenger = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Passenger;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -373,6 +374,8 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    } else if passenger {
+        apply_passenger_fire(&cfg, mb, weapon_wheel_active, &mut buttons);
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -408,6 +411,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     apply_lmb_melee(
         on_foot,
         wheel_open,
+        left_trigger > 0.5,
         mb,
         LMB_MELEE.load(Ordering::Relaxed),
         unarmed,

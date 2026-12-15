@@ -529,18 +529,19 @@ fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
 
 #[test]
 fn lmb_melee_only_on_foot_unarmed_and_when_on() {
-    let run = |on_foot, wheel, mb, enabled, unarmed| {
+    let run = |on_foot, wheel, aiming, mb, enabled, unarmed| {
         let mut b = 0;
-        apply_lmb_melee(on_foot, wheel, mb, enabled, unarmed, &mut b);
+        apply_lmb_melee(on_foot, wheel, aiming, mb, enabled, unarmed, &mut b);
         b & X != 0
     };
-    assert!(run(true, false, MB_LEFT, true, Some(true)));
-    assert!(!run(true, false, MB_LEFT, false, Some(true)));
-    assert!(!run(true, false, MB_LEFT, true, Some(false)));
-    assert!(!run(true, false, MB_LEFT, true, None));
-    assert!(!run(false, false, MB_LEFT, true, Some(true)));
-    assert!(!run(true, true, MB_LEFT, true, Some(true)));
-    assert!(!run(true, false, MB_RIGHT, true, Some(true)));
+    assert!(run(true, false, false, MB_LEFT, true, Some(true)));
+    assert!(!run(true, false, true, MB_LEFT, true, Some(true)));
+    assert!(!run(true, false, false, MB_LEFT, false, Some(true)));
+    assert!(!run(true, false, false, MB_LEFT, true, Some(false)));
+    assert!(!run(true, false, false, MB_LEFT, true, None));
+    assert!(!run(false, false, false, MB_LEFT, true, Some(true)));
+    assert!(!run(true, true, false, MB_LEFT, true, Some(true)));
+    assert!(!run(true, false, false, MB_RIGHT, true, Some(true)));
 }
 
 #[test]
@@ -1085,6 +1086,37 @@ fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         &mut cin_ly,
     );
     assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+}
+
+#[test]
+fn passenger_lmb_adds_rb_fire_unless_wheel_open_or_rt_bound_to_mouse() {
+    let cfg = default_bindings();
+    let mut buttons = 0u32;
+    apply_passenger_fire(&cfg, MB_LEFT | MB_RIGHT, false, &mut buttons);
+    assert_eq!(
+        buttons, RIGHT_SHOULDER,
+        "passenger LMB must add RB vehicle fire while RMB stays LT aim"
+    );
+
+    let mut wheel_buttons = 0u32;
+    apply_passenger_fire(&cfg, MB_LEFT, true, &mut wheel_buttons);
+    assert_eq!(
+        wheel_buttons, 0,
+        "passenger LMB must not switch panels (RB) while the radial wheel is open"
+    );
+
+    let mut rmb_only = 0u32;
+    apply_passenger_fire(&cfg, MB_RIGHT, false, &mut rmb_only);
+    assert_eq!(rmb_only, 0);
+
+    let mut custom = cfg.clone();
+    custom.right_trigger_vk = 0x05; // Mouse4
+    let mut custom_buttons = 0u32;
+    apply_passenger_fire(&custom, MB_LEFT, false, &mut custom_buttons);
+    assert_eq!(
+        custom_buttons, 0,
+        "rebound mouse RT frees LMB from passenger RB fire"
+    );
 }
 
 #[test]

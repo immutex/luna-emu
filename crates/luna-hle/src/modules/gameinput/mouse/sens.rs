@@ -69,17 +69,20 @@ pub fn weapon_read_wanted() -> bool {
     LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
 }
 
-/// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
-/// Unknown weapon state: nothing, so hip fire never reloads.
+/// On foot and unarmed (and not aiming with LT), LMB also presses X (melee)
+/// when `lmb_melee` is on. Unknown weapon state: nothing, so hip fire never
+/// reloads; suppressing while aiming also prevents scripted weapon handoffs
+/// from injecting `X` (melee / cancel) on `RMB + LMB`.
 pub(super) fn apply_lmb_melee(
     on_foot: bool,
     wheel_open: bool,
+    aiming: bool,
     mb: u32,
     enabled: bool,
     unarmed: Option<bool>,
     buttons: &mut u32,
 ) {
-    if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
+    if enabled && on_foot && !wheel_open && !aiming && mb & MB_LEFT != 0 && unarmed == Some(true) {
         *buttons |= X;
     }
 }

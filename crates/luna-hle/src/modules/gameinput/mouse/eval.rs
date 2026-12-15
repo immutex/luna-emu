@@ -199,3 +199,20 @@ pub(super) fn apply_driving_overrides(
         *left_y = on(0x10) - on(0x11);
     }
 }
+
+/// In a vehicle passenger seat (being driven by an NPC or during scripted
+/// rail-shooter sequences), vehicle fire uses `RB` (`RIGHT_SHOULDER`) while
+/// turret / focus prompts may read `RT`. Unlike the driver's seat, `RT` is not
+/// throttle for a passenger, so pressing `LMB` sends `RB` alongside `RT` while
+/// the radial wheel is closed and `right_trigger_vk` is not bound to a mouse
+/// button.
+pub(super) fn apply_passenger_fire(
+    cfg: &Bindings,
+    mb: u32,
+    radial_wheel_active: bool,
+    buttons: &mut u32,
+) {
+    if !radial_wheel_active && !is_mouse_vk(cfg.right_trigger_vk) && (mb & MB_LEFT) != 0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+}

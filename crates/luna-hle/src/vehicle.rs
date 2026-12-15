@@ -409,7 +409,7 @@ pub fn seat() -> Seat {
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        tracing::info!(?seat, "vehicle controls: seat changed");
     }
     seat
 }
