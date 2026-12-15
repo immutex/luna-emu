@@ -509,12 +509,12 @@ fn lower_budget() {
 }
 
 /// The elastic budget's next value ([`elastic_tick`]): while refusals say
-/// the pool is too small and the card (less the texture heaps' free
-/// space) stays under the target with one step to spare, the budget
-/// rises a step a frame toward [`ELASTIC_MOST`]; calm for
-/// [`ELASTIC_CALM`] ticks, or over the target, it falls back a step a
-/// frame toward the lowered budget, never under the pool's use rounded
-/// up to a step.
+/// the pool is too small and the card stays at or under the target (and,
+/// less the texture heaps' free space, with one step to spare), the budget
+/// rises a step a frame toward [`ELASTIC_MOST`]; over the target (even if
+/// refusals continue against the inflated cap), or calm for [`ELASTIC_CALM`]
+/// ticks, it falls back a step a frame toward the lowered budget, never
+/// under the pool's use rounded up to a step.
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -527,10 +527,14 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
+    if refused > 0
+        && card <= target
+        && card.saturating_sub(room) + ELASTIC_STEP <= target
+        && budget < most
+    {
         return (budget + ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -1862,6 +1866,23 @@ mod tests {
                 target
             ),
             79 * 32 * MB
+        );
+        // Over target with active refusals (even with fragmented texture-heap
+        // room): must never grow further and must step unused headroom back
+        // down toward `base` without cutting under live `used`.
+        assert_eq!(
+            elastic_next(
+                3000 * MB,
+                base,
+                most,
+                2600 * MB,
+                500,
+                0,
+                target + MB,
+                500 * MB,
+                target
+            ),
+            3000 * MB - ELASTIC_STEP
         );
         // Not calm yet and under target: stands.
         assert_eq!(
