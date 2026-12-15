@@ -385,14 +385,17 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
-                } else if wparam == 0x77 /* VK_F8 */
-                    && crate::vehicle::auto_center_hook_active()
-                {
-                    let next = crate::vehicle::cycle_auto_center();
-                    let _ = set_vehicle_auto_center_mode(next);
-                    return true;
                 } else if owns_capture(target) {
-                    if wparam == 0xDB
+                    if wparam == 0x77 /* VK_F8 */
+                        && crate::vehicle::auto_center_hook_active()
+                    {
+                        // Cycle live in-memory only while actively captured so a stray
+                        // F8 during loading or alt-tab never locks the vehicle camera or
+                        // silently overwrites `controls.ini` (use F10 -> Controls to save).
+                        let next = crate::vehicle::cycle_auto_center();
+                        VEHICLE_AUTO_CENTER_MODE.store(next as u8, Ordering::Relaxed);
+                        return true;
+                    } else if wparam == 0xDB
                     /* '[' */
                     {
                         let next = adjust_sensitivity(1.0 / 1.15);

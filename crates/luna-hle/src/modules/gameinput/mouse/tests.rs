@@ -1626,6 +1626,45 @@ fn radial_wheel_activates_on_sustained_key_hold_and_latches_release_edge() {
     assert_eq!(wheel.advance(false, 0.0, 0.0), None);
 }
 
+#[cfg(windows)]
+#[test]
+fn f8_auto_center_cycle_requires_active_capture_and_stays_in_memory() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let _guard = MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mock = MockOsGuard::install();
+    let _reset = CaptureStateReset::save_and_reset(false);
+    let prev_hook = crate::vehicle::set_auto_center_hook_active_for_test(true);
+    let prev_mode = AutoCenterMode::from_u8(VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed));
+
+    VEHICLE_AUTO_CENTER_MODE.store(AutoCenterMode::Off as u8, Ordering::Relaxed);
+    crate::vehicle::set_auto_center_mode(AutoCenterMode::Off);
+
+    const TEST_RAW: usize = 0x10F8;
+    let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+
+    // Uncaptured F8 (e.g. during loading or alt-tab) must be ignored.
+    assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x77, 0));
+    assert_eq!(
+        VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed),
+        AutoCenterMode::Off as u8
+    );
+
+    // Once actively captured, F8 cycles Off -> On in-memory without touching controls.ini.
+    assert!(set_capture(hwnd, true));
+    assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x77, 0));
+    assert_eq!(
+        VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed),
+        AutoCenterMode::On as u8
+    );
+
+    VEHICLE_AUTO_CENTER_MODE.store(prev_mode as u8, Ordering::Relaxed);
+    crate::vehicle::set_auto_center_mode(prev_mode);
+    crate::vehicle::set_auto_center_hook_active_for_test(prev_hook);
+}
+
 #[test]
 fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
     let b = build_bindings(&preset_entries(Profile::Classic));

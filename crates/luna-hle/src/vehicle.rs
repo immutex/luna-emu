@@ -115,6 +115,11 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn set_auto_center_hook_active_for_test(active: bool) -> bool {
+    AC_HOOKED.swap(active, Ordering::Relaxed)
+}
+
 fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
     match mode {
         AutoCenterMode::Off => true,
