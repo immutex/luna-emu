@@ -2685,15 +2685,24 @@ Eighteenth update (round 18: 28-minute log analysis of
     0 → 1 when VRAM still has comfortable headroom (`used <= target - budget/16`),
     while preserving immediate reaction whenever VRAM is tight; +test
     `auto_drop_ignores_transient_refusal_burst_with_ample_vram_headroom`.
+  - `3c7cecce` — `luna-gpu` (`memory/pager.rs`): fix `elastic_next` so
+    `card > target` never grows the elastic stream budget (even with fragmented
+    `texheap` free space) and immediately contracts unused elastic headroom
+    toward `ELASTIC_BASE` even when refusals are still occurring against the
+    inflated cap; runtime launchers (`Play-RTX5060-8GB-Optimal.bat`,
+    `Profile-RTX5060-CardTimes.bat`, `Profile-RTX5060-CrashDiag.bat`) and
+    `options.ini` switched from manual `--stream-budget 2500 --card-budget 6400`
+    to automatic DXGI card + elastic stream budgeting (with `LUNA_TRIM_V2=1`
+    aligned in `Play-RTX5060-8GB-Optimal.bat`).
 (3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
 `cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
 clean; `cargo test -p luna-gpu --lib --features diagnostics` 993 passed / 0
-failed / 40 ignored; RTX 5060 GPU hardware tests
-`clamp_shader_executes_bit_exact_on_hardware` and
+failed / 40 ignored (`pager::` 11/11 passed after `3c7cecce`); RTX 5060 GPU
+hardware tests `clamp_shader_executes_bit_exact_on_hardware` and
 `native_gather_dispatch_records_on_gpu` both passed; `cargo build --release -p luna`
-0 warnings. Deployed `C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,636,800 B, SHA256
-`B79E2D89E5734558D8FB8F2C8EB2431BC125B6F2AA460E01030AD687D9324E79`, prior
-backed up as `luna.exe.prev-862174f6`).
+0 warnings. Deployed `C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,636,288 B, SHA256
+`A7D70C9A757A31FB6CD5B840AD82426AEE0BA062FDDA1E9F47C04286B9CF7375`, prior
+backed up as `luna.exe.prev-b79e2d89`).
 
 ## Appendix B — verification (re-run me)
 
