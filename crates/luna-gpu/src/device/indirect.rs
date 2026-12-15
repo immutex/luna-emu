@@ -143,11 +143,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        uint3 g;
+        if (split) {
+            g = min(given, uint3(65535u, 65535u, 65535u));
+            // In parts: one dimension, and not the garbage of an argument
+            // nothing wrote.
+            if (g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+                g.x = given.x;
+            }
+        } else if (given.x > 65535u || given.y > 65535u || given.z > 65535u) {
+            // An unsplit compute dispatch past D3D12's 65,535-group per-axis
+            // limit is an unfilled/corrupted slot (e.g. explosion argument
+            // garbage `0x00FE0000`). Clamping to 65,535 groups stalls the GPU
+            // for >250 ms and corrupts downstream lighting/particle buffers;
+            // match the draw and mesh branches by zeroing it instead.
+            g = uint3(0, 0, 0);
+        } else {
+            g = given;
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
@@ -1120,6 +1132,9 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+        assert!(
+            SOURCE.contains("else if (given.x > 65535u || given.y > 65535u || given.z > 65535u)")
+        );
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -1286,6 +1301,25 @@ mod clamp_shader_tests {
             }
         }
 
+        // 5. Unsplit compute indirect (rkind = 2, flags = 0): corrupted explosion
+        // records past 65,535 groups (`0x00FE0000` = 16,646,144 and 357,735) must
+        // be zeroed instead of clamped to 65,535 groups, while valid records pass.
+        let (cs_src, cs_src_p) = make_shared(256);
+        let (cs_dst, cs_dst_p) = make_shared(256);
+        let (cs_budget, cs_budget_p) = make_shared(256);
+        // SAFETY: writing 9 dwords into 256-byte buffer.
+        unsafe {
+            *cs_src_p.add(0) = 16_646_144;
+            *cs_src_p.add(1) = 1;
+            *cs_src_p.add(2) = 1;
+            *cs_src_p.add(3) = 357_735;
+            *cs_src_p.add(4) = 1;
+            *cs_src_p.add(5) = 1;
+            *cs_src_p.add(6) = 128;
+            *cs_src_p.add(7) = 2;
+            *cs_src_p.add(8) = 1;
+        }
+
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -1349,6 +1383,16 @@ mod clamp_shader_tests {
                 (&wrap_src, 0),
                 None,
                 (0, 16, 64),
+                0,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&cs_dst, 0),
+                cs_budget.GetGPUVirtualAddress(),
+                (&cs_src, 0),
+                None,
+                (2, 12, 3),
                 0,
             ));
 
@@ -1446,6 +1490,26 @@ mod clamp_shader_tests {
                 "records 2..64 (62 records) must be clamped"
             );
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+
+            // Verify Case 5 (unsplit compute: >65,535 records zeroed, valid preserved).
+            assert_eq!(
+                (*cs_dst_p.add(0), *cs_dst_p.add(1), *cs_dst_p.add(2)),
+                (0, 0, 0),
+                "16,646,144-group garbage compute record must zero"
+            );
+            assert_eq!(
+                (*cs_dst_p.add(3), *cs_dst_p.add(4), *cs_dst_p.add(5)),
+                (0, 0, 0),
+                "357,735-group garbage compute record must zero"
+            );
+            assert_eq!(
+                (*cs_dst_p.add(6), *cs_dst_p.add(7), *cs_dst_p.add(8)),
+                (128, 2, 1),
+                "valid unsplit compute record must pass unchanged"
+            );
+            assert_eq!(*cs_budget_p.add(0), 128 * 2 * 64);
+            assert_eq!(*cs_budget_p.add(5), 2, "2 garbage compute records changed");
+            assert_eq!(*cs_budget_p.add(6), 3, "all 3 compute records counted");
         }
     }
 
