@@ -2520,6 +2520,63 @@ failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
 `3CA78D7DE4275F230825D8CA099C0790E8B5B8245AA19BB249BA7B0C4FBF4984`, prior
 backed up as `luna.exe.prev-32cb8551`).
 
+Sixteenth update (round 16: queue-lock fusion on graphics prefix lists and
+DLSS FG presents, per-list COM QI / empty-lock / scratch elimination, batched
+`texevents`/`mips` drain locks, cached `GlobalMemoryStatusEx` headroom, and
+Streamline resize graphics-queue drain — all `Cache: NONE`):
+(1) **Measured bottlenecks targeted from `230413` (818 heavy windows):**
+  - `gpu_between_lists` **6.32 ms med / 10.12 ms p90** (`gpu_not_yet_sent`
+    **4.20 ms med / 7.34 ms p90**, `gpu_sent_not_begun` **1.33 ms med / 2.42 ms
+    p90**), `glock_acqs` **19.5/frame** (`glock_wait` **430.6 µs med / 1,000.6 µs
+    p90 / 3,574.9 µs max**), `ecl_ms` **6.41 ms med / 8.90 ms p90**
+    (`sub_execute` 1.47 ms, `sub_tex_drain` 0.82 ms med / 1.64 ms p90,
+    `sub_preludes` 0.69 ms over 231 lists/frame, `sub_mips_send` 0.39 ms med /
+    1.50 ms p90, `sub_steps` 0.37 ms over 231 lists/frame), and `sub_land`
+    **7.88 ms med / 10.44 ms p90**.
+(2) **Five focused commits landed (all `Cache: NONE`):**
+  - `7c93cdf9` — fuse internal graphics-queue texture `prefix_lists` directly
+    into `Host::send_groups`'s single `graphics_queue_lock` hold (ahead of
+    `copy_wait` so texture uploads still overlap PCIe copy-queue DMA) whenever
+    `Host::should_defer_prefix` holds (late `GRAPHICS`, async compute idle, no
+    readback-owned buffer uploads), removing 1 `graphics_queue_lock` + 1
+    `card_clock` signal + 1 FG preemption window per submission; +test
+    `prefix_lists_defer_only_for_late_graphics_with_idle_compute_and_no_readback`.
+  - `e60f6ee6` — add `Host::run_own_and_present` and fuse `dlssfg::Presenting::show`
+    backbuffer composite submission + `Present` into ONE `graphics_queue_lock`
+    hold (keeping lock-free `PresentPart::PacerPresent` timing inside and
+    `submitzones::present_called` outside), removing 3 more `graphics_queue_lock`
+    acquisitions/frame at 4x FG and preventing title submissions from wedging
+    between FG backbuffer copy and `Present`.
+  - `7b682856` — cache `list_base: ID3D12CommandList` once in `Host::make_list`
+    (eliminating ~231 COM `QueryInterface` calls/frame), mirror `leases[LEASE_LIST]`
+    in atomic `has_list_lease` (eliminating ~231 `leases.lock()` calls/frame in
+    `released()`), add `LIST_SPARSE_NAMED` / `LIST_SPARSE_ENTRIES` bits so
+    `skippable_after_steps`, `layouts_submitted`, `layouts_submitted_with_scope`,
+    `Touch::of`, and `clear_impl` skip empty locks, avoid the second
+    `self.deferred()` lock in `run_deferred` when `copies.is_empty()`, skip
+    allocating `waits_by_list` when `!any_waits`, and reuse thread-local
+    `SubmitScratch` (Drop-cleared of COM/Arc refs on every exit path); extended
+    `skippable_after_steps_guards_barriers_queries_and_preserves_untouched`.
+  - `66339f99` — batch `texevents::linger_many`, `texevents::handles_sent`, and
+    `mips::sent_many` into single lock holds per drain, collapse `texture_drain`'s
+    dual `seen`/`copied` `FastSet` pass into one pass, and reuse thread-local
+    scratch in `texture_drain` and `mips_send`; +test
+    `empty_batches_for_linger_many_and_handles_sent_are_no_ops`.
+  - `a773fd4f` — unify and cache `GlobalMemoryStatusEx` `(avail_phys,
+    avail_pagefile)` for 1 s in `host::memory_headroom()` (shared by
+    `available_physical_ram` and `detile::staged_cap`), drain `queues[GRAPHICS]`
+    via bounded fence wait (`Host::drain_graphics_queue`) when `slfg::resizing()`
+    turns DLSS-G OFF before `ResizeBuffers` / window recreation (`REVIEW.md`
+    §13.3 H4), and deduplicate repeated identical `ResizeBuffers` error warnings;
+    +test `headroom_cache_ttl_and_probe_return_consistent_values`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 988 passed / 0
+failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,626,560 B, SHA256
+`AA6A4C24CE5FE35E54B0FC5BE62533A447CC3CF3EF3FE8A57990EDA57BD9B337`, prior
+backed up as `luna.exe.prev-3ca78d7d`).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
