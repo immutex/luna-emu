@@ -1626,6 +1626,104 @@ fn radial_wheel_activates_on_sustained_key_hold_and_latches_release_edge() {
     assert_eq!(wheel.advance(false, 0.0, 0.0), None);
 }
 
+#[test]
+fn stepped_radio_menu_emits_single_non_persistent_pulses_on_swipe_and_scroll() {
+    let mut radio = SteppedMenuStick::default();
+    let t0 = 1_000_000u64;
+    // Quick Q tap (< RADIAL_HOLD_DELAY_US) does not hijack the camera.
+    assert!(!radio.update_gate(true, true, t0));
+    assert!(!radio.update_gate(true, true, t0 + RADIAL_HOLD_DELAY_US - 1));
+    assert!(!radio.update_gate(true, false, t0 + 120_000));
+
+    // Sustained Q hold activates stepped navigation; opening edge discards pre-open delta.
+    let t1 = 2_000_000u64;
+    assert!(!radio.update_gate(true, true, t1));
+    let t_open = t1 + RADIAL_HOLD_DELAY_US;
+    assert!(radio.update_gate(true, true, t_open));
+    assert_eq!(
+        radio.advance(true, 400.0, -300.0, 0, t_open),
+        Some((0.0, 0.0))
+    );
+
+    // Small drift stays at neutral (0, 0).
+    let t_drift = t_open + 16_000;
+    assert_eq!(
+        radio.advance(true, 20.0, 15.0, 0, t_drift),
+        Some((0.0, 0.0))
+    );
+
+    // Horizontal swipe right crosses RADIO_STEP_X and emits ONE finite pulse (+1, 0),
+    // then automatically returns to (0, 0) once RADIO_PULSE_US expires (never stuck!).
+    let t_swipe = t_drift + 16_000;
+    assert_eq!(
+        radio.advance(true, RADIO_STEP_X, 10.0, 0, t_swipe),
+        Some((1.0, 0.0))
+    );
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_swipe + RADIO_PULSE_US - 1),
+        Some((1.0, 0.0))
+    );
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_swipe + RADIO_PULSE_US),
+        Some((0.0, 0.0)),
+        "pulse must return to neutral instead of holding joystick continuously"
+    );
+
+    // Extra mouse tail during cooldown does not double-step.
+    let t_cool = t_swipe + RADIO_PULSE_US + RADIO_COOLDOWN_US / 2;
+    assert_eq!(radio.advance(true, 200.0, 0.0, 0, t_cool), Some((0.0, 0.0)));
+
+    // After cooldown, a deliberate vertical swipe up emits ONE (0, +1) section pulse.
+    let t_vert = t_swipe + RADIO_PULSE_US + RADIO_COOLDOWN_US + 1_000;
+    assert_eq!(
+        radio.advance(true, 10.0, -RADIO_STEP_Y, 0, t_vert),
+        Some((0.0, 1.0))
+    );
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_vert + RADIO_PULSE_US),
+        Some((0.0, 0.0))
+    );
+
+    // Mouse scroll notches emit crisp horizontal pulses (-1 up / +1 down), with
+    // rapid multi-notch spins separated by a RADIO_WHEEL_GAP_US neutral gap so
+    // the title always sees distinct stick edges instead of one merged hold.
+    let t_scroll = t_vert + RADIO_PULSE_US + RADIO_WHEEL_GAP_US + 1_000;
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 1, t_scroll),
+        Some((-1.0, 0.0))
+    );
+    // Second notch arriving mid-pulse queues instead of extending the first pulse.
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 1, t_scroll + 8_000),
+        Some((-1.0, 0.0))
+    );
+    // Neutral gap between pulse 1 and pulse 2.
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_scroll + RADIO_PULSE_US),
+        Some((0.0, 0.0))
+    );
+    // Pulse 2 fires cleanly after RADIO_WHEEL_GAP_US.
+    let t_scroll2 = t_scroll + RADIO_PULSE_US + RADIO_WHEEL_GAP_US;
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_scroll2),
+        Some((-1.0, 0.0))
+    );
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, 0, t_scroll2 + RADIO_PULSE_US),
+        Some((0.0, 0.0))
+    );
+    // Reverse scroll emits (+1, 0).
+    let t_scroll3 = t_scroll2 + RADIO_PULSE_US + RADIO_WHEEL_GAP_US;
+    assert_eq!(
+        radio.advance(true, 0.0, 0.0, -1, t_scroll3),
+        Some((1.0, 0.0))
+    );
+
+    // Releasing Q resets immediately so free vehicle camera resumes without drift.
+    assert!(!radio.update_gate(true, false, t_scroll3 + 100_000));
+    assert_eq!(radio.advance(false, 0.0, 0.0, 0, t_scroll3 + 100_000), None);
+}
+
 #[cfg(windows)]
 #[test]
 fn f8_auto_center_cycle_requires_active_capture_and_stays_in_memory() {

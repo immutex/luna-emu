@@ -249,38 +249,58 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let now_us = super::super::now();
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let lb_held = lb_key_held(&cfg, keys, mb);
     DRIVING_PROMPTS_ACTIVE.store(driving && !cinematic && !lb_held, Ordering::Relaxed);
     let radio_held =
         driving && !cinematic && !lb_held && any_bound_vk_held(keys, mb, &cfg.radio_vks);
-    let wheel_key_held = !flying && (lb_held || radio_held);
-    let (wheel_mouse, wheel_from_key_hold) = {
+    let wheel_allowed = drag_ok && !left_drag_held && !right_drag_held && !rs_mouse_held;
+    // Weapon/equipment wheel (`Tab`/LB or `HUD_QUICK_SELECT`): sticky radial stick.
+    let weapon_key_held = !flying && lb_held;
+    let (weapon_wheel_mouse, wheel_from_key_hold) = {
         let mut w = RADIAL_WHEEL.lock_or_poison();
-        w.update_gate(
-            drag_ok && !left_drag_held && !right_drag_held && !rs_mouse_held,
-            wheel_open,
-            wheel_key_held,
-            super::super::now(),
+        w.update_gate(wheel_allowed, wheel_open, weapon_key_held, now_us)
+    };
+    // Vehicle radio/quick menu (`Hold Q` while driving): non-persistent stepped
+    // navigation (one mouse swipe or scroll notch = one station/section pulse).
+    let radio_menu_mouse = {
+        let mut r = RADIO_MENU.lock_or_poison();
+        r.update_gate(
+            wheel_allowed && !weapon_wheel_mouse && !flying,
+            radio_held,
+            now_us,
         )
     };
-    if wheel_mouse {
+    if weapon_wheel_mouse {
         static LOGGED_HUD: AtomicBool = AtomicBool::new(false);
         static LOGGED_HOLD: AtomicBool = AtomicBool::new(false);
         if wheel_from_key_hold {
             if !LOGGED_HOLD.swap(true, Ordering::Relaxed) {
                 tracing::info!(
-                    "radial wheel: sticky mouse selection activated via key hold (Tab/radio)"
+                    "radial wheel: sticky mouse selection activated via weapon wheel hold (Tab)"
                 );
             }
         } else if !LOGGED_HUD.swap(true, Ordering::Relaxed) {
             tracing::info!("radial wheel: sticky mouse selection activated via HUD_QUICK_SELECT");
         }
     }
-    let radial_active = wheel_open || wheel_mouse;
+    if radio_menu_mouse {
+        static LOGGED_RADIO: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_RADIO.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "radio menu: stepped mouse/scroll navigation activated via radio hold (Q)"
+            );
+        }
+    }
+    let weapon_wheel_active = wheel_open || weapon_wheel_mouse;
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad =
-        rs_mouse_held || left_drag_held || right_drag_held || flight_mouse || wheel_mouse;
+    let mouse_on_pad = rs_mouse_held
+        || left_drag_held
+        || right_drag_held
+        || flight_mouse
+        || weapon_wheel_mouse
+        || radio_menu_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
     if mouse_on_pad != was_on_pad {
         crate::mousehook::clear_motion();
@@ -296,11 +316,15 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_NOTCHES.take_notch();
-    buttons |= wheel_scroll_buttons(
-        wheel,
-        radial_active,
-        WHEEL_RADIAL_PANELS.load(Ordering::Relaxed),
-    );
+    // While holding the vehicle radio menu (`Q`), scroll wheel drives stepped
+    // station pulses on `RADIO_MENU` instead of emitting redundant D-pad Left/Right.
+    if !radio_menu_mouse {
+        buttons |= wheel_scroll_buttons(
+            wheel,
+            weapon_wheel_active,
+            WHEEL_RADIAL_PANELS.load(Ordering::Relaxed),
+        );
+    }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -331,7 +355,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &cfg,
             keys,
             mb,
-            radial_active,
+            weapon_wheel_active,
             cinematic,
             &mut buttons,
             &mut left_trigger,
@@ -409,12 +433,18 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let radial_stick = {
         let mut w = RADIAL_WHEEL.lock_or_poison();
-        w.advance(wheel_mouse, dx, dy)
+        w.advance(weapon_wheel_mouse, dx, dy)
+    };
+    let radio_stick = {
+        let mut r = RADIO_MENU.lock_or_poison();
+        r.advance(radio_menu_mouse, dx, dy, wheel, now_us)
     };
     let kb_rs = keyboard_right_stick(&cfg, keys, mb, flying);
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in the weapon/radio wheel it drives the sticky
-    // positional radial stick (`RADIAL_WHEEL`), and in menus/map/Alt-minigames it stays here.
+    // itself (`mousehook`), not the stick; in the weapon wheel it drives the sticky
+    // positional radial stick (`RADIAL_WHEEL`), in the driving radio/quick menu it drives
+    // the non-persistent stepped controller (`RADIO_MENU`), and in menus/map/Alt-minigames
+    // it stays here.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -426,6 +456,14 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
             kb_rs
         } else {
             w
+        }
+    } else if let Some(r) = radio_stick {
+        reset_look_filter();
+        if kb_rs != (0.0, 0.0) {
+            RADIO_MENU.lock_or_poison().recenter();
+            kb_rs
+        } else {
+            r
         }
     } else if flight_mouse {
         let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);

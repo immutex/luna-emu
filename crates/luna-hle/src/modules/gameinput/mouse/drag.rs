@@ -225,6 +225,210 @@ pub(super) static RADIAL_WHEEL: Mutex<RadialWheelStick> = Mutex::new(RadialWheel
     release_latch: None,
 });
 
+/// Horizontal mouse swipe threshold (counts) to emit one station step while
+/// holding the vehicle radio/quick menu (`Q`).
+pub(super) const RADIO_STEP_X: f32 = 95.0;
+/// Vertical mouse swipe threshold (counts) to emit one section step while
+/// holding the vehicle radio/quick menu (`Q`): deliberately stiffer than X so
+/// horizontal station swipes do not jump sections accidentally.
+pub(super) const RADIO_STEP_Y: f32 = 140.0;
+/// Dominant-axis ratio required for a swipe to step along X or Y without
+/// triggering the orthogonal axis.
+const RADIO_AXIS_BIAS: f32 = 1.25;
+/// Duration (µs) of one stepped right-stick pulse (~2 frames at 30 fps: long
+/// enough to register cleanly, far shorter than auto-repeat).
+pub(super) const RADIO_PULSE_US: u64 = 60_000;
+/// Neutral gap (µs) between consecutive queued scroll-wheel pulses so rapid
+/// multi-notch spins always present distinct stick edges (`0 -> +/-1 -> 0`)
+/// instead of merging into one continuous hold.
+pub(super) const RADIO_WHEEL_GAP_US: u64 = 40_000;
+/// Maximum queued scroll-wheel notches while holding `Q`.
+const RADIO_WHEEL_MAX_QUEUED: i32 = 8;
+/// Refractory cooldown (µs) after a mouse-swipe pulse ends before another
+/// mouse-swipe pulse can fire, keeping one swipe = one station/section.
+pub(super) const RADIO_COOLDOWN_US: u64 = 110_000;
+/// Idle gap (µs) after which sub-threshold mouse drift decays back to zero.
+pub(super) const RADIO_IDLE_DECAY_US: u64 = 200_000;
+
+/// Non-persistent stepped navigation stick for the vehicle radio / quick menu
+/// (`Hold Q` while driving). Unlike [`RadialWheelStick`] (which holds a static
+/// angle on the circular weapon wheel), the vehicle radio menu treats sustained
+/// right-stick deflection as continuous auto-repeat scrolling. This controller
+/// turns each scroll-wheel notch or deliberate mouse swipe into a single finite
+/// pulse (`RADIO_PULSE_US`) and immediately returns to `(0.0, 0.0)` when idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct SteppedMenuStick {
+    pub(super) active: bool,
+    pub(super) hold_since_us: Option<u64>,
+    pub(super) acc: (f32, f32),
+    pub(super) last_move_us: u64,
+    pub(super) pulse: Option<((f32, f32), u64)>,
+    pub(super) queued_wheel: i32,
+    pub(super) wheel_ready_us: u64,
+    pub(super) cooldown_until_us: u64,
+}
+
+impl SteppedMenuStick {
+    fn reset(&mut self) {
+        self.active = false;
+        self.acc = (0.0, 0.0);
+        self.last_move_us = 0;
+        self.pulse = None;
+        self.queued_wheel = 0;
+        self.wheel_ready_us = 0;
+        self.cooldown_until_us = 0;
+    }
+
+    /// Evaluates whether the vehicle radio/quick menu owns the mouse on this
+    /// poll (sustained `key_held` of at least [`RADIAL_HOLD_DELAY_US`]).
+    pub(super) fn update_gate(&mut self, allowed: bool, key_held: bool, now_us: u64) -> bool {
+        if !allowed || !key_held {
+            self.hold_since_us = None;
+            self.reset();
+            return false;
+        }
+        let since = *self.hold_since_us.get_or_insert(now_us);
+        if now_us.saturating_sub(since) >= RADIAL_HOLD_DELAY_US {
+            true
+        } else {
+            self.reset();
+            false
+        }
+    }
+
+    /// Advances the stepped radio/quick menu controller for one poll.
+    /// - Opening edge discards pre-open camera motion `(dx, dy)`.
+    /// - Each scroll-wheel notch (`wheel != 0`) queues one crisp horizontal
+    ///   step (`wheel > 0` -> left `-1.0`, `wheel < 0` -> right `+1.0`),
+    ///   separated by [`RADIO_WHEEL_GAP_US`] so rapid spins never merge.
+    /// - A deliberate mouse swipe emits one pulse along the dominant axis and
+    ///   then enters a brief cooldown before returning to `(0.0, 0.0)`.
+    pub(super) fn advance(
+        &mut self,
+        open: bool,
+        dx: f32,
+        dy: f32,
+        wheel: i32,
+        now_us: u64,
+    ) -> Option<(f32, f32)> {
+        if !open {
+            self.reset();
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.acc = (0.0, 0.0);
+            self.last_move_us = now_us;
+            self.pulse = None;
+            self.queued_wheel = 0;
+            self.wheel_ready_us = 0;
+            self.cooldown_until_us = 0;
+            return Some((0.0, 0.0));
+        }
+
+        // Queue incoming scroll-wheel notches; reversing direction drops stale queue.
+        if wheel != 0 {
+            if (self.queued_wheel > 0 && wheel < 0) || (self.queued_wheel < 0 && wheel > 0) {
+                self.queued_wheel = wheel.clamp(-RADIO_WHEEL_MAX_QUEUED, RADIO_WHEEL_MAX_QUEUED);
+            } else {
+                self.queued_wheel = self
+                    .queued_wheel
+                    .saturating_add(wheel)
+                    .clamp(-RADIO_WHEEL_MAX_QUEUED, RADIO_WHEEL_MAX_QUEUED);
+            }
+            self.acc = (0.0, 0.0);
+        }
+
+        // Active finite pulse: hold until its duration expires, then return to (0, 0).
+        if let Some((out, until)) = self.pulse {
+            if now_us < until {
+                return Some(out);
+            }
+            self.pulse = None;
+        }
+
+        // Drain queued scroll-wheel notches with a clean neutral gap between steps.
+        if self.queued_wheel != 0 {
+            if now_us < self.wheel_ready_us {
+                return Some((0.0, 0.0));
+            }
+            let dir = if self.queued_wheel > 0 {
+                self.queued_wheel -= 1;
+                -1.0
+            } else {
+                self.queued_wheel += 1;
+                1.0
+            };
+            let until = now_us.saturating_add(RADIO_PULSE_US);
+            self.pulse = Some(((dir, 0.0), until));
+            self.wheel_ready_us = until.saturating_add(RADIO_WHEEL_GAP_US);
+            self.cooldown_until_us = self.wheel_ready_us;
+            self.acc = (0.0, 0.0);
+            return Some((dir, 0.0));
+        }
+
+        // Ignore mouse swipe tail during cooldown so one flick never double-steps.
+        if now_us < self.cooldown_until_us {
+            self.acc = (0.0, 0.0);
+            return Some((0.0, 0.0));
+        }
+
+        if dx != 0.0 || dy != 0.0 {
+            if self.last_move_us != 0
+                && now_us.saturating_sub(self.last_move_us) >= RADIO_IDLE_DECAY_US
+            {
+                self.acc = (0.0, 0.0);
+            }
+            self.last_move_us = now_us;
+            self.acc.0 += dx;
+            self.acc.1 += dy;
+        } else if self.last_move_us != 0
+            && now_us.saturating_sub(self.last_move_us) >= RADIO_IDLE_DECAY_US
+        {
+            self.acc = (0.0, 0.0);
+        }
+
+        let ax = self.acc.0.abs();
+        let ay = self.acc.1.abs();
+        let step = if ax >= RADIO_STEP_X && ax >= ay * RADIO_AXIS_BIAS {
+            Some((if self.acc.0 > 0.0 { 1.0 } else { -1.0 }, 0.0))
+        } else if ay >= RADIO_STEP_Y && ay >= ax * RADIO_AXIS_BIAS {
+            // Mouse up (-dy) -> stick up (+1.0); never Y-inverted.
+            Some((0.0, if self.acc.1 < 0.0 { 1.0 } else { -1.0 }))
+        } else {
+            None
+        };
+
+        if let Some(out) = step {
+            let until = now_us.saturating_add(RADIO_PULSE_US);
+            self.pulse = Some((out, until));
+            self.acc = (0.0, 0.0);
+            self.wheel_ready_us = until.saturating_add(RADIO_WHEEL_GAP_US);
+            self.cooldown_until_us = until.saturating_add(RADIO_COOLDOWN_US);
+            return Some(out);
+        }
+
+        Some((0.0, 0.0))
+    }
+
+    pub(super) fn recenter(&mut self) {
+        self.acc = (0.0, 0.0);
+        self.pulse = None;
+        self.queued_wheel = 0;
+    }
+}
+
+pub(super) static RADIO_MENU: Mutex<SteppedMenuStick> = Mutex::new(SteppedMenuStick {
+    active: false,
+    hold_since_us: None,
+    acc: (0.0, 0.0),
+    last_move_us: 0,
+    pulse: None,
+    queued_wheel: 0,
+    wheel_ready_us: 0,
+    cooldown_until_us: 0,
+});
+
 pub(super) fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
