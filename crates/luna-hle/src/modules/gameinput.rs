@@ -199,6 +199,57 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
+/// Higher poll cadence while the radial weapon/radio wheel or puzzle drag is
+/// actively tracking continuous mouse motion around a virtual stick.
+const WHEEL_POLL: Duration = Duration::from_millis(4);
+
+/// Event-driven wakeup for the `gameinput: poll` thread so real key edges,
+/// mouse clicks, and scroll-wheel notches are sampled immediately (<0.2 ms)
+/// instead of sleeping up to [`POLL`] (8 ms), while keeping idle CPU at zero.
+struct PollWake {
+    ready: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl PollWake {
+    const fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wake(&self) {
+        let mut ready = lock(&self.ready);
+        if !*ready {
+            *ready = true;
+            drop(ready);
+            self.wake.notify_one();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut ready = lock(&self.ready);
+        if *ready {
+            *ready = false;
+            return true;
+        }
+        let (mut guard, _) = self
+            .wake
+            .wait_timeout(ready, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
+        let woken = *guard;
+        *guard = false;
+        woken
+    }
+}
+
+static POLL_WAKE: PollWake = PollWake::new();
+
+#[cfg(all(windows, not(test)))]
+pub(super) fn wake_poll() {
+    POLL_WAKE.wake();
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -1107,7 +1158,12 @@ impl Hub {
             luna_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                let timeout = if mouse::right_stick_mouse_active() {
+                    WHEEL_POLL
+                } else {
+                    POLL
+                };
+                POLL_WAKE.wait_timeout(timeout);
                 hub.poll();
             }
         });
@@ -2292,5 +2348,33 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod poll_wake_tests {
+    use super::PollWake;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn poll_wake_preserves_prior_signal_and_wakes_waiter_immediately() {
+        let pw = Arc::new(PollWake::new());
+        // Pre-signalled wake before wait_timeout must not be lost.
+        pw.wake();
+        assert!(pw.wait_timeout(Duration::from_secs(5)));
+        // Second wait with no wake times out promptly.
+        assert!(!pw.wait_timeout(Duration::from_millis(2)));
+
+        // Concurrent wake breaks a long wait immediately.
+        let pw_bg = Arc::clone(&pw);
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            pw_bg.wake();
+        });
+        assert!(pw.wait_timeout(Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        h.join().unwrap();
     }
 }

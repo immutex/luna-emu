@@ -111,6 +111,7 @@ fn on_raw_mouse_packet(mouse: &windows_sys::Win32::UI::Input::RAWMOUSE) {
 
     let now = super::super::now();
     let mut any_down = false;
+    let mut any_edge = false;
     for (down_flag, up_flag, bit) in [
         (RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, MB_LEFT),
         (
@@ -129,9 +130,11 @@ fn on_raw_mouse_packet(mouse: &windows_sys::Win32::UI::Input::RAWMOUSE) {
         if flags & down_flag != 0 {
             MOUSE_BUTTONS.note(bit, true, now);
             any_down = true;
+            any_edge = true;
         }
         if flags & up_flag != 0 {
             MOUSE_BUTTONS.note(bit, false, now);
+            any_edge = true;
         }
     }
     if flags & RI_MOUSE_WHEEL != 0 {
@@ -143,6 +146,10 @@ fn on_raw_mouse_packet(mouse: &windows_sys::Win32::UI::Input::RAWMOUSE) {
         };
         WHEEL_NOTCHES.add_delta(signed);
         any_down = true;
+        any_edge = true;
+    }
+    if any_edge {
+        super::super::wake_poll();
     }
     if any_down && !crate::settings::is_open() {
         super::super::note_input(super::super::LastInput::KeyboardMouse);

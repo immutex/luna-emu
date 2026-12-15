@@ -261,17 +261,20 @@ fn normalize_raw_vk(vkey: u16, make_code: u16, flags: u16, mapped: u8) -> Option
     })
 }
 
-fn record_key_edge(vk: u8, down: bool) {
+fn record_key_edge(vk: u8, down: bool) -> bool {
     let Some((index, mask)) = key_bit(vk) else {
-        return;
+        return false;
     };
     if down {
         let prev = KEY_STATE[index].fetch_or(mask, Ordering::AcqRel);
         if prev & mask == 0 {
             LATCHED_KEYS[index].fetch_or(mask, Ordering::Release);
+            return true;
         }
+        false
     } else {
-        KEY_STATE[index].fetch_and(!mask, Ordering::Release);
+        let prev = KEY_STATE[index].fetch_and(!mask, Ordering::Release);
+        prev & mask != 0
     }
 }
 
@@ -289,18 +292,19 @@ pub(super) fn raw_keyboard_event(vkey: u16, make_code: u16, flags: u16) {
         return;
     };
     let down = (flags & RI_KEY_BREAK) == 0;
-    if down {
+    let changed = if down {
         if !window_belongs_to_process(unsafe { wm::GetForegroundWindow() }) {
             focus_lost_if_active();
             return;
         }
         ensure_synced();
-        if ACTIVE.load(Ordering::Acquire) {
-            record_key_edge(vk, true);
-        }
+        ACTIVE.load(Ordering::Acquire) && record_key_edge(vk, true)
     } else {
         // Always process releases so keys never stick across focus transitions.
-        record_key_edge(vk, false);
+        record_key_edge(vk, false)
+    };
+    if changed {
+        super::wake_poll();
     }
 }
 
@@ -483,6 +487,24 @@ mod tests {
         assert_eq!(
             normalize_raw_vk(u16::from(b'E'), 0x12, RI_KEY_BREAK, 0),
             Some(b'E')
+        );
+    }
+
+    #[test]
+    fn record_key_edge_reports_only_real_transitions_not_key_repeats() {
+        let _guard = KEYBOARD_LOCK.lock_or_poison();
+        // Use VK_F24 (0x87) so this test does not collide with user keys.
+        let vk = 0x87u8;
+        let _ = record_key_edge(vk, false);
+        assert!(record_key_edge(vk, true), "initial press is a transition");
+        assert!(
+            !record_key_edge(vk, true),
+            "held key-repeat must not trigger duplicate wakeups"
+        );
+        assert!(record_key_edge(vk, false), "release is a transition");
+        assert!(
+            !record_key_edge(vk, false),
+            "redundant release is not a transition"
         );
     }
 }
