@@ -2473,6 +2473,53 @@ failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
 `32CB85513A2A3E3B109595FF4DFDCA83C88ECDACC87155858C1156FBD3FD0826`, prior
 backed up as `luna.exe.prev-e6e24f84`).
 
+Fifteenth update (round 15: mission explosion `0x887A0006` GPU hang diagnosis
+and GPU indirect-draw clamp, sustained Tab/radio hold radial wheel activation
+with release confirmation latch, and live-switching driving key-cap prompts —
+all `Cache: NONE`):
+(1) **Round-14 hardware verification & crash root cause (`230413`, 818 heavy
+windows prior to crash):**
+  - Pre-crash performance improved across the board vs Round 13 (`190948`):
+    heavy FPS med **27.30 -> 27.50** (max **38.4 fps**), `card_busy` **88% ->
+    89%**, `gpu_between_lists` **7.10 -> 6.32 ms (−11.0%)**, `gpu_not_yet_sent`
+    **5.21 -> 4.20 ms (−19.4%)**, `ecl_ms` **6.73 -> 6.41 ms**, `sub_land`
+    **8.06 -> 7.88 ms**, `sub_execute` **1.54 -> 1.47 ms**, `sub_tex_drain`
+    **0.91 -> 0.82 ms**, `sub_mips_send` **0.44 -> 0.39 ms**, peak VRAM
+    **6,586 MB** (staying below 6,849 MB DXGI budget with zero Stage 3/4
+    texture drops).
+  - *Mission explosion TDR root cause (`230413.log` L29465–L29468):* 7 ms
+    before submissions `1826251`–`1826264` hung the GPU for 6.29 s
+    (`0x887A0006`), four `DrawInstanced` indirect draws from a `taken=true`
+    1920 B buffer (`0x15f374750`) carried garbage float bits (`0xC1871603`,
+    **3,246,867,971 vertices**) and executed unclamped because `draw.rs` only
+    logged 1-in-16 calls without invoking `indirect.rs`'s existing GPU clamp
+    compute shader (`MOST_DRAW = 2^23`).
+(2) **Three focused commits landed (all `Cache: NONE`):**
+  - `ff800e41` — expose `indirect::record_looks_oversized` and
+    `indirect::bound` in `crates/luna-gpu/src/device/indirect.rs` and route
+    oversized CPU-peekable records (or unpeekable `taken` `DRAW|INDEXED|MESH`
+    indirect buffers) through the GPU compute clamp shader right before
+    `ExecuteIndirect` in `crates/luna-gpu/src/draw.rs`; +test
+    `record_looks_oversized_catches_huge_counts_and_accepts_normal_draws`.
+  - `11ef47a3` — add `RadialWheelStick::update_gate` with 100 ms sustained
+    hold fallback (`Tab`/LB or driving `Q`/`radio_vks`) and 35 ms release
+    confirmation latch in `mouse/drag.rs`, `mouse/flight.rs`, `mouse/eval.rs`,
+    activating sticky positional mouse selection on both weapon and radio
+    wheels even when `HUD_QUICK_SELECT` does not fire; +3 tests.
+  - `c7625266` — add `Style::KeyCapsDriving` (`LOOKS` 3 -> 4, `larpLook0..3` /
+    `larp_look.L3`), `bound_keys_driving` (`H` on X, `Space` on A, `E` on LS,
+    `Q` on D-pad Left, `W`/`S` on RT/LT, `LMB` on RB, `Shift`/`Ctrl` lean),
+    lock-free `DRIVING_PROMPTS_ACTIVE` updated by `mnk_pad` (`driving &&
+    !cinematic && !lb_held`), and live switching in `apps/luna/src/run/run.rs`;
+    +tests in `luna-game`, `luna-hle`, and `luna`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo test -p luna-gpu --lib --features diagnostics` 985 passed / 0
+failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,605,056 B, SHA256
+`3CA78D7DE4275F230825D8CA099C0790E8B5B8245AA19BB249BA7B0C4FBF4984`, prior
+backed up as `luna.exe.prev-32cb8551`).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
