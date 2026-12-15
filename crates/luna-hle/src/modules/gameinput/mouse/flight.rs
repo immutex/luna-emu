@@ -249,11 +249,16 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let wheel_mouse = drag_ok && wheel_open;
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let mouse_on_pad =
+        rs_mouse_held || left_drag_held || right_drag_held || flight_mouse || wheel_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
+    if mouse_on_pad != was_on_pad {
         crate::mousehook::clear_motion();
+        if !mouse_on_pad {
+            reset_look_filter();
+        }
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
@@ -375,13 +380,26 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
         )
     };
+    let radial_stick = {
+        let mut w = RADIAL_WHEEL.lock_or_poison();
+        w.advance(wheel_mouse && !left_drag_held && !right_drag_held, dx, dy)
+    };
+    let kb_rs = keyboard_right_stick(&cfg, keys, mb, flying);
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; in the weapon/radio wheel it drives the sticky
+    // positional radial stick (`RADIAL_WHEEL`), and in menus/map/Alt-minigames it stays here.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
         (0.0, 0.0)
+    } else if let Some(w) = radial_stick {
+        reset_look_filter();
+        if kb_rs != (0.0, 0.0) {
+            RADIAL_WHEEL.lock_or_poison().recenter();
+            kb_rs
+        } else {
+            w
+        }
     } else if flight_mouse {
         let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
         left_x = stronger(left_x, mx);
@@ -400,7 +418,7 @@ pub(crate) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
     // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
+        (rx, ry) = kb_rs;
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {

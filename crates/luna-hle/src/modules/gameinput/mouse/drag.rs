@@ -72,6 +72,72 @@ pub(super) fn advance_drag(
     Some(drag_output(pos))
 }
 
+/// Mouse counts from center to the radial weapon / equipment / radio wheel
+/// rim (~3–4 mm at 800 DPI). Intentionally independent of camera `sensitivity`
+/// so low camera sensitivity (e.g. `0.20`) never makes the radial wheel sluggish.
+pub(super) const RADIAL_WHEEL_RANGE: f32 = 120.0;
+/// Small center rest zone (~10 counts at `RADIAL_WHEEL_RANGE`) so accidental
+/// micro-jitter when opening the wheel does not select a random slot.
+pub(super) const RADIAL_WHEEL_REST: f32 = 0.08;
+/// Minimum stick magnitude once outside `RADIAL_WHEEL_REST` so a gentle flick
+/// solidly clears the title's radial-wheel slot threshold and stays locked on
+/// that slice when the mouse stops moving.
+pub(super) const RADIAL_WHEEL_MIN_OUT: f32 = 0.55;
+
+/// Sticky positional virtual stick for the radial weapon / equipment / radio
+/// wheel (`HUD_QUICK_SELECT`). Unlike [`smooth_mouse_stick`], it holds its
+/// chosen slice when the mouse stops moving, ignores `invert_y`, and discards
+/// stale pre-open camera motion on the opening edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RadialWheelStick {
+    pub(super) active: bool,
+    pub(super) pos: (f32, f32),
+}
+
+impl RadialWheelStick {
+    pub(super) fn output(pos: (f32, f32)) -> (f32, f32) {
+        let len = pos.0.hypot(pos.1);
+        if len < RADIAL_WHEEL_REST {
+            return (0.0, 0.0);
+        }
+        let out = RADIAL_WHEEL_MIN_OUT + (1.0 - RADIAL_WHEEL_MIN_OUT) * len.min(1.0);
+        (pos.0 / len * out, pos.1 / len * out)
+    }
+
+    /// Advances the radial wheel virtual stick for one poll.
+    /// - When `open` transitions `false -> true`, starts cleanly centered and
+    ///   discards pre-open camera motion `(dx, dy)` so the highlight never
+    ///   jumps to whatever direction the camera was turning.
+    /// - While `open` stays `true`, integrates raw mouse motion onto the unit
+    ///   circle (never Y-inverted) and holds the highlighted slice when idle.
+    /// - When `open` becomes `false`, resets to center and returns `None`.
+    pub(super) fn advance(&mut self, open: bool, dx: f32, dy: f32) -> Option<(f32, f32)> {
+        if !open {
+            self.active = false;
+            self.pos = (0.0, 0.0);
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.pos = (0.0, 0.0);
+            return Some((0.0, 0.0));
+        }
+        self.pos = drag_step(self.pos, dx, dy, RADIAL_WHEEL_RANGE, false);
+        Some(Self::output(self.pos))
+    }
+
+    /// Recenters the virtual stick (e.g. if keyboard right-stick `I/J/K/L` is
+    /// used to override selection while the wheel is open).
+    pub(super) fn recenter(&mut self) {
+        self.pos = (0.0, 0.0);
+    }
+}
+
+pub(super) static RADIAL_WHEEL: Mutex<RadialWheelStick> = Mutex::new(RadialWheelStick {
+    active: false,
+    pos: (0.0, 0.0),
+});
+
 pub(super) fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,

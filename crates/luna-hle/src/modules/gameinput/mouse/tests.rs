@@ -1513,6 +1513,32 @@ fn puzzle_drag_recenters_on_release_and_starts_from_the_center() {
 }
 
 #[test]
+fn radial_wheel_stick_discards_pre_open_delta_holds_slice_and_resets_on_close() {
+    let mut wheel = RadialWheelStick::default();
+    // Stale camera motion on the opening edge is discarded so the highlight starts centered.
+    assert_eq!(wheel.advance(true, 300.0, -200.0), Some((0.0, 0.0)));
+    // Tiny jitter stays inside the center rest zone.
+    assert_eq!(wheel.advance(true, 4.0, -3.0), Some((0.0, 0.0)));
+    // Crisp flick up-right (negative dy = up, never inverted) firmly clears the slot threshold.
+    let flick = wheel.advance(true, 80.0, -80.0).unwrap();
+    assert!(flick.0 > 0.5 && flick.1 > 0.5, "got {flick:?}");
+    // Stopping the mouse holds the highlighted slice indefinitely (no 40 ms snap-back).
+    for _ in 0..10 {
+        assert_eq!(wheel.advance(true, 0.0, 0.0), Some(flick));
+    }
+    // Sliding smoothly around the rim downward selects bottom-right.
+    let down = wheel.advance(true, 0.0, 240.0).unwrap();
+    assert!(down.1 < -0.5, "got {down:?}");
+    // Keyboard override recenters the mouse virtual stick cleanly.
+    wheel.recenter();
+    assert_eq!(wheel.advance(true, 0.0, 0.0), Some((0.0, 0.0)));
+    // Closing the wheel resets state and returns None.
+    assert_eq!(wheel.advance(false, 50.0, 50.0), None);
+    assert!(!wheel.active);
+    assert_eq!(wheel.pos, (0.0, 0.0));
+}
+
+#[test]
 fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
     let b = build_bindings(&preset_entries(Profile::Classic));
     assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
