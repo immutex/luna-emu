@@ -2577,6 +2577,50 @@ failed / 40 ignored; `cargo build --release -p luna` 0 warnings. Deployed
 `AA6A4C24CE5FE35E54B0FC5BE62533A447CC3CF3EF3FE8A57990EDA57BD9B337`, prior
 backed up as `luna.exe.prev-3ca78d7d`).
 
+Seventeenth update (round 17: hardware confirmation of rounds 15–16 in
+`luna-profile-20261215-113308.log` + vehicle free-camera `F8` capture guard
+and stepped non-persistent vehicle radio menu navigation — all `Cache: NONE`):
+(1) **Hardware log confirmation (`luna-profile-20261215-113308.log`, 72 heavy
+    windows, 7,636 draws/frame vs 6,153 in `230413`):**
+  - Round 15 indirect-draw clamp (`ff800e41`) intercepted 5 corrupted `kind=2`
+    indirect draws (`copy=[2139029631, ...]`, `[2147484140, ...]`) cleanly with
+    zero crashes or device removals.
+  - Round 15 driving key-cap prompts (`c7625266`) rendered into the icon movie
+    (`bytes=26710`), and `Tab` weapon wheel (`11ef47a3`) activated via key hold
+    with smooth sticky mouse selection.
+  - Round 16 submission optimizations reduced `glock_acqs` **19.5 → 13.35/frame
+    (−31.5%; −81% vs Round 11)**, `sub_tex_drain` **0.82 → 0.53 ms (−35.4%)**,
+    and `sub_preludes` **0.69 → 0.62 ms (−10.1%)**.
+(2) **Two focused commits landed (all `Cache: NONE`):**
+  - `f1201129` — guard `VK_F8` vehicle camera auto-center cycling behind
+    `owns_capture(target)` and update `VEHICLE_AUTO_CENTER_MODE` in-memory only
+    (instead of silently overwriting `controls.ini`, which in `113308.log:316`
+    let a stray loading-screen `F8` flip `vehicle_auto_center` from `off` to
+    `on` and persist `vehicle_auto_center = 1` over `LUNA_VEHICLE_AUTO_CENTER=0`);
+    explicit saves stay in `F10 -> Controls`. Restored `vehicle_auto_center = 0`
+    in `C:\GTAVI\Larp-Runtime\controls.ini`; +test
+    `f8_auto_center_cycle_requires_active_capture_and_stays_in_memory`.
+  - `c053d248` — separate the driving radio / quick menu (`Hold Q`) from the
+    circular `Tab` weapon wheel (`RadialWheelStick`, preserved verbatim) via a
+    new non-persistent `SteppedMenuStick` (`RADIO_MENU`) where each scroll-wheel
+    notch (queued with a 40 ms neutral gap so rapid multi-notch spins never merge)
+    or dominant-axis mouse swipe (`RADIO_STEP_X = 95`, `RADIO_STEP_Y = 140`,
+    `RADIO_AXIS_BIAS = 1.25`) emits one finite 60 ms right-stick pulse and
+    returns immediately to `(0.0, 0.0)` with a 110 ms swipe cooldown; suppress
+    redundant `wheel_scroll_buttons` (`D-pad Left/Right`) while `RADIO_MENU` is
+    active and pass `weapon_wheel_active` (not `radio_menu_mouse`) into
+    `apply_driving_overrides` so `W`/`S` throttle/brake stays active while
+    browsing the radio; +test
+    `stepped_radio_menu_emits_single_non_persistent_pulses_on_swipe_and_scroll`.
+(3) **Verification & deploy:** `tools/verify.ps1 -Full` VERIFY OK;
+`cargo test -p luna-hle --lib` 511 passed / 0 failed / 10 ignored;
+`cargo clippy -p luna-hle --all-targets -- -D warnings` and
+`cargo clippy -p luna-gpu --all-targets --features diagnostics -- -D warnings`
+clean; `cargo build --release -p luna` 0 warnings. Deployed
+`C:\GTAVI\Larp-Runtime\bin\luna.exe` (18,629,120 B, SHA256
+`862174F6697E38783E9A15AC202069ECBC5FFA4A67E3F4C9C6EAAE13953F6C55`, prior
+backed up as `luna.exe.prev-aa6a4c24`).
+
 ## Appendix B — verification (re-run me)
 
 ```pwsh
