@@ -131,8 +131,8 @@ pub(crate) use hosted::{Hosted, Maker};
 #[cfg(test)]
 pub(crate) use linger::fail_next_upload_for_test;
 pub(crate) use linger::{
-    flips_took, freed_held, handle_created, handle_failed, handle_released, handle_sent,
-    handle_shows, linger, linger_over, lingered, mip_slots_to_remake, ours, record_as_made,
+    flips_took, freed_held, handle_created, handle_failed, handle_released, handle_shows,
+    handles_sent, linger_many, linger_over, lingered, mip_slots_to_remake, ours, record_as_made,
     released, slot_freed, slot_returning, tried_many, unmapped, upload_memory,
 };
 pub(crate) use lookup::{Miss, lookup, not_held, not_shown, unshown};

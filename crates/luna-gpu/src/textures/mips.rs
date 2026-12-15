@@ -281,7 +281,8 @@ pub(crate) use landed::view_of;
 pub use landed::{Destination, destination, landed, view};
 pub use loaded::Loaded;
 pub(crate) use objects::{
-    AtHandle, arena_texture, object_asked, object_gone, object_mapped, placed_arena_textures, sent,
+    AtHandle, arena_texture, object_asked, object_gone, object_mapped, placed_arena_textures,
+    sent_many,
 };
 pub(crate) use ops::{Op, take};
 pub(crate) use pages::{given_up, given_up_bytes, placed_pages};

@@ -68,10 +68,37 @@ fn texture_drain(
     prefix: Option<&mut Vec<Option<ID3D12CommandList>>>,
 ) {
     // Slots showing a texture whose memory was released keep it for
-    // the lists that may still read them (`crate::texevents::linger`).
-    for (handle, hosted) in drained.unbind {
-        crate::texevents::linger(handle, hosted, number);
+    // the lists that may still read them (`crate::texevents::linger_many`).
+    crate::texevents::linger_many(drained.unbind, number);
+    #[derive(Default)]
+    struct DrainScratch {
+        seen: crate::host::FastSet<usize>,
+        to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+        to_read: Vec<D3D12_RESOURCE_BARRIER>,
+        sent_arenas: Vec<usize>,
     }
+    thread_local! {
+        static DRAIN_SCRATCH: std::cell::RefCell<DrainScratch> =
+            std::cell::RefCell::new(DrainScratch::default());
+    }
+    struct DrainScratchGuard(DrainScratch);
+    impl Drop for DrainScratchGuard {
+        fn drop(&mut self) {
+            self.0.seen.clear();
+            self.0.to_copy.clear();
+            self.0.to_read.clear();
+            self.0.sent_arenas.clear();
+            DRAIN_SCRATCH.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let mut scratch =
+        DrainScratchGuard(DRAIN_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    let DrainScratch {
+        seen,
+        to_copy,
+        to_read,
+        sent_arenas,
+    } = &mut scratch.0;
     if !drained.uploads.is_empty() {
         // (Its textures are the title's streamed ones, named by views
         // in heaps: not tracked per flight.)
@@ -81,51 +108,29 @@ fn texture_drain(
             fail(format_args!("no host list for the texture events' uploads"));
         };
         crate::cardzones::layer(&list, true, "layer: texture uploads");
-        // Each texture moves once to the copy state and once out of it,
-        // however many uploads of it the drain has.
-        let mut seen = crate::host::FastSet::with_capacity_and_hasher(
-            drained.uploads.len(),
-            Default::default(),
-        );
-        // (Each with its texture, made here if neither the texture
-        // thread nor a slot needed it yet; one the host had no memory
-        // for has no copy and no state.)
-        // Only a texture a copy lands in is moved and marked sent here: one
-        // whose uploads all brought no copy keeps its state and its `sent`
-        // for the drain that does copy into it.
-        let mut copied = crate::host::FastSet::with_capacity_and_hasher(
-            drained.uploads.len(),
-            Default::default(),
-        );
-        for u in &drained.uploads {
-            if u.copies().is_some() {
-                copied.insert(std::sync::Arc::as_ptr(&u.hosted) as usize);
-            }
-        }
+        // Each texture that receives at least one copy moves once to COPY_DEST
+        // and once back to shader-read, however many uploads of it the drain has.
         let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
             .uploads
             .iter()
+            .filter(|u| u.copies().is_some())
             .map(|u| &*u.hosted)
             .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-            .filter(|h| copied.contains(&(std::ptr::from_ref(*h) as usize)))
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
-        let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-            .iter()
-            .filter(|(h, _)| h.ready())
-            .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect();
-        let to_read: Vec<D3D12_RESOURCE_BARRIER> = textures
-            .iter()
-            .map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read))
-            .collect();
+        for &(h, texture) in &textures {
+            if h.ready() {
+                to_copy.push(transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST));
+            }
+            to_read.push(transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read));
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held by the drain until then),
         // footprints inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                    list.ResourceBarrier(to_copy);
                 }
                 for upload in &drained.uploads {
                     let Some((buffer, copies)) = upload.copies() else {
@@ -141,7 +146,7 @@ fn texture_drain(
                     }
                 }
                 if !to_read.is_empty() {
-                    list.ResourceBarrier(&to_read);
+                    list.ResourceBarrier(to_read);
                 }
                 host.finish_graphics_list(&list, prefix)?;
                 Ok(())
@@ -158,7 +163,6 @@ fn texture_drain(
         keep_small(number, (lease, list), Vec::new());
     }
     // Until this submission has finished (it is counted started).
-    let mut sent_arenas = Vec::with_capacity(drained.uploads.len());
     let mut own_buffers = Vec::new();
     for upload in drained.uploads {
         if let Some(arena) = upload.arena() {
@@ -168,7 +172,7 @@ fn texture_drain(
         }
     }
     retire_unique_upload_buffers(own_buffers);
-    crate::texevents::sent_uploads(number, &sent_arenas);
+    crate::texevents::sent_uploads(number, sent_arenas);
     for handle in drained.mirrors {
         crate::descriptor::mirror_now(handle);
     }
@@ -280,12 +284,44 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
         fail(format_args!("no host list for the mip handles' copies"));
     };
     crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+    #[derive(Default)]
+    struct MipsScratch {
+        seen_idx: crate::host::FastMap<usize, usize>,
+        barriers: Vec<D3D12_RESOURCE_BARRIER>,
+        wave_reads: crate::host::FastSet<usize>,
+        wave_writes: crate::host::FastSet<usize>,
+        arenas: Vec<usize>,
+        handles: Vec<u64>,
+    }
+    thread_local! {
+        static MIPS_SCRATCH: std::cell::RefCell<MipsScratch> =
+            std::cell::RefCell::new(MipsScratch::default());
+    }
+    struct MipsScratchGuard(MipsScratch);
+    impl Drop for MipsScratchGuard {
+        fn drop(&mut self) {
+            self.0.seen_idx.clear();
+            self.0.barriers.clear();
+            self.0.wave_reads.clear();
+            self.0.wave_writes.clear();
+            self.0.arenas.clear();
+            self.0.handles.clear();
+            MIPS_SCRATCH.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let mut mscratch =
+        MipsScratchGuard(MIPS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    let MipsScratch {
+        seen_idx,
+        barriers,
+        wave_reads,
+        wave_writes,
+        arenas,
+        handles,
+    } = &mut mscratch.0;
     let mut seen: Vec<Seen<'_>> = Vec::with_capacity(ops.len());
-    let mut seen_idx: crate::host::FastMap<usize, usize> =
-        crate::host::FastMap::with_capacity_and_hasher(ops.len(), Default::default());
     let mut shows = Vec::new();
     let mut buffers = Vec::new();
-    let mut arenas = Vec::new();
     let mut gpu_holds = Vec::new();
     // SAFETY: the list's last submission finished; live textures and
     // upload buffers (retired below, held until then), footprints and
@@ -297,10 +333,7 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
     }
     let sent = unsafe {
         (|| -> windows::core::Result<()> {
-            let mut barriers = Vec::with_capacity(ops.len().min(64));
             let mut wave_ops: Vec<WaveCopy> = Vec::with_capacity(ops.len());
-            let mut wave_reads: crate::host::FastSet<usize> = Default::default();
-            let mut wave_writes: crate::host::FastSet<usize> = Default::default();
             let flush_wave =
                 |seen: &[Seen<'_>],
                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
@@ -373,19 +406,13 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                         if let Some(a) = arena {
                             arenas.push(*a);
                         }
-                        let Some(i) = find(&mut seen, &mut seen_idx, into) else {
+                        let Some(i) = find(&mut seen, seen_idx, into) else {
                             continue;
                         };
                         if wave_reads.contains(&i) {
-                            flush_wave(
-                                &seen,
-                                &mut barriers,
-                                &mut wave_ops,
-                                &mut wave_reads,
-                                &mut wave_writes,
-                            );
+                            flush_wave(&seen, barriers, &mut wave_ops, wave_reads, wave_writes);
                         }
-                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, barriers);
                         wave_writes.insert(i);
                         wave_ops.push(WaveCopy::Upload { dst: i, op: op_idx });
                     }
@@ -394,45 +421,28 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                             arenas.push(a);
                         }
                         gpu_holds.push(prepared.clone());
-                        let Some(i) = find(&mut seen, &mut seen_idx, into) else {
+                        let Some(i) = find(&mut seen, seen_idx, into) else {
                             continue;
                         };
                         if wave_reads.contains(&i) {
-                            flush_wave(
-                                &seen,
-                                &mut barriers,
-                                &mut wave_ops,
-                                &mut wave_reads,
-                                &mut wave_writes,
-                            );
+                            flush_wave(&seen, barriers, &mut wave_ops, wave_reads, wave_writes);
                         }
-                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, barriers);
                         wave_writes.insert(i);
                         wave_ops.push(WaveCopy::GpuUpload { dst: i, op: op_idx });
                     }
                     Op::Copy { from, into, .. } => {
                         let (Some(f), Some(i)) = (
-                            find(&mut seen, &mut seen_idx, from),
-                            find(&mut seen, &mut seen_idx, into),
+                            find(&mut seen, seen_idx, from),
+                            find(&mut seen, seen_idx, into),
                         ) else {
                             continue;
                         };
                         if wave_writes.contains(&f) || wave_reads.contains(&i) {
-                            flush_wave(
-                                &seen,
-                                &mut barriers,
-                                &mut wave_ops,
-                                &mut wave_reads,
-                                &mut wave_writes,
-                            );
+                            flush_wave(&seen, barriers, &mut wave_ops, wave_reads, wave_writes);
                         }
-                        move_to(
-                            &mut seen,
-                            f,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            &mut barriers,
-                        );
-                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, barriers);
+                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, barriers);
                         wave_reads.insert(f);
                         wave_writes.insert(i);
                         wave_ops.push(WaveCopy::Copy {
@@ -442,24 +452,18 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
                         });
                     }
                     Op::Shows { handle, hosted } => {
-                        let _ = find(&mut seen, &mut seen_idx, hosted);
+                        let _ = find(&mut seen, seen_idx, hosted);
                         shows.push((*handle, hosted.clone()));
                     }
                 }
             }
-            flush_wave(
-                &seen,
-                &mut barriers,
-                &mut wave_ops,
-                &mut wave_reads,
-                &mut wave_writes,
-            );
+            flush_wave(&seen, barriers, &mut wave_ops, wave_reads, wave_writes);
             for i in 0..seen.len() {
                 let rest = seen[i].hosted.rest();
-                move_to(&mut seen, i, rest, &mut barriers);
+                move_to(&mut seen, i, rest, barriers);
             }
             if !barriers.is_empty() {
-                list.ResourceBarrier(&barriers);
+                list.ResourceBarrier(barriers);
             }
             host.finish_graphics_list(&list, prefix)?;
             Ok(())
@@ -475,14 +479,13 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
     }
     for (handle, hosted) in &shows {
         hosted.set_sent(number);
-        // One exchanged with no drain's copies behind it waited behind
-        // the handle's entry: it is the entry from here on, before the
-        // handle's slots are made again below.
-        crate::texevents::handle_sent(*handle, hosted);
-        // A loaded handle's upload is on the queue ahead of anything
-        // sent from here on (`crate::mips::level_image`).
-        crate::mips::sent(*handle);
+        handles.push(*handle);
     }
+    // Exchanged handles wait behind the registry entry until this drain sends
+    // their copies: publish all of them under one registry lock and one mips
+    // lock instead of locking once per handle.
+    crate::texevents::handles_sent(&shows);
+    crate::mips::sent_many(handles);
     keep_small(number, (lease, list), Vec::new());
     crate::host::trail(|| {
         format!(
@@ -492,13 +495,12 @@ fn mips_send(host: &Host, number: u64, prefix: Option<&mut Vec<Option<ID3D12Comm
         )
     });
     // Until this submission has finished (it is counted started).
-    crate::texevents::sent_uploads(number, &arenas);
+    crate::texevents::sent_uploads(number, arenas);
     retire_unique_upload_buffers(buffers);
     retire(gpu_holds);
     drop(seen);
     drop(ops);
-    let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
-    let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(&handles);
+    let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handles);
     crate::mips::remade((slots.len() + creation_slots.len()) as u64);
     for slot in slots {
         crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);

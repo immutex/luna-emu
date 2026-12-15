@@ -19,12 +19,23 @@ use super::*;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
-    add(LINGER_BEGUN, 1);
-    LINGER
-        .lock_or_poison()
-        .push((number, crate::frame::current(), handle, hosted));
-    LINGERING.fetch_add(1, Relaxed);
+/// Batches [`linger`] for a whole drain's released slots under one `LINGER`
+/// lock hold instead of locking once per slot.
+pub(crate) fn linger_many(unbind: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if unbind.is_empty() {
+        return;
+    }
+    let count = unbind.len() as u64;
+    let frame = crate::frame::current();
+    add(LINGER_BEGUN, count);
+    {
+        let mut all = LINGER.lock_or_poison();
+        all.reserve(unbind.len());
+        for (handle, hosted) in unbind {
+            all.push((number, frame, handle, hosted));
+        }
+    }
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -406,34 +417,43 @@ pub(crate) fn handle_shows(
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else {
-            return false;
-        };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else {
-            return false;
-        };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Batches `handle_sent` across all `shows` of a `mips_send` drain under one
+/// `with_registry` lock hold instead of locking once per handle, firing `told`
+/// notifications after dropping the registry lock.
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    let mut made_handles = Vec::new();
+    with_registry(|r| {
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else {
+                continue;
+            };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else {
+                continue;
+            };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else {
+                continue;
+            };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            // A release takes the waiting entries too. With no entry, this
+            // matching waiting texture is the handle's first publication.
+            if let Some(old) = r.entries.insert(*handle, entry) {
+                old.hosted.leave();
+            }
+            add(HANDLE_SENT, 1);
+            made_handles.push(*handle);
         }
-        let Some(entry) = ahead.pop() else {
-            return false;
-        };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // A release takes the waiting entries too. With no entry, this
-        // matching waiting texture is the handle's first publication.
-        if let Some(old) = r.entries.insert(handle, entry) {
-            old.hosted.leave();
-        }
-        add(HANDLE_SENT, 1);
-        true
     });
-    if made {
+    for handle in made_handles {
         told(handle);
     }
 }
@@ -711,5 +731,13 @@ mod collect_slots_showing_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    #[test]
+    fn empty_batches_for_linger_many_and_handles_sent_are_no_ops() {
+        let before = super::LINGERING.load(super::Relaxed);
+        super::linger_many(Vec::new(), 1);
+        super::handles_sent(&[]);
+        assert_eq!(super::LINGERING.load(super::Relaxed), before);
     }
 }
